@@ -1,11 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../api/client";
+import { api, isApiError } from "../api/client";
 import type { RunDetail, RunStatus } from "../api/types";
 
 const TERMINAL: RunStatus[] = ["complete", "failed", "cancelled", "orphaned"];
 
 export function isTerminal(status: string | null | undefined): boolean {
   return !!status && (TERMINAL as string[]).includes(status);
+}
+
+/**
+ * A missing run (404) or any other 4xx will never succeed by retrying, so the
+ * poll must stop and the error is surfaced instead of looping forever. Only
+ * transient failures — network down, rate limiting, a 5xx — keep polling.
+ */
+function isRetryableError(error: unknown): boolean {
+  if (!isApiError(error)) return false;
+  if (error.status === 0 || error.status === 429) return true;
+  return error.status >= 500;
 }
 
 export interface RunState {
@@ -54,13 +65,22 @@ export function useRun(runId: string | null): RunState {
     }
     setLoading(true);
     let cancelled = false;
+    let stopped = false;
     let timer: number | undefined;
     let pollPending = false;
     let source: EventSource | null = null;
     const controller = new AbortController();
 
-    const schedule = () => {
+    const onLoadError = (caught: unknown) => {
       if (cancelled) return;
+      setError(caught);
+      // A 404 (deleted or never-existent run) must not poll forever: stop and
+      // let the drawer show the error. Transient errors keep the slow poll.
+      if (!isRetryableError(caught)) stopped = true;
+    };
+
+    const schedule = () => {
+      if (cancelled || stopped) return;
       if (isTerminal(statusRef.current)) {
         setLoading(false);
         return;
@@ -72,24 +92,21 @@ export function useRun(runId: string | null): RunState {
         pollPending = false;
         timer = undefined;
         load(controller.signal)
-          .catch((caught: unknown) => {
-            if (!cancelled) setError(caught);
-          })
+          .catch(onLoadError)
           .finally(() => {
+            if (cancelled) return;
             setLoading(false);
-            schedule();
+            if (!stopped) schedule();
           });
       }, delay);
     };
 
     load(controller.signal)
-      .catch((caught: unknown) => {
-        if (!cancelled) setError(caught);
-      })
+      .catch(onLoadError)
       .finally(() => {
         if (cancelled) return;
         setLoading(false);
-        schedule();
+        if (!stopped) schedule();
       });
 
     if (typeof EventSource !== "undefined") {

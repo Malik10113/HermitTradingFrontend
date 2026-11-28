@@ -137,6 +137,36 @@ low, close, volume, trade_count, source, data_version`.
   `AggregationSource.EXTERNAL` before adding it to the engine. Nautilus would
   otherwise try to aggregate a composite a second time.
 
+## Indicators and strategy catalogue
+
+`backend/indicators/registry.py` registers **16** `IndicatorSpec`s. The ten
+classic indicators are `sma`, `ema`, `wma`, `rsi`, `macd`, `bollinger`, `atr`,
+`stochastic`, `donchian` and `vwap`. The six prediction-market / trade-flow
+indicators added in `ef9a81c` are:
+
+| id | outputs | meaning |
+|---|---|---|
+| `logit` | `value` | log-odds of the clipped probability, `log(p/(1-p))` |
+| `prob_change` | `value`, `pct` | absolute and percentage probability change over N bars |
+| `prob_vol` | `value` | rolling sample std of one-bar probability changes |
+| `extreme_dist` | `from_high`, `from_low`, `position` | distance from the N-bar extreme and range position |
+| `rolling_volume` | `value`, `sum`, `ratio` | rolling mean/total USD volume and latest-bar ratio |
+| `flow_imbalance` | `value`, `signed_volume` | net signed volume / gross volume (bar sign from open→close) |
+
+`backend/indicators/compute.py` has one implementation per id and the chart and
+backtest share it. Warm-up returns `null`, never `0`. Every id has a
+first-principles reference in `tests/indicators/reference.py` and a parity test
+in `tests/indicators/test_parity.py`.
+
+`backend/strategies/builtins.py` is the curated catalogue,
+`CATALOGUE_VERSION = "2"`, **15** built-ins: the original ten plus
+`flow_momentum`, `large_trade_follow`, `short_horizon_reversion`,
+`logit_reversion` and `prob_vol_breakout`. Each entry carries a provenance tag
+naming the sibling source. The sibling's decimal-odds `betting_signals`
+catalogue is not ported wholesale because it assumes odds `> 1.0` and
+back/lay exchange semantics; this dashboard uses 0–1 `BinaryOption` tokens and
+explicit BUY/SELL-token intents.
+
 ## Nautilus 2.0 notes (verified)
 
 - `BinaryOption` works in the matching engine, but **every quantity passed as
@@ -306,7 +336,8 @@ backend/
   indicators/            registry, Nautilus computation, cache
   rules/                 Pydantic schema, validation, canonical hashes, evaluator
   strategies/            built-in catalogue
-  engine/                instruments, execution, RuleStrategy, runner, analytics
+  engine/                instruments, execution, RuleStrategy, runner, analytics,
+                         portfolio optimiser
   jobs/                  queue, subprocess, SSE, cancellation, orphan reap
   api/                   FastAPI routes and schemas
   main.py                app factory
@@ -345,6 +376,7 @@ GET  /api/backtests/{run_id}/events        (SSE)
 GET  /api/backtests/{run_id}/artifacts/{name}
 POST /api/backtests/{run_id}/reveal-holdout
 GET  /api/runs/compare?ids=
+POST /api/portfolio/optimize
 GET  /api/experiments  / POST /api/experiments
 GET  /api/experiments/{id}
 POST /api/experiments/{id}/cancel
@@ -442,11 +474,33 @@ Response: `{"series": {"ema20": {"value": [null, …]}}, "warmup": {"ema20": 19}
 "data_version": "…", "bars": 1234}`.
 
 `POST /api/execution/preflight` body is the same `execution` block as a run
-plus instrument/date; response carries `requested`, `effective`,
+plus instrument/date, an optional `risk` block, and optional
+`indicators`/`warmup_bars`. The response carries `requested`, `effective`,
 `fallback_reason`, `book_coverage` (with ISO `from`/`to`, snapshot count and
 window) and a `cost_estimate` (per side, in bps and price points), never a
-profitability claim. A dynamic (Book) estimate reports fee only, with
-`total_cost_bps: null` and a note that the walk is not known before execution.
+profitability claim. It also returns a `sizing` preview computed by the same
+`position_sizing` function the engine uses: `stake_usd`, `contracts`,
+`notional_usd`, `max_loss_usd`, `max_payout_usd`, `max_profit_usd` and
+`reference_price`; a token with no usable expiry returns the stake with
+`contracts: null` rather than an invented quantity. `warmup_bars` is scaled by
+the requested timeframe's minutes before the quality check. A dynamic (Book)
+estimate reports fee only, with `total_cost_bps: null` and a note that the walk
+is not known before execution.
+
+`POST /api/portfolio/optimize` composes 2–10 completed runs into one weighted
+portfolio (`backend/engine/portfolio.py::optimize_runs`). The request takes
+`run_ids`, `method` (`equal`, `inverse_volatility`, `risk_parity`,
+`exponential`, `shrunk_mean_variance`, `three_stage`), `max_weight`,
+`vol_window`, `min_periods`, `correlation_penalty`, `max_pair_correlation`,
+`kelly_fraction`, `lcb_z` and `bankroll_usd`; unknown fields are rejected. A
+non-complete run is `422 run_not_complete`; fewer than two or more than ten
+distinct ids is `422 bad_portfolio`. An unrevealed split contributes only
+points before `train_end` (`422 invalid_split` when the boundary is missing or
+malformed), so the holdout cannot leak. The response carries frozen weights,
+Kelly fractions, the pairwise correlation matrix, composed summary metrics,
+per-member provenance (`run_id`, `instrument_id`, `strategy_hash`,
+`data_version`, `run_hash`), drop reasons and advisory warnings. It is a
+historical simulation, never a profitability claim.
 
 `POST /api/backtests` accepts the full config (`strategy`, `execution`,
 `risk`, `evaluation`). It returns `{run_id, status, run_hash, strategy_hash}`.

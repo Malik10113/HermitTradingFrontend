@@ -16,6 +16,59 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-11-28  Spec audit, prediction-market indicators and portfolio optimisation
+
+- **Changed:** A full-codebase audit against `docs/BRIEF.md` and `AGENTS.md`
+  fixed engine, data, API and frontend regressions: post-bar hold-to-expiry
+  settlement is appended to `build_equity`, partial exits deduct only their
+  entry-fee share, a missing `settled_ts_ns` stays `unsettled`, rule `not`
+  uses three-valued logic during warm-up, the split embargo is validated and
+  excluded from `in_sample`, `max_trades` is enforced, `load_bars` pages past
+  200k rows, signal-plan rows keep exact USD volume/trade count, Book fails
+  closed on `decision_ts <= 0` and walks the traded YES/NO token's book,
+  signal plans span the full series, and artifacts are written atomically.
+  Cross-tape EPL duplicate fills dedupe via `min(tape_source)`; missing-file
+  version hashes use checkout-relative paths (`VERSION_SCHEMA = "relpath-1"`);
+  the SPA rejects path traversal and returns `503 dataset_missing`; terminal
+  run status is immutable; holdout `variant_index` is stable; indicator
+  previews cache the full series then slice; preflight returns a `sizing`
+  preview and timeframe-scaled `warmup_bars`; `summary.json` honours the OOS
+  redaction; experiments validate every variant before creating rows.
+  Frontend fixes remove the `StrategyRail` warning TDZ crash, reset
+  acknowledgement on warning/instrument changes, preserve advanced JSON
+  `direction`/`execution`, keep `risk`/`execution`/`split` across preset
+  round-trips, allow single-day ranges, clear stale `useApiResource` data,
+  keep the run poll alive after an SSE error, read `APP_TOKEN` from runtime
+  storage only, add the `MarketBar` YES/NO sibling toggle, `RunsPage`
+  Cancel/Delete and the saved-rules loader/saver.
+- **Changed (port):** Added six prediction-market/flow indicators (`logit`,
+  `prob_change`, `prob_vol`, `extreme_dist`, `rolling_volume`,
+  `flow_imbalance`) with first-principles reference parity; five ported
+  strategy templates (`flow_momentum`, `large_trade_follow`,
+  `short_horizon_reversion`, `logit_reversion`, `prob_vol_breakout`,
+  `CATALOGUE_VERSION = "2"`, 15 total); and a portfolio optimiser
+  (`backend/engine/portfolio.py`) with LCB fractional Kelly, five weighting
+  rules and a three-stage correlation-penalised allocator, exposed by
+  `POST /api/portfolio/optimize` and rendered in `PortfolioPanel.tsx` on
+  `RunsPage.tsx`.
+- **Why:** the audit found contract-level regressions that produced
+  disagreeing P&L, future book leakage, double-counted fills and stale frontend
+  data; the port brings the sibling's probability/flow research into the
+  dashboard's 0–1 `BinaryOption` model without inventing odds conversion or
+  back/lay execution. The odds-based `betting_signals` catalogue was not
+  ported wholesale for that reason.
+- **Measured:** `scripts/test_domains.sh --domain tooling --fast` passes
+  (tooling 2). Backend collection: data 87, indicators 105 (16 specs), engine
+  216 (28 portfolio, 27 built-in, 22 analytics, 35 rule strategy), api 43
+  (13 portfolio), tooling 2. Frontend 27 files / 238 tests pass. Playwright e2e
+  was not run (`HTF_E2E=1`); live promotion was not run.
+- **Notes:** Production still serves the 2026-11-27 cut; `ba0bddb` is ready for
+  `deploy/promote.sh`. Portfolio output is a historical simulation, not
+  investment advice. The full writeup is
+  `docs/SESSION_MASTER_2026-11-28_AUDIT_AND_PORTFOLIO_PORT.md`.
+
+---
+
 ## 2026-11-27  Frontend clarity, 2026 coverage and in-play backtests
 
 - **Changed:** Cursor-following OHLC legend; per-output indicator colours,

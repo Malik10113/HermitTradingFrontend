@@ -341,6 +341,30 @@ describe("workspace wiring", () => {
     });
   });
 
+  it("switches the rail to the experiment setup and hides the single-run control", async () => {
+    stubApi(defaultLifecycle);
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={[`/?instrument=${encodeURIComponent(instrumentId)}`]}>
+        <ThemeProvider>
+          <MetaProvider>
+            <Routes>
+              <Route path="/" element={<WorkspacePage />} />
+            </Routes>
+          </MetaProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /run backtest/i })).toBeEnabled();
+    });
+    await user.click(screen.getByRole("button", { name: "Experiment" }));
+    expect(screen.getByRole("region", { name: "Experiment setup" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /create sweep/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /run backtest/i })).toBeNull();
+  });
+
   it("shows lifecycle facts and loaded-bar totals in the chart header, and resets the zoom", async () => {
     chartProps.dataVersion = null;
     chartProps.resetKey = null;

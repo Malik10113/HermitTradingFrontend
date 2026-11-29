@@ -1,103 +1,24 @@
-import { Fragment, useCallback, useMemo, useState } from "react";
+import { Fragment, useCallback, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../../api/client";
-import { instrumentLabel, normaliseRun } from "../../api/normalise";
-import type {
-  BuiltinStrategy,
-  Experiment,
-  IndicatorParameter,
-  Instrument,
-  RunDetail,
-  RunStatus,
-} from "../../api/types";
+import { normaliseRun } from "../../api/normalise";
+import type { Experiment, RunDetail, RunStatus } from "../../api/types";
 import { useApiResource } from "../../hooks/useApi";
-import { isoDateOnly } from "../../lib/date";
+import { MAX_SWEEP_VARIANTS } from "../../lib/experiment";
 import { fmtInteger, fmtNumber, fmtPct, fmtTimestamp, fmtUsd } from "../../lib/format";
+import { ExperimentSetup } from "../ExperimentSetup";
 import { ErrorState, LoadingState, SourceNote, StatusPill } from "../ui";
 
-/** The backend's default grid cap; the hard cap is 200 but the UI stays at 50. */
-export const MAX_SWEEP_VARIANTS = 50;
-
-export interface SweepAxis {
-  path: string;
-  values: number[];
-}
-
-export interface SweepRequestInput {
-  name: string;
-  builtinId: string;
-  builtinDefaults: Record<string, number | boolean | string>;
-  instrumentId: string;
-  from: string;
-  to: string;
-  axes: SweepAxis[];
-}
-
-/** Parse a comma-separated axis, de-duplicating values and reporting junk. */
-export function parseAxisValues(text: string): { values: number[]; invalid: string[] } {
-  const values: number[] = [];
-  const invalid: string[] = [];
-  for (const token of text.split(",")) {
-    const trimmed = token.trim();
-    if (!trimmed) continue;
-    const value = Number(trimmed);
-    if (!Number.isFinite(value)) {
-      invalid.push(trimmed);
-      continue;
-    }
-    if (!values.includes(value)) values.push(value);
-  }
-  return { values, invalid };
-}
-
-/** Cartesian product size for one or two axes; zero when an axis is empty. */
-export function variantCount(axes: SweepAxis[]): number {
-  if (axes.length === 0) return 0;
-  return axes.reduce((total, axis) => total * (axis.values.length || 0), 1);
-}
-
-/**
- * Build the POST /api/experiments body. It mirrors the backend contract exactly:
- * a base RunConfig plus 1–2 axes whose values are written into the base config.
- */
-export function buildExperimentRequest(input: SweepRequestInput) {
-  const axes = input.axes
-    .filter((axis) => axis.path && axis.values.length > 0)
-    .map((axis) => ({ path: axis.path, values: [...axis.values] }));
-  return {
-    name: input.name.trim() || "Parameter sweep",
-    base: {
-      strategy: {
-        instrument_id: input.instrumentId,
-        bar_type: "1m",
-        builtin_id: input.builtinId,
-        builtin_params: { ...input.builtinDefaults },
-      },
-      execution: { profile: "conservative" },
-      risk: { sizing: { mode: "fixed_stake", value: 100, bankroll_usd: 1000 } },
-      evaluation: { date_range: { from: input.from, to: input.to } },
-    },
-    axes,
-  };
-}
-
-/** Default sweep values come from the parameter's own default/bounds. */
-export function defaultSweepValues(parameter: IndicatorParameter | null): number[] {
-  if (!parameter || typeof parameter.default !== "number" || !Number.isFinite(parameter.default)) {
-    return [];
-  }
-  const base = parameter.default;
-  const step =
-    typeof parameter.step === "number" && Number.isFinite(parameter.step) && parameter.step > 0
-      ? parameter.step
-      : 1;
-  const candidates = [base, base + step, base + 2 * step];
-  const min = typeof parameter.min === "number" ? parameter.min : -Infinity;
-  const max = typeof parameter.max === "number" ? parameter.max : Infinity;
-  return candidates.filter(
-    (value, index) => value >= min && value <= max && candidates.indexOf(value) === index,
-  );
-}
+// Re-exported for the panel's public surface and its tests; the implementation
+// lives in lib/experiment so the workspace rail can share it.
+export {
+  MAX_SWEEP_VARIANTS,
+  buildExperimentRequest,
+  defaultSweepValues,
+  parseAxisValues,
+  variantCount,
+} from "../../lib/experiment";
+export type { SweepAxis, SweepRequestInput } from "../../lib/experiment";
 
 export interface ExperimentAxis {
   path: string;
@@ -419,22 +340,7 @@ function SortHeader({
  */
 export function SweepsPanel() {
   const experiments = useApiResource((signal) => api.experiments(signal), []);
-  const strategies = useApiResource((signal) => api.strategies(signal), []);
-  const instruments = useApiResource((signal) => api.instruments({ limit: 500 }, signal), []);
 
-  const [name, setName] = useState("EMA parameter sweep");
-  const [builtinId, setBuiltinId] = useState("nautilus_ema_cross");
-  const [instrumentId, setInstrumentId] = useState("");
-  const [axisOneParam, setAxisOneParam] = useState("fast_period");
-  const [axisOneValues, setAxisOneValues] = useState("8, 12, 16");
-  const [secondAxis, setSecondAxis] = useState(false);
-  const [axisTwoParam, setAxisTwoParam] = useState("slow_period");
-  const [axisTwoValues, setAxisTwoValues] = useState("20, 30, 40");
-  const [fromText, setFromText] = useState("");
-  const [toText, setToText] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<unknown | null>(null);
-  const [createdMessage, setCreatedMessage] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string[]>([]);
   const [details, setDetails] = useState<Record<string, DetailState>>({});
   const [cancelling, setCancelling] = useState<string | null>(null);
@@ -444,81 +350,6 @@ export function SweepsPanel() {
     key: "variant",
     direction: "asc",
   });
-
-  const builtins: BuiltinStrategy[] = strategies.data?.builtins ?? [];
-  const builtin = builtins.find((item) => item.id === builtinId) ?? builtins[0] ?? null;
-  const parameters = builtin?.parameters ?? [];
-  // The catalogue may not contain the initially selected parameter; fall back
-  // to the builtin's own order rather than posting a path it cannot resolve.
-  const effectiveAxisOneParam = parameters.some((parameter) => parameter.name === axisOneParam)
-    ? axisOneParam
-    : parameters[0]?.name ?? "";
-  const effectiveAxisTwoParam = parameters.some((parameter) => parameter.name === axisTwoParam)
-    ? axisTwoParam
-    : parameters[1]?.name ?? parameters[0]?.name ?? "";
-  const items: Instrument[] = instruments.data?.instruments ?? [];
-
-  const defaultInstrument = useMemo(
-    () =>
-      items.reduce<Instrument | null>(
-        (best, item) => ((item.trade_count ?? 0) > (best?.trade_count ?? 0) ? item : best),
-        null,
-      ),
-    [items],
-  );
-  const chosenInstrument =
-    items.find((item) => item.instrument_id === instrumentId) ?? defaultInstrument;
-  const effectiveInstrument = instrumentId || chosenInstrument?.instrument_id || "";
-
-  // Dates default to the instrument's recorded coverage. Nothing is inferred.
-  const coverageFrom = isoDateOnly(chosenInstrument?.coverage?.from ?? chosenInstrument?.first_ts);
-  const coverageTo = isoDateOnly(chosenInstrument?.coverage?.to ?? chosenInstrument?.last_ts);
-  const from = fromText || coverageFrom;
-  const to = toText || coverageTo;
-
-  const firstAxis = useMemo(() => {
-    const parsed = parseAxisValues(axisOneValues);
-    return {
-      path: effectiveAxisOneParam ? `strategy.builtin_params.${effectiveAxisOneParam}` : "",
-      values: parsed.values,
-      invalid: parsed.invalid,
-    };
-  }, [effectiveAxisOneParam, axisOneValues]);
-
-  const second = useMemo(() => {
-    if (!secondAxis) return null;
-    const parsed = parseAxisValues(axisTwoValues);
-    return {
-      path: effectiveAxisTwoParam ? `strategy.builtin_params.${effectiveAxisTwoParam}` : "",
-      values: parsed.values,
-      invalid: parsed.invalid,
-    };
-  }, [secondAxis, effectiveAxisTwoParam, axisTwoValues]);
-
-  const duplicateAxis = !!second && second.path !== "" && second.path === firstAxis.path;
-  const axes = [firstAxis, second].filter(
-    (axis): axis is NonNullable<typeof axis> => !!axis && axis.path !== "" && !duplicateAxis,
-  );
-  const variants = variantCount(axes);
-  const overCap = variants > MAX_SWEEP_VARIANTS;
-  const invalidTokens = [
-    ...firstAxis.invalid,
-    ...(second?.invalid ?? []),
-  ];
-
-  const canSubmit =
-    !!builtin &&
-    !!firstAxis.path &&
-    firstAxis.values.length > 0 &&
-    !duplicateAxis &&
-    (!second || (second.path !== "" && second.values.length > 0)) &&
-    !!effectiveInstrument &&
-    !!from &&
-    !!to &&
-    from <= to &&
-    variants > 0 &&
-    !overCap &&
-    !submitting;
 
   const experimentList: Experiment[] = experiments.data?.experiments ?? [];
 
@@ -550,41 +381,6 @@ export function SweepsPanel() {
     if (!details[id]?.data) void loadDetail(id);
   };
 
-  const submit = async () => {
-    if (!builtin || !canSubmit) return;
-    setSubmitting(true);
-    setError(null);
-    setCreatedMessage(null);
-    try {
-      const builtinDefaults: Record<string, number | boolean | string> = {
-        ...(builtin.defaults ?? {}),
-      };
-      for (const parameter of parameters) {
-        if (!(parameter.name in builtinDefaults) && typeof parameter.default !== "undefined") {
-          builtinDefaults[parameter.name] = parameter.default;
-        }
-      }
-      const payload = buildExperimentRequest({
-        name,
-        builtinId: builtin.id,
-        builtinDefaults,
-        instrumentId: effectiveInstrument,
-        from,
-        to,
-        axes: axes.map((axis) => ({ path: axis.path, values: axis.values })),
-      });
-      await api.createExperiment(payload);
-      setCreatedMessage(
-        `${variantCount(axes)} variant(s) queued. Every variant is retained; the weakest evidence governs.`,
-      );
-      experiments.reload();
-    } catch (caught) {
-      setError(caught);
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   const cancel = async (id: string) => {
     setCancelling(id);
     setCancelError(null);
@@ -597,18 +393,6 @@ export function SweepsPanel() {
     } finally {
       setCancelling(null);
     }
-  };
-
-  const selectBuiltin = (id: string) => {
-    setBuiltinId(id);
-    const next = builtins.find((item) => item.id === id) ?? null;
-    const nextParameters = next?.parameters ?? [];
-    const first = nextParameters[0] ?? null;
-    const secondParameter = nextParameters[1] ?? null;
-    setAxisOneParam(first?.name ?? "");
-    setAxisOneValues(defaultSweepValues(first).join(", "));
-    setAxisTwoParam(secondParameter?.name ?? "");
-    setAxisTwoValues(defaultSweepValues(secondParameter).join(", "));
   };
 
   const toggleSort = (key: VariantSortKey) => {
@@ -884,186 +668,7 @@ export function SweepsPanel() {
       </div>
 
       <div className="grid gap-3 border-b border-line p-3 lg:grid-cols-[minmax(0,1fr)_420px]">
-        <div className="grid gap-2 sm:grid-cols-2">
-          <label>
-            <span className="label">Name</span>
-            <input className="input mt-1" value={name} onChange={(event) => setName(event.target.value)} />
-          </label>
-          <label>
-            <span className="label">Built-in</span>
-            <select
-              className="input mt-1"
-              value={builtin?.id ?? ""}
-              onChange={(event) => selectBuiltin(event.target.value)}
-            >
-              {builtins.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="sm:col-span-2">
-            <span className="label">Instrument</span>
-            <select
-              className="input mt-1"
-              value={effectiveInstrument}
-              onChange={(event) => setInstrumentId(event.target.value)}
-              aria-label="Sweep instrument"
-            >
-              {items.slice(0, 200).map((item) => (
-                <option key={item.instrument_id} value={item.instrument_id}>
-                  {instrumentLabel(item)} ({fmtInteger(item.trade_count)} fills)
-                </option>
-              ))}
-            </select>
-            <span className="mt-0.5 block text-[9px] text-ink-faint">
-              Defaults to the instrument with the most recorded fills.
-            </span>
-          </label>
-
-          <label>
-            <span className="label">Axis 1 parameter</span>
-            <select
-              className="input mt-1"
-              value={effectiveAxisOneParam}
-              onChange={(event) => setAxisOneParam(event.target.value)}
-              disabled={parameters.length === 0}
-              aria-label="First axis parameter"
-            >
-              {parameters.map((parameter) => (
-                <option key={parameter.name} value={parameter.name}>
-                  {parameter.label ?? parameter.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span className="label">Axis 1 values (comma separated)</span>
-            <input
-              className="input mt-1"
-              value={axisOneValues}
-              onChange={(event) => setAxisOneValues(event.target.value)}
-              aria-label="First axis values"
-            />
-          </label>
-
-          <div className="sm:col-span-2 flex items-center gap-2">
-            <input
-              id="sweep-second-axis"
-              type="checkbox"
-              checked={secondAxis}
-              onChange={(event) => setSecondAxis(event.target.checked)}
-            />
-            <label htmlFor="sweep-second-axis" className="text-[11px] text-ink">
-              Add a second axis (2-D heatmap)
-            </label>
-          </div>
-
-          {secondAxis ? (
-            <>
-              <label>
-                <span className="label">Axis 2 parameter</span>
-                <select
-                  className="input mt-1"
-                  value={effectiveAxisTwoParam}
-                  onChange={(event) => setAxisTwoParam(event.target.value)}
-                  disabled={parameters.length < 2}
-                  aria-label="Second axis parameter"
-                >
-                  {parameters.map((parameter) => (
-                    <option key={parameter.name} value={parameter.name}>
-                      {parameter.label ?? parameter.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                <span className="label">Axis 2 values (comma separated)</span>
-                <input
-                  className="input mt-1"
-                  value={axisTwoValues}
-                  onChange={(event) => setAxisTwoValues(event.target.value)}
-                  aria-label="Second axis values"
-                />
-              </label>
-            </>
-          ) : null}
-
-          <label>
-            <span className="label">From</span>
-            <input
-              type="date"
-              className="input mt-1"
-              value={from}
-              onChange={(event) => setFromText(event.target.value)}
-              aria-label="Sweep from date"
-            />
-          </label>
-          <label>
-            <span className="label">To</span>
-            <input
-              type="date"
-              className="input mt-1"
-              value={to}
-              onChange={(event) => setToText(event.target.value)}
-              aria-label="Sweep to date"
-            />
-          </label>
-          <p className="sm:col-span-2 text-[9px] text-ink-faint">
-            Dates default to the instrument's recorded coverage
-            {coverageFrom && coverageTo ? ` (${coverageFrom} → ${coverageTo})` : ""}. Edit either
-            field to override; a missing range is not inferred.
-          </p>
-
-          <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
-            <button type="button" className="btn-primary" disabled={!canSubmit} onClick={() => void submit()}>
-              {submitting ? "Creating…" : `Create sweep (${variants} variants)`}
-            </button>
-            <span
-              className={
-                overCap ? "badge-danger" : variants > 0 ? "badge" : "badge-warn"
-              }
-              role="status"
-            >
-              {variants} / {MAX_SWEEP_VARIANTS} variants
-            </span>
-            <span className="text-[10px] text-ink-faint">
-              One parent, standard child runs. Every variant is retained.
-            </span>
-          </div>
-          {duplicateAxis ? (
-            <p className="sm:col-span-2 text-[10px] text-negative" role="alert">
-              The two axes must name different parameters.
-            </p>
-          ) : null}
-          {overCap ? (
-            <p className="sm:col-span-2 text-[10px] text-negative" role="alert">
-              {variants} variants exceeds the {MAX_SWEEP_VARIANTS}-variant cap. Remove values or a
-              whole axis.
-            </p>
-          ) : null}
-          {from && to && from > to ? (
-            <p className="sm:col-span-2 text-[10px] text-negative" role="alert">
-              The from date must be on or before the to date.
-            </p>
-          ) : null}
-          {invalidTokens.length > 0 ? (
-            <p className="sm:col-span-2 text-[10px] text-warn" role="status">
-              Ignored non-numeric value(s): {invalidTokens.join(", ")}.
-            </p>
-          ) : null}
-          {error ? (
-            <div className="sm:col-span-2">
-              <ErrorState error={error} title="Sweep could not be created" />
-            </div>
-          ) : null}
-          {createdMessage ? (
-            <p className="sm:col-span-2 text-[10px] text-positive" role="status">
-              {createdMessage}
-            </p>
-          ) : null}
-        </div>
+        <ExperimentSetup onCreated={() => experiments.reload()} />
 
         <div className="overflow-auto rounded border border-line">
           {experiments.loading ? (

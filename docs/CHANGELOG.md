@@ -16,6 +16,30 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-11-29  Live experiment status and variant labels
+
+- **Changed:** The workspace rail's Experiment mode now shows the recent
+  experiments with their status and `completed / total` progress, using the
+  same live hook as the Runs page. Both surfaces poll the experiment list only
+  while a sweep is queued/running and stop once every child is terminal; a
+  newly created sweep refreshes them immediately and an expanded sweep's variant
+  table refreshes as child runs finish. Each child run now persists the axis
+  values that produced it (`variant_json`), and `GET /api/experiments/{id}`
+  backfills older children from the stored axis order. The variant table reads
+  those values, so a built-in sweep shows `trend period 10 · filter period 20`
+  instead of `not available`.
+- **Why:** The workspace could create a sweep but not show whether it was
+  running or done, and both tabs required a manual refresh. Resolving a built-in
+  into indicators/rules clears `builtin_params`, so the prepared child config no
+  longer contained the swept value the results table was reading.
+- **Measured:** `scripts/test_domains.sh --changed --fast` passed (api,
+  frontend, tooling); frontend 246 tests and `uv run pytest tests/api tests/data`
+  pass. The existing `exp_27372fb41ae0` now resolves trend periods 10–15 and
+  filter period 20 through the backfill path.
+- **Notes:** The new `runs.variant_json` column is added in place by `init_db`;
+  no rebuild or artifact migration is required. The list poll is a 3 s slow
+  poll while work is active, with no tight loop and no poll once terminal.
+
 ## 2026-11-29  Workspace score chip, data-to-chart link and in-rail experiments
 
 - **Changed:** The workspace OHLC legend now shows the match score at the

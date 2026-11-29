@@ -32,6 +32,7 @@ import { validateConfigJson, type ValidationIssue } from "../lib/strategyValidat
 import { getStorage } from "../lib/storage";
 import { isoDateOnly } from "../lib/date";
 import { ExperimentSetup } from "./ExperimentSetup";
+import { ExperimentStatus } from "./ExperimentStatus";
 import { ErrorState, FallbackBadge, GradeBadge } from "./ui";
 
 interface StrategyRailProps {
@@ -618,6 +619,7 @@ export function StrategyRail(props: StrategyRailProps) {
               barType={barType}
               compact
             />
+            <ExperimentStatus />
           </section>
         ) : (
           <>

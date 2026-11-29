@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS runs (
   manifest_json TEXT,
   holdout_reveals INTEGER NOT NULL DEFAULT 0,
   holdout_variants INTEGER NOT NULL DEFAULT 1,
-  experiment_id TEXT
+  experiment_id TEXT,
+  variant_json TEXT
 );
 CREATE TABLE IF NOT EXISTS run_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,13 +108,18 @@ def _conn() -> Iterator[sqlite3.Connection]:
 def init_db() -> None:
     with _LOCK, _conn() as conn:
         conn.executescript(_SCHEMA)
+        # Existing databases predate the experiment variant record; add the
+        # column in place rather than requiring a rebuild.
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+        if "variant_json" not in columns:
+            conn.execute("ALTER TABLE runs ADD COLUMN variant_json TEXT")
 
 
 def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
     if row is None:
         return None
     d = dict(row)
-    for key in ("config_json", "manifest_json"):
+    for key in ("config_json", "manifest_json", "variant_json"):
         if d.get(key):
             try:
                 d[key.removesuffix("_json")] = json.loads(d[key])
@@ -135,13 +141,14 @@ def create_run(
     effective_profile: str,
     fallback_reason: str | None = None,
     experiment_id: str | None = None,
+    variant: dict[str, Any] | None = None,
 ) -> None:
     now = utcnow()
     with _LOCK, _conn() as conn:
         conn.execute(
             "INSERT INTO runs (run_id,status,created_at,updated_at,config_json,strategy_hash,run_hash,"
-            "data_version,requested_profile,effective_profile,fallback_reason,experiment_id) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "data_version,requested_profile,effective_profile,fallback_reason,experiment_id,"
+            "variant_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 run_id,
                 "queued",
@@ -155,6 +162,7 @@ def create_run(
                 effective_profile,
                 fallback_reason,
                 experiment_id,
+                json.dumps(variant, sort_keys=True) if variant is not None else None,
             ),
         )
 

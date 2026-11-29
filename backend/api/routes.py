@@ -356,6 +356,7 @@ def _run_payload(run: dict[str, Any], include_summary: bool = True, detail: bool
         "error": run.get("error"),
         "holdout": holdout,
         "experiment_id": run.get("experiment_id"),
+        "variant": run.get("variant"),
     }
     if include_summary:
         # Out-of-sample metrics stay hidden until an explicit reveal. Overall
@@ -933,6 +934,25 @@ def experiments() -> dict[str, Any]:
     return {"items": items, "experiments": items}
 
 
+def _axis_combos(axes: list[Any]) -> list[dict[str, Any]]:
+    """Cartesian product of the sweep axes, in declaration order.
+
+    Accepts the request's Pydantic axis objects and the stored JSON dicts.
+    """
+    combos: list[dict[str, Any]] = [{}]
+    for axis in axes:
+        if isinstance(axis, dict):
+            path, values = axis["path"], axis["values"]
+        else:
+            path, values = axis.path, axis.values
+        nxt: list[dict[str, Any]] = []
+        for combo in combos:
+            for value in values:
+                nxt.append({**combo, path: value})
+        combos = nxt
+    return combos
+
+
 def _set_path(obj: Any, path: str, value: Any) -> None:
     parts = path.split(".")
     cur = obj
@@ -952,15 +972,7 @@ def _set_path(obj: Any, path: str, value: Any) -> None:
 def create_experiment(req: ExperimentRequest) -> dict[str, Any]:
     if not 1 <= len(req.axes) <= 2:
         raise bad_request("bad_grid", "one or two axes are supported")
-    combos: list[dict[str, Any]] = [{}]
-    for axis in req.axes:
-        nxt = []
-        for combo in combos:
-            for value in axis.values:
-                c = dict(combo)
-                c[axis.path] = value
-                nxt.append(c)
-        combos = nxt
+    combos = _axis_combos(req.axes)
     if not 1 <= len(combos) <= SETTINGS.hard_max_grid_runs:
         raise bad_request("grid_too_large", f"grid has {len(combos)} variants; hard cap is {SETTINGS.hard_max_grid_runs}")
     if len(combos) > SETTINGS.max_grid_runs:
@@ -985,9 +997,13 @@ def create_experiment(req: ExperimentRequest) -> dict[str, Any]:
             raise bad_request("bad_variant", str(exc), {"variant": combo}) from exc
         prepared_variants.append((combo, prepared))
     experiment_id = "exp_" + uuid.uuid4().hex[:12]
-    state.create_experiment(experiment_id, req.name, req.model_dump(mode="json"), len(combos))
+    experiment_config = req.model_dump(mode="json")
+    # Keep the combo order beside the axes so a reader can recover each child's
+    # variant values without re-deriving them from the resolved rule tree.
+    experiment_config["variants"] = combos
+    state.create_experiment(experiment_id, req.name, experiment_config, len(combos))
     created = []
-    for _combo, prepared in prepared_variants:
+    for combo, prepared in prepared_variants:
         run_id = "run_" + uuid.uuid4().hex[:16]
         state.create_run(
             run_id,
@@ -999,6 +1015,7 @@ def create_experiment(req: ExperimentRequest) -> dict[str, Any]:
             prepared["effective_profile"],
             prepared.get("fallback_reason"),
             experiment_id=experiment_id,
+            variant=combo,
         )
         created.append(run_id)
         QUEUE.submit(run_id)
@@ -1012,6 +1029,17 @@ def get_experiment(experiment_id: str) -> dict[str, Any]:
     if exp is None:
         raise not_found("experiment", experiment_id)
     children = exp.get("runs") or []
+    config = exp.get("config") or {}
+    axes = config.get("axes") or []
+    try:
+        combos = config.get("variants") or (_axis_combos(axes) if axes else [])
+    except (AttributeError, KeyError, TypeError):
+        combos = []
+    # Experiments created before the per-run variant record only have the axis
+    # order; children are created in combo order, so backfill by index.
+    for index, child in enumerate(children):
+        if not child.get("variant") and index < len(combos):
+            child["variant"] = combos[index]
     exp["runs"] = [
         _run_payload(r, include_summary=True, detail=False) if r.get("run_id") else r
         for r in children

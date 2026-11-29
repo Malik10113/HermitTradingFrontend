@@ -204,6 +204,9 @@ export function ExperimentSetup({
       const response = await api.createExperiment(payload);
       const experimentId = response.experiment_id;
       setCreated({ experimentId, variants: variantCount(axes) });
+      // Every mounted experiment list (Runs and the workspace rail) refreshes
+      // immediately instead of waiting for its next poll or a manual refresh.
+      window.dispatchEvent(new Event("htf:experiments-changed"));
       onCreated?.({ experimentId, variants: variantCount(axes) });
     } catch (caught) {
       setError(caught);

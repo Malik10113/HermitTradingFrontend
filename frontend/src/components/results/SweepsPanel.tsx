@@ -1,9 +1,9 @@
-import { Fragment, useCallback, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../../api/client";
 import { normaliseRun } from "../../api/normalise";
 import type { Experiment, RunDetail, RunStatus } from "../../api/types";
-import { useApiResource } from "../../hooks/useApi";
+import { useExperiments } from "../../hooks/useExperiments";
 import { MAX_SWEEP_VARIANTS } from "../../lib/experiment";
 import { fmtInteger, fmtNumber, fmtPct, fmtTimestamp, fmtUsd } from "../../lib/format";
 import { ExperimentSetup } from "../ExperimentSetup";
@@ -137,7 +137,13 @@ export function buildVariantRows(axes: ExperimentAxis[], runs: RunDetail[]): Var
   return runs.map((run) => {
     const values: Record<string, unknown> = {};
     for (const axis of axes) {
-      values[axis.path] = readPath(run.config, axis.path);
+      // New runs carry the swept values directly; older experiments and
+      // resolved built-in configs no longer retain `builtin_params`, so fall
+      // back to the prepared config only when the variant record is absent.
+      values[axis.path] =
+        run.variant && axis.path in run.variant
+          ? run.variant[axis.path]
+          : readPath(run.config, axis.path);
     }
     return {
       run_id: run.run_id,
@@ -339,7 +345,7 @@ function SortHeader({
  * runs; it never auto-promotes a winner and never hides a failed variant.
  */
 export function SweepsPanel() {
-  const experiments = useApiResource((signal) => api.experiments(signal), []);
+  const experiments = useExperiments();
 
   const [expanded, setExpanded] = useState<string[]>([]);
   const [details, setDetails] = useState<Record<string, DetailState>>({});
@@ -351,13 +357,15 @@ export function SweepsPanel() {
     direction: "asc",
   });
 
-  const experimentList: Experiment[] = experiments.data?.experiments ?? [];
+  const experimentList: Experiment[] = experiments.experiments;
 
-  const loadDetail = useCallback(async (id: string) => {
-    setDetails((current) => ({
-      ...current,
-      [id]: { loading: true, error: null, data: current[id]?.data ?? null },
-    }));
+  const loadDetail = useCallback(async (id: string, silent = false) => {
+    if (!silent) {
+      setDetails((current) => ({
+        ...current,
+        [id]: { loading: true, error: null, data: current[id]?.data ?? null },
+      }));
+    }
     try {
       const raw = await api.experiment(id);
       setDetails((current) => ({
@@ -367,10 +375,32 @@ export function SweepsPanel() {
     } catch (caught) {
       setDetails((current) => ({
         ...current,
-        [id]: { loading: false, error: caught, data: current[id]?.data ?? null },
+        [id]: {
+          loading: false,
+          // A silent refresh keeps a usable table on screen; the error is
+          // surfaced only when there is no previous payload to show.
+          error: silent && current[id]?.data ? null : caught,
+          data: current[id]?.data ?? null,
+        },
       }));
     }
   }, []);
+
+  // The list poll carries updated_at/completed. Refresh an expanded detail when
+  // either changes so metrics advance with the sweep, including the transition
+  // to a terminal status.
+  const detailSignature = useRef<Record<string, string>>({});
+  useEffect(() => {
+    for (const experiment of experimentList) {
+      if (!expanded.includes(experiment.id)) continue;
+      const signature = `${experiment.status}:${experiment.completed ?? ""}:${experiment.updated_at ?? ""}`;
+      const previous = detailSignature.current[experiment.id];
+      detailSignature.current[experiment.id] = signature;
+      if (previous !== undefined && previous !== signature) {
+        void loadDetail(experiment.id, true);
+      }
+    }
+  }, [experimentList, expanded, loadDetail]);
 
   const toggleExpanded = (id: string) => {
     if (expanded.includes(id)) {
@@ -668,12 +698,12 @@ export function SweepsPanel() {
       </div>
 
       <div className="grid gap-3 border-b border-line p-3 lg:grid-cols-[minmax(0,1fr)_420px]">
-        <ExperimentSetup onCreated={() => experiments.reload()} />
+        <ExperimentSetup />
 
         <div className="overflow-auto rounded border border-line">
-          {experiments.loading ? (
+          {experiments.loading && experimentList.length === 0 ? (
             <LoadingState rows={4} label="Loading experiments" />
-          ) : experiments.error ? (
+          ) : experiments.error && experimentList.length === 0 ? (
             <ErrorState error={experiments.error} title="Experiments unavailable" onRetry={experiments.reload} />
           ) : experimentList.length === 0 ? (
             <p className="p-3 text-[11px] text-ink-muted">No experiments yet.</p>

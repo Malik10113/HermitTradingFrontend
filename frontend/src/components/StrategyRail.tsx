@@ -191,9 +191,10 @@ export function StrategyRail(props: StrategyRailProps) {
   // Quick, Experiment and Advanced share one execution path; Experiment
   // submits a bounded sweep of the selected built-in over this instrument and
   // range instead of a single run, so the run controls are not shown there.
-  const [mode, setMode] = useState<"quick" | "experiment" | "advanced">(
-    advanced ? "advanced" : "quick",
-  );
+  // Quick versus Advanced stays derived from `strategyJson` so a preset or
+  // shared URL that hydrates after mount still opens the right editor.
+  const [experimentMode, setExperimentMode] = useState(false);
+  const mode = experimentMode ? "experiment" : advanced ? "advanced" : "quick";
 
   useEffect(() => {
     const controller = new AbortController();
@@ -544,7 +545,7 @@ export function StrategyRail(props: StrategyRailProps) {
               aria-pressed={mode === "quick"}
               onClick={() => {
                 onStrategyJson(null);
-                setMode("quick");
+                setExperimentMode(false);
               }}
             >
               Quick
@@ -555,7 +556,7 @@ export function StrategyRail(props: StrategyRailProps) {
                 mode === "experiment" ? "bg-surface-sunken font-semibold text-ink" : "text-ink-muted"
               }`}
               aria-pressed={mode === "experiment"}
-              onClick={() => setMode("experiment")}
+              onClick={() => setExperimentMode(true)}
             >
               Experiment
             </button>
@@ -567,7 +568,7 @@ export function StrategyRail(props: StrategyRailProps) {
               aria-pressed={mode === "advanced"}
               onClick={() => {
                 startAdvanced();
-                setMode("advanced");
+                setExperimentMode(false);
               }}
             >
               Advanced

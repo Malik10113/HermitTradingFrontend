@@ -365,6 +365,46 @@ describe("workspace wiring", () => {
     expect(screen.queryByRole("button", { name: /run backtest/i })).toBeNull();
   });
 
+  it("opens a shared advanced config in Advanced mode after URL hydration", async () => {
+    stubApi(defaultLifecycle);
+    const config = JSON.stringify({
+      strategy: {
+        instrument_id: instrumentId,
+        bar_type: "5m",
+        builtin_id: "nautilus_ema_cross",
+        builtin_params: { fast: 10 },
+        direction: "long",
+        indicators: [],
+      },
+      execution: { profile: "stress", fee_bps: 3 },
+      risk: { sizing: { mode: "fixed_stake", value: 75 }, max_trades: 25 },
+      evaluation: { date_range: { from: "2024-10-01", to: "2024-12-01" } },
+    });
+    render(
+      <MemoryRouter
+        initialEntries={[
+          `/?instrument=${encodeURIComponent(instrumentId)}&strategy=${encodeURIComponent(config)}`,
+        ]}
+      >
+        <ThemeProvider>
+          <MetaProvider>
+            <Routes>
+              <Route path="/" element={<WorkspacePage />} />
+            </Routes>
+          </MetaProvider>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Advanced" })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+    });
+    expect(screen.getByLabelText("Strategy configuration JSON")).toBeInTheDocument();
+  });
+
   it("shows lifecycle facts and loaded-bar totals in the chart header, and resets the zoom", async () => {
     chartProps.dataVersion = null;
     chartProps.resetKey = null;

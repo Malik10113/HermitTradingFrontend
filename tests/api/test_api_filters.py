@@ -710,6 +710,66 @@ def test_experiment_invalid_second_variant_creates_nothing(client, monkeypatch):
     assert queue.submitted == []
 
 
+def test_experiment_children_carry_their_axis_values(client, monkeypatch):
+    from backend.jobs import state
+
+    queue = _RecordingQueue()
+    monkeypatch.setattr(routes, "QUEUE", queue)
+    monkeypatch.setattr(routes, "_prepare", lambda req: _fake_prepared(req))
+
+    created = client.post(
+        "/api/experiments",
+        json={
+            "name": "variant values",
+            "base": _experiment_base(),
+            "axes": [{"path": "execution.slippage_bps", "values": [5, 10]}],
+        },
+    )
+    assert created.status_code == 202, created.text
+    experiment_id = created.json()["experiment_id"]
+
+    detail = client.get(f"/api/experiments/{experiment_id}").json()
+    variants = sorted(run["variant"]["execution.slippage_bps"] for run in detail["runs"])
+    assert variants == [5, 10]
+    # The stored resolved config clears builtin_params, so the variant record is
+    # the only reliable source the results table can label each child with.
+    for run in detail["runs"]:
+        assert run["config"]["execution"]["slippage_bps"] == run["variant"]["execution.slippage_bps"]
+
+
+def test_old_experiment_children_backfill_variants_from_axis_order(client):
+    from backend.jobs import state
+
+    state.create_experiment(
+        "exp_old",
+        "old sweep",
+        {
+            "axes": [
+                {"path": "strategy.builtin_params.trend_period", "values": [10, 11]}
+            ],
+            "base": {},
+        },
+        2,
+    )
+    for index in range(2):
+        state.create_run(
+            f"run_old_{index}",
+            {"strategy": {"instrument_id": "m", "indicators": []}},
+            "sha256:s",
+            f"sha256:r{index}",
+            "sha256:test",
+            "conservative",
+            "conservative",
+            experiment_id="exp_old",
+        )
+
+    detail = client.get("/api/experiments/exp_old").json()
+    assert [run["variant"]["strategy.builtin_params.trend_period"] for run in detail["runs"]] == [
+        10,
+        11,
+    ]
+
+
 def test_experiment_bad_axis_path_creates_nothing(client, monkeypatch):
     from backend.jobs import state
 

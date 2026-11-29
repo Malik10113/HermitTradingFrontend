@@ -673,6 +673,8 @@ export interface RunDetail extends RunSummary {
   lifecycle?: LifecycleMeta | null;
   phase?: LifecyclePhase | null;
   settlement_value?: 0 | 1 | null;
+  /** Axis values that produced this experiment child, keyed by config path. */
+  variant?: Record<string, number | string> | null;
 }
 
 export interface RunListResponse {
@@ -771,6 +773,7 @@ export interface Experiment {
   completed?: number | null;
   total?: number | null;
   created_at?: string | null;
+  updated_at?: string | null;
   config?: Record<string, unknown> | null;
 }
 

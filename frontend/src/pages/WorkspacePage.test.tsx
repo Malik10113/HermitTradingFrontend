@@ -217,6 +217,9 @@ function stubApi(lifecycle: unknown, barsOverride?: unknown[]) {
           cost_estimate: { fee_bps: 0, slippage_bps: 10, per_side_bps: 10 },
         });
       }
+      if (url.endsWith("/api/experiments")) {
+        return jsonResponse({ experiments: [], items: [] });
+      }
       if (init?.method === "POST" && url.endsWith("/api/backtests")) {
         return jsonResponse({ run_id: "run-f3-e2", status: "queued" });
       }
@@ -363,6 +366,8 @@ describe("workspace wiring", () => {
     expect(screen.getByRole("region", { name: "Experiment setup" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /create sweep/i })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /run backtest/i })).toBeNull();
+    expect(screen.getByRole("region", { name: "Experiment status" })).toBeInTheDocument();
+    expect(await screen.findByText(/No experiments yet/i)).toBeInTheDocument();
   });
 
   it("opens a shared advanced config in Advanced mode after URL hydration", async () => {

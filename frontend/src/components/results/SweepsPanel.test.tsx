@@ -252,6 +252,29 @@ describe("sweep heatmap mapping", () => {
     });
     expect(rows[1]).toMatchObject({ net_pnl_usd: 9, gross_pnl_usd: 11, trade_count: 4 });
   });
+
+  it("reads the swept values from the variant record when the resolved config drops them", () => {
+    const detailAxes = experimentDetail.config.axes;
+    const resolved = {
+      ...childRun("run_v", 0, 0, 3),
+      config: {
+        strategy: {
+          instrument_id: instrumentId,
+          bar_type: "1m",
+          builtin_params: {},
+        },
+      },
+      variant: {
+        "strategy.builtin_params.fast_period": 10,
+        "strategy.builtin_params.slow_period": 22,
+      },
+    };
+    const rows = buildVariantRows(detailAxes, [normaliseRun(resolved)]);
+    expect(rows[0].values).toEqual({
+      "strategy.builtin_params.fast_period": 10,
+      "strategy.builtin_params.slow_period": 22,
+    });
+  });
 });
 
 describe("variant table sorting", () => {

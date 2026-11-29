@@ -16,6 +16,29 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-11-29  Workspace score chip, data-to-chart link and in-rail experiments
+
+- **Changed:** The workspace OHLC legend now shows the match score at the
+  hovered/last bar instead of a goal count. The lifecycle API adds a `score`
+  series derived from each goal's observed `is_home` side (ESPN credits own
+  goals to the beneficiary), and an unknown side makes the whole series
+  unavailable rather than guessing. The Data tab's Coverage and quality panel
+  links to the workspace with the instrument and its coverage window. The
+  experiment setup from Runs is available as the rail's third authoring mode
+  (Quick / Experiment / Advanced); it reuses the same sweep form and posts to
+  `POST /api/experiments`.
+- **Why:** The score is the actual moneyline signal; a bare goal count discards
+  which side scored. The data tab already links each row to the chart, but the
+  inspected coverage window is only useful if it can be opened without
+  retyping dates. Experimentation should not require leaving the workspace.
+- **Measured:** `npx vitest run` (28 files, 242 tests) and
+  `uv run pytest tests/data tests/api` pass. A real 2026 Bundesliga lifecycle
+  (`bun-aug-b04-2026-09-12`) yields 0–1, 1–1, 2–1, 2–2 matching the ESPN goal
+  text.
+- **Notes:** The score is cumulative and as-of-bar; it is never inferred from
+  prices. The workspace sweep keeps the Runs form's Conservative/fixed-stake
+  defaults and does not promote a winner.
+
 ## 2026-11-28  Spec audit, prediction-market indicators and portfolio optimisation
 
 - **Changed:** A full-codebase audit against `docs/BRIEF.md` and `AGENTS.md`

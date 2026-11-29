@@ -32,6 +32,7 @@ EVENTS_SCHEMA = pa.schema(
         pa.field("event_text", pa.string()),
         pa.field("minute", pa.int64()),
         pa.field("added_minute", pa.int64()),
+        pa.field("is_home", pa.bool_()),
     ]
 )
 FIXTURE_SCHEMA = pa.schema(
@@ -70,6 +71,7 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                     event_text="Goal! 1-0",
                     minute=32,
                     added_minute=0,
+                    is_home=True,
                 ),
                 dict(
                     match_key=KNOWN,
@@ -80,6 +82,7 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                     event_text="card",
                     minute=None,
                     added_minute=None,
+                    is_home=True,
                 ),
                 dict(
                     match_key=WITHOUT_ROW,
@@ -90,6 +93,7 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                     event_text="Header",
                     minute=78,
                     added_minute=0,
+                    is_home=False,
                 ),
             ],
             schema=EVENTS_SCHEMA,
@@ -181,8 +185,12 @@ def test_known_row_keeps_its_fields_and_adds_events(sources):
             "detail": "Goal! 1-0",
             "minute": 32,
             "added_minute": 0,
+            "is_home": True,
             "clock": "32'",
         }
+    ]
+    assert payload["match_state"]["score"] == [
+        {"ts": "2026-05-19T21:08:56Z", "home": 1, "away": 0}
     ]
     assert payload["match_state"]["corners"] == [
         {"ts": "2026-05-19T20:10:00Z", "team": "AFC Bournemouth"}
@@ -198,6 +206,9 @@ def test_unknown_phase_still_serves_observed_events(sources):
     assert [row["ts"] for row in payload["match_state"]["goals"]] == [
         "2026-05-20T19:30:00Z"
     ]
+    assert payload["match_state"]["score"] == [
+        {"ts": "2026-05-20T19:30:00Z", "home": 0, "away": 1}
+    ]
     # no cached summary for this match, so corners are unavailable, not zero
     assert payload["match_state"]["corners"] is None
 
@@ -206,4 +217,4 @@ def test_no_observed_events_is_an_empty_list(sources):
     payload = services.lifecycle("m-bare")
     assert payload["phase"] == "unknown"
     assert payload["events"] == []
-    assert payload["match_state"] == {"goals": None, "corners": None}
+    assert payload["match_state"] == {"goals": None, "score": None, "corners": None}

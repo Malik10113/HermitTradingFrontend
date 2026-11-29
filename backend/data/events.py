@@ -66,7 +66,8 @@ def _goal_rows(match_key: str, path: Path | None = None) -> list[tuple[datetime,
     try:
         rows = con.execute(
             """
-            SELECT event_type, wallclock_utc, sequence, team, event_text, minute, added_minute
+            SELECT event_type, wallclock_utc, sequence, team, event_text, minute,
+                   added_minute, is_home
             FROM read_parquet(?)
             WHERE match_key = ?
               AND wallclock_utc IS NOT NULL
@@ -77,7 +78,7 @@ def _goal_rows(match_key: str, path: Path | None = None) -> list[tuple[datetime,
     finally:
         con.close()
     out: list[tuple[datetime, dict[str, Any]]] = []
-    for event_type, wallclock, _sequence, team, event_text, minute, added_minute in rows:
+    for event_type, wallclock, _sequence, team, event_text, minute, added_minute, is_home in rows:
         if not is_goal_type(event_type):
             continue
         when = as_utc(wallclock)
@@ -91,6 +92,10 @@ def _goal_rows(match_key: str, path: Path | None = None) -> list[tuple[datetime,
             else None,
             "minute": int(minute) if minute is not None else None,
             "added_minute": int(added_minute) if added_minute is not None else None,
+            # ESPN credits an own goal to the beneficiary, so the scoring side
+            # is `is_home` for every goal type. `None` means the source did not
+            # record it and no score can be derived.
+            "is_home": bool(is_home) if is_home is not None else None,
         }
         clock = clock_by_wallclock.get(isoformat_z(when))
         if clock:
@@ -289,23 +294,49 @@ def corners(
     return _corner_rows(payload)
 
 
+def _score_events(
+    goal_rows: list[tuple[datetime, dict[str, Any]]],
+) -> list[dict[str, Any]] | None:
+    """Cumulative home/away score after each goal, in wallclock order.
+
+    The score is derived from the observed scoring side only; a goal whose
+    ``is_home`` is unknown makes the whole series unavailable rather than
+    silently counting it for one team.
+    """
+    home = away = 0
+    events: list[dict[str, Any]] = []
+    for _when, row in goal_rows:
+        side = row.get("is_home")
+        if side is None:
+            return None
+        if side:
+            home += 1
+        else:
+            away += 1
+        events.append({"ts": row["ts"], "home": home, "away": away})
+    return events
+
+
 def match_state(
     match_key: str,
     *,
     events_path: Path | None = None,
     fixture_map: Path | None = None,
     summary_dirs: Iterable[Path] | None = None,
-) -> dict[str, list[dict[str, Any]] | None]:
-    """Live goals and corners, each ``None`` when its source does not cover it.
+) -> dict[str, Any]:
+    """Live goals, score and corners, each ``None`` when its source does not cover it.
 
     Goals are ``None`` when the match key is absent from ``match_events`` and
-    ``[]`` when it is covered without a goal.  Corners are ``None`` when no
-    cached summary exists and ``[]`` when the summary has no corner.
+    ``[]`` when it is covered without a goal.  The score series is ``None`` when
+    the match is uncovered or a goal's side is unknown; otherwise it carries one
+    entry per goal.  Corners are ``None`` when no cached summary exists and
+    ``[]`` when the summary has no corner.
     """
     covered = bool(match_key) and _match_present(match_key, events_path)
     goal_rows = _goal_rows(match_key, events_path) if covered else []
     return {
         "goals": [row for _, row in goal_rows] if covered else None,
+        "score": _score_events(goal_rows) if covered else None,
         "corners": corners(match_key, fixture_map, summary_dirs),
     }
 

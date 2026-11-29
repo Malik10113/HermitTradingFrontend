@@ -15,6 +15,7 @@ import type {
   LifecycleEvent,
   LifecycleMeta,
   PositionWindow,
+  ScoreEvent,
   SignalPoint,
   Trade,
 } from "../api/types";
@@ -406,18 +407,22 @@ export function PriceChart({
   const legendCandle = hovered ?? last;
   const legendBar = hovered ?? lastBar;
 
-  // The relevant in-play metric for a moneyline market is goals. Corners are
-  // still served for future market types but are not shown next to OHLC. A
-  // null list stays "n/a": an uncovered source is never reported as zero.
-  const matchGoals = useMemo(() => {
+  // The relevant in-play metric for a moneyline market is the score. Corners
+  // are still served for future market types but are not shown next to OHLC. A
+  // null series stays "n/a": an uncovered source is never reported as 0–0.
+  const matchScore = useMemo<ScoreEvent | null>(() => {
     if (!matchState || !legendBar) return null;
-    if (matchState.goals === null) return null;
+    // `undefined` is an older payload without a score series; treat it as
+    // unavailable rather than iterating it as an empty score.
+    if (!matchState.score) return null;
     const cutoff = Date.parse(legendBar.ts_event) + barIntervalSeconds * 1000;
     if (Number.isNaN(cutoff)) return null;
-    return matchState.goals.filter((event) => {
+    let current: ScoreEvent = { ts: "", home: 0, away: 0 };
+    for (const event of matchState.score) {
       const ts = Date.parse(event.ts);
-      return Number.isFinite(ts) && ts <= cutoff;
-    }).length;
+      if (Number.isFinite(ts) && ts <= cutoff) current = event;
+    }
+    return current;
   }, [matchState, legendBar, barIntervalSeconds]);
 
   const showGoalPopup = (goal: GoalOverlay) =>
@@ -896,11 +901,14 @@ export function PriceChart({
           <span
             className="numeric text-ink"
             data-testid="match-state"
-            title={`Goals at the ${hovered ? "hovered" : "last"} bar (moneyline resolves on goals) · ${fmtTimestamp(
+            title={`Score at the ${hovered ? "hovered" : "last"} bar, home–away (moneyline resolves on goals) · ${fmtTimestamp(
               legendBar?.ts_event,
             )}`}
           >
-            Goals <span className="text-ink-muted">{matchGoals === null ? "n/a" : matchGoals}</span>
+            Score{" "}
+            <span className="text-ink-muted">
+              {matchScore === null ? "n/a" : `${matchScore.home}–${matchScore.away}`}
+            </span>
           </span>
         ) : null}
         <span className="text-ink-faint">

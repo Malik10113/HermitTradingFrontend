@@ -592,11 +592,21 @@ export interface LifecycleEvent {
   added_minute?: number | null;
   /** ESPN display clock, e.g. "32'" or "90'+2'"; authoritative when present. */
   clock?: string | null;
+  /** Scoring side from the source; `null` when the source did not record it. */
+  is_home?: boolean | null;
 }
 
-/** Live goal and corner state; `null` means the source does not cover it. */
+/** One cumulative score after a goal, in wallclock order. */
+export interface ScoreEvent {
+  ts: string;
+  home: number;
+  away: number;
+}
+
+/** Live goal, score and corner state; `null` means the source does not cover it. */
 export interface MatchState {
   goals: LifecycleEvent[] | null;
+  score: ScoreEvent[] | null;
   corners: Array<{ ts: string; team?: string | null }> | null;
 }
 

@@ -30,6 +30,8 @@ import { fmtDate, fmtDuration, fmtNumber, fmtPct, fmtUsd } from "../lib/format";
 import { EXECUTION_PROFILES } from "../lib/barTypes";
 import { validateConfigJson, type ValidationIssue } from "../lib/strategyValidation";
 import { getStorage } from "../lib/storage";
+import { isoDateOnly } from "../lib/date";
+import { ExperimentSetup } from "./ExperimentSetup";
 import { ErrorState, FallbackBadge, GradeBadge } from "./ui";
 
 interface StrategyRailProps {
@@ -186,6 +188,12 @@ export function StrategyRail(props: StrategyRailProps) {
   const [ruleSaveState, setRuleSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [strategiesNonce, setStrategiesNonce] = useState(0);
   const advanced = strategyJson !== null;
+  // Quick, Experiment and Advanced share one execution path; Experiment
+  // submits a bounded sweep of the selected built-in over this instrument and
+  // range instead of a single run, so the run controls are not shown there.
+  const [mode, setMode] = useState<"quick" | "experiment" | "advanced">(
+    advanced ? "advanced" : "quick",
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -531,20 +539,36 @@ export function StrategyRail(props: StrategyRailProps) {
             <button
               type="button"
               className={`rounded px-2 py-0.5 text-[11px] ${
-                !advanced ? "bg-surface-sunken font-semibold text-ink" : "text-ink-muted"
+                mode === "quick" ? "bg-surface-sunken font-semibold text-ink" : "text-ink-muted"
               }`}
-              aria-pressed={!advanced}
-              onClick={() => onStrategyJson(null)}
+              aria-pressed={mode === "quick"}
+              onClick={() => {
+                onStrategyJson(null);
+                setMode("quick");
+              }}
             >
               Quick
             </button>
             <button
               type="button"
               className={`rounded px-2 py-0.5 text-[11px] ${
-                advanced ? "bg-surface-sunken font-semibold text-ink" : "text-ink-muted"
+                mode === "experiment" ? "bg-surface-sunken font-semibold text-ink" : "text-ink-muted"
               }`}
-              aria-pressed={advanced}
-              onClick={startAdvanced}
+              aria-pressed={mode === "experiment"}
+              onClick={() => setMode("experiment")}
+            >
+              Experiment
+            </button>
+            <button
+              type="button"
+              className={`rounded px-2 py-0.5 text-[11px] ${
+                mode === "advanced" ? "bg-surface-sunken font-semibold text-ink" : "text-ink-muted"
+              }`}
+              aria-pressed={mode === "advanced"}
+              onClick={() => {
+                startAdvanced();
+                setMode("advanced");
+              }}
             >
               Advanced
             </button>
@@ -578,7 +602,25 @@ export function StrategyRail(props: StrategyRailProps) {
           </label>
         ) : null}
 
-        {!advanced ? (
+        {mode === "experiment" ? (
+          <section className="space-y-2" aria-label="Experiment setup">
+            <p className="text-[11px] leading-relaxed text-ink-muted">
+              A bounded sweep of the selected built-in over this instrument and range. Every
+              variant is an ordinary Conservative child run; no winner is promoted.
+            </p>
+            <ExperimentSetup
+              builtins={builtins}
+              defaultBuiltinId={builtinId}
+              instrumentId={instrumentId}
+              defaultFrom={from || isoDateOnly(quality?.available_from)}
+              defaultTo={to || isoDateOnly(quality?.available_to)}
+              barType={barType}
+              compact
+            />
+          </section>
+        ) : (
+          <>
+        {mode === "quick" ? (
           <section className="space-y-2" aria-label="Built-in strategy">
             <label className="block">
               <span className="label">Built-in</span>
@@ -672,7 +714,7 @@ export function StrategyRail(props: StrategyRailProps) {
               </select>
             </label>
           </section>
-        ) : (
+        ) : mode === "advanced" ? (
           <section className="space-y-2" aria-label="Advanced rule JSON">
             <div className="flex items-center justify-between">
               <span className="label">Full configuration JSON</span>
@@ -751,7 +793,7 @@ export function StrategyRail(props: StrategyRailProps) {
               ) : null}
             </div>
           </section>
-        )}
+        ) : null}
 
         <section className="space-y-2 border-t border-line pt-2" aria-label="Sizing">
           <span className="label">Sizing</span>
@@ -1102,6 +1144,8 @@ export function StrategyRail(props: StrategyRailProps) {
             </p>
           ) : null}
         </div>
+          </>
+        )}
       </div>
     </aside>
   );

@@ -276,6 +276,10 @@ const liveMatchState: LifecycleMeta = {
         detail: null,
       },
     ],
+    score: [
+      { ts: "2024-10-19T10:00:00Z", home: 1, away: 0 },
+      { ts: "2024-10-19T11:30:00Z", home: 1, away: 1 },
+    ],
     corners: [
       { ts: "2024-10-19T10:05:00Z", team: "Manchester City" },
       { ts: "2024-10-19T12:30:00Z", team: "Manchester City" },
@@ -285,7 +289,7 @@ const liveMatchState: LifecycleMeta = {
 
 const unavailableMatchState: LifecycleMeta = {
   ...liveMatchState,
-  match_state: { goals: null, corners: null },
+  match_state: { goals: null, score: null, corners: null },
 };
 
 const macd: ChartIndicatorSeries = {
@@ -896,27 +900,27 @@ describe("price chart markers", () => {
     expect(chartState.createChartCount).toBe(1);
   });
 
-  it("counts goals up to the hovered bar and back to the last bar", () => {
+  it("shows the score up to the hovered bar and back to the last bar", () => {
     render(
       <ThemeProvider>
         <PriceChart bars={bars} lifecycle={liveMatchState} trades={[]} signals={[]} />
       </ThemeProvider>,
     );
     const chip = () => screen.getByTestId("match-state");
-    expect(chip().textContent).toContain("Goals 2");
+    expect(chip().textContent).toContain("Score 1–1");
     expect(chip().textContent).not.toContain("Corners");
     expect(chip().getAttribute("title")).toContain("last bar");
 
     const handler = chartState.crosshairHandlers[0];
     act(() => handler?.({ time: seconds(bars[1].ts_event) }));
-    expect(chip().textContent).toContain("Goals 1");
+    expect(chip().textContent).toContain("Score 1–0");
     expect(chip().getAttribute("title")).toContain("hovered bar");
 
     act(() => handler?.({ time: seconds(bars[0].ts_event) }));
-    expect(chip().textContent).toContain("Goals 1");
+    expect(chip().textContent).toContain("Score 1–0");
 
     act(() => handler?.({ time: undefined }));
-    expect(chip().textContent).toContain("Goals 2");
+    expect(chip().textContent).toContain("Score 1–1");
   });
 
   it("counts a goal inside the hovered bar's interval, not just at its start", () => {
@@ -935,20 +939,20 @@ describe("price chart markers", () => {
     const handler = chartState.crosshairHandlers[0];
     // The 10:00 bar covers 10:00–10:05, so the 10:00 goal counts.
     act(() => handler?.({ time: seconds(bars[0].ts_event) }));
-    expect(chip().textContent).toContain("Goals 1");
+    expect(chip().textContent).toContain("Score 1–0");
     expect(chip().textContent).not.toContain("Corners");
   });
 
-  it("shows n/a instead of zero when a match-state source is unavailable", () => {
+  it("shows n/a instead of 0–0 when a match-state source is unavailable", () => {
     render(
       <ThemeProvider>
         <PriceChart bars={bars} lifecycle={unavailableMatchState} trades={[]} signals={[]} />
       </ThemeProvider>,
     );
     const chip = screen.getByTestId("match-state");
-    expect(chip.textContent).toContain("Goals n/a");
+    expect(chip.textContent).toContain("Score n/a");
     expect(chip.textContent).not.toContain("Corners");
-    expect(chip.textContent).not.toMatch(/Goals 0/);
+    expect(chip.textContent).not.toMatch(/Score 0–0/);
   });
 
   it("adds no live-state chip when the lifecycle carries no match state", () => {

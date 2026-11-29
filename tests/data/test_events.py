@@ -32,6 +32,7 @@ EVENTS_SCHEMA = pa.schema(
         pa.field("event_text", pa.string()),
         pa.field("minute", pa.int64()),
         pa.field("added_minute", pa.int64()),
+        pa.field("is_home", pa.bool_()),
     ]
 )
 
@@ -57,6 +58,7 @@ def _event(
     text=None,
     minute=None,
     added_minute=None,
+    is_home=None,
 ):
     return dict(
         match_key=match_key,
@@ -68,6 +70,7 @@ def _event(
         event_text=text,
         minute=minute,
         added_minute=added_minute,
+        is_home=is_home,
     )
 
 
@@ -83,12 +86,13 @@ def _write_events(path: Path) -> Path:
             "Goal! 1-0",
             minute=32,
             added_minute=0,
+            is_home=True,
         ),
-        _event(MATCH, "goal---header", "2026-05-19T21:20:00Z", 2, "AFC Bournemouth", "Header"),
-        _event(MATCH, "goal---volley", "2026-05-19T21:25:00Z", 3, "AFC Bournemouth", "Volley"),
-        _event(MATCH, "goal---free-kick", "2026-05-19T21:30:00Z", 4, "AFC Bournemouth", "Free kick"),
-        _event(MATCH, "own-goal", "2026-05-19T21:35:00Z", 5, "AFC Bournemouth", "Own goal"),
-        _event(MATCH, "penalty---scored", "2026-05-19T21:40:00Z", 6, "AFC Bournemouth", "Penalty"),
+        _event(MATCH, "goal---header", "2026-05-19T21:20:00Z", 2, "AFC Bournemouth", "Header", is_home=True),
+        _event(MATCH, "goal---volley", "2026-05-19T21:25:00Z", 3, "AFC Bournemouth", "Volley", is_home=False),
+        _event(MATCH, "goal---free-kick", "2026-05-19T21:30:00Z", 4, "AFC Bournemouth", "Free kick", is_home=False),
+        _event(MATCH, "own-goal", "2026-05-19T21:35:00Z", 5, "AFC Bournemouth", "Own goal", is_home=True),
+        _event(MATCH, "penalty---scored", "2026-05-19T21:40:00Z", 6, "AFC Bournemouth", "Penalty", is_home=True),
         _event(MATCH, "penalty---saved", "2026-05-19T21:41:00Z", 7, "AFC Bournemouth", "Saved"),
         _event(MATCH, "penalty---missed", "2026-05-19T21:42:00Z", 8, "AFC Bournemouth", "Missed"),
         _event(MATCH, "penalty---hit-woodwork", "2026-05-19T21:43:00Z", 9, "AFC Bournemouth", "Woodwork"),
@@ -204,6 +208,7 @@ def test_goals_filters_sorts_and_carries_fields(events_path):
         "detail": "Goal! 1-0",
         "minute": 32,
         "added_minute": 0,
+        "is_home": True,
     }
     assert events.goals(OTHER, events_path)[0]["team"] == "Other FC"
 
@@ -440,31 +445,36 @@ def test_match_state_goals_covered_empty_and_absent(tmp_path, events_path):
         "2026-05-19T21:35:00Z",
         "2026-05-19T21:40:00Z",
     ]
+    assert state["score"] == [
+        {"ts": "2026-05-19T21:08:56Z", "home": 1, "away": 0},
+        {"ts": "2026-05-19T21:20:00Z", "home": 2, "away": 0},
+        {"ts": "2026-05-19T21:25:00Z", "home": 2, "away": 1},
+        {"ts": "2026-05-19T21:30:00Z", "home": 2, "away": 2},
+        {"ts": "2026-05-19T21:35:00Z", "home": 3, "away": 2},
+        {"ts": "2026-05-19T21:40:00Z", "home": 4, "away": 2},
+    ]
     assert state["corners"] is None
 
     # covered by the source, no goal observed
-    assert (
-        events.match_state(
-            CARD_ONLY, events_path=events_path, fixture_map=fixture_map, summary_dirs=missing_corners
-        )["goals"]
-        == []
+    card_only = events.match_state(
+        CARD_ONLY, events_path=events_path, fixture_map=fixture_map, summary_dirs=missing_corners
     )
+    assert card_only["goals"] == []
+    assert card_only["score"] == []
     # absent from the source
-    assert (
-        events.match_state(
-            "never-seen", events_path=events_path, fixture_map=fixture_map, summary_dirs=missing_corners
-        )["goals"]
-        is None
+    unseen = events.match_state(
+        "never-seen", events_path=events_path, fixture_map=fixture_map, summary_dirs=missing_corners
     )
-    assert (
-        events.match_state(
-            "never-seen",
-            events_path=tmp_path / "absent.parquet",
-            fixture_map=fixture_map,
-            summary_dirs=missing_corners,
-        )["goals"]
-        is None
+    assert unseen["goals"] is None
+    assert unseen["score"] is None
+    absent = events.match_state(
+        "never-seen",
+        events_path=tmp_path / "absent.parquet",
+        fixture_map=fixture_map,
+        summary_dirs=missing_corners,
     )
+    assert absent["goals"] is None
+    assert absent["score"] is None
 
 
 def test_match_state_corners_present_empty_and_absent(tmp_path, events_path):

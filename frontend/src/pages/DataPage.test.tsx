@@ -116,6 +116,41 @@ describe("DataPage column sorting", () => {
   });
 });
 
+describe("DataPage workspace link", () => {
+  it("links the coverage and quality panel back to the workspace series", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/quality")) {
+        return jsonResponse({
+          instrument_id: "a-epl",
+          available_from: "2024-09-01T00:00:00Z",
+          available_to: "2024-12-01T00:00:00Z",
+          trade_count: 10,
+          quality_grade: "B",
+          warnings: [],
+          gaps: [],
+        });
+      }
+      if (url.includes("/api/instruments")) {
+        return jsonResponse({ instruments, total: instruments.length });
+      }
+      throw new Error(`Unexpected request in test: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(createElement(MemoryRouter, { initialEntries: ["/"] }, createElement(DataPage)));
+    await waitFor(() => expect(column(2)).toHaveLength(instruments.length));
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "a-epl" }));
+    const link = await screen.findByRole("link", { name: /open chart in workspace/i });
+    const href = link.getAttribute("href") ?? "";
+    expect(href).toContain("instrument=a-epl");
+    expect(href).toContain("from=2024-09-01");
+    expect(href).toContain("to=2024-12-01");
+  });
+});
+
 describe("DataPage page size", () => {
   it("requests the default page size of 500", async () => {
     const fetchMock = await renderPage();

@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import type { Instrument } from "../api/types";
 import { instrumentLabel, tokenOf } from "../api/normalise";
 import { useApiResource, useDebouncedValue } from "../hooks/useApi";
+import { isoDateOnly } from "../lib/date";
 import { fmtDate, fmtDuration, fmtInteger, fmtPct, fmtUsd } from "../lib/format";
 import {
   nextSort,
@@ -416,11 +417,28 @@ export function DataPage() {
         <section className="panel" aria-label="Instrument quality">
           <div className="panel-title">
             <span>Coverage and quality</span>
-            {selectedId ? (
-              <span className="normal-case tracking-normal text-[10px] text-ink-faint">
-                {selectedId.length > 30 ? `${selectedId.slice(0, 30)}…` : selectedId}
-              </span>
-            ) : null}
+            <span className="ml-auto flex items-center gap-2">
+              {selectedId ? (
+                <span className="normal-case tracking-normal text-[10px] text-ink-faint">
+                  {selectedId.length > 30 ? `${selectedId.slice(0, 30)}…` : selectedId}
+                </span>
+              ) : null}
+              {selectedId && qualityResource.data ? (
+                <Link
+                  className="btn-ghost shrink-0 text-[10px] normal-case tracking-normal"
+                  to={`/?${workspaceSearchString({
+                    ...DEFAULT_WORKSPACE_STATE,
+                    instrument: selectedId,
+                    barType: "1m",
+                    from: isoDateOnly(qualityResource.data.available_from),
+                    to: isoDateOnly(qualityResource.data.available_to),
+                  }).replace(/^\?/, "")}`}
+                  title="Open this instrument and its coverage window in the workspace chart"
+                >
+                  Open chart in workspace
+                </Link>
+              ) : null}
+            </span>
           </div>
           {!selectedId ? (
             <EmptyState

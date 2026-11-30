@@ -45,7 +45,11 @@ crossing the read-only/data boundary.
   `var/factors/trader_monthly_leaderboards.json` (3,544,189 bytes, 25 months,
   2024-10..2026-10, 3 metrics × 1,227 rows).
 - `scripts/build_trader_factors.py` — builder CLI for the event cache, 18-factor
-  panel and model fit. **Not yet successful on the real tape** (see below).
+  panel and model fit. The cache is on disk
+  (`var/factors/trader_tape_events.parquet`, 15,527,630 rows, 1,500,779,646
+  bytes); the panel and fit were not materialised on this box because the
+  2026-11-30 rebuild lost the memory race to a concurrent 7 GB job (see
+  "Artifact status").
 - `backend/api` — `/api/factors/top-traders`, `/top-traders/monthly`,
   `/traders/{wallet}`, `/model`, `/consensus`, with typed 422/404 errors.
 - `frontend` — `FactorsPage` plus API types, normalisers and client methods;
@@ -160,6 +164,22 @@ memory/coverage probes).
    `memory_limit` 4 GB, temp spill) and never becomes a Polars frame. The
    panel is small (~26 snapshots × top-50 wallets); the cost is the repeated
    per-snapshot pass, now bounded.
+
+## Artifact status
+
+| artifact | state |
+|---|---|
+| `var/factors/trader_monthly_leaderboards.json` | **built**, schema v2, 5,499,162 bytes |
+| `var/factors/trader_tape_events.parquet` | **built**, 15,527,630 rows, 1,500,779,646 bytes |
+| `var/factors/trader_factor_panel.parquet` | absent — rebuild OOM-killed under concurrent load |
+| `var/factors/trader_model_fit.json` | absent — same run |
+
+The builder is bounded now: a projected snapshot is 3.8 GB, the flow context
+peaks at 5.0 GB live, and the market table at 5.5 GB live. A run needs a quiet
+11 GB box (or ~10 GB free); twice it was SIGKILLed because a parallel
+`run-20261130-factors-perf` job held 5–7 GB at the same time. Re-running
+`uv run python scripts/build_trader_factors.py` on an idle box is the remaining
+step; no code change is known to be needed.
 
 ## What was measured this session
 

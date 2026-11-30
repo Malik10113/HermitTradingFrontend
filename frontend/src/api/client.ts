@@ -6,30 +6,39 @@ import type {
   CreateExperimentResponse,
   ExecutionSection,
   Experiment,
+  FactorModelSummaryResponse,
   IndicatorPreviewRequest,
   IndicatorPreviewResponse,
   IndicatorSpec,
+  MarketConsensusResponse,
   MetaResponse,
   PortfolioOptimizeRequest,
   PortfolioOptimizeResponse,
   PreflightRequest,
   PreflightResponse,
   StrategySection,
+  TopTradersResponse,
+  TraderProfileResponse,
+  TraderRankingMetric,
 } from "./types";
 import {
   normaliseBars,
   normaliseCompare,
   normaliseExecution,
   normaliseExperiments,
+  normaliseFactorModelSummary,
   normaliseIndicatorSpecs,
   normaliseInstrument,
   normaliseInstrumentList,
+  normaliseMarketConsensus,
   normalisePresets,
   normaliseQuality,
   normaliseRun,
   normaliseRunList,
   normaliseSearch,
   normaliseStrategies,
+  normaliseTopTraders,
+  normaliseTraderProfile,
 } from "./normalise";
 
 const API_BASE = "/api";
@@ -205,6 +214,25 @@ export interface InstrumentsQuery {
   offset?: number;
 }
 
+export interface TopTradersQuery {
+  /** Snapshot instant (ISO-8601 UTC); absent uses the latest snapshot. */
+  as_of?: string;
+  metric?: TraderRankingMetric;
+  top_k?: number;
+  min_resolved_markets?: number;
+  min_notional_usd?: number;
+  league?: string;
+  include_maker?: boolean;
+  include_taker?: boolean;
+}
+
+export interface MarketConsensusQuery {
+  as_of?: string;
+  league?: string;
+  condition_id?: string;
+  limit?: number;
+}
+
 export const api = {
   health: (signal?: AbortSignal) =>
     request<{ status: string }>("/health", { signal }),
@@ -355,6 +383,70 @@ export const api = {
     }),
 
   eventsUrl: (runId: string) => `${API_BASE}/backtests/${encodeURIComponent(runId)}/events`,
+
+  /* Top-trader factor model ------------------------------------------------ */
+
+  topTraders: async (
+    query: TopTradersQuery = {},
+    signal?: AbortSignal,
+  ): Promise<TopTradersResponse> =>
+    normaliseTopTraders(
+      await request<unknown>(
+        `/factors/top-traders${buildQuery({
+          as_of: query.as_of,
+          metric: query.metric,
+          top_k: query.top_k,
+          min_resolved_markets: query.min_resolved_markets,
+          min_notional_usd: query.min_notional_usd,
+          league: query.league,
+          include_maker: query.include_maker,
+          include_taker: query.include_taker,
+        })}`,
+        { signal },
+      ),
+    ),
+
+  traderProfile: async (
+    wallet: string,
+    query: { as_of?: string; metric?: TraderRankingMetric } = {},
+    signal?: AbortSignal,
+  ): Promise<TraderProfileResponse> =>
+    normaliseTraderProfile(
+      await request<unknown>(
+        `/factors/traders/${encodeURIComponent(wallet)}${buildQuery({
+          as_of: query.as_of,
+          metric: query.metric,
+        })}`,
+        { signal },
+      ),
+    ),
+
+  factorModel: async (
+    query: { as_of?: string; target?: string } = {},
+    signal?: AbortSignal,
+  ): Promise<FactorModelSummaryResponse> =>
+    normaliseFactorModelSummary(
+      await request<unknown>(
+        `/factors/model${buildQuery({ as_of: query.as_of, target: query.target })}`,
+        { signal },
+      ),
+    ),
+
+  factorConsensus: async (
+    query: MarketConsensusQuery = {},
+    signal?: AbortSignal,
+  ): Promise<MarketConsensusResponse> =>
+    normaliseMarketConsensus(
+      await request<unknown>(
+        `/factors/consensus${buildQuery({
+          as_of: query.as_of,
+          league: query.league,
+          condition_id: query.condition_id,
+          limit: query.limit,
+        })}`,
+        { signal },
+      ),
+    ),
 };
 
 

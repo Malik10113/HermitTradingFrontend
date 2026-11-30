@@ -838,6 +838,157 @@ def preflight(body: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------- factors
+
+# The four targets the stored walk-forward fit can be estimated for.
+FACTOR_TARGETS: tuple[str, ...] = ("composite", "net_return", "clv", "markout_6h")
+
+
+def _factor_failure(exc: Exception) -> ApiError:
+    """Map a store/data-layer failure onto the stable API error shape.
+
+    A malformed parameter (bad ``as_of``, impossible filter) is a request error
+    and stays a 422.  An absent dataset is a server-side absence, not something
+    the caller can fix, and the register names the missing file: 503.  The
+    global ``MissingDatasetError`` handler produces the same answer, so this
+    keeps the route consistent whether or not the app handler is installed.
+    """
+    if isinstance(exc, MissingDatasetError):
+        # Let the app-level handler add the dataset path and register entry.
+        raise exc
+    if isinstance(exc, FileNotFoundError):
+        return unavailable("dataset_missing", str(exc))
+    return bad_request("invalid_parameter", str(exc))
+
+
+def _ranking_metric(metric: str) -> None:
+    from backend.data.factors import RANKING_METRICS
+
+    if metric not in RANKING_METRICS:
+        raise bad_request(
+            "invalid_parameter",
+            f"metric must be one of {list(RANKING_METRICS)}, got {metric!r}",
+            {"field": "metric", "allowed": list(RANKING_METRICS)},
+        )
+
+
+def factor_top_traders(
+    *,
+    as_of: str | None = None,
+    metric: str = "shrunk_roi",
+    top_k: int = 50,
+    min_resolved_markets: int = 20,
+    min_notional_usd: float = 1000.0,
+    shrinkage_lambda: float = 30.0,
+    league: str | None = None,
+    include_maker: bool = True,
+    include_taker: bool = True,
+) -> dict[str, Any]:
+    """Point-in-time top-trader leaderboard; numbers come from the read model."""
+    from backend.data.factors import query_top_traders
+
+    _ranking_metric(metric)
+    if not include_maker and not include_taker:
+        raise bad_request(
+            "invalid_parameter",
+            "include_maker and include_taker cannot both be false",
+            {"fields": ["include_maker", "include_taker"]},
+        )
+    try:
+        return query_top_traders(
+            as_of=as_of,
+            metric=metric,
+            top_k=top_k,
+            min_resolved_markets=min_resolved_markets,
+            min_notional_usd=min_notional_usd,
+            shrinkage_lambda=shrinkage_lambda,
+            league=league,
+            include_maker=include_maker,
+            include_taker=include_taker,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise _factor_failure(exc) from exc
+
+
+def factor_trader_profile(
+    wallet: str,
+    *,
+    as_of: str | None = None,
+    metric: str = "shrunk_roi",
+) -> dict[str, Any]:
+    """One wallet's 18-factor breakdown, league split and recent markets.
+
+    An unknown wallet, or one with no trade at or before ``as_of``, is a 404
+    with the dedicated ``trader_not_found`` code: the resource does not exist
+    for that point in time, it is not a malformed request.
+    """
+    from backend.data.factors import get_trader_profile
+
+    _ranking_metric(metric)
+    try:
+        return get_trader_profile(wallet, as_of=as_of, metric=metric)
+    except KeyError as exc:
+        raise ApiError(
+            404,
+            "trader_not_found",
+            f"Trader {wallet} not found as of requested timestamp",
+            {"wallet": wallet, "as_of": as_of},
+        ) from exc
+    except (FileNotFoundError, ValueError) as exc:
+        raise _factor_failure(exc) from exc
+
+
+def factor_model_summary(
+    *,
+    as_of: str | None = None,
+    target: str = "composite",
+) -> dict[str, Any]:
+    """Stored walk-forward fit: train/holdout metrics, coefficients, effects."""
+    from backend.data.factors import get_factor_model_summary
+
+    if target not in FACTOR_TARGETS:
+        raise bad_request(
+            "invalid_parameter",
+            f"target must be one of {list(FACTOR_TARGETS)}, got {target!r}",
+            {"field": "target", "allowed": list(FACTOR_TARGETS)},
+        )
+    if as_of is not None:
+        # The stored fit is a single walk-forward object, so ``as_of`` does not
+        # refit it; it is still validated at the boundary so a malformed
+        # timestamp is a 422 here exactly as on the other factor routes.
+        from backend.data.timeutil import as_utc
+
+        try:
+            as_utc(as_of)
+        except ValueError as exc:
+            raise bad_request("invalid_parameter", str(exc)) from exc
+    try:
+        return get_factor_model_summary(as_of=as_of, target=target)
+    except (FileNotFoundError, ValueError) as exc:
+        raise _factor_failure(exc) from exc
+
+
+def factor_market_consensus(
+    *,
+    as_of: str | None = None,
+    league: str | None = None,
+    condition_id: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Smart-money consensus rows over the top-trader flow."""
+    from backend.data.factors import get_market_consensus
+
+    try:
+        return get_market_consensus(
+            as_of=as_of,
+            league=league,
+            condition_id=condition_id,
+            limit=limit,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise _factor_failure(exc) from exc
+
+
 def portfolio_optimize(body: dict[str, Any]) -> dict[str, Any]:
     """Compose 2-10 completed runs into one weighted portfolio.
 

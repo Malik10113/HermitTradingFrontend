@@ -1,0 +1,230 @@
+"""HTTP contract tests for the top-trader factor endpoints.
+
+Every test runs on the checked-in ``wallet_factor_fixture``: the fill tape,
+results, lifecycle and settlement are written into ``tmp_path`` and every
+configuration path is monkeypatched, so nothing reads the sibling repository,
+the network or the real ``var/``.  The artifact build is part of the fixture
+setup, not a mock: the routes read the same stored fit the CLI writes.
+"""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.data.factors import CORE_18_FACTORS, build_factor_artifacts
+from backend.main import app
+from tests.data.conftest import wallet_factor_fixture  # noqa: F401 - pytest fixture
+
+# The synthetic wallets are too small to clear the production sample floors,
+# so the tests pass the same relaxed floors the store tests use.  The floors
+# are part of the documented query surface, not a test-only bypass.
+RELAXED = {"min_resolved_markets": 0, "min_notional_usd": 0}
+
+
+@pytest.fixture()
+def factor_artifacts(wallet_factor_fixture):
+    """Build the factor artifacts once per test under the tmp ``var/``."""
+    return build_factor_artifacts(
+        min_resolved_markets=1,
+        min_notional_usd=0.0,
+        target="composite",
+    )
+
+
+@pytest.fixture()
+def client(factor_artifacts, tmp_path, monkeypatch):
+    from backend.jobs import state
+
+    # The app lifespan initialises SQLite; keep it off the real state file.
+    monkeypatch.setattr(state, "APP_DB", tmp_path / "app.db")
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+def _traders(client: TestClient, **params) -> list[dict]:
+    response = client.get("/api/factors/top-traders", params={**RELAXED, **params})
+    assert response.status_code == 200, response.text
+    return response.json()["traders"]
+
+
+def test_top_traders_returns_the_ranked_wire_shape(client) -> None:
+    response = client.get("/api/factors/top-traders", params=RELAXED)
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["data_version"].startswith("sha256:")
+    assert body["as_of_utc"].endswith("Z")
+    assert body["metric"] == "shrunk_roi"
+    assert len(body["factor_definitions"]) == len(CORE_18_FACTORS) == 18
+    assert {row["id"] for row in body["factor_definitions"]} == set(CORE_18_FACTORS)
+    assert body["traders"]
+
+    for metric in ("shrunk_roi", "net_pnl_usd", "shrunk_clv"):
+        rows = _traders(client, metric=metric)
+        assert rows, metric
+        assert [row["rank"] for row in rows] == list(range(1, len(rows) + 1))
+        assert [row["metric"] for row in rows] == [metric] * len(rows)
+        for row in rows:
+            assert set(row["factors"]) == set(CORE_18_FACTORS)
+            assert set(row["factor_z_scores"]) == set(CORE_18_FACTORS)
+        # Nulls (a wallet with no CLV sample) sort last; the rest descend.
+        values = [row["metric_value"] for row in rows]
+        present = [value for value in values if value is not None]
+        assert present == sorted(present, reverse=True), metric
+        assert values[: len(present)] == present, metric
+
+
+def test_top_traders_is_point_in_time(client) -> None:
+    full = _traders(client)
+    assert {row["wallet"] for row in full}
+
+    before_all = client.get(
+        "/api/factors/top-traders",
+        params={**RELAXED, "as_of": "2024-01-01T00:00:00Z"},
+    )
+    assert before_all.status_code == 200, before_all.text
+    assert before_all.json()["as_of_utc"] == "2024-01-01T00:00:00Z"
+    assert before_all.json()["traders"] == []
+
+    cutoff = "2025-03-01T19:00:00Z"
+    middle = _traders(client, as_of=cutoff)
+    assert middle
+    assert {row["wallet"] for row in middle} < {row["wallet"] for row in full}
+    for row in middle:
+        assert row["last_trade_ts_utc"] is not None
+        assert row["last_trade_ts_utc"] <= cutoff, row["wallet"]
+
+
+def test_top_traders_rejects_bad_parameters(client) -> None:
+    bad_metric = client.get(
+        "/api/factors/top-traders", params={**RELAXED, "metric": "sharpe"}
+    )
+    assert bad_metric.status_code == 422
+    body = bad_metric.json()
+    assert body["code"] == "invalid_parameter"
+    assert body["message"]
+    assert body["details"]["field"] == "metric"
+    assert body["details"]["allowed"] == ["shrunk_roi", "net_pnl_usd", "shrunk_clv"]
+
+    bad_as_of = client.get(
+        "/api/factors/top-traders", params={**RELAXED, "as_of": "not-a-timestamp"}
+    )
+    assert bad_as_of.status_code == 422
+    assert bad_as_of.json()["code"] == "invalid_parameter"
+    assert bad_as_of.json()["message"]
+
+    no_roles = client.get(
+        "/api/factors/top-traders",
+        params={**RELAXED, "include_maker": "false", "include_taker": "false"},
+    )
+    assert no_roles.status_code == 422
+    assert no_roles.json()["code"] == "invalid_parameter"
+
+    out_of_range = client.get(
+        "/api/factors/top-traders", params={**RELAXED, "top_k": 0}
+    )
+    assert out_of_range.status_code == 422
+
+
+def test_trader_profile_exposes_factors_leagues_and_markets(client) -> None:
+    response = client.get("/api/factors/traders/0xalpha")
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["wallet"] == "0xalpha"
+    assert body["summary"]["wallet"] == "0xalpha"
+    assert body["as_of_utc"].endswith("Z")
+    assert body["data_version"].startswith("sha256:")
+    assert len(body["factor_breakdown"]) == len(CORE_18_FACTORS)
+    assert {row["factor_id"] for row in body["factor_breakdown"]} == set(
+        CORE_18_FACTORS
+    )
+    for row in body["factor_breakdown"]:
+        assert row["unit"]
+        assert isinstance(row["higher_is_better"], bool)
+    assert body["league_breakdown"]
+    assert body["recent_markets"]
+    for row in body["recent_markets"]:
+        assert row["condition_id"]
+        assert row["instrument_id"].endswith(".POLYMARKET")
+        assert row["token_symbol"] in {"YES", "NO"}
+
+
+def test_trader_profile_unknown_wallet_is_a_typed_404(client) -> None:
+    response = client.get("/api/factors/traders/0xnot-a-wallet")
+    assert response.status_code == 404
+    body = response.json()
+    assert body["code"] == "trader_not_found"
+    assert "0xnot-a-wallet" in body["message"]
+    assert body["details"] == {"wallet": "0xnot-a-wallet", "as_of": None}
+
+
+def test_factor_model_reports_fit_metrics_and_fixed_effects(client) -> None:
+    response = client.get("/api/factors/model")
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["data_version"].startswith("sha256:")
+    assert body["target"] == "composite"
+    assert body["estimator"] in {"ridge", "elastic_net"}
+    assert body["train_metrics"] is not None
+    assert body["holdout_metrics"] is not None
+    assert len(body["coefficients"]) == len(CORE_18_FACTORS)
+    assert {
+        row.get("factor_id") for row in body["coefficients"]
+    } == set(CORE_18_FACTORS)
+    assert body["train_window"]["start_utc"].endswith("Z")
+    assert body["train_window"]["end_utc"].endswith("Z")
+    assert body["holdout_window"]["start_utc"].endswith("Z")
+    assert body["holdout_window"]["end_utc"].endswith("Z")
+    assert body["train_window"]["end_utc"] <= body["holdout_window"]["end_utc"]
+    assert isinstance(body["fixed_effects"], dict)
+    assert body["fixed_effects"]
+    assert all(":" in key for key in body["fixed_effects"])
+    assert all(isinstance(value, float) for value in body["fixed_effects"].values())
+
+
+def test_factor_model_rejects_an_unknown_target(client) -> None:
+    response = client.get("/api/factors/model", params={"target": "sharpe"})
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "invalid_parameter"
+    assert body["details"]["field"] == "target"
+    assert body["details"]["allowed"] == [
+        "composite",
+        "net_return",
+        "clv",
+        "markout_6h",
+    ]
+
+    bad_as_of = client.get("/api/factors/model", params={"as_of": "yesterday"})
+    assert bad_as_of.status_code == 422
+    assert bad_as_of.json()["code"] == "invalid_parameter"
+
+
+def test_consensus_returns_rows_and_filters_by_league_and_condition(client) -> None:
+    response = client.get("/api/factors/consensus")
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["data_version"].startswith("sha256:")
+    assert body["as_of_utc"].endswith("Z")
+    assert body["markets"]
+    conditions = [row["condition_id"] for row in body["markets"]]
+    assert len(conditions) == len(set(conditions))
+    for row in body["markets"]:
+        assert row["league"] in {"epl", "lal", "bun", "fl1"}
+        assert 0.0 <= row["raw_crowd_prob"] <= 1.0
+        assert row["instrument_id"].endswith(".POLYMARKET")
+
+    by_league = client.get("/api/factors/consensus", params={"league": "epl"})
+    assert by_league.status_code == 200
+    assert {row["league"] for row in by_league.json()["markets"]} == {"epl"}
+
+    condition = conditions[0]
+    one = client.get(
+        "/api/factors/consensus", params={"condition_id": condition}
+    )
+    assert one.status_code == 200
+    assert [row["condition_id"] for row in one.json()["markets"]] == [condition]

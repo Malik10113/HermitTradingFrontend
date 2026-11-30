@@ -106,5 +106,17 @@
     "license": "ESPN terms of service; personal research use only, not redistributable",
     "rebuild": "restore from the sibling repo; never modified",
     "notes": "One row per observed in-play event (match_key, event_type, wallclock_utc, team, event_text, sequence); 7,678 rows across 1,006 matches, 2026-01-01..2026-10-18 (last observed wallclock 2026-10-18T20:49Z). The chart reads goal types only (goal, goal---*, own-goal, penalty---scored); cards, VAR decisions and missed/saved penalties are never returned. Read-only; this repo never rebuilds or edits it."
+  },
+  {
+    "name": "trader_factor_panel",
+    "kind": "derived",
+    "path": "var/factors/trader_factor_panel.parquet",
+    "source": "Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement",
+    "source_url": "local://var/factors/trader_factor_panel.parquet",
+    "retrieved": "2026-11-30",
+    "size_bytes": 0,
+    "license": "Internal derived artifact",
+    "rebuild": "uv run python scripts/build_trader_factors.py",
+    "notes": "Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), 18 core factors, and walk-forward Ridge/ElasticNet regression fit (`var/factors/trader_model_fit.json`)."
   }
 ]

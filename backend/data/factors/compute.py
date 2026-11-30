@@ -508,8 +508,9 @@ def _clamped_token_flows(df: pl.DataFrame) -> pl.DataFrame:
     ordered = df.with_columns(pl.int_range(pl.len()).alias("_seq")).sort(
         group + ["timestamp", "_seq"], maintain_order=True
     )
-    # A null ``signed_tokens`` contributes no position change; without the
-    # fill the cumulative sum would turn null for the rest of the wallet.
+    # A null or zero ``signed_tokens`` contributes no position change and no
+    # cost: without the fill the cumulative sum would turn null for the rest of
+    # the wallet, and pricing a token-less fill would inflate the cost basis.
     quantity = pl.col("signed_tokens").fill_null(0.0)
     cumulative = quantity.cum_sum().over(group)
     # The barrier includes zero, so an all-buy sequence keeps its full
@@ -522,6 +523,8 @@ def _clamped_token_flows(df: pl.DataFrame) -> pl.DataFrame:
     effective_cost = (
         pl.when(quantity < 0)
         .then(pl.col("cost_usd") * (sold / quantity.abs()))
+        .when(quantity == 0)
+        .then(0.0)
         .otherwise(pl.col("cost_usd"))
         .fill_null(0.0)
     )
@@ -1089,10 +1092,11 @@ def compute_trader_factors_as_of(
         Shared event table (see the module docstring).  When ``None`` the
         table is extracted lazily from :mod:`backend.data.factors.tape`.
     wallets:
-        Restrict the output rows to these wallets.  Requested wallets with no
-        events still get a row whose raw factors are ``null``.  This only
-        filters the output: the ``*_z`` columns are always standardised
-        against every active wallet in ``events`` at ``as_of``.
+        Restrict the computation and output rows to these wallets.  Requested
+        wallets with no events still get a row whose raw factors are ``null``.
+        The ``*_z`` columns are standardised over this requested cohort; when
+        ``wallets`` is ``None`` the cohort is every active wallet in ``events``
+        at ``as_of``.
     shrinkage_lambda:
         Empirical-Bayes pseudo-count.
 
@@ -1125,33 +1129,44 @@ def compute_trader_factors_as_of(
         else None
     )
 
-    # Standardise against the full active wallet population, not merely the
-    # requested subset.  ``z_score`` and ``contribution = beta * oriented_z``
-    # are only meaningful relative to the cohort, so a one-wallet query must
-    # still compute every wallet's raw factors before filtering its output.
+    # Standardise against the requested cohort (the ranked top traders), or
+    # against the whole active population when no restriction was given.
     population = (
         sorted(set(normalised["wallet"].to_list()))
         if normalised.height
         else []
     )
-    computation_cohort = list(population)
-    if requested is not None:
-        for wallet in requested:
-            if wallet not in computation_cohort:
-                computation_cohort.append(wallet)
+    computation_cohort = list(requested) if requested is not None else population
+
+    # Partition both frames once instead of scanning the full frame for every
+    # wallet in the loop: O(N) for the whole cohort, not O(W * N).
+    events_by_wallet = (
+        {
+            str(key[0]): frame
+            for key, frame in normalised.partition_by(
+                "wallet", as_dict=True
+            ).items()
+        }
+        if normalised.height
+        else {}
+    )
+    market_by_wallet = (
+        {
+            str(key[0]): frame
+            for key, frame in market.partition_by("wallet", as_dict=True).items()
+        }
+        if market.height
+        else {}
+    )
 
     rows: list[dict[str, Any]] = []
     for wallet in computation_cohort:
-        wallet_df = (
-            normalised.filter(pl.col("wallet") == wallet)
-            if normalised.height
-            else normalised.head(0)
-        )
-        wallet_market = (
-            market.filter(pl.col("wallet") == wallet)
-            if market.height
-            else market.head(0)
-        )
+        wallet_df = events_by_wallet.get(wallet)
+        if wallet_df is None:
+            wallet_df = normalised.head(0)
+        wallet_market = market_by_wallet.get(wallet)
+        if wallet_market is None:
+            wallet_market = market.head(0)
         row = _wallet_factors(
             wallet_df, wallet_market, context, normalised, lam, as_of_ts
         )

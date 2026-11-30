@@ -158,6 +158,25 @@ def test_get_trader_profile_links_markets_and_factor_contributions(
 
     assert profile["wallet"] == "0xalpha"
     assert profile["summary"]["wallet"] == "0xalpha"
+    # The profile summary mirrors ``query_top_traders``: no value the
+    # leaderboard computes is allowed to come back "not available".
+    assert profile["summary"]["predicted_alpha"] is not None
+    assert profile["summary"]["factor_completeness"] is not None
+    assert "best_league" in profile["summary"]
+    assert set(profile["summary"]["factors"]) == set(CORE_18_FACTORS)
+    assert set(profile["summary"]["factor_z_scores"]) == set(CORE_18_FACTORS)
+    leaderboard = _query(min_resolved_markets=0, min_notional_usd=0.0)
+    ranked = next(
+        row for row in leaderboard["traders"] if row["wallet"] == "0xalpha"
+    )
+    for row in profile["factor_breakdown"]:
+        fid = row["factor_id"]
+        assert row["z_score"] == ranked["factor_z_scores"][fid], fid
+        assert row["raw_value"] == ranked["factors"][fid], fid
+    assert profile["summary"]["best_league"] == ranked["best_league"]
+    assert profile["summary"]["factor_completeness"] == pytest.approx(
+        ranked["factor_completeness"]
+    )
     assert len(profile["factor_breakdown"]) == len(CORE_18_FACTORS)
     for row in profile["factor_breakdown"]:
         assert row["factor_id"] in CORE_18_FACTORS
@@ -182,6 +201,18 @@ def test_get_trader_profile_links_markets_and_factor_contributions(
 
     with pytest.raises(KeyError):
         get_trader_profile("0xnot-a-wallet")
+
+
+def test_get_factor_model_summary_honours_a_causal_as_of(
+    wallet_factor_fixture,
+) -> None:
+    _build()
+    cutoff = "2025-03-09T23:59:59Z"
+    summary = get_factor_model_summary(as_of=cutoff)
+    # No snapshot feature and no resolved outcome after the cutoff may enter
+    # the fit, so both windows must end at or before it.
+    assert summary["train_window"]["end_utc"] <= cutoff
+    assert summary["holdout_window"]["end_utc"] <= cutoff
 
 
 def test_get_factor_model_summary_uses_the_frontend_aliases(wallet_factor_fixture) -> None:

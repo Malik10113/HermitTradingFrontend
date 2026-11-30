@@ -778,7 +778,10 @@ def _clamped_token_flows(resolved: pl.DataFrame) -> pl.DataFrame:
     ordered = resolved.sort(
         group + ["timestamp", "log_index", "transaction_hash"]
     )
-    quantity = pl.col("signed_tokens")
+    # A null or zero ``signed_tokens`` contributes no position change and no
+    # cost: without the fill the cumulative sum would turn null for the rest of
+    # the wallet, and pricing a token-less fill would inflate the cost basis.
+    quantity = pl.col("signed_tokens").fill_null(0.0)
     cumulative = quantity.cum_sum().over(group)
     # The barrier starts at zero as well: an all-buy sequence must keep its
     # full positive position, which means subtracting ``min(0, running min)``.
@@ -790,6 +793,8 @@ def _clamped_token_flows(resolved: pl.DataFrame) -> pl.DataFrame:
     effective_cost = (
         pl.when(quantity < 0)
         .then(pl.col("cost_usd") * (sold / quantity.abs()))
+        .when(quantity == 0)
+        .then(0.0)
         .otherwise(pl.col("cost_usd"))
         .fill_null(0.0)
     )

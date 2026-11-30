@@ -953,9 +953,10 @@ def factor_model_summary(
             {"field": "target", "allowed": list(FACTOR_TARGETS)},
         )
     if as_of is not None:
-        # The stored fit is a single walk-forward object, so ``as_of`` does not
-        # refit it; it is still validated at the boundary so a malformed
-        # timestamp is a 422 here exactly as on the other factor routes.
+        # An ``as_of`` earlier than the fixed factor holdout end refits the
+        # regression panel causally; at or after it the stored single
+        # walk-forward fit is reused.  A malformed timestamp is a 422 here
+        # exactly as on the other factor routes.
         from backend.data.timeutil import as_utc
 
         try:

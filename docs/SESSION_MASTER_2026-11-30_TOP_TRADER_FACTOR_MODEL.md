@@ -55,9 +55,17 @@ crossing the read-only/data boundary.
 ## What was measured
 
 - `scripts/test_domains.sh --all` → `passed=data indicators engine api
-  frontend tooling; blocked=e2e; failed=none`. Frontend: 31 files / 270 tests.
-- `e2e` — blocked by the runner: `HTF_E2E` is unset and `tests/e2e` holds no
-  specs (Playwright browsers are not installed in this checkout).
+  frontend tooling; blocked=e2e; failed=none; not configured=none`. Frontend: 31
+  files / 270 tests.
+- `e2e` — **blocked**, not "not configured": `HTF_E2E` is unset and
+  `@playwright/test` is not installed in this checkout, so the suite cannot run.
+  There is real coverage to run: `frontend/e2e/workspace.spec.ts`, which
+  `cd frontend && npx playwright test` executes (`testDir: "./e2e"`). Only
+  `tests/e2e` is empty. The runner now distinguishes a genuinely spec-less
+  domain (`not configured`, exit 0) from specs-present-but-prerequisite-missing
+  (`blocked`, exit 2); the `not configured` state is pinned by tests but does
+  not apply to e2e here. A Playwright smoke spec (and `FactorsPage` coverage) is
+  deliberately deferred.
 - `trail build` → 190 files, 2369 nodes, 6174 edges.
 - `trail check` → no conflicts; 20 keyword “worth a look” false positives.
 - `git push origin master` → `e5af42e..d504e10`.

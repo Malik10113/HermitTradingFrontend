@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import {
   FACTOR_GROUPS,
   TRADER_RANKING_METRICS,
+  type MonthlyLeaderboardCohort,
   type RegressionEvalMetrics,
   type TraderFactorContribution,
   type TraderRankingMetric,
@@ -42,6 +43,13 @@ const LEAGUE_OPTIONS = [
   { value: "bun", label: "Bundesliga" },
   { value: "fl1", label: "Ligue 1" },
 ] as const;
+
+/** v2 monthly sharp-cohort presets; the backend owns the classification. */
+const COHORT_OPTIONS: ReadonlyArray<{ value: MonthlyLeaderboardCohort; label: string }> = [
+  { value: "all", label: "All" },
+  { value: "a2_scalable_sharp", label: "A2 Scalable Sharp (≥$10k)" },
+  { value: "a3_whale_sharp", label: "A3 Whale Sharp (≥$50k)" },
+];
 
 const METRIC_LABELS: Record<TraderRankingMetric, string> = {
   shrunk_roi: "Shrunk Net ROI (EB λ)",
@@ -176,6 +184,8 @@ export function FactorsPage() {
   const [asOfError, setAsOfError] = useState<string | null>(null);
   const [selectedWallet, setSelectedWallet] = useState<string | null>(null);
   const [selectedMonth, setSelectedMonth] = useState("");
+  const [monthlyActiveOnly, setMonthlyActiveOnly] = useState(false);
+  const [monthlyCohort, setMonthlyCohort] = useState<MonthlyLeaderboardCohort>("all");
 
   const topTraders = useApiResource(
     (signal) =>
@@ -196,8 +206,17 @@ export function FactorsPage() {
   // metric toggle but deliberately ignores the single-snapshot and league
   // filters (the artifact is built for the whole Big-4 universe).
   const monthly = useApiResource(
-    (signal) => api.topTradersMonthly({ metric, top_k: 50 }, signal),
-    [metric],
+    (signal) =>
+      api.topTradersMonthly(
+        {
+          metric,
+          top_k: 50,
+          active_only: monthlyActiveOnly || undefined,
+          cohort: monthlyCohort === "all" ? undefined : monthlyCohort,
+        },
+        signal,
+      ),
+    [metric, monthlyActiveOnly, monthlyCohort],
   );
 
   const traders = topTraders.data?.traders ?? [];
@@ -567,6 +586,35 @@ export function FactorsPage() {
                   ))}
                 </select>
               </label>
+              <label className="flex items-center gap-2 pb-1">
+                <input
+                  type="checkbox"
+                  className="h-3.5 w-3.5 accent-current"
+                  checked={monthlyActiveOnly}
+                  onChange={(event) => setMonthlyActiveOnly(event.target.checked)}
+                  aria-label="Show only traders active in the last 31 days"
+                  title="Keep only wallets with a fill in the last 31 days"
+                />
+                <span className="label">Active ≤31d</span>
+              </label>
+              <label>
+                <span className="label">Cohort</span>
+                <select
+                  className="input mt-1 w-auto"
+                  value={monthlyCohort}
+                  onChange={(event) =>
+                    setMonthlyCohort(event.target.value as MonthlyLeaderboardCohort)
+                  }
+                  aria-label="Monthly leaderboard cohort preset"
+                  title="Apply a stored sharp-cohort preset to the top-50 rows"
+                >
+                  {COHORT_OPTIONS.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <span className="numeric text-[10px] text-ink-muted">
                 window {fmtTimestamp(activeMonth.window_start_utc)} →{" "}
                 {fmtTimestamp(activeMonth.as_of_utc)}
@@ -596,12 +644,62 @@ export function FactorsPage() {
                     <tr className="border-b border-line">
                       <th scope="col" className="table-head px-2 py-1 text-right">Rank</th>
                       <th scope="col" className="table-head px-2 py-1">Wallet</th>
+                      <th scope="col" className="table-head px-2 py-1">Sharp</th>
                       <th scope="col" className="table-head px-2 py-1 text-right">
                         {metricLabel(metric, monthly.data?.shrinkage_lambda)}
                       </th>
                       <th scope="col" className="table-head px-2 py-1 text-right">Shrunk ROI</th>
+                      <th
+                        scope="col"
+                        className="table-head px-2 py-1 text-right"
+                        title="Empirical-Bayes ROI shrunk on the weaker of market count and notional"
+                      >
+                        Notional-Shrunk ROI
+                      </th>
                       <th scope="col" className="table-head px-2 py-1 text-right">
                         Realized Net PnL (USD)
+                      </th>
+                      <th
+                        scope="col"
+                        className="table-head px-2 py-1"
+                        title="Active within 31 days, with days since the last fill"
+                      >
+                        Activity
+                      </th>
+                      <th
+                        scope="col"
+                        className="table-head px-2 py-1 text-right"
+                        title="ROI on fills placed before kickoff"
+                      >
+                        Pre-Kickoff ROI
+                      </th>
+                      <th
+                        scope="col"
+                        className="table-head px-2 py-1 text-right"
+                        title="ROI on fills placed after kickoff"
+                      >
+                        In-Play ROI
+                      </th>
+                      <th
+                        scope="col"
+                        className="table-head px-2 py-1 text-right"
+                        title="Share of notional buying the NO token"
+                      >
+                        NO-Buy %
+                      </th>
+                      <th
+                        scope="col"
+                        className="table-head px-2 py-1 text-right"
+                        title="Share of notional traded at entry probabilities 0.30–0.65"
+                      >
+                        Mid-Band 0.30–0.65 %
+                      </th>
+                      <th
+                        scope="col"
+                        className="table-head px-2 py-1 text-right"
+                        title="Share of resolved markets with a closing-line-value observation"
+                      >
+                        CLV coverage
                       </th>
                       <th scope="col" className="table-head px-2 py-1 text-right">
                         Shrunk CLV
@@ -640,6 +738,23 @@ export function FactorsPage() {
                             <CopyButton value={trader.wallet} />
                           </span>
                         </td>
+                        <td className="px-2 py-1">
+                          {trader.is_a3_whale_sharp ? (
+                            <span
+                              className="badge-positive"
+                              title="A3 Whale Sharp: active, ≥$50k notional, positive shrunk ROI and CLV"
+                            >
+                              A3
+                            </span>
+                          ) : trader.is_a2_scalable_sharp ? (
+                            <span
+                              className="badge-positive"
+                              title="A2 Scalable Sharp: active, ≥$10k notional, positive shrunk ROI and CLV"
+                            >
+                              A2
+                            </span>
+                          ) : null}
+                        </td>
                         <td className="numeric px-2 py-1 text-right">
                           {formatMetricValue(metric, trader.metric_value)}
                         </td>
@@ -647,7 +762,42 @@ export function FactorsPage() {
                           {fmtRatio(trader.shrunk_roi, 2)}
                         </td>
                         <td className="numeric px-2 py-1 text-right">
+                          {fmtRatio(trader.notional_shrunk_roi, 2)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
                           {fmtUsd(trader.net_pnl_usd)}
+                        </td>
+                        <td className="px-2 py-1">
+                          <span
+                            className={trader.active_within_31d ? "badge-positive" : "badge"}
+                            title={
+                              trader.active_within_31d
+                                ? "Filled within the last 31 days"
+                                : "No fill in the last 31 days"
+                            }
+                          >
+                            {trader.active_within_31d ? "Active" : "Dormant"}
+                          </span>
+                          {trader.days_since_last_trade !== null ? (
+                            <span className="numeric ml-1 text-[10px] text-ink-muted">
+                              {fmtInteger(trader.days_since_last_trade)}d
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtRatio(trader.pre_kickoff_roi, 2)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtRatio(trader.in_play_roi, 2)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtRatio(trader.no_buy_notional_share)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtRatio(trader.mid_band_notional_share)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtRatio(trader.clv_coverage_ratio, 0)}
                         </td>
                         <td className="numeric px-2 py-1 text-right">
                           {formatPoints(trader.shrunk_clv)}
@@ -675,7 +825,9 @@ export function FactorsPage() {
                 Each month is reranked from the start of the tape through that month end, using
                 only resolved markets and fills at or before it. Select a wallet to inspect its
                 factor profile at the same instant. The monthly artifact covers the whole Big-4
-                universe; the league filter applies to the snapshot table above. Floors:{" "}
+                universe; the league filter applies to the snapshot table above. The cohort and
+                Active ≤31d filters narrow the stored top-50 rows for the selected month end;
+                they do not rebuild the ranking. Floors:{" "}
                 {fmtInteger(monthly.data?.min_resolved_markets)} resolved markets,{" "}
                 {fmtUsd(monthly.data?.min_notional_usd, { digits: 0 })} notional.
               </SourceNote>

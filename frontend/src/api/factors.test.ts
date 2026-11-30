@@ -537,4 +537,95 @@ describe("monthly cumulative leaderboards", () => {
       controller.signal,
     );
   });
+
+  it("normalises a v2 row with notional shrinkage, timing bands and sharp flags", () => {
+    const result = normaliseMonthlyTopTraders({
+      data_version: "dv-2",
+      metric: "shrunk_roi",
+      active_only: true,
+      cohort: "a3_whale_sharp",
+      months: [
+        {
+          month: "2026-10",
+          as_of_utc: "2026-10-31T23:59:59Z",
+          traders: [
+            {
+              rank: 1,
+              wallet: "0xwhale",
+              notional_shrunk_roi: 0.081,
+              days_since_last_trade: 4,
+              active_within_31d: true,
+              active_in_month: true,
+              pre_kickoff_roi: 0.12,
+              in_play_roi: null,
+              no_buy_notional_share: 0.42,
+              mid_band_notional_share: 0.31,
+              clv_coverage_ratio: 0.78,
+              is_a2_scalable_sharp: true,
+              is_a3_whale_sharp: true,
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(result.active_only).toBe(true);
+    expect(result.cohort).toBe("a3_whale_sharp");
+    expect(result.months[0].traders[0]).toMatchObject({
+      notional_shrunk_roi: 0.081,
+      days_since_last_trade: 4,
+      active_within_31d: true,
+      active_in_month: true,
+      pre_kickoff_roi: 0.12,
+      in_play_roi: null,
+      no_buy_notional_share: 0.42,
+      mid_band_notional_share: 0.31,
+      clv_coverage_ratio: 0.78,
+      is_a2_scalable_sharp: true,
+      is_a3_whale_sharp: true,
+    });
+  });
+
+  it("defaults the v2-only fields on a v1 row without inventing ROIs", () => {
+    const result = normaliseMonthlyTopTraders({
+      months: [{ month: "2024-10", traders: [{ rank: 2, wallet: "0xv1" }] }],
+    });
+    const row = result.months[0].traders[0];
+
+    expect(result.active_only).toBe(false);
+    expect(result.cohort).toBe("all");
+    expect(row.notional_shrunk_roi).toBeNull();
+    expect(row.days_since_last_trade).toBeNull();
+    expect(row.pre_kickoff_roi).toBeNull();
+    expect(row.in_play_roi).toBeNull();
+    expect(row.active_within_31d).toBe(false);
+    expect(row.active_in_month).toBe(false);
+    expect(row.is_a2_scalable_sharp).toBe(false);
+    expect(row.is_a3_whale_sharp).toBe(false);
+    expect(row.no_buy_notional_share).toBe(0);
+    expect(row.mid_band_notional_share).toBe(0);
+    expect(row.clv_coverage_ratio).toBe(0);
+  });
+
+  it("serialises the active filter only when true and omits the all cohort", async () => {
+    const fetchMock = mockFetch(response(200, { months: [] }));
+    await api.topTradersMonthly({ metric: "shrunk_roi", active_only: false });
+    await api.topTradersMonthly({ cohort: "all" });
+    await api.topTradersMonthly({
+      active_only: true,
+      cohort: "a2_scalable_sharp",
+    });
+
+    const urls = fetchMock.mock.calls.map((call) => call[0] as string);
+    expect(urls[0]).toBe("/api/factors/top-traders/monthly?metric=shrunk_roi");
+    expect(urls[1]).toBe("/api/factors/top-traders/monthly");
+    expect(urls[2]).toBe(
+      "/api/factors/top-traders/monthly?active_only=true&cohort=a2_scalable_sharp",
+    );
+  });
+
+  it("falls back to all for an unknown cohort", () => {
+    expect(normaliseMonthlyTopTraders({ cohort: "bogus" }).cohort).toBe("all");
+    expect(normaliseMonthlyTopTraders({ cohort: null }).cohort).toBe("all");
+  });
 });

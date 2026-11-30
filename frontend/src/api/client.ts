@@ -12,6 +12,7 @@ import type {
   IndicatorSpec,
   MarketConsensusResponse,
   MetaResponse,
+  MonthlyLeaderboardCohort,
   MonthlyTopTradersResponse,
   PortfolioOptimizeRequest,
   PortfolioOptimizeResponse,
@@ -234,6 +235,10 @@ export interface MonthlyTopTradersQuery {
   min_resolved_markets?: number;
   min_notional_usd?: number;
   shrinkage_lambda?: number;
+  /** Keep only wallets active in the last 31 days; absent means no filter. */
+  active_only?: boolean;
+  /** Sharp-cohort preset; `all` is omitted from the request URL. */
+  cohort?: MonthlyLeaderboardCohort;
 }
 
 export interface MarketConsensusQuery {
@@ -428,6 +433,9 @@ export const api = {
           min_resolved_markets: query.min_resolved_markets,
           min_notional_usd: query.min_notional_usd,
           shrinkage_lambda: query.shrinkage_lambda,
+          // `buildQuery` stringifies booleans, so false must stay absent.
+          active_only: query.active_only === true ? true : undefined,
+          cohort: query.cohort && query.cohort !== "all" ? query.cohort : undefined,
         })}`,
         { signal },
       ),

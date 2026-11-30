@@ -55,7 +55,8 @@ RANKING_METRICS: tuple[str, ...] = ("shrunk_roi", "net_pnl_usd", "shrunk_clv")
 
 # Empirical-Bayes pseudo-observations pulling a thin sample to the trader (or
 # population) mean.
-DEFAULT_SHRINKAGE_LAMBDA: float = 30.0
+SHRINKAGE_MIN_TRADES: float = 30.0
+DEFAULT_SHRINKAGE_LAMBDA: float = SHRINKAGE_MIN_TRADES
 # A wallet below either floor is still shown, never ranked: the sample is too
 # small for its score to mean anything.
 DEFAULT_MIN_RESOLVED_MARKETS: int = 20
@@ -269,8 +270,8 @@ def compute_notional_shrunk_roi(
     population_roi: float,
     n_markets: int,
     total_notional_usd: float,
-    lambda_markets: float = 30.0,
-    lambda_notional_usd: float = 25_000.0,
+    lambda_markets: float = SHRINKAGE_MIN_TRADES,
+    lambda_notional_usd: float = NOTIONAL_SHRINKAGE_USD,
 ) -> float:
     """Shrink a wallet's ROI toward the population with a notional-aware weight.
 
@@ -415,6 +416,7 @@ __all__ = [
     "RANKING_METRICS",
     "SCALABLE_SHARP_MIN_NOTIONAL_USD",
     "SHARP_MIN_SHRUNK_ROI",
+    "SHRINKAGE_MIN_TRADES",
     "TRAIN_END_UTC",
     "WHALE_SHARP_MIN_NOTIONAL_USD",
     "build_factor_artifacts",

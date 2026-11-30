@@ -327,8 +327,9 @@ def _compact_events(
         pl.col("timestamp_utc") <= pl.col("actual_kickoff_utc")
     )
     # The frozen definition only calls a fill pre-kickoff when the kickoff is
-    # actually known; a missing lifecycle row stays NULL (and is counted as
-    # in-play, not pre-kickoff, downstream).
+    # actually known; a missing lifecycle row stays NULL and is excluded from
+    # both the pre-kickoff and the in-play bucket downstream (never fabricated
+    # into in-play, per AGENTS.md §5).
     pre_kickoff = (
         pl.when(pl.col("actual_kickoff_utc").is_null())
         .then(None)
@@ -495,20 +496,20 @@ def _aggregate(
                            THEN usd_amount ELSE 0 END) AS resolved_notional,
                   sum(CASE WHEN token_settlement IS NOT NULL
                             AND resolved_ts IS NOT NULL
-                            AND pre_kickoff
+                            AND pre_kickoff IS TRUE
                            THEN usd_amount ELSE 0 END) AS pre_notional,
                   sum(CASE WHEN token_settlement IS NOT NULL
                             AND resolved_ts IS NOT NULL
-                            AND pre_kickoff
+                            AND pre_kickoff IS TRUE
                            THEN (token_settlement - exec_price) * signed_tokens
                            ELSE 0 END) AS pre_pnl,
                   sum(CASE WHEN token_settlement IS NOT NULL
                             AND resolved_ts IS NOT NULL
-                            AND NOT coalesce(pre_kickoff, false)
+                            AND pre_kickoff IS FALSE
                            THEN usd_amount ELSE 0 END) AS inplay_notional,
                   sum(CASE WHEN token_settlement IS NOT NULL
                             AND resolved_ts IS NOT NULL
-                            AND NOT coalesce(pre_kickoff, false)
+                            AND pre_kickoff IS FALSE
                            THEN (token_settlement - exec_price) * signed_tokens
                            ELSE 0 END) AS inplay_pnl,
                   sum(CASE WHEN token_settlement IS NOT NULL
@@ -1141,13 +1142,17 @@ def query_top_traders_monthly(
     months = []
     for period in artifact.get("months", []):
         boards = period.get("leaderboards", {})
-        rows = list(boards.get(metric, []))[:requested_top_k]
+        # Filter the stored board first, then take the requested slice: a
+        # stored period may hold far more rows than ``top_k``, and slicing
+        # before filtering would silently return fewer than ``top_k`` rows.
+        rows = list(boards.get(metric, []))
         if active_only:
             rows = [row for row in rows if row.get("active_within_31d")]
         if cohort == "a2_scalable_sharp":
             rows = [row for row in rows if row.get("is_a2_scalable_sharp")]
         elif cohort == "a3_whale_sharp":
             rows = [row for row in rows if row.get("is_a3_whale_sharp")]
+        rows = rows[:requested_top_k]
         months.append(
             {
                 "month": period.get("month"),

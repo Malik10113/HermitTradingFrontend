@@ -38,7 +38,9 @@ measured. Keep entries short enough to scan; link the commit or PR.
   peak RSS 6.85 GiB, 6m41s. `scripts/test_domains.sh --domain data|api|engine|
   indicators|tooling` pass; `trail check` clean.
 - **Notes:** no value is invented: the timing ROIs stay `null` when a wallet has
-  no resolved fill with a known kickoff in the bucket.
+  no resolved fill with a known kickoff in the bucket. The event cache is on
+  disk (15,527,630 rows); the panel and model fit were not materialised because
+  the rebuild lost the memory race to a concurrent 7 GB job on the same box.
 
 ## 2026-11-30  Interrogate the expanded factor model and correct the register
 

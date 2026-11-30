@@ -285,3 +285,137 @@ def test_monthly_leaderboards_reject_bad_parameters(client) -> None:
         "/api/factors/top-traders/monthly", params={"top_k": 99}
     )
     assert too_many.status_code == 422
+
+
+# The v2 leaderboard rows carry the notional and lifecycle inputs behind the
+# cohort split; the API must pass every one through unchanged.
+V2_MONTHLY_ROW_FIELDS = (
+    "notional_shrunk_roi",
+    "total_notional_usd",
+    "all_notional_usd",
+    "days_since_last_trade",
+    "active_within_31d",
+    "active_in_month",
+    "pre_kickoff_roi",
+    "in_play_roi",
+    "no_buy_notional_share",
+    "mid_band_notional_share",
+    "clv_coverage_ratio",
+    "is_a2_scalable_sharp",
+    "is_a3_whale_sharp",
+    "first_trade_ts_utc",
+    "last_trade_ts_utc",
+)
+
+
+def _monthly(client: TestClient, **params) -> dict:
+    response = client.get(
+        "/api/factors/top-traders/monthly", params={**RELAXED, **params}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_monthly_leaderboards_default_to_the_unfiltered_board(client) -> None:
+    body = _monthly(client)
+
+    assert body["active_only"] is False
+    assert body["cohort"] == "all"
+
+
+def test_monthly_leaderboards_expose_v2_notional_and_cohort_row_fields(client) -> None:
+    body = _monthly(client)
+    traders = body["months"][-1]["traders"]
+    assert traders
+
+    for row in traders:
+        assert set(V2_MONTHLY_ROW_FIELDS) <= set(row)
+        assert isinstance(row["active_within_31d"], bool)
+        assert isinstance(row["active_in_month"], bool)
+        assert isinstance(row["is_a2_scalable_sharp"], bool)
+        assert isinstance(row["is_a3_whale_sharp"], bool)
+        assert isinstance(row["total_notional_usd"], (int, float))
+        assert isinstance(row["all_notional_usd"], (int, float))
+        assert 0.0 <= row["no_buy_notional_share"] <= 1.0
+        assert 0.0 <= row["mid_band_notional_share"] <= 1.0
+        assert 0.0 <= row["clv_coverage_ratio"] <= 1.0
+        if row["first_trade_ts_utc"] is not None:
+            assert row["first_trade_ts_utc"].endswith("Z")
+
+
+def test_monthly_leaderboards_active_only_filters_every_month(client) -> None:
+    baseline = _monthly(client)
+    filtered = _monthly(client, active_only="true")
+
+    assert filtered["active_only"] is True
+    assert filtered["cohort"] == "all"
+    for month, base_month in zip(
+        filtered["months"], baseline["months"], strict=True
+    ):
+        assert month["month"] == base_month["month"]
+        assert month["traders"] == [
+            row for row in base_month["traders"] if row["active_within_31d"]
+        ]
+        assert all(row["active_within_31d"] is True for row in month["traders"])
+
+
+@pytest.mark.parametrize(
+    ("cohort", "flag"),
+    [
+        ("a2_scalable_sharp", "is_a2_scalable_sharp"),
+        ("a3_whale_sharp", "is_a3_whale_sharp"),
+    ],
+)
+def test_monthly_leaderboards_cohort_filters_every_month(
+    client, cohort: str, flag: str
+) -> None:
+    baseline = _monthly(client)
+    filtered = _monthly(client, cohort=cohort)
+
+    assert filtered["cohort"] == cohort
+    assert filtered["active_only"] is False
+    for month, base_month in zip(
+        filtered["months"], baseline["months"], strict=True
+    ):
+        assert month["traders"] == [
+            row for row in base_month["traders"] if row[flag]
+        ]
+        assert all(row[flag] is True for row in month["traders"])
+
+
+def test_monthly_leaderboards_forward_filters_to_the_query(client, monkeypatch) -> None:
+    import backend.data.factors as factors
+
+    calls: list[dict] = []
+    original = factors.query_top_traders_monthly
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(factors, "query_top_traders_monthly", spy)
+
+    body = _monthly(client, active_only="true", cohort="a2_scalable_sharp")
+
+    assert body["active_only"] is True
+    assert body["cohort"] == "a2_scalable_sharp"
+    assert calls
+    assert calls[-1]["active_only"] is True
+    assert calls[-1]["cohort"] == "a2_scalable_sharp"
+
+
+def test_monthly_leaderboards_reject_unknown_cohort(client) -> None:
+    response = client.get(
+        "/api/factors/top-traders/monthly", params={"cohort": "nonsense"}
+    )
+    assert response.status_code == 422
+    body = response.json()
+    assert body["code"] == "invalid_parameter"
+    assert body["details"]["field"] == "cohort"
+    assert body["details"]["allowed"] == [
+        "all",
+        "a2_scalable_sharp",
+        "a3_whale_sharp",
+    ]
+    for preset in body["details"]["allowed"]:
+        assert preset in body["message"]

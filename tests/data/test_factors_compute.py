@@ -13,9 +13,16 @@ from datetime import datetime, timedelta, timezone
 import polars as pl
 import pytest
 
-from backend.data.factors import CORE_18_FACTORS, DEFAULT_SHRINKAGE_LAMBDA
+from backend.data.factors import (
+    CORE_18_FACTORS,
+    DEFAULT_SHRINKAGE_LAMBDA,
+    extract_wallet_events,
+)
 from backend.data.factors.compute import compute_trader_factors_as_of
-
+from backend.data.factors.regression import (
+    fit_factor_regression,
+    score_traders_and_consensus,
+)
 LAMBDA = DEFAULT_SHRINKAGE_LAMBDA
 KICKOFF = 5_000
 RESOLVED = KICKOFF + 7_200
@@ -503,6 +510,110 @@ def test_side_moves_the_signed_direction_and_the_realised_pnl():
     assert _row(compute_trader_factors_as_of(AS_OF, buys), "a")[
         "net_pnl_usd"
     ] == pytest.approx(-100.0)
-    assert _row(compute_trader_factors_as_of(AS_OF, sells), "a")[
-        "net_pnl_usd"
-    ] == pytest.approx(100.0)
+    # Selling a token the wallet never held must not fabricate a naked-short
+    # win: the position clamps at zero, so no proceeds are credited (AGENTS.md
+    # section 5).  A settlement of 0 would otherwise pay 100 USD of paper PnL.
+    naked_short = _row(compute_trader_factors_as_of(AS_OF, sells), "a")
+    assert naked_short["net_pnl_usd"] == pytest.approx(0.0)
+    assert naked_short["net_roi"] == pytest.approx(0.0)
+
+
+def test_a_buy_then_a_full_sell_realises_only_the_price_difference():
+    # Buy 200 tokens for 100 USD at 0.50, sell all 200 for 120 USD at 0.60.
+    events = pl.DataFrame(
+        [
+            _trade("a", "cond-a", settlement=0.0, price_yes=0.5, timestamp=1_000),
+            _trade(
+                "a",
+                "cond-a",
+                settlement=0.0,
+                price_yes=0.6,
+                side="SELL",
+                usd=120.0,
+                timestamp=1_100,
+            ),
+        ]
+    )
+    row = _row(compute_trader_factors_as_of(AS_OF, events), "a")
+    assert row["net_pnl_usd"] == pytest.approx(20.0)
+    assert row["net_roi"] == pytest.approx(20.0 / 220.0)
+
+
+# ---------------------------------------------------------------------------
+# Cross-module seams fixed after Wave 1
+# ---------------------------------------------------------------------------
+
+
+def test_tape_events_feed_compute_without_a_resolution_timestamp_seam(
+    wallet_factor_fixture,
+):
+    """``tape`` emits both resolution columns; ``compute`` accepts either."""
+    events = extract_wallet_events()
+
+    assert "resolved_ts_utc" in events.columns
+    assert "resolved_ts" in events.columns
+    assert events["resolved_ts"].null_count() == 0
+    mismatched = events.filter(
+        pl.col("resolved_ts") != pl.col("resolved_ts_utc").dt.epoch("s")
+    )
+    assert mismatched.height == 0
+
+    result = compute_trader_factors_as_of("2025-03-20T00:00:00Z", events)
+    assert result.height == len(wallet_factor_fixture.wallets)
+    assert result["resolved_markets_count"].min() > 0
+    for factor in CORE_18_FACTORS:
+        assert result[factor].null_count() < result.height, factor
+
+
+def _drawdown_z_panel(drawdown_z: float, wallet: str, ts: str) -> dict:
+    row: dict[str, object] = {
+        "wallet": wallet,
+        "condition_id": f"cond-{wallet}",
+        "resolved_ts": ts,
+        "token_settlement": 1.0,
+        "league": "epl",
+        "leg": "home",
+        # The regression prefers ``_z`` columns; ``compute`` stores them raw,
+        # so orientation must happen inside the regression, once.
+        "future_clv": -1.5 * drawdown_z,
+    }
+    row.update({f"{fid}_z": 0.0 for fid in CORE_18_FACTORS})
+    row["max_drawdown_z"] = drawdown_z
+    return row
+
+
+def test_max_drawdown_z_is_oriented_inside_the_regression_once():
+    """Higher *raw* drawdown must lower predicted skill for a positive beta."""
+    training = [
+        _drawdown_z_panel(
+            -2.0 + 4.0 * index / 39.0,
+            f"0xtrain{index:02d}",
+            f"2025-{(index % 12) + 1:02d}-{(index % 28) + 1:02d}T12:00:00Z",
+        )
+        for index in range(40)
+    ]
+    fit = fit_factor_regression(
+        training,
+        target="clv",
+        l2_alpha=0.01,
+        covariance="none",
+        n_folds=0,
+    )
+    beta = next(
+        item["beta"] for item in fit["factors"] if item["factor_id"] == "max_drawdown"
+    )
+    assert beta > 1.0
+
+    panel = [
+        _drawdown_z_panel(-2.0, "0xcalm", "2025-06-01T12:00:00Z"),
+        _drawdown_z_panel(2.0, "0xreckless", "2025-06-01T12:00:00Z"),
+    ]
+    scored = score_traders_and_consensus(panel, fit, fills=[])
+    scores = {item["wallet"]: item for item in scored["trader_scores"]}
+
+    assert scores["0xcalm"]["predicted_alpha"] > 0.0
+    assert scores["0xreckless"]["predicted_alpha"] < 0.0
+    assert (
+        scores["0xreckless"]["predicted_alpha"]
+        < scores["0xcalm"]["predicted_alpha"]
+    )

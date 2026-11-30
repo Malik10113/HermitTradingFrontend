@@ -1,0 +1,277 @@
+"""End-to-end tests for the factor artifact store and the builder CLI.
+
+Everything runs on the checked-in synthetic ``wallet_factor_fixture``: the fill
+tape, lifecycle, settlement and results are generated in ``tmp_path`` and every
+configuration path is monkeypatched, so no test reaches the sibling repository,
+the network or the real ``var/``.  Intermediate frames are never hand-crafted:
+the assertions drive the real pipeline
+``extract_wallet_events -> compute_trader_factors_as_of -> fit_factor_regression
+-> score_traders_and_consensus`` through ``build_factor_artifacts`` and the four
+read functions.
+"""
+
+from __future__ import annotations
+
+import json
+import runpy
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from backend.data.factors import (
+    CORE_18_FACTORS,
+    FACTOR_DEFINITIONS,
+    build_factor_artifacts,
+    compute_trader_factors_as_of,
+    extract_wallet_events,
+    get_factor_model_summary,
+    get_market_consensus,
+    get_trader_profile,
+    query_top_traders,
+)
+from backend.data.factors.regression import FactorRegressionError, fit_factor_regression
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _build(**overrides):
+    params = {
+        "min_resolved_markets": 1,
+        "min_notional_usd": 0.0,
+        "target": "composite",
+        "l2_alpha": 10.0,
+        "l1_ratio": 0.0,
+    }
+    params.update(overrides)
+    return build_factor_artifacts(**params)
+
+
+def _query(**overrides):
+    params = {"min_resolved_markets": 1, "min_notional_usd": 0.0}
+    params.update(overrides)
+    return query_top_traders(**params)
+
+
+# ---------------------------------------------------------------------------
+# Builder artifacts
+# ---------------------------------------------------------------------------
+
+
+def test_build_factor_artifacts_writes_events_panel_and_fit(wallet_factor_fixture) -> None:
+    result = _build()
+
+    assert result["data_version"].startswith("sha256:")
+    assert result["snapshot_count"] >= 3
+    assert result["trader_count"] == len(wallet_factor_fixture.wallets)
+    assert result["observation_count"] > 30
+
+    events = pl.read_parquet(result["events_path"])
+    assert events.height == len(wallet_factor_fixture.fills) * 2 == 42
+    assert "resolved_ts" in events.columns
+    assert "resolved_ts_utc" in events.columns
+
+    panel = pl.read_parquet(result["panel_path"])
+    for column in (
+        "snapshot_utc",
+        "as_of_ts",
+        "wallet",
+        "rank",
+        "metric",
+        "metric_value",
+        "resolved_markets_count",
+        "factor_completeness",
+        *CORE_18_FACTORS,
+        *(f"{factor}_z" for factor in CORE_18_FACTORS),
+    ):
+        assert column in panel.columns, column
+    assert set(panel["wallet"].to_list()) == set(wallet_factor_fixture.wallets)
+    assert panel["resolved_markets_count"].max() > 0
+
+    payload = json.loads(Path(result["model_fit_path"]).read_text())
+    assert payload["data_version"] == result["data_version"]
+    assert payload["target"] == "composite"
+    assert payload["estimator"] in {"ridge", "elastic_net"}
+    assert len(payload["coefficients"]) == len(CORE_18_FACTORS)
+    assert len(payload["factors"]) == len(CORE_18_FACTORS)
+    assert set(payload["factor_ids"] if "factor_ids" in payload else [
+        item["factor_id"] for item in payload["coefficients"]
+    ]) == set(CORE_18_FACTORS)
+    assert isinstance(payload["fixed_effects_flat"], dict)
+    assert payload["train_window"]["end_utc"] <= payload["holdout_window"]["end_utc"]
+
+
+def test_every_factor_populates_when_tape_feeds_compute(wallet_factor_fixture) -> None:
+    events = extract_wallet_events()
+    as_of = events["timestamp_utc"].max()
+    factors = compute_trader_factors_as_of(as_of, events)
+
+    assert factors.height == len(wallet_factor_fixture.wallets)
+    assert factors["resolved_markets_count"].min() > 0
+    for factor in CORE_18_FACTORS:
+        assert factors[factor].null_count() < factors.height, factor
+        assert factors[f"{factor}_z"].null_count() == 0, factor
+
+
+# ---------------------------------------------------------------------------
+# Read model
+# ---------------------------------------------------------------------------
+
+
+def test_query_top_traders_returns_the_wire_shape(wallet_factor_fixture) -> None:
+    _build()
+    result = _query()
+
+    assert result["data_version"].startswith("sha256:")
+    assert result["as_of_utc"].endswith("Z")
+    assert result["metric"] == "shrunk_roi"
+    assert result["factor_definitions"] == list(FACTOR_DEFINITIONS)
+    assert result["available_snapshots"]
+    assert result["traders"]
+
+    metrics = [row["metric_value"] for row in result["traders"]]
+    assert metrics == sorted(metrics, reverse=True)
+    for row in result["traders"]:
+        assert row["metric"] == "shrunk_roi"
+        assert row["metric_value"] is not None
+        assert set(row["factors"]) == set(CORE_18_FACTORS)
+        assert set(row["factor_z_scores"]) == set(CORE_18_FACTORS)
+        assert 0.0 <= row["factor_completeness"] <= 1.0
+        assert row["normalized_weight"] >= 0.0
+    total = sum(row["normalized_weight"] for row in result["traders"])
+    assert total == pytest.approx(1.0)
+
+
+def test_query_top_traders_works_before_the_artifacts_exist(wallet_factor_fixture) -> None:
+    # Nothing is built here: the events are extracted and the model is fitted
+    # on demand, proving the read path does not require a prior CLI run.
+    result = _query()
+    assert result["traders"]
+    assert result["available_snapshots"] == []
+
+
+def test_get_trader_profile_links_markets_and_factor_contributions(
+    wallet_factor_fixture,
+) -> None:
+    _build()
+    profile = get_trader_profile("0xalpha")
+
+    assert profile["wallet"] == "0xalpha"
+    assert profile["summary"]["wallet"] == "0xalpha"
+    assert len(profile["factor_breakdown"]) == len(CORE_18_FACTORS)
+    for row in profile["factor_breakdown"]:
+        assert row["factor_id"] in CORE_18_FACTORS
+        assert row["unit"]
+        assert isinstance(row["higher_is_better"], bool)
+    assert profile["league_breakdown"]
+    assert profile["recent_markets"]
+    for row in profile["recent_markets"]:
+        assert row["instrument_id"].endswith(".POLYMARKET")
+        assert row["condition_id"]
+        assert row["token_symbol"] in {"YES", "NO"}
+        assert row["last_trade_ts_utc"].endswith("Z")
+
+    with pytest.raises(KeyError):
+        get_trader_profile("0xnot-a-wallet")
+
+
+def test_get_factor_model_summary_uses_the_frontend_aliases(wallet_factor_fixture) -> None:
+    _build()
+    summary = get_factor_model_summary()
+
+    assert summary["estimator"] in {"ridge", "elastic_net"}
+    assert summary["l2_alpha"] == 10.0
+    assert summary["l1_ratio"] == 0.0
+    assert len(summary["coefficients"]) == len(CORE_18_FACTORS)
+    assert set(summary["train_window"]) == {"start_utc", "end_utc"}
+    assert set(summary["holdout_window"]) == {"start_utc", "end_utc"}
+    assert summary["train_window"]["start_utc"].endswith("Z")
+    assert summary["right_censored_excluded_count"] >= 0
+    # Flat ``namespace:level`` keys are what ``normaliseFactorModelSummary``
+    # reads; the reference level folds into the intercept and is absent.
+    assert any(key.startswith("league:") for key in summary["fixed_effects"])
+    assert all(
+        isinstance(value, float) for value in summary["fixed_effects"].values()
+    )
+
+
+def test_get_market_consensus_returns_one_row_per_condition(wallet_factor_fixture) -> None:
+    _build()
+    result = get_market_consensus(limit=50)
+
+    assert result["data_version"].startswith("sha256:")
+    assert result["markets"]
+    conditions = [row["condition_id"] for row in result["markets"]]
+    assert len(conditions) == len(set(conditions))
+    for row in result["markets"]:
+        assert row["match_key"]
+        assert row["league"] in {"epl", "lal", "bun", "fl1"}
+        assert row["leg"] in {"home", "draw", "away"}
+        assert row["phase"] in {"pre_match", "in_play", "post_match", "unknown"}
+        assert row["instrument_id"].endswith("-YES.POLYMARKET")
+        assert 0.0 <= row["raw_crowd_prob"] <= 1.0
+        assert row["participating_top_traders"] >= 0
+
+    filtered = get_market_consensus(league="epl")
+    assert {row["league"] for row in filtered["markets"]} == {"epl"}
+
+    first = result["markets"][0]["condition_id"]
+    one = get_market_consensus(condition_id=first)
+    assert [row["condition_id"] for row in one["markets"]] == [first]
+
+    assert get_market_consensus(limit=1)["markets"].__len__() == 1
+    assert get_market_consensus(limit=0)["markets"] == []
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def test_builder_cli_runs_and_prints_the_data_version(
+    wallet_factor_fixture, capsys
+) -> None:
+    module = runpy.run_path(str(REPO_ROOT / "scripts/build_trader_factors.py"))
+    code = module["main"](
+        ["--min-resolved-markets", "1", "--min-notional-usd", "0", "--target", "composite"]
+    )
+    assert code == 0
+    output = capsys.readouterr().out
+    assert "data_version=sha256:" in output
+    assert "panel_path=" in output
+    assert "snapshots=" in output
+
+
+# ---------------------------------------------------------------------------
+# Cross-module regression seams
+# ---------------------------------------------------------------------------
+
+
+def _weight_panel(weight: float) -> list[dict]:
+    rows: list[dict] = []
+    for index in range(32):
+        row: dict[str, object] = {
+            "wallet": f"0xw{index:02d}",
+            "condition_id": f"cond-{index}",
+            "resolved_ts": f"2025-{index % 12 + 1:02d}-01T12:00:00Z",
+            "token_settlement": 1.0,
+            "league": "epl",
+            "leg": "home",
+            "future_clv": float(index) / 10.0,
+            "obs_weight": weight if index == 0 else 1.0,
+        }
+        row.update({fid: float(index) / 20.0 for fid in CORE_18_FACTORS})
+        rows.append(row)
+    return rows
+
+
+def test_an_explicit_zero_weight_is_rejected_not_replaced_by_one() -> None:
+    with pytest.raises(FactorRegressionError, match="strictly positive"):
+        fit_factor_regression(
+            _weight_panel(0.0), target="clv", weight_column="obs_weight", n_folds=0
+        )
+    # A positive weight on the same panel is accepted, so the failure above is
+    # the zero and not some unrelated validation.
+    fit_factor_regression(
+        _weight_panel(1.0), target="clv", weight_column="obs_weight", n_folds=0
+    )

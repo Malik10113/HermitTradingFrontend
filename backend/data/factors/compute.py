@@ -473,8 +473,19 @@ def _normalise_events(events: pl.DataFrame) -> pl.DataFrame:
             .otherwise(1.0 - yes)
             .alias("token_settlement")
         )
-    if df["resolved_ts"].null_count() == df.height and "settled_ts_utc" in events.columns:
-        df = _epoch_seconds(df.with_columns(pl.col("settled_ts_utc").alias("resolved_ts")), "resolved_ts")
+    if df["resolved_ts"].null_count():
+        # ``tape`` emits an aware ``resolved_ts_utc`` and the integer mirror
+        # ``resolved_ts``; a settlement table supplies ``settled_ts_utc``.
+        # Accept any of them, coalescing per row so a partially filled column
+        # never loses the timestamps it does carry.
+        for alternative in ("resolved_ts_utc", "settled_ts_utc"):
+            if alternative in df.columns:
+                converted = _epoch_seconds(df.select("resolved_ts", alternative), alternative)
+                df = df.with_columns(
+                    pl.coalesce(pl.col("resolved_ts"), converted[alternative]).alias(
+                        "resolved_ts"
+                    )
+                )
 
     return df.drop_nulls(["wallet", "condition_id", "timestamp", "usd_amount"])
 
@@ -482,6 +493,40 @@ def _normalise_events(events: pl.DataFrame) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 # Market-level aggregation
 # ---------------------------------------------------------------------------
+
+
+def _clamped_token_flows(df: pl.DataFrame) -> pl.DataFrame:
+    """Sequential position clamp per ``(wallet, condition, token)``.
+
+    Mirrors :func:`backend.data.factors.tape._clamped_token_flows`: a reflecting
+    barrier at zero means a sell larger than the tokens already held only
+    reduces the position to zero.  It never opens a short or credits proceeds
+    for tokens the wallet did not own, so no naked-short profit can be
+    fabricated (``AGENTS.md`` section 5).
+    """
+    group = ["wallet", "condition_id", "token_symbol"]
+    ordered = df.with_columns(pl.int_range(pl.len()).alias("_seq")).sort(
+        group + ["timestamp", "_seq"], maintain_order=True
+    )
+    quantity = pl.col("signed_tokens")
+    cumulative = quantity.cum_sum().over(group)
+    # The barrier includes zero, so an all-buy sequence keeps its full
+    # positive position: subtract ``min(0, running min)``.
+    floor = pl.min_horizontal(cumulative.cum_min().over(group), pl.lit(0.0))
+    position = cumulative - floor
+    previous = position.shift(1).over(group).fill_null(0.0)
+    delta = position - previous
+    sold = pl.when(quantity < 0).then(-delta).otherwise(0.0)
+    effective_cost = (
+        pl.when(quantity < 0)
+        .then(pl.col("cost_usd") * (sold / quantity.abs()))
+        .otherwise(pl.col("cost_usd"))
+        .fill_null(0.0)
+    )
+    return ordered.with_columns(
+        delta.alias("_effective_tokens"),
+        effective_cost.alias("_effective_cost"),
+    )
 
 
 def _market_table(df: pl.DataFrame, as_of_ts: int) -> pl.DataFrame:
@@ -503,9 +548,10 @@ def _market_table(df: pl.DataFrame, as_of_ts: int) -> pl.DataFrame:
             }
         )
 
-    by_token = df.group_by(["wallet", "condition_id", "token_symbol"]).agg(
-        (pl.col("token_amount") * pl.col("_dir")).sum().alias("_net_tokens"),
-        (pl.col("usd_amount") * pl.col("_dir")).sum().alias("_net_cash"),
+    flows = _clamped_token_flows(df)
+    by_token = flows.group_by(["wallet", "condition_id", "token_symbol"]).agg(
+        pl.col("_effective_tokens").sum().alias("_net_tokens"),
+        pl.col("_effective_cost").sum().alias("_net_cash"),
         pl.col("usd_amount").sum().alias("_usd"),
         (pl.col("exec_price") * pl.col("usd_amount")).sum().alias("_price_usd"),
         pl.col("token_settlement").max().alias("_settlement"),

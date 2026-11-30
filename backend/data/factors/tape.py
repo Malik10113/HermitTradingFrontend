@@ -82,6 +82,11 @@ _EVENT_COLUMNS: tuple[str, ...] = (
     "yes_settlement",
     "token_settlement",
     "resolved_ts_utc",
+    # Integer unix seconds mirror of ``resolved_ts_utc``.  Both are emitted so
+    # ``compute`` (which reads integer ``resolved_ts``) and the ranking (which
+    # reads the aware ``resolved_ts_utc``) consume the same row without a
+    # second derivation.
+    "resolved_ts",
     "event_date",
 )
 
@@ -484,6 +489,7 @@ def _empty_event_schema() -> dict[str, pl.DataType]:
         "yes_settlement": pl.Float64,
         "token_settlement": pl.Float64,
         "resolved_ts_utc": pl.Datetime("us", "UTC"),
+        "resolved_ts": pl.Int64,
         "event_date": pl.Date,
     }
 
@@ -705,12 +711,11 @@ def _resolution_times(
     )
     return base.select(
         pl.col("condition_id"),
-        resolved_epoch.cast(pl.Int64).alias("_resolved_ts"),
-    ).with_columns(
-        pl.from_epoch(pl.col("_resolved_ts"), time_unit="s")
+        resolved_epoch.cast(pl.Int64).alias("resolved_ts"),
+        pl.from_epoch(resolved_epoch.cast(pl.Int64), time_unit="s")
         .dt.replace_time_zone("UTC")
-        .alias("resolved_ts_utc")
-    ).select("condition_id", "resolved_ts_utc")
+        .alias("resolved_ts_utc"),
+    ).select("condition_id", "resolved_ts_utc", "resolved_ts")
 
 
 # ---------------------------------------------------------------------------
@@ -724,9 +729,22 @@ def _prepare_events(events: pl.DataFrame) -> pl.DataFrame:
     if "timestamp_utc" not in frame.columns:
         frame = frame.with_columns(_epoch_utc("timestamp").alias("timestamp_utc"))
     if "resolved_ts_utc" not in frame.columns:
-        frame = frame.with_columns(
-            pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias("resolved_ts_utc")
-        )
+        if "resolved_ts" in frame.columns:
+            # A caller that only kept the integer mirror still yields the aware
+            # timestamp the ranking filters on; null stays null.
+            frame = frame.with_columns(
+                pl.when(pl.col("resolved_ts").is_not_null())
+                .then(
+                    pl.from_epoch(pl.col("resolved_ts").cast(pl.Int64), time_unit="s")
+                    .dt.replace_time_zone("UTC")
+                )
+                .otherwise(None)
+                .alias("resolved_ts_utc")
+            )
+        else:
+            frame = frame.with_columns(
+                pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias("resolved_ts_utc")
+            )
     required = (
         "wallet",
         "role",
@@ -985,6 +1003,12 @@ def rank_top_traders_as_of(
             {
                 "rank": int(row["rank"]),
                 "wallet": row["wallet"],
+                # The ranking metric travels with the row so a normaliser never
+                # has to guess which stored metric produced the order.
+                "metric": metric,
+                "metric_value": None
+                if row[metric] is None
+                else float(row[metric]),
                 "resolved_markets_count": int(row["resolved_markets_count"]),
                 "total_fills_count": int(row["total_fills_count"]),
                 "total_notional_usd": float(row["total_notional_usd"]),

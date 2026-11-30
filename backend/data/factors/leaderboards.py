@@ -38,11 +38,17 @@ from backend.data._parquet import write_metadata_file
 from backend.data.versions import factor_data_version
 
 from . import (
+    ACTIVE_WINDOW_DAYS,
     DEFAULT_MIN_NOTIONAL_USD,
     DEFAULT_MIN_RESOLVED_MARKETS,
     DEFAULT_SHRINKAGE_LAMBDA,
     DEFAULT_TOP_K,
+    MID_BAND_PRICE_HIGH,
+    MID_BAND_PRICE_LOW,
+    MONTHLY_COHORT_PRESETS,
     RANKING_METRICS,
+    classify_sharp_cohorts,
+    compute_notional_shrunk_roi,
 )
 from .tape import (
     _DIRECTIONS,
@@ -56,8 +62,8 @@ from .tape import (
     _utc_expr,
 )
 
-BUILDER_VERSION = "trader_monthly_leaderboards_v1"
-ARTIFACT_SCHEMA_VERSION = 1
+BUILDER_VERSION = "trader_monthly_leaderboards_v2"
+ARTIFACT_SCHEMA_VERSION = 2
 #: DuckDB is allowed to spill to disk rather than grow the process to the OOM
 #: point on the full 7.7M-fill tape.
 DUCKDB_MEMORY_LIMIT = "4GB"
@@ -320,6 +326,15 @@ def _compact_events(
     before_kickoff = pl.col("actual_kickoff_utc").is_null() | (
         pl.col("timestamp_utc") <= pl.col("actual_kickoff_utc")
     )
+    # The frozen definition only calls a fill pre-kickoff when the kickoff is
+    # actually known; a missing lifecycle row stays NULL (and is counted as
+    # in-play, not pre-kickoff, downstream).
+    pre_kickoff = (
+        pl.when(pl.col("actual_kickoff_utc").is_null())
+        .then(None)
+        .otherwise(before_kickoff)
+        .alias("pre_kickoff")
+    )
     events = events.with_columns(
         pl.when(pl.col("close_token_price").is_not_null() & before_kickoff)
         .then(
@@ -349,6 +364,9 @@ def _compact_events(
         pl.col("yes_settlement"),
         pl.col("token_settlement"),
         pl.col("resolved_ts"),
+        pl.col("side"),
+        pl.col("exec_price"),
+        pre_kickoff,
     )
     if not include_maker:
         compact = compact.filter(~pl.col("is_maker"))
@@ -393,7 +411,8 @@ def _aggregate(
                 CREATE TEMP TABLE events AS
                 SELECT wallet, condition_id, timestamp, log_index, tx_hash,
                        is_yes, is_maker, signed_tokens, cost_usd, usd_amount,
-                       clv, yes_settlement, token_settlement, resolved_ts
+                       clv, yes_settlement, token_settlement, resolved_ts,
+                       side, exec_price, pre_kickoff
                 FROM read_parquet('{path}')
                 """
             )
@@ -456,7 +475,7 @@ def _aggregate(
             )
             con.execute("DROP TABLE deltas")
             con.execute(
-                """
+                f"""
                 CREATE TEMP TABLE fill_months AS
                 SELECT wallet,
                   year(to_timestamp(timestamp)) * 12
@@ -470,7 +489,37 @@ def _aggregate(
                     AS clv_notional,
                   count(clv) AS clv_count,
                   min(timestamp) AS first_ts,
-                  max(timestamp) AS last_ts
+                  max(timestamp) AS last_ts,
+                  sum(CASE WHEN token_settlement IS NOT NULL
+                            AND resolved_ts IS NOT NULL
+                           THEN usd_amount ELSE 0 END) AS resolved_notional,
+                  sum(CASE WHEN token_settlement IS NOT NULL
+                            AND resolved_ts IS NOT NULL
+                            AND pre_kickoff
+                           THEN usd_amount ELSE 0 END) AS pre_notional,
+                  sum(CASE WHEN token_settlement IS NOT NULL
+                            AND resolved_ts IS NOT NULL
+                            AND pre_kickoff
+                           THEN (token_settlement - exec_price) * signed_tokens
+                           ELSE 0 END) AS pre_pnl,
+                  sum(CASE WHEN token_settlement IS NOT NULL
+                            AND resolved_ts IS NOT NULL
+                            AND NOT coalesce(pre_kickoff, false)
+                           THEN usd_amount ELSE 0 END) AS inplay_notional,
+                  sum(CASE WHEN token_settlement IS NOT NULL
+                            AND resolved_ts IS NOT NULL
+                            AND NOT coalesce(pre_kickoff, false)
+                           THEN (token_settlement - exec_price) * signed_tokens
+                           ELSE 0 END) AS inplay_pnl,
+                  sum(CASE WHEN token_settlement IS NOT NULL
+                            AND resolved_ts IS NOT NULL
+                            AND NOT is_yes AND side = 'BUY'
+                           THEN usd_amount ELSE 0 END) AS no_buy_notional,
+                  sum(CASE WHEN token_settlement IS NOT NULL
+                            AND resolved_ts IS NOT NULL
+                            AND exec_price >= {float(MID_BAND_PRICE_LOW)}
+                            AND exec_price <= {float(MID_BAND_PRICE_HIGH)}
+                           THEN usd_amount ELSE 0 END) AS mid_band_notional
                 FROM events
                 GROUP BY wallet, month_idx
                 """
@@ -555,6 +604,13 @@ def _rank_payload(
         pl.col("clv_count").sum().alias("clv_count"),
         pl.col("first_ts").min().alias("first_ts"),
         pl.col("last_ts").max().alias("last_ts"),
+        pl.col("resolved_notional").sum().alias("resolved_notional"),
+        pl.col("pre_notional").sum().alias("pre_notional"),
+        pl.col("pre_pnl").sum().alias("pre_pnl"),
+        pl.col("inplay_notional").sum().alias("inplay_notional"),
+        pl.col("inplay_pnl").sum().alias("inplay_pnl"),
+        pl.col("no_buy_notional").sum().alias("no_buy_notional"),
+        pl.col("mid_band_notional").sum().alias("mid_band_notional"),
     )
 
     wallets = pl.concat(
@@ -586,6 +642,13 @@ def _rank_payload(
                 "clv_count": "f_clv_c",
                 "first_ts": "f_first",
                 "last_ts": "f_last",
+                "resolved_notional": "f_resolved_notional",
+                "pre_notional": "f_pre_notional",
+                "pre_pnl": "f_pre_pnl",
+                "inplay_notional": "f_inplay_notional",
+                "inplay_pnl": "f_inplay_pnl",
+                "no_buy_notional": "f_no_buy_notional",
+                "mid_band_notional": "f_mid_band_notional",
             }
         ),
         on=["wallet", "month_idx"],
@@ -618,7 +681,18 @@ def _rank_payload(
         pl.col("c_wins").fill_null(0),
         pl.col("c_n").fill_null(0),
         pl.col("c_notional").fill_null(0.0),
+        pl.col("f_resolved_notional").fill_null(0.0),
+        pl.col("f_pre_notional").fill_null(0.0),
+        pl.col("f_pre_pnl").fill_null(0.0),
+        pl.col("f_inplay_notional").fill_null(0.0),
+        pl.col("f_inplay_pnl").fill_null(0.0),
+        pl.col("f_no_buy_notional").fill_null(0.0),
+        pl.col("f_mid_band_notional").fill_null(0.0),
     ).sort(["wallet", "month_idx"])
+
+    # Keep the uncumulated fill count before the running totals overwrite it:
+    # ``active_in_month`` is a per-month fact, not a cumulative one.
+    grid = grid.with_columns(pl.col("f_fills").alias("f_fills_month"))
 
     cumulative = [
         "f_fills",
@@ -631,6 +705,13 @@ def _rank_payload(
         "c_wins",
         "c_n",
         "c_notional",
+        "f_resolved_notional",
+        "f_pre_notional",
+        "f_pre_pnl",
+        "f_inplay_notional",
+        "f_inplay_pnl",
+        "f_no_buy_notional",
+        "f_mid_band_notional",
     ]
     grid = grid.with_columns(
         [pl.col(column).cum_sum().over("wallet").alias(column) for column in cumulative]
@@ -700,6 +781,15 @@ def _rank_payload(
             n = pl.col("c_n").cast(pl.Float64)
             n_clv = pl.col("f_clv_c").cast(pl.Float64)
             lam = float(shrinkage_lambda)
+            notional_shrunk = [
+                compute_notional_shrunk_roi(
+                    float(row["raw_roi"]),
+                    population_mean_roi,
+                    int(row["c_n"]),
+                    float(row["c_notional"]),
+                )
+                for row in eligible.iter_rows(named=True)
+            ]
             scored = eligible.with_columns(
                 pl.lit(population_mean_roi).alias("population_mean_roi"),
                 pl.lit(population_mean_clv).alias("population_mean_clv"),
@@ -714,6 +804,7 @@ def _rank_payload(
                 )
                 .otherwise(None)
                 .alias("shrunk_clv"),
+                pl.Series("notional_shrunk_roi", notional_shrunk, dtype=pl.Float64),
             )
             for metric in RANKING_METRICS:
                 metric_column = "c_pnl" if metric == "net_pnl_usd" else metric
@@ -728,7 +819,8 @@ def _rank_payload(
                     .with_columns((pl.col("_zero_based") + 1).alias("rank"))
                 )
                 leaderboards[metric] = [
-                    _period_row(row, metric) for row in ranked.iter_rows(named=True)
+                    _period_row(row, metric, end)
+                    for row in ranked.iter_rows(named=True)
                 ]
 
         periods.append(
@@ -757,7 +849,9 @@ def _rank_payload(
     }
 
 
-def _period_row(row: dict[str, Any], metric: str) -> dict[str, Any]:
+def _period_row(
+    row: dict[str, Any], metric: str, end: datetime
+) -> dict[str, Any]:
     def finite(value: Any) -> float | None:
         if value is None:
             return None
@@ -766,6 +860,38 @@ def _period_row(row: dict[str, Any], metric: str) -> dict[str, Any]:
 
     def value(metric: str) -> Any:
         return row.get("c_pnl") if metric == "net_pnl_usd" else row.get(metric)
+
+    def ratio(numerator: Any, denominator: Any) -> float | None:
+        if numerator is None or denominator is None:
+            return None
+        top = float(numerator)
+        bottom = float(denominator)
+        if bottom <= 0.0:
+            return None
+        return finite(top / bottom)
+
+    month_end_ns = int(end.timestamp()) * 1_000_000_000 + end.microsecond * 1_000
+    if row["f_last"] is None:
+        days_since_last_trade: float | None = None
+    else:
+        last_trade_ns = int(row["f_last"]) * 1_000_000_000
+        days_since_last_trade = max(
+            0.0, (month_end_ns - last_trade_ns) / 86_400_000_000_000
+        )
+    active_within_31d = (
+        days_since_last_trade is not None
+        and days_since_last_trade <= ACTIVE_WINDOW_DAYS
+    )
+
+    resolved_notional = float(row["f_resolved_notional"] or 0.0)
+    total_notional = float(row["c_notional"] or 0.0)
+    n_fills = int(row["f_fills"] or 0)
+    clv_trades = int(row["f_clv_c"] or 0)
+    shrunk_roi = finite(row["shrunk_roi"])
+    shrunk_clv = finite(row["shrunk_clv"])
+    is_a2, is_a3 = classify_sharp_cohorts(
+        active_within_31d, total_notional, shrunk_roi, shrunk_clv
+    )
 
     return {
         "rank": int(row["rank"]),
@@ -779,13 +905,34 @@ def _period_row(row: dict[str, Any], metric: str) -> dict[str, Any]:
         "net_pnl_usd": finite(row["c_pnl"]),
         "raw_roi": finite(row["raw_roi"]),
         "population_mean_roi": finite(row["population_mean_roi"]),
-        "shrunk_roi": finite(row["shrunk_roi"]),
+        "shrunk_roi": shrunk_roi,
         "raw_clv": finite(row["raw_clv"]),
-        "shrunk_clv": finite(row["shrunk_clv"]),
-        "clv_trades_count": int(row["f_clv_c"]),
+        "shrunk_clv": shrunk_clv,
+        "clv_trades_count": clv_trades,
         "population_mean_clv": finite(row["population_mean_clv"]),
         "win_rate": finite(row["win_rate"]),
         "maker_share": finite(row["maker_share"]),
+        "notional_shrunk_roi": finite(row["notional_shrunk_roi"]),
+        "days_since_last_trade": days_since_last_trade,
+        "active_within_31d": active_within_31d,
+        "active_in_month": int(row["f_fills_month"] or 0) > 0,
+        "pre_kickoff_roi": ratio(row["f_pre_pnl"], row["f_pre_notional"]),
+        "in_play_roi": ratio(row["f_inplay_pnl"], row["f_inplay_notional"]),
+        "no_buy_notional_share": (
+            float(row["f_no_buy_notional"] or 0.0) / resolved_notional
+            if resolved_notional > 0.0
+            else 0.0
+        ),
+        "mid_band_notional_share": (
+            float(row["f_mid_band_notional"] or 0.0) / resolved_notional
+            if resolved_notional > 0.0
+            else 0.0
+        ),
+        "clv_coverage_ratio": (
+            min(1.0, clv_trades / n_fills) if n_fills > 0 else 0.0
+        ),
+        "is_a2_scalable_sharp": is_a2,
+        "is_a3_whale_sharp": is_a3,
         "first_trade_ts_utc": _iso(
             datetime.fromtimestamp(int(row["f_first"]), tz=timezone.utc)
         )
@@ -915,6 +1062,8 @@ def query_top_traders_monthly(
     min_resolved_markets: int | None = None,
     min_notional_usd: float | None = None,
     shrinkage_lambda: float | None = None,
+    active_only: bool = False,
+    cohort: str = "all",
 ) -> dict[str, Any]:
     """Read the monthly leaderboards and project one ranking metric.
 
@@ -925,6 +1074,10 @@ def query_top_traders_monthly(
     """
     if metric not in RANKING_METRICS:
         raise ValueError(f"metric must be one of {RANKING_METRICS}, got {metric!r}")
+    if cohort not in MONTHLY_COHORT_PRESETS:
+        raise ValueError(
+            f"cohort must be one of {MONTHLY_COHORT_PRESETS}, got {cohort!r}"
+        )
 
     artifact = _load_artifact()
     current_version = factor_data_version()
@@ -989,6 +1142,12 @@ def query_top_traders_monthly(
     for period in artifact.get("months", []):
         boards = period.get("leaderboards", {})
         rows = list(boards.get(metric, []))[:requested_top_k]
+        if active_only:
+            rows = [row for row in rows if row.get("active_within_31d")]
+        if cohort == "a2_scalable_sharp":
+            rows = [row for row in rows if row.get("is_a2_scalable_sharp")]
+        elif cohort == "a3_whale_sharp":
+            rows = [row for row in rows if row.get("is_a3_whale_sharp")]
         months.append(
             {
                 "month": period.get("month"),
@@ -1012,6 +1171,8 @@ def query_top_traders_monthly(
         "min_resolved_markets": artifact.get("min_resolved_markets"),
         "min_notional_usd": artifact.get("min_notional_usd"),
         "shrinkage_lambda": artifact.get("shrinkage_lambda"),
+        "active_only": active_only,
+        "cohort": cohort,
         "months": months,
     }
 

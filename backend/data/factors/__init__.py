@@ -62,6 +62,34 @@ DEFAULT_MIN_RESOLVED_MARKETS: int = 20
 DEFAULT_MIN_NOTIONAL_USD: float = 1000.0
 DEFAULT_TOP_K: int = 50
 
+# v2 notional-aware shrinkage.  The pseudo-count is the weaker of the sample's
+# market count and its notional mass, so a wallet with many tiny fills does not
+# outrank one with fewer, larger positions.  The shrinkage target is the
+# notional-weighted population ROI.
+NOTIONAL_SHRINKAGE_USD: float = 25_000.0
+
+# Sharp-cohort floors.  ``SCALABLE_SHARP_MIN_NOTIONAL_USD`` is the A2 entry
+# threshold, ``WHALE_SHARP_MIN_NOTIONAL_USD`` the A3 tier on top of it.
+SCALABLE_SHARP_MIN_NOTIONAL_USD: float = 10_000.0
+WHALE_SHARP_MIN_NOTIONAL_USD: float = 50_000.0
+SHARP_MIN_SHRUNK_ROI: float = 0.10
+
+# A wallet counts as active when its last fill is within this many days of the
+# month-end cutoff.
+ACTIVE_WINDOW_DAYS: int = 31
+
+# The "middle of the book" price band, inclusive on both edges, in probability
+# points.  Fills outside it are the longshot and near-certain tails.
+MID_BAND_PRICE_LOW: float = 0.30
+MID_BAND_PRICE_HIGH: float = 0.65
+
+# Valid ``cohort`` query values for the monthly leaderboards.
+MONTHLY_COHORT_PRESETS: tuple[str, ...] = (
+    "all",
+    "a2_scalable_sharp",
+    "a3_whale_sharp",
+)
+
 # Walk-forward split.  The factor model uses a fixed walk-forward window
 # (``resolved_ts <= 2026-05-31``) plus a summer/fall out-of-sample window
 # (``2026-06-01`` .. ``2026-09-30``), reported in
@@ -236,6 +264,54 @@ FACTOR_DEFINITIONS: list[dict[str, Any]] = [
 FACTOR_IDS: tuple[str, ...] = tuple(item["id"] for item in FACTOR_DEFINITIONS)
 
 
+def compute_notional_shrunk_roi(
+    raw_roi: float,
+    population_roi: float,
+    n_markets: int,
+    total_notional_usd: float,
+    lambda_markets: float = 30.0,
+    lambda_notional_usd: float = 25_000.0,
+) -> float:
+    """Shrink a wallet's ROI toward the population with a notional-aware weight.
+
+    The weight is the weaker of the market-count weight and the notional
+    weight, so a sample has to be large in *both* senses before its own ROI
+    dominates the population prior.
+    """
+    w_n = n_markets / (n_markets + lambda_markets) if n_markets > 0 else 0.0
+    w_usd = (
+        total_notional_usd / (total_notional_usd + lambda_notional_usd)
+        if total_notional_usd > 0
+        else 0.0
+    )
+    w = min(w_n, w_usd)
+    return w * raw_roi + (1.0 - w) * population_roi
+
+
+def classify_sharp_cohorts(
+    active_within_31d: bool,
+    total_notional_usd: float,
+    shrunk_roi: float | None,
+    shrunk_clv: float | None,
+) -> tuple[bool, bool]:
+    """Return ``(is_a2_scalable_sharp, is_a3_whale_sharp)`` for one wallet-month.
+
+    A2 is active, at least ``SCALABLE_SHARP_MIN_NOTIONAL_USD`` traded, and
+    positive on both shrunk ROI and shrunk CLV.  A3 is A2 plus the whale
+    notional floor.
+    """
+    is_a2 = bool(
+        active_within_31d
+        and total_notional_usd >= SCALABLE_SHARP_MIN_NOTIONAL_USD
+        and shrunk_roi is not None
+        and shrunk_roi > SHARP_MIN_SHRUNK_ROI
+        and shrunk_clv is not None
+        and shrunk_clv > 0.0
+    )
+    is_a3 = bool(is_a2 and total_notional_usd >= WHALE_SHARP_MIN_NOTIONAL_USD)
+    return (is_a2, is_a3)
+
+
 def extract_wallet_events(*args: Any, **kwargs: Any) -> Any:
     """Explode the fill tape into per-wallet, per-token events. See ``tape``."""
     from .tape import extract_wallet_events as _impl
@@ -321,6 +397,7 @@ def query_top_traders_monthly(*args: Any, **kwargs: Any) -> Any:
 
 
 __all__ = [
+    "ACTIVE_WINDOW_DAYS",
     "CORE_18_FACTORS",
     "DEFAULT_MIN_NOTIONAL_USD",
     "DEFAULT_MIN_RESOLVED_MARKETS",
@@ -331,10 +408,19 @@ __all__ = [
     "FACTOR_IDS",
     "HOLDOUT_END_UTC",
     "HOLDOUT_START_UTC",
+    "MID_BAND_PRICE_HIGH",
+    "MID_BAND_PRICE_LOW",
+    "MONTHLY_COHORT_PRESETS",
+    "NOTIONAL_SHRINKAGE_USD",
     "RANKING_METRICS",
+    "SCALABLE_SHARP_MIN_NOTIONAL_USD",
+    "SHARP_MIN_SHRUNK_ROI",
     "TRAIN_END_UTC",
+    "WHALE_SHARP_MIN_NOTIONAL_USD",
     "build_factor_artifacts",
     "build_monthly_leaderboards",
+    "classify_sharp_cohorts",
+    "compute_notional_shrunk_roi",
     "compute_trader_factors_as_of",
     "extract_wallet_events",
     "fit_factor_regression",

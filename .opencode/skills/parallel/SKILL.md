@@ -43,7 +43,7 @@ Parallelize only if **all four** hold:
 4. The acceptance harness and each atom's domain check exist and are frozen; neither executors
    nor the reviewer may edit them.
 
-If any fails: name the failing condition in one line, implement in this session, stop.
+If any fails: name the failing condition in one line and stop multi-worktree dispatch. If **defer** mode is active (or requested), delegate the work to a single `implementer` subagent (`opencode-go/deepseek-v4.1-flash#high`) in the main checkout (Tier B) so the orchestrator does nothing but orchestration; otherwise implement normally in this session.
 
 ## Context discipline and output budgets
 
@@ -87,7 +87,10 @@ Context accumulation is the main driver of orchestration cost. Keep working stat
 - **Tier C (forbidden):** shared write set, shared worktree, shared writable DB/port, or writes
   outside the worktree.
 - Do not write feature code while ≥2 executors are in flight (except merge conflicts, skeleton
-  contracts, or 1-line verification fixes).
+  contracts, or 1-line verification fixes). When **defer** is active, this is stricter: the
+  orchestrator does **zero** repository file reads, edits, or test runs itself—even skeleton
+  commits, single-atom tasks, verification runs, and merge resolutions are delegated to an
+  `implementer` subagent.
 - Do not dispatch without a brief on disk or before `node scripts/plan_check.mjs <plan.tsv>`
   passes (R1: wave-1 has no cross-atom imports; R2: facade with ≥3 imports is wave 2 and
   docs-free; R3: disjoint write sets; R4: docs in wave 1).

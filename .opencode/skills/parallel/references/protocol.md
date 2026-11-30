@@ -140,10 +140,16 @@ Before the first wave, land `F1-S`: the smallest commit that makes every atom in
 - Lazy-export leaf modules from the package root so the skeleton imports before they exist.
   A skeleton that fails `import` blocks the whole run; that happened once and cost a rebuild.
 
+When **`defer`** mode is active, the master dispatches an `implementer` subagent in the canonical
+checkout (Tier B) to land `F1-S` and any contract spine changes rather than writing code itself.
+This holds for the skeleton commit and for every later spine task, so the orchestrator never
+writes repository files directly.
+
 Every later brief cites the skeleton commit and states that signatures are frozen. An executor
 that needs a different signature reports `BLOCKER kind=missing-contract` and stops; the master
 lands the signature change as a spine task and re-dispatches. This is the one case where the
-master writes code.
+master would otherwise write code; under `defer` it delegates that spine edit to an `implementer`
+subagent instead.
 
 Why this phase exists: a five-atom run spent 254 s on its first atom because tests cannot
 import what does not exist, so nothing else could start. A skeleton moves that cost to ~90 s
@@ -374,6 +380,11 @@ ledger.
 
 ## Master discipline and context control
 
+- **Mandatory `defer` mode:** when the user specifies `defer` (or instructs the orchestrator to
+  use DeepSeek/subagents for everything except orchestration), the master performs
+  **orchestration only** — zero direct repo file reads, zero direct repo edits/writes, and zero
+  direct test runs. Delegate recon to `recon`, single-atom or skeleton edits and verification to
+  `implementer` (Tier B when serial, Tier A when parallel), and reviews to `reviewer`.
 - **Working context vs. persistent state:** keep detailed state on disk (`ledger.json`,
   `briefs/`, `reports/`, `diffs/`, and `docs/SESSION_MASTER_*.md`). In the conversation
   transcript, carry only compact task state; give executors only their scoped brief; give

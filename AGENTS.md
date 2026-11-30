@@ -313,8 +313,18 @@ Until it lands, run the suite for the area you touched directly:
 - When a requirement is ambiguous, ask; do not guess a number, a venue rule or a
   cost assumption.
 - Mode calls:
-  - **defer**: use subagents to preserve context, push and update trails after
-    each discrete change.
+  - **defer** (mandatory when invoked — including via phrases like *"defer"* or
+    *"use <model> for everything except orchestration"*): the primary
+    `orchestrator` agent performs **orchestration only**. It must **never** read
+    repository source files directly, edit/write repository files, or run
+    implementation/test commands itself. All exploration goes to
+    `recon`/`explore` subagents and all file edits, tests, trail notes/checks,
+    commits, and pushes go to `implementer`/`general` subagents (pinned to
+    `opencode-go/deepseek-v4.1-flash#high`). Even single-atom tasks or tasks
+    that fail the `/parallel` gate must be delegated to a single `implementer`
+    subagent in the main checkout (Tier B) rather than executed by the
+    orchestrator. Push and update trails after each discrete change via
+    subagent.
   - **wrapup**: write one master doc for the session, delete redundant session
     docs, update trails, push.
 

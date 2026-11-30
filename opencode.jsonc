@@ -9,7 +9,7 @@
   "agents": {
     "orchestrator": {
       "mode": "primary",
-      "description": "Plans the work and dispatches one implementer per task"
+      "description": "Plans and coordinates work; when 'defer' is invoked, performs orchestration only and delegates all recon, editing, and verification to DeepSeek subagents"
     },
 
     // All non-orchestration subagents are pinned to DeepSeek V4.1 Flash 1017

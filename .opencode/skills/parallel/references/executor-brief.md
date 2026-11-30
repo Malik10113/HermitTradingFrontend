@@ -4,6 +4,13 @@ One file per atomic task, written by the master before dispatch, stored at
 `/tmp/opencode/parallel/<run>/briefs/<task-id>.md`. The dispatch prompt is only a pointer
 to this file. Fill every field; an empty field means the task is not atomic yet.
 
+Write the brief to `/tmp/opencode/parallel/<run>/briefs/<task-id>.md` first, then send:
+
+```text
+Read /tmp/opencode/parallel/<run>/briefs/<task-id>.md and execute it exactly.
+Write detailed notes to /tmp/opencode/parallel/<run>/reports/<task-id>.md and return only the REPORT block (≤ 500 tokens). Do not edit outside your worktree.
+```
+
 ```markdown
 # Task <F1-E2> — <one-sentence intent>
 
@@ -13,6 +20,7 @@ You are an executor for feature <F1 "intent">. Work only inside the boundary bel
 - Worktree: <absolute path>            (created by master, detached HEAD at <SKELETON sha>)
 - Branch: pll/<run>/<F1-E2>            — your first command: `git switch -c pll/<run>/<F1-E2>`
 - Bootstrap: fixtures <paths already copied read-only>; env <file>; PORT <n>; DB <path>
+- Report file (for detailed notes): `/tmp/opencode/parallel/<run>/reports/<F1-E2>.md`
 - Write set (allowed, exclusive):
   - <path>#<symbol or line range>
   - <path2>
@@ -20,9 +28,9 @@ You are an executor for feature <F1 "intent">. Work only inside the boundary bel
   `scripts/test_domains.sh --domain <domain> [--fast]` (or the narrower single-file command
   in step 3). Never `--all` or `--changed`.
 - Read-only (do not modify): <paths>
-- Forbidden: any path outside the worktree; `var/`; `.trail/`; `.venv/`; `node_modules/`;
-  `/root/FundedBetBacktesting/`; other worktrees; `git push`, `git tag`, `git rebase`,
-  `git reset --hard` outside your own branch.
+- Forbidden: any path outside the worktree (except your report file under `/tmp/opencode/parallel/<run>/reports/`);
+  `var/`; `.trail/`; `.venv/`; `node_modules/`; `/root/FundedBetBacktesting/`; other worktrees;
+  `git push`, `git tag`, `git rebase`, `git reset --hard` outside your own branch.
 
 ## Context you need (self-contained)
 - Base commit: <BASE>
@@ -34,7 +42,7 @@ You are an executor for feature <F1 "intent">. Work only inside the boundary bel
 
 ## Work
 0. Confirm the skeleton imports and your write set is the only thing you change.
-1. Read the files in the write set.
+1. Read the files in the write set at the referenced line spans.
 2. <Specific change, in 1–4 steps. No design decisions left open.>
 3. Run exactly: `scripts/test_domains.sh --domain <domain> [--fast]` (or the narrower
    single-file command named here). Never `--all` and never `--changed`: one widens the scope
@@ -44,6 +52,8 @@ You are an executor for feature <F1 "intent">. Work only inside the boundary bel
 4. Stage exactly the write set by path (`git add <path> …`), never `git add -A`;
    `git status --porcelain` must show only write-set paths before you commit.
 5. Commit once, message: `<type>(<scope>): <summary>`
+6. Write any detailed implementation notes or command outputs to
+   `/tmp/opencode/parallel/<run>/reports/<F1-E2>.md`.
 
 ## Do not
 - Do not fix unrelated failures, refactor beyond the write set, reformat untouched code,
@@ -52,18 +62,20 @@ You are an executor for feature <F1 "intent">. Work only inside the boundary bel
 - Do not push. Do not start another subagent (the tool does not exist for you).
 
 ## REPORT
-End your final message with exactly this block:
+Your final message to the master must contain **only** this block and must stay **under 500
+tokens** (≤ 150 words after the header line) unless a blocker requires explanation:
 
 REPORT <F1-E2> <DONE|BLOCKED|PARTIAL> <commit-sha|-> 
 files: <comma-separated paths, with line ranges>
 check: <command> -> <pass/fail + key line of output>
+report_file: /tmp/opencode/parallel/<run>/reports/<F1-E2>.md
 deviations: <none | what you changed vs the brief and why>
 blocker: <none | kind: brief-defect|missing-contract|collision|external|test-failure;
           what is missing, from whom, and what you would need to finish>
 risk: <none | the one thing most likely to break later>
 
-Keep it under 200 words after the header line. Never report DONE without a commit and a
-passing check.
+Never report DONE without a commit and a passing check. Do not paste diffs or full test logs
+into your reply; put them in `report_file`.
 ```
 
 ## Rules for the brief author

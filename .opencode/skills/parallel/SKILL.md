@@ -10,54 +10,30 @@ metadata:
 
 # Parallel execution mode
 
-One high-level request becomes features, each feature becomes atomic tasks, each atomic task
-becomes one executor subagent in its own worktree, and every result is integrated, verified,
-reviewed, and reported. Correctness comes from task boundaries, not review thoroughness: if two
-executors can touch the same line, the split is wrong.
+One high-level request becomes features (`F1`, `F2`, …), each feature becomes atomic tasks
+(`F1-E1`, …), each task runs in one executor subagent in its own worktree, and results are
+integrated, verified, reviewed, and reported. Load this skill **at most once per session**; open
+reference files only when entering the phase that needs them (`references/protocol.md` before
+first dispatch; `references/recon-brief.md`, `references/executor-brief.md`, or
+`references/reviewer-brief.md` only when writing that brief).
 
-Read `references/protocol.md` before the first dispatch. It carries the phase detail (preflight,
-decompose, skeleton, dispatch math, blocker routing, integration, review, reports, cleanup).
-This file is the operating contract.
+## Depth ceiling and model routing
 
-## Depth ceiling (hard constraint)
+`experimental.subagent_depth` is `1`: only the master (`M`) can call `subagent`. Feature agents
+(`F1`, `F2`, …) are personas held by the master, not child sessions.
 
-`experimental.subagent_depth` is `1`: only the master can call `subagent`. An executor that
-tries to launch another has no such tool and the run stalls.
+| Role | Agent | Model | Reality |
+| --- | --- | --- | --- |
+| Master (`M`) | `orchestrator` | Session primary model | Primary coordinator; holds `F` personas |
+| Recon (`F1-R1`) | `recon` | `opencode-go/deepseek-v4.1-flash#high` | Depth-1 child, read-only |
+| Executor (`F1-E1`) | `implementer` | `opencode-go/deepseek-v4.1-flash#high` | Depth-1 child, own worktree |
+| Reviewer (`R1`) | `reviewer` | `opencode-go/deepseek-v4.1-flash#high` | Depth-1 child, clean context |
 
-| Level | Reality | Identity |
-| --- | --- | --- |
-| Master | This session (primary agent) | `M` |
-| Feature agent | **Persona** held by the master: a brief, a ledger slice, an owner | `F1`, `F2`, … |
-| Executor | Real child session, agent `implementer`, depth 1 | `F1-E1`, `F1-E2`, … |
-| Reviewer | Real child session, agent `reviewer`, depth 1, clean context | `R1`, `R2`, … |
+All non-orchestration subagents (`recon`, `implementer`, `reviewer`, `explore`, `general`) run on
+**DeepSeek V4.1 Flash 1017** (`opencode-go/deepseek-v4.1-flash#high`). Never spend the
+orchestrator's model on a child session.
 
-A feature agent is a hat the master wears, not a session. Owning a change, atomizing it,
-accepting reports, and deciding blocker routing are performed by the master *as* that feature.
-If `subagent_depth` ever becomes `2`, this protocol maps 1:1 onto real feature sessions.
-
-Use `implementer` for executors, `reviewer` for reviewers and `recon` for read-only recon. All
-three are pinned to the same cheaper model for this skill only, so a parallel run never spends
-the master's model on a child. `explore` and `general` are not used here; every subagent call
-made outside this skill keeps the master's model.
-
-## Ownership and ledger
-
-The ledger is the source of truth: `/tmp/opencode/parallel/<run-id>/ledger.json`. Never put it
-in the repo. After compaction, re-read it; do not reconstruct state from the transcript.
-
-```
-M
-├── F1  "cache invalidation"           intent, acceptance, tasks[], status
-│   ├── F1-S   skeleton (signatures, fixtures)  merged first, frozen
-│   ├── F1-E1  atom 1  worktree <wt>/f1-e1  branch pll/<run>/f1-e1
-│   └── F1-E2  atom 2  ...             hedge: F1-E2b when predicted tail
-└── F2  "export format"                blocked-by: F1-E1
-```
-
-Schemas and report formats: `references/ledger-and-reports.md`. Briefs:
-`references/executor-brief.md` and `references/reviewer-brief.md`.
-
-## Gate — run this before anything else
+## Gate — run before anything else
 
 Parallelize only if **all four** hold:
 
@@ -67,89 +43,70 @@ Parallelize only if **all four** hold:
 4. The acceptance harness and each atom's domain check exist and are frozen; neither executors
    nor the reviewer may edit them.
 
-If any fails: name the failing condition in one line, implement in this session, stop. Measured
-basis: five executors took 731 s against 245 s single-agent on a 1.5k-LOC project, both green.
-Small or tightly coupled work must not be parallelized.
+If any fails: name the failing condition in one line, implement in this session, stop.
 
-## The run at a glance
+## Context discipline and output budgets
 
-1. **Preflight** — clean tree, pin `BASE`, baseline gate, run id, resource plan.
-2. **Decompose** — atomicity test, split ladder, facade rule, `plan.tsv`.
-3. **Skeleton** — one ≤80-line commit of signatures and fixtures, merged and frozen.
-4. **Dispatch** — plan check, longest first, one brief per atom, one worktree per writer.
-5. **Collect** — merge each `DONE` immediately, one pick and one gate at a time.
-6. **Review** — one clean-context reviewer per wave on the diff plus acceptance script.
-7. **Report and clean up** — per feature on DONE, major chunk, or stall; then remove worktrees.
+Context accumulation is the main driver of orchestration cost. Keep working state on disk under
+`/tmp/opencode/parallel/<run-id>/` and keep the master's conversation transcript compact:
 
-## Worktrees
+1. **Recon budget (`≤ 1,500` tokens returned to master):**
+   - Never assign overlapping scopes to two recon agents; partition by disjoint directory,
+     module, or symbol tree before dispatch. Never repeat recon for an already-investigated area.
+   - Recon agents may investigate extensively, but must write extended notes to
+     `/tmp/opencode/parallel/<run>/reports/<recon-id>-notes.md` and return **only** a compact
+     `RECON` block (exact files/symbols/lines, existing vs missing functionality, dependencies,
+     recommended changes, acceptance tests, and evidence only for actual findings). No full-file
+     dumps.
+2. **Executor budget (`≤ 500` tokens returned to master):**
+   - Executors write extended implementation notes to
+     `/tmp/opencode/parallel/<run>/reports/<task-id>.md` and return **only** the compact
+     `REPORT` block (`DONE|PARTIAL|BLOCKED`, commit SHA, files changed, test command & result,
+     deviations, blocker, risk) unless a blocker requires explanation.
+3. **Orchestrator file-read discipline:**
+   - Maintain `/tmp/opencode/parallel/<run>/ledger.json` as the single source of truth; use
+     incremental updates and never echo full executor or recon reports in assistant turns.
+   - Do not reread unchanged source files or reconstruct understanding of code a recon or
+     implementer agent already investigated.
+   - Use `trail ask`, `trail grep`, `trail callers`, and `trail skeleton` for targeted lookups;
+     open source files at exact `file:line` spans only when resolving a specific blocker or merge
+     conflict.
+   - Produce **one concise consolidated summary per feature** (on `DONE`, major chunk, or stall).
+4. **Session boundaries (one substantial objective per session):**
+   - Never reload `parallel` or its references if already in context.
+   - When the original objective completes, write a session master document
+     (`docs/SESSION_MASTER_YYYY-MM-DD_<TOPIC>.md`) recording findings, landed commits, tests,
+     unresolved issues, and next steps, then **stop and recommend a fresh session** before
+     starting a new objective or unrelated feature work.
 
-One writer per worktree, one worktree per concurrent writer.
+## Worktrees and non-negotiables
 
-| Tier | When | Mechanism |
-| --- | --- | --- |
-| **A** (default) | Any task that writes code | Own bootstrapped worktree |
-| **B** | Read-only, or writes file-disjoint from every in-flight task | Main checkout, ledger-noted |
-| **C** (forbidden) | — | Shared write set or worktree; writes outside the worktree; shared writable database or port |
-
-Three facts that cause most failures: worktrees are **detached HEAD**, so an executor's first
-command is `git switch -c pll/<run>/<task>`; a worktree has no ignored fixtures, so bootstrap
-them read-only; and paths in briefs must be absolute. Detail in `references/protocol.md`.
-
-## Non-negotiables
-
-- Do not write feature code while two or more executors are in flight. Exceptions: merge
-  conflicts, skeleton changes, one-line verification fixes.
-- Do not dispatch without a brief on disk, or accept a report lacking a commit, a check, and a
-  file list.
-- Do not let the reviewer edit, or an executor review its own diff.
-- Do not invent atoms to fill slots. Idle slots are cheaper than collisions.
-- Scope tests per executor: only the domains its write set touches
-  (`scripts/test_domains.sh --domain <domain>`, `--fast` when the brief says so). Never `--all`
-  from a subagent, and never `--changed` in a worktree: it diffs against `HEAD`, so it selects
-  nothing once the executor commits. The master runs `--all` before a wave merges. A `skip` or
-  `nothing to run` line from the runner is not a pass: fix the bootstrap or report `BLOCKED`.
-- Do not push, tag, or touch `var/` or `.trail/` unless the feature is about them. Executors
-  never push; only the master pushes, and only after the gate and `trail check` are clean.
-- `/root/FundedBetBacktesting/` is read-only upstream data: never a write set, never a
-  bootstrap copy target. Generated state lives under `var/` only.
-
-## Plan check
-
-Write `plan.tsv` beside the ledger (id, wave, kind, imports, write_set — tab-separated) and run,
-from this skill's base directory:
-
-```sh
-node scripts/plan_check.mjs /tmp/opencode/parallel/<run>/plan.tsv
-```
-
-R1: a wave-1 atom imports nothing another atom owns. R2: a facade (3+ imports) is wave 2 and
-docs-free. R3: write sets disjoint. R4: docs ship in wave 1. Exit 2 = malformed plan, exit 1 =
-rule violation. Fix the plan, not the linter.
-
-## Quick reference
-
-```text
-gate first: ≥2 mergeable atoms, spine < 40%, two atoms start together, harness frozen
-M → F persona → implementer subagent (depth 1) — never deeper
-skeleton F1-S: signatures + fixtures, ≤80 lines, merged before wave 1, then frozen
-atomic = 1 intent + exclusive write set + 1 check + clean cherry-pick + 1 revert
-worktree per writer; bootstrap fixtures/ports/DBs; detached ⇒ git switch -c
-executor tests: --domain <d> only, never --all or --changed; master runs --all before merge
-wave 1 = no cross-atom imports;  facade (≥3 imports) is wave 2 and docs-free;  docs ride wave 1
-dispatch longest first;  launch while d ≥ 2c, backlog < 3, n < N_cap, width still pays
-integrate as it lands: one pick, gate it, green advances, red resets and routes
-one clean-context reviewer per wave: diff + acceptance only, verdict, no edits
-report per feature on DONE, major chunk, or stall; name the delay cause
-```
+- **Tier A (default):** one bootstrapped worktree per writer (`git switch -c pll/<run>/<task>` first;
+  read-only copy of ignored fixtures; isolated port/DB; absolute paths in brief).
+- **Tier B:** main checkout for read-only recon or file-disjoint tasks with no tree-wide formatter.
+- **Tier C (forbidden):** shared write set, shared worktree, shared writable DB/port, or writes
+  outside the worktree.
+- Do not write feature code while ≥2 executors are in flight (except merge conflicts, skeleton
+  contracts, or 1-line verification fixes).
+- Do not dispatch without a brief on disk or before `node scripts/plan_check.mjs <plan.tsv>`
+  passes (R1: wave-1 has no cross-atom imports; R2: facade with ≥3 imports is wave 2 and
+  docs-free; R3: disjoint write sets; R4: docs in wave 1).
+- Scope executor tests to touched domains only (`scripts/test_domains.sh --domain <d> [--fast]`);
+  never `--all` or `--changed` in a subagent. A `skip` or `nothing to run` is `BLOCKED`, not a
+  pass. The master runs `--all` before a wave merges.
+- Reviewers are read-only and clean-context (`git diff <BASE>..HEAD` + acceptance script only;
+  never briefs, reports, or ledger).
+- Never touch `/root/FundedBetBacktesting/` (read-only upstream data). Executors never push; only
+  the master pushes after the gate and `trail check` pass.
 
 ## Files
 
-| Path | Purpose |
+| Path | Load when |
 | --- | --- |
-| `SKILL.md` | This contract: gate, roles, worktree rules, non-negotiables |
-| `references/protocol.md` | Phase-by-phase procedure, dispatch math, blocker table |
-| `references/executor-brief.md` | Fill-in brief for one atomic task |
-| `references/reviewer-brief.md` | Fill-in brief for the clean-context reviewer |
-| `references/ledger-and-reports.md` | Ledger schema, `plan.tsv`, report templates |
-| `scripts/plan_check.mjs` | Plan validator (Node, no dependencies) |
-| `scripts/test_plan_check.mjs` | Tests for the validator |
+| `SKILL.md` | Once per session on trigger (this contract) |
+| `references/protocol.md` | Once before first dispatch (phases 0–8, dispatch math, blocker routing) |
+| `references/recon-brief.md` | Dispatching read-only recon agents (`≤ 1,500`-token budget) |
+| `references/executor-brief.md` | Writing an atomic task brief (`≤ 500`-token report budget) |
+| `references/reviewer-brief.md` | Dispatching a wave reviewer |
+| `references/ledger-and-reports.md` | Creating or updating `ledger.json`, `plan.tsv`, or reports |
+| `scripts/plan_check.mjs` | Validating `plan.tsv` before dispatch |

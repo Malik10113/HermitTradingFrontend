@@ -12,8 +12,23 @@
       "description": "Plans the work and dispatches one implementer per task"
     },
 
-    // Used only by the parallel skill's executors, so cheap work stays cheap
-    // without changing the model for any other subagent call.
+    // All non-orchestration subagents are pinned to DeepSeek V4.1 Flash 1017
+    // (opencode-go/deepseek-v4.1-flash) so only the primary orchestrator runs
+    // on the session's model.
+    "explore": {
+      "mode": "subagent",
+      "description": "Fast agent specialized for exploring codebases",
+      "model": "opencode-go/deepseek-v4.1-flash#high"
+    },
+
+    "general": {
+      "mode": "subagent",
+      "description": "General-purpose agent for researching complex questions and executing multi-step tasks",
+      "model": "opencode-go/deepseek-v4.1-flash#high"
+    },
+
+    // Used by the parallel skill's executors: implements one scoped atom in its
+    // own worktree.
     "implementer": {
       "mode": "subagent",
       "description": "Parallel-skill executor: implements one scoped atom in its own worktree",

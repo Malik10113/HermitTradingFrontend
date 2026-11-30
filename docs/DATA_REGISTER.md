@@ -6,7 +6,7 @@ This file is generated from [`docs/data_register.json`](data_register.json). Do 
 
 `data/` is gitignored, so a clone contains no datasets. Every path below must be restored from its source or rebuilt from the recorded command. `verify` reports `MISSING` when a path is absent and `SIZE_DRIFT` when the measured size differs from the registered size by more than 10%.
 
-Registered: **9 datasets** (8 raw, 1 derived), **2.7 GB** on disk at registration.
+Registered: **10 datasets** (8 raw, 2 derived), **2.7 GB** on disk at registration.
 
 ## Datasets
 
@@ -21,6 +21,7 @@ Registered: **9 datasets** (8 raw, 1 derived), **2.7 GB** on disk at registratio
 | `espn_fixture_map` | raw | `../FundedBetBacktesting/data/events/fixture_map.parquet` | 32.9 KB | ESPN fixture spine (match_key to event id) | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `espn_summary_cache` | raw | `../FundedBetBacktesting/data/events/espn/summary` | 34.1 MB | ESPN match summaries with keyEvents kickoff/end wallclock | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `espn_match_events` | raw | `../FundedBetBacktesting/data/events/match_events.parquet` | 329.1 KB | ESPN in-play match events (goals, cards, VAR, penalties) for the match spine | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
+| `trader_factor_panel` | derived | `var/factors/trader_factor_panel.parquet` | 0 B | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
 
 ## Re-download and rebuild notes
 
@@ -158,6 +159,21 @@ Registered: **9 datasets** (8 raw, 1 derived), **2.7 GB** on disk at registratio
   restore from the sibling repo; never modified
   ```
 - **Notes:** One row per observed in-play event (match_key, event_type, wallclock_utc, team, event_text, sequence); 7,678 rows across 1,006 matches, 2026-01-01..2026-10-18 (last observed wallclock 2026-10-18T20:49Z). The chart reads goal types only (goal, goal---*, own-goal, penalty---scored); cards, VAR decisions and missed/saved penalties are never returned. Read-only; this repo never rebuilds or edits it.
+
+### `trader_factor_panel`
+
+- **Path:** `var/factors/trader_factor_panel.parquet`
+- **Kind:** derived
+- **Source:** Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_factor_panel.parquet>
+- **Retrieved:** 2026-11-30
+- **Size:** 0 B (0 bytes)
+- **License:** Internal derived artifact
+- **Re-download / rebuild:**
+
+  ```bash
+  uv run python scripts/build_trader_factors.py
+  ```
+- **Notes:** Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), 18 core factors, and walk-forward Ridge/ElasticNet regression fit (`var/factors/trader_model_fit.json`).
 
 ---
 

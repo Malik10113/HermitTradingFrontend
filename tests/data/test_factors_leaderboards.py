@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 import polars as pl
+import pyarrow.parquet as pq
+from polars.testing import assert_frame_equal
 
 from backend import config
 from backend.data.factors import (
@@ -25,6 +27,9 @@ from backend.data.factors import (
     query_top_traders_monthly,
     rank_top_traders_as_of,
 )
+from backend.data.factors import leaderboards as leaderboards_module
+from backend.data.factors.tape import extract_wallet_events_to_parquet
+from backend.data.versions import factor_data_version
 
 
 MONTH_END = "2025-03-31T23:59:59.999999Z"
@@ -39,6 +44,37 @@ def _build(**overrides):
     }
     params.update(overrides)
     return build_monthly_leaderboards(**params)
+
+
+def _materialise_event_cache() -> Path:
+    """Write the canonical wallet-event cache and its freshness sidecar."""
+    path = Path(config.TRADER_TAPE_EVENTS_PATH)
+    extract_wallet_events_to_parquet(
+        path,
+        tape_path=config.FOOTBALL_TAPE,
+        lifecycle_path=config.LIFECYCLE_PATH,
+        settlement_path=config.SETTLEMENT_PATH,
+        markets_path=config.MARKETS,
+        results_path=config.POLYMARKET_MARKETS,
+    )
+    rows = pq.ParquetFile(path).metadata.num_rows
+    path.with_suffix(".meta.json").write_text(
+        json.dumps({"data_version": factor_data_version(), "row_count": rows})
+    )
+    return path
+
+
+def _spy_compact_events(monkeypatch) -> list[int]:
+    """Wrap ``_compact_events`` so a test can assert the frame path ran."""
+    calls: list[int] = []
+    original = leaderboards_module._compact_events
+
+    def spy(**kwargs):
+        calls.append(1)
+        return original(**kwargs)
+
+    monkeypatch.setattr(leaderboards_module, "_compact_events", spy)
+    return calls
 
 
 def _compare_rows(expected, actual):
@@ -427,3 +463,201 @@ def test_filters_apply_before_the_top_k_slice(wallet_factor_fixture) -> None:
     )["months"][-1]["traders"]
     assert len(cohort_rows) == 5
     assert [row["rank"] for row in cohort_rows] == [1, 3, 5, 7, 9]
+
+
+# ---------------------------------------------------------------------------
+# Canonical event-cache fast path (DuckDB) vs the Polars frame path
+# ---------------------------------------------------------------------------
+
+
+def test_monthly_leaderboards_read_the_event_cache_in_duckdb(
+    wallet_factor_fixture, monkeypatch
+) -> None:
+    """The current cache is streamed in DuckDB; the Polars explosion never runs."""
+    frame_payload = _build()
+    cache = _materialise_event_cache()
+    assert (
+        leaderboards_module._event_cache_path(
+            tape_path=None,
+            lifecycle_path=None,
+            settlement_path=None,
+            results_path=None,
+        )
+        == cache
+    )
+
+    def _forbid_compact_events(**kwargs):
+        raise AssertionError(
+            "_compact_events must not run when a current event cache exists"
+        )
+
+    monkeypatch.setattr(
+        leaderboards_module, "_compact_events", _forbid_compact_events
+    )
+    payload = _build()
+    assert payload["months"] == frame_payload["months"]
+
+    events = extract_wallet_events()
+    for metric in RANKING_METRICS:
+        expected = rank_top_traders_as_of(
+            MONTH_END,
+            events,
+            metric=metric,
+            min_resolved_markets=1,
+            min_notional_usd=0.0,
+            top_k=50,
+        )
+        assert expected, metric
+        _compare_rows(expected, payload["months"][1]["leaderboards"][metric])
+
+
+def test_cache_and_frame_aggregates_are_identical(
+    wallet_factor_fixture, tmp_path
+) -> None:
+    cache = _materialise_event_cache()
+    frame, _first, _last = leaderboards_module._compact_events()
+    frame_conditions, frame_fills = leaderboards_module._aggregate(
+        frame, cache_dir=tmp_path / "frame"
+    )
+    cache_conditions, cache_fills = leaderboards_module._aggregate(
+        cache, cache_dir=tmp_path / "cache"
+    )
+    assert_frame_equal(
+        frame_conditions, cache_conditions, check_row_order=False, check_exact=True
+    )
+    assert_frame_equal(
+        frame_fills, cache_fills, check_row_order=False, check_exact=True
+    )
+
+
+def test_missing_cache_falls_back_to_the_frame_path(
+    wallet_factor_fixture, monkeypatch
+) -> None:
+    calls = _spy_compact_events(monkeypatch)
+    assert not Path(config.TRADER_TAPE_EVENTS_PATH).exists()
+    _build()
+    assert calls
+
+
+def test_stale_cache_sidecar_falls_back_to_the_frame_path(
+    wallet_factor_fixture, monkeypatch
+) -> None:
+    cache = _materialise_event_cache()
+    rows = pq.ParquetFile(cache).metadata.num_rows
+    cache.with_suffix(".meta.json").write_text(
+        json.dumps({"data_version": "sha256:stale", "row_count": rows})
+    )
+    calls = _spy_compact_events(monkeypatch)
+    _build()
+    assert calls
+
+
+def test_cache_without_a_version_marker_falls_back_to_the_frame_path(
+    wallet_factor_fixture, monkeypatch
+) -> None:
+    cache = _materialise_event_cache()
+    cache.with_suffix(".meta.json").unlink()
+    calls = _spy_compact_events(monkeypatch)
+    _build()
+    assert calls
+
+
+def test_wrong_schema_cache_falls_back_to_the_frame_path(
+    wallet_factor_fixture, monkeypatch
+) -> None:
+    cache = _materialise_event_cache()
+    pl.read_parquet(cache).drop("clv").write_parquet(cache)
+    calls = _spy_compact_events(monkeypatch)
+    _build()
+    assert calls
+
+
+def test_custom_tape_path_falls_back_to_the_frame_path(
+    wallet_factor_fixture, monkeypatch, tmp_path
+) -> None:
+    _materialise_event_cache()
+    custom_tape = tmp_path / "custom_football_moneyline_tape.parquet"
+    pl.read_parquet(wallet_factor_fixture.tape).write_parquet(custom_tape)
+    calls = _spy_compact_events(monkeypatch)
+    _build(tape_path=custom_tape)
+    assert calls
+
+
+def test_custom_join_inputs_fall_back_to_the_frame_path(
+    wallet_factor_fixture, monkeypatch
+) -> None:
+    _materialise_event_cache()
+    calls = _spy_compact_events(monkeypatch)
+    _build(lifecycle_path=config.LIFECYCLE_PATH)
+    _build(settlement_path=config.SETTLEMENT_PATH)
+    _build(results_path=config.POLYMARKET_MARKETS)
+    assert len(calls) == 3
+
+
+def test_role_filters_match_on_the_cache_path(
+    wallet_factor_fixture, tmp_path
+) -> None:
+    frame_payloads = {
+        "maker": _build(include_maker=False),
+        "taker": _build(include_taker=False),
+    }
+    cache = _materialise_event_cache()
+    for key, overrides in (
+        ("maker", {"include_maker": False}),
+        ("taker", {"include_taker": False}),
+    ):
+        payload = _build(**overrides)
+        assert payload["months"] == frame_payloads[key]["months"]
+
+        frame, _first, _last = leaderboards_module._compact_events(**overrides)
+        frame_conditions, frame_fills = leaderboards_module._aggregate(
+            frame, cache_dir=tmp_path / f"frame-{key}"
+        )
+        cache_conditions, cache_fills = leaderboards_module._aggregate(
+            cache, cache_dir=tmp_path / f"cache-{key}", **overrides
+        )
+        assert_frame_equal(
+            frame_conditions,
+            cache_conditions,
+            check_row_order=False,
+            check_exact=True,
+        )
+        assert_frame_equal(
+            frame_fills,
+            cache_fills,
+            check_row_order=False,
+            check_exact=True,
+        )
+
+
+def test_cache_tie_break_matches_the_single_as_of_ranking(
+    wallet_factor_fixture, monkeypatch, tmp_path
+) -> None:
+    """Two fills tied on ``(timestamp, log_index)`` order by raw transaction hash."""
+    tape = pl.read_parquet(wallet_factor_fixture.tape)
+    tied_tape = pl.concat(
+        [
+            tape,
+            tape.slice(0, 1).with_columns(
+                pl.lit("tx-tie-break").alias("transaction_hash")
+            ),
+        ]
+    )
+    custom_tape = tmp_path / "tied_football_moneyline_tape.parquet"
+    tied_tape.write_parquet(custom_tape)
+    monkeypatch.setattr(config, "FOOTBALL_TAPE", custom_tape)
+
+    _materialise_event_cache()
+    payload = _build()
+    events = extract_wallet_events(tape_path=custom_tape)
+    for metric in RANKING_METRICS:
+        expected = rank_top_traders_as_of(
+            MONTH_END,
+            events,
+            metric=metric,
+            min_resolved_markets=1,
+            min_notional_usd=0.0,
+            top_k=50,
+        )
+        assert expected, metric
+        _compare_rows(expected, payload["months"][1]["leaderboards"][metric])

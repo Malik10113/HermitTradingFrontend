@@ -3,6 +3,7 @@ import { api } from "../api/client";
 import {
   normaliseFactorModelSummary,
   normaliseMarketConsensus,
+  normaliseMonthlyTopTraders,
   normaliseTopTraders,
   normaliseTraderProfile,
 } from "../api/normalise";
@@ -451,5 +452,89 @@ describe("factor model client methods", () => {
       status: 422,
       details: { path: "metric" },
     });
+  });
+});
+
+
+describe("monthly cumulative leaderboards", () => {
+  it("normalises every month and keeps absent metrics explicit", () => {
+    const result = normaliseMonthlyTopTraders({
+      data_version: "dv-1",
+      source: "stored",
+      window_start_utc: "2024-10-08T15:52:23Z",
+      window_end_utc: "2026-10-04T23:59:28Z",
+      metric: "shrunk_roi",
+      top_k: 50,
+      min_resolved_markets: 20,
+      min_notional_usd: 1000,
+      shrinkage_lambda: 30,
+      months: [
+        {
+          month: "2024-10",
+          month_start_utc: "2024-10-01T00:00:00Z",
+          month_end_utc: "2024-10-31T23:59:59.999999Z",
+          as_of_utc: "2024-10-31T23:59:59.999999Z",
+          window_start_utc: "2024-10-08T15:52:23Z",
+          traders: [
+            {
+              rank: 1,
+              wallet: "0xabc",
+              metric: "shrunk_roi",
+              metric_value: 0.12,
+              shrunk_roi: 0.12,
+              net_pnl_usd: 100,
+              resolved_markets_count: 25,
+              total_fills_count: 40,
+              total_notional_usd: 2000,
+              win_rate: null,
+              last_trade_ts_utc: "2024-10-31T12:00:00Z",
+            },
+          ],
+        },
+        {
+          month: "2024-11",
+          as_of_utc: "2024-11-30T23:59:59.999999Z",
+          month_start_utc: "2024-11-01T00:00:00Z",
+          window_start_utc: "2024-10-08T15:52:23Z",
+          traders: [],
+        },
+      ],
+    });
+
+    expect(result.months.map((month) => month.month)).toEqual([
+      "2024-10",
+      "2024-11",
+    ]);
+    expect(result.months[0].traders[0].rank).toBe(1);
+    expect(result.months[0].traders[0].win_rate).toBeNull();
+    expect(result.months[0].traders[0].last_trade_ts_utc).toBe(
+      "2024-10-31T12:00:00Z",
+    );
+    expect(result.months[1].traders).toEqual([]);
+    expect(result.months[1].month_end_utc).toBe(
+      "2024-11-30T23:59:59.999999Z",
+    );
+    expect(normaliseMonthlyTopTraders(null).months).toEqual([]);
+  });
+
+  it("serialises the monthly query and forwards the abort signal", async () => {
+    const controller = new AbortController();
+    const fetchMock = mockFetch(response(200, { months: [] }));
+    await api.topTradersMonthly(
+      {
+        metric: "net_pnl_usd",
+        top_k: 50,
+        min_resolved_markets: 20,
+        min_notional_usd: 1000,
+      },
+      controller.signal,
+    );
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/factors/top-traders/monthly?metric=net_pnl_usd&top_k=50" +
+        "&min_resolved_markets=20&min_notional_usd=1000",
+    );
+    expect((fetchMock.mock.calls[0][1] as RequestInit).signal).toBe(
+      controller.signal,
+    );
   });
 });

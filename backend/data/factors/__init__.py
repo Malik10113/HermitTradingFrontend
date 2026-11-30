@@ -306,6 +306,20 @@ def get_market_consensus(*args: Any, **kwargs: Any) -> Any:
     return _impl(*args, **kwargs)
 
 
+def build_monthly_leaderboards(*args: Any, **kwargs: Any) -> Any:
+    """Build the cumulative month-end top-trader artifact. See ``leaderboards``."""
+    from .leaderboards import build_monthly_leaderboards as _impl
+
+    return _impl(*args, **kwargs)
+
+
+def query_top_traders_monthly(*args: Any, **kwargs: Any) -> Any:
+    """Read the cumulative month-end top-trader leaderboards. See ``leaderboards``."""
+    from .leaderboards import query_top_traders_monthly as _impl
+
+    return _impl(*args, **kwargs)
+
+
 __all__ = [
     "CORE_18_FACTORS",
     "DEFAULT_MIN_NOTIONAL_USD",
@@ -320,6 +334,7 @@ __all__ = [
     "RANKING_METRICS",
     "TRAIN_END_UTC",
     "build_factor_artifacts",
+    "build_monthly_leaderboards",
     "compute_trader_factors_as_of",
     "extract_wallet_events",
     "fit_factor_regression",
@@ -327,6 +342,7 @@ __all__ = [
     "get_market_consensus",
     "get_trader_profile",
     "query_top_traders",
+    "query_top_traders_monthly",
     "rank_top_traders_as_of",
     "score_traders_and_consensus",
 ]

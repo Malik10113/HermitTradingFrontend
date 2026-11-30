@@ -103,6 +103,73 @@ const topTradersBody = {
   traders: [traderOne, traderTwo],
 };
 
+const monthlyTradersBody = {
+  data_version: dataVersion,
+  source: "stored",
+  window_start_utc: "2025-08-01T10:00:00Z",
+  window_end_utc: "2026-05-31T23:59:59Z",
+  metric: "shrunk_roi",
+  top_k: 50,
+  min_resolved_markets: 20,
+  min_notional_usd: 1000,
+  shrinkage_lambda: 30,
+  months: [
+    {
+      month: "2026-04",
+      month_start_utc: "2026-04-01T00:00:00Z",
+      month_end_utc: "2026-04-30T23:59:59Z",
+      as_of_utc: "2026-04-30T23:59:59Z",
+      window_start_utc: "2025-08-01T10:00:00Z",
+      traders: [],
+    },
+    {
+      month: "2026-05",
+      month_start_utc: "2026-05-01T00:00:00Z",
+      month_end_utc: "2026-05-31T23:59:59Z",
+      as_of_utc: "2026-05-31T23:59:59Z",
+      window_start_utc: "2025-08-01T10:00:00Z",
+      traders: [
+        {
+          rank: 1,
+          wallet: walletOne,
+          metric: "shrunk_roi",
+          metric_value: 0.042,
+          shrunk_roi: 0.042,
+          raw_roi: 0.11,
+          net_pnl_usd: 1830.5,
+          shrunk_clv: 0.012,
+          raw_clv: 0.019,
+          resolved_markets_count: 64,
+          total_fills_count: 410,
+          total_notional_usd: 51200,
+          all_notional_usd: 54000,
+          win_rate: 0.58,
+          maker_share: 0.31,
+          last_trade_ts_utc: "2026-05-31T20:00:00Z",
+        },
+        {
+          rank: 2,
+          wallet: walletTwo,
+          metric: "shrunk_roi",
+          metric_value: null,
+          shrunk_roi: null,
+          raw_roi: null,
+          net_pnl_usd: null,
+          shrunk_clv: null,
+          raw_clv: null,
+          resolved_markets_count: 38,
+          total_fills_count: 151,
+          total_notional_usd: 22150,
+          all_notional_usd: 22150,
+          win_rate: null,
+          maker_share: null,
+          last_trade_ts_utc: null,
+        },
+      ],
+    },
+  ],
+};
+
 function profileBody(wallet: string) {
   const summary = wallet === walletTwo ? traderTwo : traderOne;
   return {
@@ -325,11 +392,14 @@ const consensusBody = {
 
 type Handler = (url: string) => Response | Promise<Response>;
 
-function stubFactors(overrides: Partial<Record<"top" | "profile" | "model" | "consensus", Handler>> = {}) {
+function stubFactors(overrides: Partial<Record<"top" | "monthly" | "profile" | "model" | "consensus", Handler>> = {}) {
   const calls: string[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     calls.push(url);
+    if (url.includes("/api/factors/top-traders/monthly")) {
+      return (overrides.monthly ?? (() => jsonResponse(monthlyTradersBody)))(url);
+    }
     if (url.includes("/api/factors/top-traders")) {
       return (overrides.top ?? (() => jsonResponse(topTradersBody)))(url);
     }
@@ -616,5 +686,41 @@ describe("FactorsPage top-trader workflow", () => {
     const consensusCell = await screen.findByText("cond-9");
     const consensusRow = consensusCell.closest("tr") as HTMLTableRowElement;
     expect(within(consensusRow).getAllByText("not available").length).toBeGreaterThanOrEqual(4);
+  });
+});
+
+describe("FactorsPage monthly leaderboards", () => {
+  it("renders the cumulative months and inspects a row at its month end", async () => {
+    const { calls } = stubFactors();
+    renderPage();
+    const user = userEvent.setup();
+
+    expect(
+      await screen.findByLabelText("Monthly leaderboard month end"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Monthly top-50 — cumulative from data start"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByLabelText("Monthly leaderboard month end")).getByRole(
+        "option",
+        { name: /2026-04/ },
+      ),
+    ).toBeInTheDocument();
+    const row = await screen.findByRole("button", {
+      name: `Inspect monthly trader ${walletOne}`,
+    });
+
+    await user.click(row);
+    await waitForCall(
+      calls,
+      "top-traders",
+      `as_of=${encodeURIComponent("2026-05-31T23:59:59Z")}`,
+    );
+    await waitForCall(
+      calls,
+      `/traders/${walletOne}`,
+      `as_of=${encodeURIComponent("2026-05-31T23:59:59Z")}`,
+    );
   });
 });

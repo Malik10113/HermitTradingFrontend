@@ -875,6 +875,11 @@ def wallet_factor_fixture(
         config, "TRADER_FACTOR_PANEL_PATH", var / "factors/trader_factor_panel.parquet"
     )
     monkeypatch.setattr(config, "TRADER_MODEL_FIT_PATH", var / "factors/trader_model_fit.json")
+    monkeypatch.setattr(
+        config,
+        "TRADER_MONTHLY_LEADERBOARDS_PATH",
+        var / "factors/trader_monthly_leaderboards.json",
+    )
     monkeypatch.setattr(config, "DATA_VERSIONS_PATH", var / "data_versions.json")
     monkeypatch.setattr(config, "RUNS_DIR", var / "runs")
     monkeypatch.setattr(config, "APP_DB", var / "app.db")

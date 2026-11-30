@@ -118,5 +118,17 @@
     "license": "Internal derived artifact",
     "rebuild": "uv run python scripts/build_trader_factors.py",
     "notes": "Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), 18 core factors, and walk-forward Ridge/ElasticNet regression fit (`var/factors/trader_model_fit.json`)."
+  },
+  {
+    "name": "trader_monthly_leaderboards",
+    "kind": "derived",
+    "path": "var/factors/trader_monthly_leaderboards.json",
+    "source": "Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement",
+    "source_url": "local://var/factors/trader_monthly_leaderboards.json",
+    "retrieved": "2026-11-30",
+    "size_bytes": 0,
+    "license": "Internal derived artifact",
+    "rebuild": "uv run python scripts/build_trader_leaderboards.py",
+    "notes": "Cumulative month-end top-50 leaderboards from the start of the tape through each month end (2024-10..2026-10) for shrunk_roi, net_pnl_usd and shrunk_clv. Read by GET /api/factors/top-traders/monthly and the Factors page. The artifact lives under var/, so a clean clone has no file until the builder runs; its size depends on the build parameters."
   }
 ]

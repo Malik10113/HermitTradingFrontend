@@ -658,6 +658,24 @@ def factor_top_traders(
     )
 
 
+@router.get("/factors/top-traders/monthly")
+def factor_top_traders_monthly(
+    metric: str = "shrunk_roi",
+    top_k: int | None = Query(default=None, ge=1, le=50),
+    min_resolved_markets: int | None = Query(default=None, ge=0),
+    min_notional_usd: float | None = Query(default=None, ge=0.0),
+    shrinkage_lambda: float | None = Query(default=None, ge=0.0),
+) -> dict[str, Any]:
+    """Cumulative top-50 at every month end from the start of the tape."""
+    return services.factor_top_traders_monthly(
+        metric=metric,
+        top_k=top_k,
+        min_resolved_markets=min_resolved_markets,
+        min_notional_usd=min_notional_usd,
+        shrinkage_lambda=shrinkage_lambda,
+    )
+
+
 @router.get("/factors/traders/{wallet}")
 def factor_trader_profile(
     wallet: str,

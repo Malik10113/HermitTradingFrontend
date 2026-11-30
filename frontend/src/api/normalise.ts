@@ -28,6 +28,9 @@ import type {
   MarketConsensusResponse,
   MarketConsensusRow,
   Metrics,
+  MonthlyTopTraderPeriod,
+  MonthlyTopTraderRow,
+  MonthlyTopTradersResponse,
   PhaseMetric,
   Preset,
   PresetListResponse,
@@ -853,6 +856,66 @@ export function normaliseTopTraders(raw: unknown): TopTradersResponse {
       source.factor_definitions ?? source.definitions ?? source.factor_catalogue,
     ),
     traders: items.map((item, index) => normaliseTopTraderRow(item, index, metric)),
+  };
+}
+
+function normaliseMonthlyTopTraderRow(
+  raw: unknown,
+  index: number,
+  metric: TraderRankingMetric,
+): MonthlyTopTraderRow {
+  const source = record(raw);
+  return {
+    rank: num(source.rank) ?? index + 1,
+    wallet: str(source.wallet) ?? "",
+    metric: rankingMetric(source.metric, metric),
+    metric_value: num(source.metric_value),
+    resolved_markets_count: num(source.resolved_markets_count) ?? 0,
+    total_fills_count: num(source.total_fills_count) ?? 0,
+    total_notional_usd: num(source.total_notional_usd),
+    all_notional_usd: num(source.all_notional_usd),
+    net_pnl_usd: num(source.net_pnl_usd),
+    raw_roi: num(source.raw_roi),
+    population_mean_roi: num(source.population_mean_roi),
+    shrunk_roi: num(source.shrunk_roi),
+    raw_clv: num(source.raw_clv),
+    shrunk_clv: num(source.shrunk_clv),
+    clv_trades_count: num(source.clv_trades_count) ?? 0,
+    population_mean_clv: num(source.population_mean_clv),
+    win_rate: num(source.win_rate),
+    maker_share: num(source.maker_share),
+    first_trade_ts_utc: str(source.first_trade_ts_utc),
+    last_trade_ts_utc: str(source.last_trade_ts_utc),
+  };
+}
+
+export function normaliseMonthlyTopTraders(raw: unknown): MonthlyTopTradersResponse {
+  const source = record(raw);
+  const metric = rankingMetric(source.metric, DEFAULT_RANKING_METRIC);
+  const months: MonthlyTopTraderPeriod[] = array(source.months).map((item) => {
+    const period = record(item);
+    return {
+      month: str(period.month) ?? "",
+      month_start_utc: str(period.month_start_utc) ?? "",
+      month_end_utc: str(period.month_end_utc) ?? str(period.as_of_utc) ?? "",
+      as_of_utc: str(period.as_of_utc) ?? str(period.month_end_utc) ?? "",
+      window_start_utc: str(period.window_start_utc) ?? "",
+      traders: array(period.traders).map((row, index) =>
+        normaliseMonthlyTopTraderRow(row, index, metric),
+      ),
+    };
+  });
+  return {
+    data_version: str(source.data_version) ?? "",
+    source: str(source.source) ?? "",
+    window_start_utc: str(source.window_start_utc) ?? "",
+    window_end_utc: str(source.window_end_utc) ?? "",
+    metric,
+    top_k: num(source.top_k) ?? 0,
+    min_resolved_markets: num(source.min_resolved_markets) ?? 0,
+    min_notional_usd: num(source.min_notional_usd) ?? 0,
+    shrinkage_lambda: num(source.shrinkage_lambda) ?? 0,
+    months,
   };
 }
 

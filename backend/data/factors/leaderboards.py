@@ -1,0 +1,1024 @@
+"""Monthly point-in-time top-trader leaderboards.
+
+The factor model's snapshot read model answers "who ranks where at one
+instant".  This module answers the cumulative question the dashboard also
+needs: for every month end from the first month of the tape to the last, rank
+the top traders using every fill and every resolved market from the start of
+the data through that month end.
+
+The heavy work is deliberately split in two:
+
+* Polars extracts a compact, numeric event frame (wallet/condition ids stay
+  strings, but markouts and other factor-only columns are not computed);
+* DuckDB clamps each wallet's per-token position and aggregates per
+  condition and per wallet-month, spilling to ``var/cache`` when needed.
+
+The resulting monthly rows keep the same causal semantics as
+``rank_top_traders_as_of``: only trades at or before the month end enter a
+month, and a market contributes only once ``resolved_ts <= month end``.  The
+artifact is a deterministic JSON payload under ``var/factors``; the read
+function never invents a value and never reads a stale data version.
+"""
+
+from __future__ import annotations
+
+import calendar
+import json
+import math
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+import duckdb
+import polars as pl
+
+from backend import config
+from backend.data._parquet import write_metadata_file
+from backend.data.versions import factor_data_version
+
+from . import (
+    DEFAULT_MIN_NOTIONAL_USD,
+    DEFAULT_MIN_RESOLVED_MARKETS,
+    DEFAULT_SHRINKAGE_LAMBDA,
+    DEFAULT_TOP_K,
+    RANKING_METRICS,
+)
+from .tape import (
+    _DIRECTIONS,
+    _TOKEN_FROM_VENUE_SIDE,
+    _as_frame,
+    _closing_prices,
+    _condition_cutoffs,
+    _epoch_utc,
+    _resolution_times,
+    _settlement_map,
+    _utc_expr,
+)
+
+BUILDER_VERSION = "trader_monthly_leaderboards_v1"
+ARTIFACT_SCHEMA_VERSION = 1
+#: DuckDB is allowed to spill to disk rather than grow the process to the OOM
+#: point on the full 7.7M-fill tape.
+DUCKDB_MEMORY_LIMIT = "4GB"
+#: Fixed so a rebuild is bit-for-bit reproducible: parallel aggregation can
+#: change the last floating-point bit of a sum.
+DUCKDB_THREADS = 1
+
+
+# ---------------------------------------------------------------------------
+# Month grid
+# ---------------------------------------------------------------------------
+
+
+def _month_index(moment: datetime) -> int:
+    return moment.year * 12 + (moment.month - 1)
+
+
+def _month_start(index: int) -> datetime:
+    year, month = divmod(index, 12)
+    return datetime(year, month + 1, 1, tzinfo=timezone.utc)
+
+
+def _month_end(index: int) -> datetime:
+    start = _month_start(index)
+    day = calendar.monthrange(start.year, start.month)[1]
+    return datetime(
+        start.year, start.month, day, 23, 59, 59, 999999, tzinfo=timezone.utc
+    )
+
+
+def month_ends_between(first_ts: int, last_ts: int) -> list[datetime]:
+    """Every month end from the month containing ``first_ts`` to ``last_ts``.
+
+    Month 0 is the month the tape starts in, month 1 the next calendar month,
+    and so on through the month containing the last observed fill.  The end of
+    the final month is used even when the tape stops mid-month: the ranking at
+    that instant is the same set of fills the tape contains, and the caller sees
+    the actual ``window_end_utc`` separately.
+    """
+    first = datetime.fromtimestamp(int(first_ts), tz=timezone.utc)
+    last = datetime.fromtimestamp(int(last_ts), tz=timezone.utc)
+    first_index, last_index = _month_index(first), _month_index(last)
+    return [_month_end(index) for index in range(first_index, last_index + 1)]
+
+
+def _iso(moment: datetime | None) -> str | None:
+    if moment is None:
+        return None
+    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# ---------------------------------------------------------------------------
+# Compact event extraction
+# ---------------------------------------------------------------------------
+
+
+def _compact_events(
+    *,
+    tape_path: Path | None = None,
+    lifecycle_path: Path | None = None,
+    settlement_path: Path | None = None,
+    results_path: Path | None = None,
+    include_maker: bool = True,
+    include_taker: bool = True,
+) -> tuple[pl.DataFrame, int, int]:
+    """Explode the tape into the numeric columns the monthly ranking needs.
+
+    This mirrors the causal derivations in :mod:`backend.data.factors.tape`
+    (closing token price, settlement, resolution time, CLV) but deliberately
+    omits the factor-only markout columns.  The returned frame is small enough
+    to hand to DuckDB without materialising the full 33-column contract.
+    """
+    if not include_maker and not include_taker:
+        raise ValueError("include_maker and include_taker cannot both be false")
+
+    tape = _as_frame(
+        tape_path,
+        name="football moneyline tape",
+        default=config.FOOTBALL_TAPE,
+        required=True,
+    )
+    lifecycle = _as_frame(
+        lifecycle_path, name="match lifecycle", default=config.LIFECYCLE_PATH
+    )
+    settlement = _as_frame(
+        settlement_path, name="settlement", default=config.SETTLEMENT_PATH
+    )
+    results = _as_frame(
+        results_path, name="polymarket results", default=config.POLYMARKET_MARKETS
+    )
+
+    required = (
+        "condition_id",
+        "timestamp",
+        "price_yes",
+        "usd_amount",
+        "token_amount",
+        "match_key",
+        "maker",
+        "taker",
+        "maker_direction",
+        "taker_direction",
+        "nonusdc_side",
+    )
+    missing = [column for column in required if column not in tape.columns]
+    if missing:
+        raise ValueError(
+            f"football moneyline tape is missing required columns: {missing}"
+        )
+
+    canonical = tape.with_columns(
+        pl.col("timestamp").cast(pl.Int64),
+        pl.col("price_yes").cast(pl.Float64),
+        pl.col("usd_amount").cast(pl.Float64),
+        pl.col("token_amount").cast(pl.Float64),
+        pl.col("log_index").cast(pl.Int64)
+        if "log_index" in tape.columns
+        else pl.lit(0, dtype=pl.Int64),
+        pl.col("transaction_hash").cast(pl.Utf8)
+        if "transaction_hash" in tape.columns
+        else pl.lit("", dtype=pl.Utf8),
+        pl.col("event_date")
+        if "event_date" in tape.columns
+        else pl.lit(None, dtype=pl.Date),
+    ).with_columns(
+        pl.col("nonusdc_side")
+        .cast(pl.Utf8)
+        .str.to_lowercase()
+        .replace_strict(_TOKEN_FROM_VENUE_SIDE, default=None)
+        .alias("token_symbol"),
+        pl.col("maker_direction").str.to_uppercase().alias("maker_direction"),
+        pl.col("taker_direction").str.to_uppercase().alias("taker_direction"),
+    )
+
+    venue_sides = {
+        str(value).lower()
+        for value in canonical.get_column("nonusdc_side").drop_nulls().unique().to_list()
+    }
+    unknown = venue_sides.difference(_TOKEN_FROM_VENUE_SIDE)
+    if unknown:
+        raise ValueError(
+            f"unrecognised nonusdc_side values in the tape: {sorted(unknown)}"
+        )
+    for column in ("maker_direction", "taker_direction"):
+        values = {
+            str(value).upper()
+            for value in canonical.get_column(column).drop_nulls().unique().to_list()
+        }
+        if values.difference(_DIRECTIONS):
+            raise ValueError(f"unrecognised {column} values: {sorted(values)}")
+
+    if canonical.height == 0:
+        raise ValueError(
+            "the football tape produced no fills; register the dataset before "
+            "building monthly leaderboards (see docs/DATA_REGISTER.md)"
+        )
+
+    # Small per-condition maps.  These reuse the exact helpers the point-in-time
+    # ranking uses, so the monthly path never re-implements the closing price,
+    # settlement or resolution-time rules.
+    cutoffs = _condition_cutoffs(
+        canonical, lifecycle if lifecycle.height else None
+    )
+    closing = _closing_prices(
+        canonical.select(
+            pl.col("condition_id"),
+            pl.col("timestamp"),
+            pl.col("log_index"),
+            pl.col("price_yes"),
+        ),
+        cutoffs,
+    )
+    settlement_map = _settlement_map(settlement, results)
+    resolution = _resolution_times(
+        canonical, lifecycle if lifecycle.height else None
+    )
+
+    # Free the full tape before the role explosion; `canonical` keeps only the
+    # columns both sides actually need.
+    canonical = canonical.select(
+        "condition_id",
+        "match_key",
+        "timestamp",
+        "log_index",
+        "transaction_hash",
+        "token_symbol",
+        "price_yes",
+        "usd_amount",
+        "token_amount",
+        "maker",
+        "taker",
+        "maker_direction",
+        "taker_direction",
+    )
+
+    def role_events(role: str, wallet_column: str, direction_column: str) -> pl.DataFrame:
+        side = pl.col(direction_column)
+        return canonical.select(
+            pl.col(wallet_column).alias("wallet"),
+            pl.lit(role).alias("role"),
+            pl.col("condition_id"),
+            pl.col("match_key"),
+            pl.col("timestamp"),
+            pl.col("log_index"),
+            pl.col("transaction_hash"),
+            pl.col("token_symbol"),
+            side.alias("side"),
+            pl.col("price_yes"),
+            pl.col("usd_amount"),
+            pl.when(pl.col("token_symbol") == "YES")
+            .then(pl.col("price_yes"))
+            .otherwise(1.0 - pl.col("price_yes"))
+            .alias("exec_price"),
+            pl.when(side == "BUY")
+            .then(pl.col("token_amount"))
+            .otherwise(-pl.col("token_amount"))
+            .alias("signed_tokens"),
+            pl.when(side == "BUY")
+            .then(pl.col("usd_amount"))
+            .otherwise(-pl.col("usd_amount"))
+            .alias("cost_usd"),
+        )
+
+    events = pl.concat(
+        [
+            role_events("taker", "taker", "taker_direction"),
+            role_events("maker", "maker", "maker_direction"),
+        ]
+    )
+    canonical = None
+    tape = None
+    del canonical, tape
+
+    events = events.with_columns(_epoch_utc("timestamp").alias("timestamp_utc"))
+    if lifecycle.height:
+        lifecycle_frame = lifecycle.select(
+            pl.col("match_key"),
+            _utc_expr("actual_kickoff_utc").alias("actual_kickoff_utc"),
+            _utc_expr("actual_end_utc").alias("actual_end_utc"),
+        ).unique(subset=["match_key"], keep="first")
+        events = events.join(lifecycle_frame, on="match_key", how="left")
+    else:
+        events = events.with_columns(
+            pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias("actual_kickoff_utc"),
+            pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias("actual_end_utc"),
+        )
+    events = events.join(closing, on="condition_id", how="left")
+    events = events.join(settlement_map, on="condition_id", how="left")
+    events = events.join(resolution, on="condition_id", how="left")
+    events = events.with_columns(
+        pl.when(pl.col("token_symbol") == "YES")
+        .then(pl.col("close_price_yes"))
+        .otherwise(1.0 - pl.col("close_price_yes"))
+        .alias("close_token_price"),
+        pl.when(pl.col("token_symbol") == "YES")
+        .then(pl.col("yes_settlement"))
+        .otherwise(1.0 - pl.col("yes_settlement"))
+        .alias("token_settlement"),
+    )
+    before_kickoff = pl.col("actual_kickoff_utc").is_null() | (
+        pl.col("timestamp_utc") <= pl.col("actual_kickoff_utc")
+    )
+    events = events.with_columns(
+        pl.when(pl.col("close_token_price").is_not_null() & before_kickoff)
+        .then(
+            pl.when(pl.col("side") == "BUY")
+            .then(pl.col("close_token_price") - pl.col("exec_price"))
+            .otherwise(pl.col("exec_price") - pl.col("close_token_price"))
+        )
+        .otherwise(None)
+        .alias("clv")
+    )
+
+    first_ts = int(events.get_column("timestamp").min())
+    last_ts = int(events.get_column("timestamp").max())
+
+    compact = events.select(
+        pl.col("wallet"),
+        pl.col("condition_id"),
+        pl.col("timestamp"),
+        pl.col("log_index"),
+        pl.col("transaction_hash").hash(seed=0).alias("tx_hash"),
+        (pl.col("token_symbol") == "YES").alias("is_yes"),
+        (pl.col("role") == "maker").alias("is_maker"),
+        pl.col("signed_tokens"),
+        pl.col("cost_usd"),
+        pl.col("usd_amount"),
+        pl.col("clv"),
+        pl.col("yes_settlement"),
+        pl.col("token_settlement"),
+        pl.col("resolved_ts"),
+    )
+    if not include_maker:
+        compact = compact.filter(~pl.col("is_maker"))
+    if not include_taker:
+        compact = compact.filter(pl.col("is_maker"))
+    if compact.height == 0:
+        raise ValueError("no wallet events remain after the role filter")
+    return compact, first_ts, last_ts
+
+
+# ---------------------------------------------------------------------------
+# DuckDB aggregation
+# ---------------------------------------------------------------------------
+
+
+def _aggregate(
+    events: pl.DataFrame,
+    *,
+    cache_dir: Path,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Clamp token positions and return per-condition and wallet-month stats.
+
+    ``condition_stats`` has one row per ``(wallet, condition)`` with the final
+    realised PnL of that market, its resolved notional and the moment the
+    outcome became knowable.  ``fill_months`` has one row per
+    ``(wallet, month)`` with counts, notional, maker fills and CLV sums.
+    """
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = cache_dir / f".monthly-events.{os.getpid()}.parquet"
+    try:
+        events.write_parquet(temp_path, compression="zstd")
+        con = duckdb.connect()
+        try:
+            con.execute("SET TimeZone='UTC'")
+            con.execute(f"SET memory_limit='{DUCKDB_MEMORY_LIMIT}'")
+            con.execute(f"SET temp_directory='{cache_dir.as_posix()}'")
+            con.execute(f"SET threads={DUCKDB_THREADS}")
+            con.execute("SET preserve_insertion_order=false")
+            path = temp_path.as_posix().replace("'", "''")
+            con.execute(
+                f"""
+                CREATE TEMP TABLE events AS
+                SELECT wallet, condition_id, timestamp, log_index, tx_hash,
+                       is_yes, is_maker, signed_tokens, cost_usd, usd_amount,
+                       clv, yes_settlement, token_settlement, resolved_ts
+                FROM read_parquet('{path}')
+                """
+            )
+            con.execute(
+                """
+                CREATE TEMP TABLE cum AS
+                SELECT *,
+                  sum(coalesce(signed_tokens, 0)) OVER (
+                    PARTITION BY wallet, condition_id, is_yes
+                    ORDER BY timestamp, log_index, tx_hash
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                  ) AS cum
+                FROM events
+                """
+            )
+            con.execute(
+                """
+                CREATE TEMP TABLE pos AS
+                SELECT *,
+                  cum - least(0, min(cum) OVER (
+                    PARTITION BY wallet, condition_id, is_yes
+                    ORDER BY timestamp, log_index, tx_hash
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                  )) AS position
+                FROM cum
+                """
+            )
+            con.execute("DROP TABLE cum")
+            con.execute(
+                """
+                CREATE TEMP TABLE deltas AS
+                SELECT *,
+                  position - coalesce(lag(position) OVER (
+                    PARTITION BY wallet, condition_id, is_yes
+                    ORDER BY timestamp, log_index, tx_hash
+                  ), 0) AS delta
+                FROM pos
+                """
+            )
+            con.execute("DROP TABLE pos")
+            con.execute(
+                """
+                CREATE TEMP TABLE condition_stats AS
+                SELECT wallet, condition_id,
+                  sum(
+                    delta * token_settlement
+                    - (CASE
+                         WHEN signed_tokens < 0
+                           THEN cost_usd * ((-delta) / abs(signed_tokens))
+                         WHEN signed_tokens = 0 THEN 0
+                         ELSE cost_usd
+                       END)
+                  ) AS pnl,
+                  sum(usd_amount) AS notional,
+                  max(resolved_ts) AS resolved_ts,
+                  max(yes_settlement) AS yes_settlement
+                FROM deltas
+                GROUP BY wallet, condition_id
+                """
+            )
+            con.execute("DROP TABLE deltas")
+            con.execute(
+                """
+                CREATE TEMP TABLE fill_months AS
+                SELECT wallet,
+                  year(to_timestamp(timestamp)) * 12
+                    + month(to_timestamp(timestamp)) - 1 AS month_idx,
+                  count(*) AS fills,
+                  sum(usd_amount) AS notional,
+                  sum(CASE WHEN is_maker THEN 1 ELSE 0 END) AS maker_fills,
+                  sum(CASE WHEN clv IS NOT NULL THEN clv * usd_amount ELSE 0 END)
+                    AS clv_weighted,
+                  sum(CASE WHEN clv IS NOT NULL THEN usd_amount ELSE 0 END)
+                    AS clv_notional,
+                  count(clv) AS clv_count,
+                  min(timestamp) AS first_ts,
+                  max(timestamp) AS last_ts
+                FROM events
+                GROUP BY wallet, month_idx
+                """
+            )
+            conditions = con.sql("SELECT * FROM condition_stats").pl()
+            fills = con.sql("SELECT * FROM fill_months").pl()
+        finally:
+            con.close()
+        return conditions, fills
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Monthly ranking
+# ---------------------------------------------------------------------------
+
+
+def _sentinel_null(column: str, sentinel: int) -> pl.Expr:
+    return (
+        pl.when(pl.col(column) == sentinel)
+        .then(None)
+        .otherwise(pl.col(column))
+        .alias(column)
+    )
+
+
+def _rank_payload(
+    conditions: pl.DataFrame,
+    fills: pl.DataFrame,
+    *,
+    first_ts: int,
+    last_ts: int,
+    top_k: int,
+    min_resolved_markets: int,
+    min_notional_usd: float,
+    shrinkage_lambda: float,
+) -> dict[str, Any]:
+    window_start = datetime.fromtimestamp(int(first_ts), tz=timezone.utc)
+    window_end = datetime.fromtimestamp(int(last_ts), tz=timezone.utc)
+    months = month_ends_between(first_ts, last_ts)
+    month_index = [_month_index(moment) for moment in months]
+
+    resolved = conditions.filter(
+        pl.col("yes_settlement").is_not_null()
+        & pl.col("resolved_ts").is_not_null()
+    )
+    if resolved.height:
+        resolved = resolved.with_columns(
+            (
+                pl.from_epoch(pl.col("resolved_ts").cast(pl.Int64), time_unit="s")
+                .dt.year()
+                * 12
+                + pl.from_epoch(pl.col("resolved_ts").cast(pl.Int64), time_unit="s").dt.month()
+                - 1
+            ).alias("month_idx")
+        )
+        condition_m = resolved.group_by(["wallet", "month_idx"]).agg(
+            pl.col("pnl").sum().alias("net_pnl_usd"),
+            (pl.col("pnl") > 0).sum().alias("wins"),
+            pl.len().alias("resolved_markets_count"),
+            pl.col("notional").sum().alias("total_notional_usd"),
+        )
+    else:
+        condition_m = pl.DataFrame(
+            schema={
+                "wallet": pl.Utf8,
+                "month_idx": pl.Int32,
+                "net_pnl_usd": pl.Float64,
+                "wins": pl.UInt32,
+                "resolved_markets_count": pl.UInt32,
+                "total_notional_usd": pl.Float64,
+            }
+        )
+
+    fill_m = fills.group_by(["wallet", "month_idx"]).agg(
+        pl.col("fills").sum().alias("fills"),
+        pl.col("notional").sum().alias("notional"),
+        pl.col("maker_fills").sum().alias("maker_fills"),
+        pl.col("clv_weighted").sum().alias("clv_weighted"),
+        pl.col("clv_notional").sum().alias("clv_notional"),
+        pl.col("clv_count").sum().alias("clv_count"),
+        pl.col("first_ts").min().alias("first_ts"),
+        pl.col("last_ts").max().alias("last_ts"),
+    )
+
+    wallets = pl.concat(
+        [condition_m.select("wallet"), fill_m.select("wallet")]
+    ).unique()
+    if wallets.height == 0:
+        return _empty_payload(
+            window_start,
+            window_end,
+            months,
+            top_k=top_k,
+            min_resolved_markets=min_resolved_markets,
+            min_notional_usd=min_notional_usd,
+            shrinkage_lambda=shrinkage_lambda,
+        )
+
+    month_frame = pl.DataFrame(
+        {"month_idx": month_index, "month": months}
+    ).with_row_index("period_index")
+    grid = wallets.join(month_frame.select("month_idx"), how="cross")
+    grid = grid.join(
+        fill_m.rename(
+            {
+                "fills": "f_fills",
+                "notional": "f_notional",
+                "maker_fills": "f_maker",
+                "clv_weighted": "f_clv_w",
+                "clv_notional": "f_clv_n",
+                "clv_count": "f_clv_c",
+                "first_ts": "f_first",
+                "last_ts": "f_last",
+            }
+        ),
+        on=["wallet", "month_idx"],
+        how="left",
+    )
+    grid = grid.join(
+        condition_m.rename(
+            {
+                "net_pnl_usd": "c_pnl",
+                "wins": "c_wins",
+                "resolved_markets_count": "c_n",
+                "total_notional_usd": "c_notional",
+            }
+        ),
+        on=["wallet", "month_idx"],
+        how="left",
+    )
+
+    max_ts = 2**62
+    grid = grid.with_columns(
+        pl.col("f_fills").fill_null(0),
+        pl.col("f_notional").fill_null(0.0),
+        pl.col("f_maker").fill_null(0.0),
+        pl.col("f_clv_w").fill_null(0.0),
+        pl.col("f_clv_n").fill_null(0.0),
+        pl.col("f_clv_c").fill_null(0),
+        pl.col("f_first").fill_null(max_ts),
+        pl.col("f_last").fill_null(-max_ts),
+        pl.col("c_pnl").fill_null(0.0),
+        pl.col("c_wins").fill_null(0),
+        pl.col("c_n").fill_null(0),
+        pl.col("c_notional").fill_null(0.0),
+    ).sort(["wallet", "month_idx"])
+
+    cumulative = [
+        "f_fills",
+        "f_notional",
+        "f_maker",
+        "f_clv_w",
+        "f_clv_n",
+        "f_clv_c",
+        "c_pnl",
+        "c_wins",
+        "c_n",
+        "c_notional",
+    ]
+    grid = grid.with_columns(
+        [pl.col(column).cum_sum().over("wallet").alias(column) for column in cumulative]
+        + [
+            pl.col("f_first").cum_min().over("wallet").alias("f_first"),
+            pl.col("f_last").cum_max().over("wallet").alias("f_last"),
+        ]
+    )
+    grid = grid.with_columns(
+        _sentinel_null("f_first", max_ts),
+        _sentinel_null("f_last", -max_ts),
+        pl.when(pl.col("c_n") > 0)
+        .then(pl.col("c_wins") / pl.col("c_n"))
+        .otherwise(0.0)
+        .alias("win_rate"),
+        pl.when(pl.col("c_notional") > 0)
+        .then(pl.col("c_pnl") / pl.col("c_notional"))
+        .otherwise(0.0)
+        .alias("raw_roi"),
+        pl.when((pl.col("f_clv_n") > 0.0) & (pl.col("f_clv_c") > 0))
+        .then(pl.col("f_clv_w") / pl.col("f_clv_n"))
+        .otherwise(None)
+        .alias("raw_clv"),
+        pl.when(pl.col("f_fills") > 0)
+        .then(pl.col("f_maker") / pl.col("f_fills"))
+        .otherwise(0.0)
+        .alias("maker_share"),
+    )
+
+    periods: list[dict[str, Any]] = []
+    for period in month_frame.iter_rows(named=True):
+        index = int(period["period_index"])
+        moment = period["month"]
+        end = months[index]
+        current = grid.filter(pl.col("month_idx") == month_index[index])
+        eligible = current.filter(
+            (pl.col("c_n") > 0)
+            & (pl.col("c_n") >= min_resolved_markets)
+            & (pl.col("c_notional") >= min_notional_usd)
+        ).sort("wallet")
+        leaderboards: dict[str, list[dict[str, Any]]] = {
+            metric: [] for metric in RANKING_METRICS
+        }
+        if eligible.height:
+            weight = eligible.get_column("c_notional")
+            weight_sum = float(weight.sum())
+            population_mean_roi = (
+                float((eligible.get_column("raw_roi") * weight).sum() / weight_sum)
+                if weight_sum > 0
+                else float(eligible.get_column("raw_roi").mean() or 0.0)
+            )
+            clv_rows = eligible.filter(pl.col("raw_clv").is_not_null())
+            clv_weight = clv_rows.get_column("f_clv_n")
+            clv_weight_sum = float(clv_weight.sum())
+            if clv_weight_sum > 0:
+                population_mean_clv = float(
+                    (clv_rows.get_column("raw_clv") * clv_weight).sum()
+                    / clv_weight_sum
+                )
+            elif clv_rows.height:
+                population_mean_clv = float(
+                    clv_rows.get_column("raw_clv").mean() or 0.0
+                )
+            else:
+                population_mean_clv = 0.0
+
+            n = pl.col("c_n").cast(pl.Float64)
+            n_clv = pl.col("f_clv_c").cast(pl.Float64)
+            lam = float(shrinkage_lambda)
+            scored = eligible.with_columns(
+                pl.lit(population_mean_roi).alias("population_mean_roi"),
+                pl.lit(population_mean_clv).alias("population_mean_clv"),
+                (
+                    (n / (n + lam)) * pl.col("raw_roi")
+                    + (lam / (n + lam)) * population_mean_roi
+                ).alias("shrunk_roi"),
+                pl.when(pl.col("raw_clv").is_not_null())
+                .then(
+                    (n_clv / (n_clv + lam)) * pl.col("raw_clv")
+                    + (lam / (n_clv + lam)) * population_mean_clv
+                )
+                .otherwise(None)
+                .alias("shrunk_clv"),
+            )
+            for metric in RANKING_METRICS:
+                metric_column = "c_pnl" if metric == "net_pnl_usd" else metric
+                ranked = (
+                    scored.sort(
+                        [metric_column, "c_pnl", "wallet"],
+                        descending=[True, True, False],
+                        nulls_last=True,
+                    )
+                    .head(top_k)
+                    .with_row_index("_zero_based")
+                    .with_columns((pl.col("_zero_based") + 1).alias("rank"))
+                )
+                leaderboards[metric] = [
+                    _period_row(row, metric) for row in ranked.iter_rows(named=True)
+                ]
+
+        periods.append(
+            {
+                "month": _month_start(month_index[index]).strftime("%Y-%m"),
+                "month_start_utc": _iso(_month_start(month_index[index])),
+                "month_end_utc": _iso(end),
+                "as_of_utc": _iso(end),
+                "window_start_utc": _iso(window_start),
+                "leaderboards": leaderboards,
+            }
+        )
+
+    return {
+        "schema_version": ARTIFACT_SCHEMA_VERSION,
+        "builder": BUILDER_VERSION,
+        "data_version": factor_data_version(),
+        "window_start_utc": _iso(window_start),
+        "window_end_utc": _iso(window_end),
+        "top_k": top_k,
+        "min_resolved_markets": min_resolved_markets,
+        "min_notional_usd": min_notional_usd,
+        "shrinkage_lambda": shrinkage_lambda,
+        "metrics": list(RANKING_METRICS),
+        "months": periods,
+    }
+
+
+def _period_row(row: dict[str, Any], metric: str) -> dict[str, Any]:
+    def finite(value: Any) -> float | None:
+        if value is None:
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    def value(metric: str) -> Any:
+        return row.get("c_pnl") if metric == "net_pnl_usd" else row.get(metric)
+
+    return {
+        "rank": int(row["rank"]),
+        "wallet": row["wallet"],
+        "metric": metric,
+        "metric_value": finite(value(metric)),
+        "resolved_markets_count": int(row["c_n"]),
+        "total_fills_count": int(row["f_fills"]),
+        "total_notional_usd": finite(row["c_notional"]),
+        "all_notional_usd": finite(row["f_notional"]),
+        "net_pnl_usd": finite(row["c_pnl"]),
+        "raw_roi": finite(row["raw_roi"]),
+        "population_mean_roi": finite(row["population_mean_roi"]),
+        "shrunk_roi": finite(row["shrunk_roi"]),
+        "raw_clv": finite(row["raw_clv"]),
+        "shrunk_clv": finite(row["shrunk_clv"]),
+        "clv_trades_count": int(row["f_clv_c"]),
+        "population_mean_clv": finite(row["population_mean_clv"]),
+        "win_rate": finite(row["win_rate"]),
+        "maker_share": finite(row["maker_share"]),
+        "first_trade_ts_utc": _iso(
+            datetime.fromtimestamp(int(row["f_first"]), tz=timezone.utc)
+        )
+        if row["f_first"] is not None
+        else None,
+        "last_trade_ts_utc": _iso(
+            datetime.fromtimestamp(int(row["f_last"]), tz=timezone.utc)
+        )
+        if row["f_last"] is not None
+        else None,
+    }
+
+
+def _empty_payload(
+    window_start: datetime,
+    window_end: datetime,
+    months: Sequence[datetime],
+    *,
+    top_k: int,
+    min_resolved_markets: int,
+    min_notional_usd: float,
+    shrinkage_lambda: float,
+) -> dict[str, Any]:
+    return {
+        "schema_version": ARTIFACT_SCHEMA_VERSION,
+        "builder": BUILDER_VERSION,
+        "data_version": factor_data_version(),
+        "window_start_utc": _iso(window_start),
+        "window_end_utc": _iso(window_end),
+        "top_k": top_k,
+        "min_resolved_markets": min_resolved_markets,
+        "min_notional_usd": min_notional_usd,
+        "shrinkage_lambda": shrinkage_lambda,
+        "metrics": list(RANKING_METRICS),
+        "months": [
+            {
+                "month": moment.strftime("%Y-%m"),
+                "month_start_utc": _iso(_month_start(_month_index(moment))),
+                "month_end_utc": _iso(moment),
+                "as_of_utc": _iso(moment),
+                "window_start_utc": _iso(window_start),
+                "leaderboards": {metric: [] for metric in RANKING_METRICS},
+            }
+            for moment in months
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Public build / read
+# ---------------------------------------------------------------------------
+
+
+def build_monthly_leaderboards(
+    *,
+    tape_path: Path | None = None,
+    lifecycle_path: Path | None = None,
+    settlement_path: Path | None = None,
+    results_path: Path | None = None,
+    top_k: int = DEFAULT_TOP_K,
+    min_resolved_markets: int = DEFAULT_MIN_RESOLVED_MARKETS,
+    min_notional_usd: float = DEFAULT_MIN_NOTIONAL_USD,
+    shrinkage_lambda: float = DEFAULT_SHRINKAGE_LAMBDA,
+    include_maker: bool = True,
+    include_taker: bool = True,
+    write: bool = True,
+) -> dict[str, Any]:
+    """Build the monthly top-50 artifact under ``var/factors``.
+
+    ``write=False`` is used by the read path when the artifact is absent or its
+    ``data_version`` is stale; the computed payload is still returned.
+    """
+    if top_k < 1:
+        raise ValueError("top_k must be at least 1")
+    if min_resolved_markets < 0:
+        raise ValueError("min_resolved_markets must be >= 0")
+    if min_notional_usd < 0:
+        raise ValueError("min_notional_usd must be >= 0")
+    if shrinkage_lambda < 0:
+        raise ValueError("shrinkage_lambda must be >= 0")
+    if not include_maker and not include_taker:
+        raise ValueError("include_maker and include_taker cannot both be false")
+
+    events, first_ts, last_ts = _compact_events(
+        tape_path=tape_path,
+        lifecycle_path=lifecycle_path,
+        settlement_path=settlement_path,
+        results_path=results_path,
+        include_maker=include_maker,
+        include_taker=include_taker,
+    )
+    cache_dir = Path(config.VAR_DIR) / "cache" / "monthly_leaderboards"
+    conditions, fills = _aggregate(events, cache_dir=cache_dir)
+    payload = _rank_payload(
+        conditions,
+        fills,
+        first_ts=first_ts,
+        last_ts=last_ts,
+        top_k=top_k,
+        min_resolved_markets=min_resolved_markets,
+        min_notional_usd=min_notional_usd,
+        shrinkage_lambda=shrinkage_lambda,
+    )
+    if write:
+        write_metadata_file(
+            Path(config.TRADER_MONTHLY_LEADERBOARDS_PATH),
+            payload,
+        )
+    return payload
+
+
+def _load_artifact() -> dict[str, Any] | None:
+    path = Path(config.TRADER_MONTHLY_LEADERBOARDS_PATH)
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def query_top_traders_monthly(
+    *,
+    metric: str = "shrunk_roi",
+    top_k: int | None = None,
+    min_resolved_markets: int | None = None,
+    min_notional_usd: float | None = None,
+    shrinkage_lambda: float | None = None,
+) -> dict[str, Any]:
+    """Read the monthly leaderboards and project one ranking metric.
+
+    The artifact carries all three frozen metrics so the dashboard can switch
+    without a rebuild.  A missing, stale or parameter-mismatched artifact is
+    rebuilt on demand and written back; a malformed request is rejected before
+    any data is read.
+    """
+    if metric not in RANKING_METRICS:
+        raise ValueError(f"metric must be one of {RANKING_METRICS}, got {metric!r}")
+
+    artifact = _load_artifact()
+    current_version = factor_data_version()
+    source = "stored"
+    changed = False
+    if (
+        artifact is None
+        or artifact.get("data_version") != current_version
+        or artifact.get("schema_version") != ARTIFACT_SCHEMA_VERSION
+    ):
+        changed = True
+    else:
+        if (
+            min_resolved_markets is not None
+            and int(artifact.get("min_resolved_markets") or 0) != int(min_resolved_markets)
+        ):
+            changed = True
+        if (
+            min_notional_usd is not None
+            and float(artifact.get("min_notional_usd") or 0.0)
+            != float(min_notional_usd)
+        ):
+            changed = True
+        if (
+            shrinkage_lambda is not None
+            and float(artifact.get("shrinkage_lambda") or 0.0) != float(shrinkage_lambda)
+        ):
+            changed = True
+    if changed:
+        artifact = build_monthly_leaderboards(
+            top_k=int(top_k) if top_k is not None else DEFAULT_TOP_K,
+            min_resolved_markets=(
+                int(min_resolved_markets)
+                if min_resolved_markets is not None
+                else DEFAULT_MIN_RESOLVED_MARKETS
+            ),
+            min_notional_usd=(
+                float(min_notional_usd)
+                if min_notional_usd is not None
+                else DEFAULT_MIN_NOTIONAL_USD
+            ),
+            shrinkage_lambda=(
+                float(shrinkage_lambda)
+                if shrinkage_lambda is not None
+                else DEFAULT_SHRINKAGE_LAMBDA
+            ),
+            write=True,
+        )
+        source = "rebuilt"
+
+    stored_top_k = int(artifact.get("top_k") or 0)
+    requested_top_k = stored_top_k if top_k is None else int(top_k)
+    if requested_top_k < 1:
+        raise ValueError("top_k must be at least 1")
+    if requested_top_k > stored_top_k:
+        raise ValueError(
+            f"top_k {requested_top_k} exceeds the built leaderboard size "
+            f"{stored_top_k}; rebuild with a larger --top-k"
+        )
+
+    months = []
+    for period in artifact.get("months", []):
+        boards = period.get("leaderboards", {})
+        rows = list(boards.get(metric, []))[:requested_top_k]
+        months.append(
+            {
+                "month": period.get("month"),
+                "month_start_utc": period.get("month_start_utc"),
+                "month_end_utc": period.get("month_end_utc"),
+                "as_of_utc": period.get("as_of_utc"),
+                "window_start_utc": period.get("window_start_utc"),
+                "traders": rows,
+            }
+        )
+
+    return {
+        "schema_version": ARTIFACT_SCHEMA_VERSION,
+        "builder": BUILDER_VERSION,
+        "source": source,
+        "data_version": artifact.get("data_version", current_version),
+        "window_start_utc": artifact.get("window_start_utc"),
+        "window_end_utc": artifact.get("window_end_utc"),
+        "metric": metric,
+        "top_k": requested_top_k,
+        "min_resolved_markets": artifact.get("min_resolved_markets"),
+        "min_notional_usd": artifact.get("min_notional_usd"),
+        "shrinkage_lambda": artifact.get("shrinkage_lambda"),
+        "months": months,
+    }
+
+
+__all__ = [
+    "BUILDER_VERSION",
+    "build_monthly_leaderboards",
+    "month_ends_between",
+    "query_top_traders_monthly",
+]

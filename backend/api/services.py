@@ -910,6 +910,30 @@ def factor_top_traders(
         raise _factor_failure(exc) from exc
 
 
+def factor_top_traders_monthly(
+    *,
+    metric: str = "shrunk_roi",
+    top_k: int | None = None,
+    min_resolved_markets: int | None = None,
+    min_notional_usd: float | None = None,
+    shrinkage_lambda: float | None = None,
+) -> dict[str, Any]:
+    """Cumulative month-end top-trader leaderboards for the whole tape."""
+    from backend.data.factors import query_top_traders_monthly
+
+    _ranking_metric(metric)
+    try:
+        return query_top_traders_monthly(
+            metric=metric,
+            top_k=top_k,
+            min_resolved_markets=min_resolved_markets,
+            min_notional_usd=min_notional_usd,
+            shrinkage_lambda=shrinkage_lambda,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise _factor_failure(exc) from exc
+
+
 def factor_trader_profile(
     wallet: str,
     *,

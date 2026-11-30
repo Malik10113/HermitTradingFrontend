@@ -880,6 +880,56 @@ export interface TopTradersResponse {
   traders: TopTraderRow[];
 }
 
+/**
+ * One wallet on a cumulative month-end leaderboard. Unlike `TopTraderRow` this
+ * row is ranking-only: it carries no factor decomposition or model weights, so
+ * the monthly view cannot imply a score the artifact did not compute.
+ */
+export interface MonthlyTopTraderRow {
+  rank: number;
+  wallet: string;
+  metric: TraderRankingMetric;
+  metric_value: number | null;
+  resolved_markets_count: number;
+  total_fills_count: number;
+  total_notional_usd: number | null;
+  all_notional_usd: number | null;
+  net_pnl_usd: number | null;
+  raw_roi: number | null;
+  population_mean_roi: number | null;
+  shrunk_roi: number | null;
+  raw_clv: number | null;
+  shrunk_clv: number | null;
+  clv_trades_count: number;
+  population_mean_clv: number | null;
+  win_rate: number | null;
+  maker_share: number | null;
+  first_trade_ts_utc: string | null;
+  last_trade_ts_utc: string | null;
+}
+
+export interface MonthlyTopTraderPeriod {
+  month: string;
+  month_start_utc: string;
+  month_end_utc: string;
+  as_of_utc: string;
+  window_start_utc: string;
+  traders: MonthlyTopTraderRow[];
+}
+
+export interface MonthlyTopTradersResponse {
+  data_version: string;
+  source: string;
+  window_start_utc: string;
+  window_end_utc: string;
+  metric: TraderRankingMetric;
+  top_k: number;
+  min_resolved_markets: number;
+  min_notional_usd: number;
+  shrinkage_lambda: number;
+  months: MonthlyTopTraderPeriod[];
+}
+
 export interface TraderFactorContribution {
   factor_id: string;
   label: string;

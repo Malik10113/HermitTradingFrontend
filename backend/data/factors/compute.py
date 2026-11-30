@@ -28,6 +28,7 @@ import math
 from datetime import date, datetime, timezone
 from typing import Any, Sequence
 
+import duckdb
 import numpy as np
 import polars as pl
 
@@ -40,6 +41,15 @@ PRICE_BUCKETS: tuple[str, ...] = ("longshot", "mid", "favourite")
 # Forward markout windows, in seconds, keyed by factor id.
 MARKOUT_HORIZONS: dict[str, int] = {"markout_1h": 3_600, "markout_6h": 21_600}
 LEAD_LAG_HORIZON_S = 3_600
+
+#: Condition-hash chunks for the two global passes (flow context and market
+#: table).  Every (condition, token, wallet) segment lives inside one chunk, so
+#: chunking never changes a value; it bounds the working set on a 15.5M-row tape.
+FLOW_CONTEXT_CHUNKS = 8
+MARKET_TABLE_CHUNKS = 8
+
+#: DuckDB memory cap for the ordered clamp; it spills beyond this.
+CLAMP_MEMORY_LIMIT = "2GB"
 
 _STRING_COLUMNS = (
     "wallet",
@@ -254,64 +264,183 @@ def _window_sums(
     return cumulative[high] - cumulative[low]
 
 
+def _segment_keys(
+    frame: pl.DataFrame, keys: Sequence[str]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Contiguous segment id/start/end for a frame already sorted by ``keys``.
+
+    Returns ``(segment_id, segment_start, segment_end)`` as int64 arrays where
+    ``segment_end`` is exclusive.  One pass over the sorted key columns, no
+    Python-level partition objects.
+    """
+    first = frame.get_column(keys[0])
+    change = first != first.shift(1)
+    for key in keys[1:]:
+        column = frame.get_column(key)
+        change = change | (column != column.shift(1))
+    new_segment = change.fill_null(True).to_numpy()
+    index = np.arange(len(new_segment), dtype=np.int64)
+    segment_id = np.cumsum(new_segment) - 1
+    segment_start = np.maximum.accumulate(np.where(new_segment, index, 0))
+    sizes = np.bincount(segment_id, minlength=int(segment_id.max()) + 1)
+    segment_end = np.minimum(segment_start + sizes[segment_id], len(new_segment))
+    return segment_id, segment_start, segment_end
+
+
+def _segment_window_sums(
+    timestamps: np.ndarray,
+    values: np.ndarray,
+    segment_id: np.ndarray,
+    segment_start: np.ndarray,
+    segment_end: np.ndarray,
+    lo_offset: int,
+    hi_offset: int,
+) -> np.ndarray:
+    """Per-segment window sums, vectorised over the whole array.
+
+    Equivalent to :func:`_window_sums` inside each segment: the offset bounds
+    are looked up on a monotone ``segment*2**32 + timestamp`` key and clamped to
+    the segment, so a window never reads a neighbouring segment.
+    """
+    if len(timestamps) == 0:
+        return np.zeros(0, dtype=np.float64)
+    base = (segment_id.astype(np.int64) << 32) + timestamps.astype(np.int64)
+    cumulative = np.concatenate(([0.0], np.cumsum(values, dtype=np.float64)))
+    low = np.searchsorted(base, base + lo_offset, side="left")
+    high = np.searchsorted(base, base + hi_offset, side="right")
+    low = np.clip(low, segment_start, segment_end)
+    high = np.clip(high, segment_start, segment_end)
+    return cumulative[high] - cumulative[low]
+
+
 def _attach_flow_context(df: pl.DataFrame) -> pl.DataFrame:
     """Attach previous price, forward flow and concurrent crowd flow per event.
 
     All of these read trades at or before ``as_of`` only, so they cannot leak
     future information; the forward window is additionally guarded by the
     caller when a trade's window is not fully observed.
+
+    The computation is vectorised: a condition-hash chunk, one sort per grouping
+    level and O(n) numpy passes, instead of millions of Python partitions.
     """
     n_rows = df.height
     previous_price = np.full(n_rows, np.nan)
-    future_flow = np.full(n_rows, np.nan)
-    trailing_flow = np.full(n_rows, np.nan)
-    trailing_abs = np.full(n_rows, np.nan)
-
-    for _, part in df.with_row_index("_row").partition_by(
-        ["condition_id", "token_symbol"], as_dict=True, include_key=False
-    ).items():
-        part = part.sort("timestamp")
-        rows = part["_row"].to_numpy()
-        timestamps = part["timestamp"].to_numpy()
-        prices = part["exec_price"].to_numpy()
-        signed = part["_signed_usd"].to_numpy()
-
-        first_at_ts = np.searchsorted(timestamps, timestamps, side="left")
-        for position, row in enumerate(rows):
-            index = int(first_at_ts[position])
-            if index > 0:
-                previous_price[row] = prices[index - 1]
-
-        total_forward = _window_sums(timestamps, signed, 0, LEAD_LAG_HORIZON_S)
-        total_trailing = _window_sums(timestamps, signed, -LEAD_LAG_HORIZON_S, 0)
-        total_abs = _window_sums(
-            timestamps, np.abs(signed), -LEAD_LAG_HORIZON_S, 0
+    if n_rows == 0:
+        return df.with_columns(
+            [
+                pl.Series("_previous_price", previous_price, dtype=pl.Float64),
+                pl.Series("_future_flow", np.full(n_rows, np.nan), dtype=pl.Float64),
+                pl.Series("_trailing_net_flow", np.full(n_rows, np.nan), dtype=pl.Float64),
+                pl.Series("_trailing_abs_flow", np.full(n_rows, np.nan), dtype=pl.Float64),
+            ]
         )
 
-        own_forward = np.zeros(len(rows))
-        own_trailing = np.zeros(len(rows))
-        own_abs = np.zeros(len(rows))
-        positions = np.arange(len(rows))
-        for _, wallet_part in part.with_columns(
-            pl.Series("_pos", positions)
-        ).partition_by("wallet", as_dict=True, include_key=False).items():
-            wallet_part = wallet_part.sort("timestamp")
-            wallet_positions = wallet_part["_pos"].to_numpy()
-            wallet_timestamps = wallet_part["timestamp"].to_numpy()
-            wallet_signed = wallet_part["_signed_usd"].to_numpy()
-            own_forward[wallet_positions] = _window_sums(
-                wallet_timestamps, wallet_signed, 0, LEAD_LAG_HORIZON_S
-            )
-            own_trailing[wallet_positions] = _window_sums(
-                wallet_timestamps, wallet_signed, -LEAD_LAG_HORIZON_S, 0
-            )
-            own_abs[wallet_positions] = _window_sums(
-                wallet_timestamps, np.abs(wallet_signed), -LEAD_LAG_HORIZON_S, 0
-            )
+    indexed = df.with_row_index("_row")
+    crowd_forward = np.empty(n_rows, dtype=np.float64)
+    crowd_trailing = np.empty(n_rows, dtype=np.float64)
+    crowd_abs = np.empty(n_rows, dtype=np.float64)
+    own_forward = np.empty(n_rows, dtype=np.float64)
+    own_trailing = np.empty(n_rows, dtype=np.float64)
+    own_abs = np.empty(n_rows, dtype=np.float64)
 
-        future_flow[rows] = total_forward - own_forward
-        trailing_flow[rows] = total_trailing - own_trailing
-        trailing_abs[rows] = total_abs - own_abs
+    bucket = pl.col("condition_id").hash(seed=0) % FLOW_CONTEXT_CHUNKS
+    for chunk in range(FLOW_CONTEXT_CHUNKS):
+        part = indexed.filter(bucket == chunk)
+        if part.height == 0:
+            continue
+        part = part.select(
+            "condition_id",
+            "token_symbol",
+            "timestamp",
+            "exec_price",
+            "_signed_usd",
+            "wallet",
+            "_row",
+        )
+        crowd = part.select(
+            "condition_id",
+            "token_symbol",
+            "timestamp",
+            "exec_price",
+            "_signed_usd",
+            "_row",
+        ).sort(["condition_id", "token_symbol", "timestamp"], maintain_order=True)
+        crowd_rows = crowd["_row"].to_numpy()
+        timestamps = crowd["timestamp"].to_numpy()
+        prices = crowd["exec_price"].to_numpy()
+        signed = crowd["_signed_usd"].to_numpy()
+        seg_id, seg_start, seg_end = _segment_keys(
+            crowd, ("condition_id", "token_symbol")
+        )
+
+        ts_change = np.empty(len(timestamps), dtype=bool)
+        ts_change[0] = True
+        ts_change[1:] = timestamps[1:] != timestamps[:-1]
+        new_seg = np.empty(len(timestamps), dtype=bool)
+        new_seg[0] = True
+        new_seg[1:] = seg_id[1:] != seg_id[:-1]
+        first_at_ts = np.maximum.accumulate(
+            np.where(ts_change | new_seg, np.arange(len(timestamps)), 0)
+        )
+        has_prior = first_at_ts > seg_start
+        previous_price[crowd_rows] = np.where(
+            has_prior, prices[np.maximum(first_at_ts - 1, 0)], np.nan
+        )
+        crowd_forward[crowd_rows] = _segment_window_sums(
+            timestamps, signed, seg_id, seg_start, seg_end, 0, LEAD_LAG_HORIZON_S
+        )
+        crowd_trailing[crowd_rows] = _segment_window_sums(
+            timestamps, signed, seg_id, seg_start, seg_end, -LEAD_LAG_HORIZON_S, 0
+        )
+        crowd_abs[crowd_rows] = _segment_window_sums(
+            timestamps,
+            np.abs(signed),
+            seg_id,
+            seg_start,
+            seg_end,
+            -LEAD_LAG_HORIZON_S,
+            0,
+        )
+        del crowd, ts_change, new_seg, first_at_ts, has_prior, timestamps, prices
+
+        own = part.select(
+            "condition_id",
+            "token_symbol",
+            "timestamp",
+            "_signed_usd",
+            "wallet",
+            "_row",
+        ).sort(
+            ["condition_id", "token_symbol", "wallet", "timestamp"],
+            maintain_order=True,
+        )
+        own_rows = own["_row"].to_numpy()
+        own_ts = own["timestamp"].to_numpy()
+        own_signed = own["_signed_usd"].to_numpy()
+        own_seg, own_start, own_end = _segment_keys(
+            own, ("condition_id", "token_symbol", "wallet")
+        )
+        own_forward[own_rows] = _segment_window_sums(
+            own_ts, own_signed, own_seg, own_start, own_end, 0, LEAD_LAG_HORIZON_S
+        )
+        own_trailing[own_rows] = _segment_window_sums(
+            own_ts, own_signed, own_seg, own_start, own_end, -LEAD_LAG_HORIZON_S, 0
+        )
+        own_abs[own_rows] = _segment_window_sums(
+            own_ts,
+            np.abs(own_signed),
+            own_seg,
+            own_start,
+            own_end,
+            -LEAD_LAG_HORIZON_S,
+            0,
+        )
+        del own, part, own_ts, own_signed
+
+    future_flow = crowd_forward - own_forward
+    trailing_flow = crowd_trailing - own_trailing
+    trailing_abs = crowd_abs - own_abs
+    del crowd_forward, crowd_trailing, crowd_abs, own_forward, own_trailing, own_abs
 
     return df.with_columns(
         [
@@ -354,20 +483,27 @@ def _normalise_events(events: pl.DataFrame) -> pl.DataFrame:
     df = _epoch_seconds(df, "resolved_ts")
     df = _epoch_seconds(df, "actual_kickoff_utc")
 
-    df = df.with_columns(
-        [
-            pl.col(column).cast(pl.Utf8).alias(column) for column in _STRING_COLUMNS
-        ]
-        + [
-            pl.col(column).cast(pl.Float64, strict=False).alias(column)
-            for column in _FLOAT_COLUMNS
-        ]
-        + [
-            pl.col("timestamp").cast(pl.Int64, strict=False).alias("timestamp"),
-            pl.col("resolved_ts").cast(pl.Int64, strict=False).alias("resolved_ts"),
-            pl.col("actual_kickoff_utc").cast(pl.Int64, strict=False).alias("actual_kickoff_utc"),
-        ]
-    )
+    # Cast only the columns whose dtype actually differs: casting an already
+    # ``Utf8``/``Float64`` column to itself materialises a fresh buffer, which on
+    # a 15.5M-row table means gigabytes of needless copies.
+    schema = df.schema
+    casts = [
+        pl.col(column).cast(pl.Utf8).alias(column)
+        for column in _STRING_COLUMNS
+        if schema.get(column) != pl.Utf8
+    ]
+    casts += [
+        pl.col(column).cast(pl.Float64, strict=False).alias(column)
+        for column in _FLOAT_COLUMNS
+        if schema.get(column) != pl.Float64
+    ]
+    casts += [
+        pl.col(column).cast(pl.Int64, strict=False).alias(column)
+        for column in _INT_COLUMNS
+        if schema.get(column) != pl.Int64
+    ]
+    if casts:
+        df = df.with_columns(casts)
 
     df = df.with_columns(
         [
@@ -426,25 +562,26 @@ def _normalise_events(events: pl.DataFrame) -> pl.DataFrame:
 
     # Pre-kickoff closing price from the last observed pre-match trade, and CLV
     # from it, only when the caller did not supply them.
-    price_grid = (
-        df.filter(
-            pl.col("actual_kickoff_utc").is_not_null()
-            & pl.col("exec_price").is_not_null()
-            & (pl.col("timestamp") < pl.col("actual_kickoff_utc"))
+    if df["close_token_price"].null_count():
+        price_grid = (
+            df.filter(
+                pl.col("actual_kickoff_utc").is_not_null()
+                & pl.col("exec_price").is_not_null()
+                & (pl.col("timestamp") < pl.col("actual_kickoff_utc"))
+            )
+            .sort(["condition_id", "token_symbol", "timestamp"])
+            .group_by(["condition_id", "token_symbol"])
+            .agg(pl.col("exec_price").last().alias("_derived_close"))
         )
-        .sort(["condition_id", "token_symbol", "timestamp"])
-        .group_by(["condition_id", "token_symbol"])
-        .agg(pl.col("exec_price").last().alias("_derived_close"))
-    )
-    if price_grid.height:
-        df = df.join(price_grid, on=["condition_id", "token_symbol"], how="left")
-    else:
-        df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias("_derived_close"))
-    df = df.with_columns(
-        pl.coalesce(pl.col("close_token_price"), pl.col("_derived_close")).alias(
-            "close_token_price"
+        if price_grid.height:
+            df = df.join(price_grid, on=["condition_id", "token_symbol"], how="left")
+        else:
+            df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias("_derived_close"))
+        df = df.with_columns(
+            pl.coalesce(pl.col("close_token_price"), pl.col("_derived_close")).alias(
+                "close_token_price"
+            )
         )
-    )
     df = df.with_columns(
         pl.coalesce(
             pl.col("clv"),
@@ -503,35 +640,80 @@ def _clamped_token_flows(df: pl.DataFrame) -> pl.DataFrame:
     reduces the position to zero.  It never opens a short or credits proceeds
     for tokens the wallet did not own, so no naked-short profit can be
     fabricated (``AGENTS.md`` section 5).
+
+    The ordered running sums are evaluated by DuckDB: Polars' window functions
+    recompute the group keys for every expression and take minutes per snapshot,
+    while DuckDB keeps the same partitioned/ordered semantics in one pass and
+    spills to disk under its memory cap.  The per-row ``_effective_tokens`` /
+    ``_effective_cost`` are joined back by row index, so every downstream
+    aggregate is unchanged.
     """
-    group = ["wallet", "condition_id", "token_symbol"]
-    ordered = df.with_columns(pl.int_range(pl.len()).alias("_seq")).sort(
-        group + ["timestamp", "_seq"], maintain_order=True
+    narrow = df.with_row_index("_idx")
+    session = narrow.select(
+        "_idx",
+        "wallet",
+        "condition_id",
+        "token_symbol",
+        "timestamp",
+        "signed_tokens",
+        "cost_usd",
     )
-    # A null or zero ``signed_tokens`` contributes no position change and no
-    # cost: without the fill the cumulative sum would turn null for the rest of
-    # the wallet, and pricing a token-less fill would inflate the cost basis.
-    quantity = pl.col("signed_tokens").fill_null(0.0)
-    cumulative = quantity.cum_sum().over(group)
-    # The barrier includes zero, so an all-buy sequence keeps its full
-    # positive position: subtract ``min(0, running min)``.
-    floor = pl.min_horizontal(cumulative.cum_min().over(group), pl.lit(0.0))
-    position = cumulative - floor
-    previous = position.shift(1).over(group).fill_null(0.0)
-    delta = position - previous
-    sold = pl.when(quantity < 0).then(-delta).otherwise(0.0)
-    effective_cost = (
-        pl.when(quantity < 0)
-        .then(pl.col("cost_usd") * (sold / quantity.abs()))
-        .when(quantity == 0)
-        .then(0.0)
-        .otherwise(pl.col("cost_usd"))
-        .fill_null(0.0)
-    )
-    return ordered.with_columns(
-        delta.alias("_effective_tokens"),
-        effective_cost.alias("_effective_cost"),
-    )
+    connection = duckdb.connect()
+    try:
+        connection.execute("SET TimeZone='UTC'")
+        connection.execute(f"SET memory_limit='{CLAMP_MEMORY_LIMIT}'")
+        connection.execute("SET threads=2")
+        connection.register("events", session)
+        clamped = connection.sql(
+            """
+            WITH ordered AS (
+                SELECT *, row_number() OVER () AS _seq FROM events
+            ),
+            cum AS (
+                SELECT *,
+                  sum(coalesce(signed_tokens, 0.0)) OVER w AS cum
+                FROM ordered
+                WINDOW w AS (
+                  PARTITION BY wallet, condition_id, token_symbol
+                  ORDER BY timestamp, _seq
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                )
+            ),
+            pos AS (
+                SELECT *,
+                  cum - least(0.0, min(cum) OVER w) AS position
+                FROM cum
+                WINDOW w AS (
+                  PARTITION BY wallet, condition_id, token_symbol
+                  ORDER BY timestamp, _seq
+                  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                )
+            ),
+            deltas AS (
+                SELECT _idx, signed_tokens, cost_usd,
+                  position - coalesce(lag(position) OVER w, 0.0) AS delta
+                FROM pos
+                WINDOW w AS (
+                  PARTITION BY wallet, condition_id, token_symbol
+                  ORDER BY timestamp, _seq
+                )
+            )
+            SELECT _idx,
+              delta AS _effective_tokens,
+              coalesce(
+                CASE
+                  WHEN coalesce(signed_tokens, 0.0) < 0
+                    THEN cost_usd * ((-delta) / abs(signed_tokens))
+                  WHEN coalesce(signed_tokens, 0.0) = 0 THEN 0.0
+                  ELSE cost_usd
+                END, 0.0) AS _effective_cost
+            FROM deltas
+            ORDER BY _idx
+            """
+        ).pl()
+    finally:
+        connection.close()
+    return narrow.join(clamped, on="_idx", how="left").drop("_idx")
 
 
 def _market_table(df: pl.DataFrame, as_of_ts: int) -> pl.DataFrame:
@@ -553,33 +735,58 @@ def _market_table(df: pl.DataFrame, as_of_ts: int) -> pl.DataFrame:
             }
         )
 
-    flows = _clamped_token_flows(df)
-    by_token = flows.group_by(["wallet", "condition_id", "token_symbol"]).agg(
-        pl.col("_effective_tokens").sum().alias("_net_tokens"),
-        pl.col("_effective_cost").sum().alias("_net_cash"),
-        pl.col("usd_amount").sum().alias("_usd"),
-        (pl.col("exec_price") * pl.col("usd_amount")).sum().alias("_price_usd"),
-        pl.col("token_settlement").max().alias("_settlement"),
-        pl.col("resolved_ts").max().alias("_resolved_ts"),
-        pl.col("league").first().alias("league"),
-        pl.col("leg").first().alias("leg"),
+    # Conditions are hashed into chunks so the clamp's sort/join stays small; a
+    # (wallet, condition, token) group never straddles two chunks.
+    columns = (
+        "wallet",
+        "condition_id",
+        "token_symbol",
+        "timestamp",
+        "signed_tokens",
+        "cost_usd",
+        "token_settlement",
+        "usd_amount",
+        "exec_price",
+        "resolved_ts",
+        "league",
+        "leg",
     )
-    by_token = by_token.with_columns(
-        pl.when(pl.col("_settlement").is_not_null())
-        .then(pl.col("_net_tokens") * pl.col("_settlement") - pl.col("_net_cash"))
-        .otherwise(None)
-        .alias("_pnl")
-    )
-
-    market = by_token.group_by(["wallet", "condition_id"]).agg(
-        pl.col("_pnl").sum().alias("pnl"),
-        pl.col("_pnl").null_count().alias("_missing_pnl"),
-        pl.col("_usd").sum().alias("notional"),
-        pl.col("_price_usd").sum().alias("_price_usd"),
-        pl.col("_resolved_ts").max().alias("resolved_ts"),
-        pl.col("league").first().alias("league"),
-        pl.col("leg").first().alias("leg"),
-    )
+    bucket = pl.col("condition_id").hash(seed=0) % MARKET_TABLE_CHUNKS
+    narrow = df.select(*columns)
+    parts: list[pl.DataFrame] = []
+    for chunk in range(MARKET_TABLE_CHUNKS):
+        chunk_df = narrow.filter(bucket == chunk)
+        if chunk_df.height == 0:
+            continue
+        flows = _clamped_token_flows(chunk_df)
+        by_token = flows.group_by(["wallet", "condition_id", "token_symbol"]).agg(
+            pl.col("_effective_tokens").sum().alias("_net_tokens"),
+            pl.col("_effective_cost").sum().alias("_net_cash"),
+            pl.col("usd_amount").sum().alias("_usd"),
+            (pl.col("exec_price") * pl.col("usd_amount")).sum().alias("_price_usd"),
+            pl.col("token_settlement").max().alias("_settlement"),
+            pl.col("resolved_ts").max().alias("_resolved_ts"),
+            pl.col("league").first().alias("league"),
+            pl.col("leg").first().alias("leg"),
+        )
+        by_token = by_token.with_columns(
+            pl.when(pl.col("_settlement").is_not_null())
+            .then(pl.col("_net_tokens") * pl.col("_settlement") - pl.col("_net_cash"))
+            .otherwise(None)
+            .alias("_pnl")
+        )
+        market = by_token.group_by(["wallet", "condition_id"]).agg(
+            pl.col("_pnl").sum().alias("pnl"),
+            pl.col("_pnl").null_count().alias("_missing_pnl"),
+            pl.col("_usd").sum().alias("notional"),
+            pl.col("_price_usd").sum().alias("_price_usd"),
+            pl.col("_resolved_ts").max().alias("resolved_ts"),
+            pl.col("league").first().alias("league"),
+            pl.col("leg").first().alias("leg"),
+        )
+        parts.append(market)
+        del flows, by_token, chunk_df
+    market = pl.concat(parts, how="vertical_relaxed") if parts else pl.DataFrame()
     market = market.with_columns(
         (pl.col("pnl") / pl.col("notional").clip(lower_bound=1e-9)).alias("roi"),
         (pl.col("_price_usd") / pl.col("notional").clip(lower_bound=1e-9)).alias("price"),
@@ -620,7 +827,13 @@ def _market_table(df: pl.DataFrame, as_of_ts: int) -> pl.DataFrame:
 def _population_context(
     df: pl.DataFrame, market: pl.DataFrame, as_of_ts: int
 ) -> dict[str, Any]:
-    resolved = market.filter(pl.col("resolved")) if market.height else market
+    resolved = (
+        market.select("league", "leg", "bucket", "roi", "resolved")
+        .filter(pl.col("resolved"))
+        .drop("resolved")
+        if market.height
+        else market
+    )
     context: dict[str, Any] = {
         "roi": _mean(resolved["roi"].to_list()) if resolved.height else None,
         "league": {},
@@ -640,8 +853,9 @@ def _population_context(
                 if label is not None:
                     context[group][str(label)] = _mean(part["roi"].to_list())
 
-    pre = df.filter(pl.col("phase") == "pre_match")
-    post = df.filter(pl.col("phase") != "pre_match")
+    pre = df.select(
+        "phase", "actual_kickoff_utc", "clv", "usd_amount"
+    ).filter(pl.col("phase") == "pre_match")
     if pre.height:
         gated = pre.with_columns(
             pl.when(
@@ -657,10 +871,17 @@ def _population_context(
     context["pre_clv"] = _weighted_mean(
         gated["_gated_clv"].to_list(), gated["usd_amount"].to_list()
     )
+    pre = None
+    gated = None
+
+    post = df.select(
+        "phase", "markout_1h", "markout_6h", "usd_amount"
+    ).filter(pl.col("phase") != "pre_match")
     markout = post["markout_1h"].to_list()
     if all(not _finite(value) for value in markout):
         markout = post["markout_6h"].to_list()
     context["inplay_markout"] = _weighted_mean(markout, post["usd_amount"].to_list())
+    post = None
 
     # Participation share for the liquidity factor: total USD per condition.
     # The tape explodes every fill into a maker and a taker event carrying the
@@ -668,9 +889,13 @@ def _population_context(
     # taker leg only; fall back to the full frame when no role is recorded so a
     # caller that supplies un-exploded events still gets a correct total.
     if df.height:
-        volume_df = df
-        if "role" in df.columns:
-            takers = df.filter(pl.col("role") == "taker")
+        volume_df = df.select(
+            "condition_id",
+            "usd_amount",
+            *(["role"] if "role" in df.columns else []),
+        )
+        if "role" in volume_df.columns:
+            takers = volume_df.filter(pl.col("role") == "taker")
             if takers.height:
                 volume_df = takers
         totals = volume_df.group_by("condition_id").agg(
@@ -688,7 +913,13 @@ def _population_context(
 
     # Market baseline token price for the Brier factor: the closing price when
     # known, else the cross-wallet notional-weighted mean execution price.
-    baseline = df.filter(pl.col("exec_price").is_not_null()).group_by(
+    baseline = df.select(
+        "condition_id",
+        "token_symbol",
+        "exec_price",
+        "usd_amount",
+        "close_token_price",
+    ).filter(pl.col("exec_price").is_not_null()).group_by(
         ["condition_id", "token_symbol"]
     ).agg(
         pl.col("close_token_price").max().alias("_close"),
@@ -1079,6 +1310,7 @@ def compute_trader_factors_as_of(
     *,
     wallets: Sequence[str] | None = None,
     shrinkage_lambda: float = DEFAULT_SHRINKAGE_LAMBDA,
+    assume_sorted: bool = False,
 ) -> pl.DataFrame:
     """Compute all 18 core factors for each wallet as of ``as_of``.
 
@@ -1113,10 +1345,20 @@ def compute_trader_factors_as_of(
 
     raw_events = _resolve_events(events, as_of_ts)
     normalised = _normalise_events(raw_events)
+    # Release the raw frame before the aggregation copies: the caller may have
+    # handed the argument over inline, so this is often the only reference.
+    raw_events = None
+    events = None
 
-    if normalised.height:
+    # Filtering an already-bounded frame is a full-buffer copy; only cut when a
+    # row actually exceeds the cutoff.
+    if normalised.height and int(normalised["timestamp"].max()) > as_of_ts:
         normalised = normalised.filter(pl.col("timestamp") <= as_of_ts)
-    normalised = normalised.sort(["wallet", "condition_id", "timestamp"])
+    # ``assume_sorted`` lets a streaming caller hand over the event cache in its
+    # canonical ``(wallet, condition_id, timestamp, …)`` order and skip the
+    # 15.5M-row sort copy.  Ordering inside each wallet is unchanged.
+    if not assume_sorted:
+        normalised = normalised.sort(["wallet", "condition_id", "timestamp"])
 
     normalised = _attach_flow_context(normalised)
 
@@ -1138,35 +1380,13 @@ def compute_trader_factors_as_of(
     )
     computation_cohort = list(requested) if requested is not None else population
 
-    # Partition both frames once instead of scanning the full frame for every
-    # wallet in the loop: O(N) for the whole cohort, not O(W * N).
-    events_by_wallet = (
-        {
-            str(key[0]): frame
-            for key, frame in normalised.partition_by(
-                "wallet", as_dict=True
-            ).items()
-        }
-        if normalised.height
-        else {}
-    )
-    market_by_wallet = (
-        {
-            str(key[0]): frame
-            for key, frame in market.partition_by("wallet", as_dict=True).items()
-        }
-        if market.height
-        else {}
-    )
-
+    # One wallet at a time: a requested cohort is a slice of the ranked traders,
+    # whose fills can be a large share of the tape, so partitioning them all at
+    # once would hold a second copy of the whole frame.
     rows: list[dict[str, Any]] = []
     for wallet in computation_cohort:
-        wallet_df = events_by_wallet.get(wallet)
-        if wallet_df is None:
-            wallet_df = normalised.head(0)
-        wallet_market = market_by_wallet.get(wallet)
-        if wallet_market is None:
-            wallet_market = market.head(0)
+        wallet_df = normalised.filter(pl.col("wallet") == wallet)
+        wallet_market = market.filter(pl.col("wallet") == wallet)
         row = _wallet_factors(
             wallet_df, wallet_market, context, normalised, lam, as_of_ts
         )

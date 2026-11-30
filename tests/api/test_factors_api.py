@@ -134,6 +134,14 @@ def test_trader_profile_exposes_factors_leagues_and_markets(client) -> None:
 
     assert body["wallet"] == "0xalpha"
     assert body["summary"]["wallet"] == "0xalpha"
+    assert body["summary"]["predicted_alpha"] is not None
+    assert body["summary"]["factor_completeness"] is not None
+    leaderboard = _traders(client)
+    ranked = next(row for row in leaderboard if row["wallet"] == "0xalpha")
+    for row in body["factor_breakdown"]:
+        assert (
+            row["z_score"] == ranked["factor_z_scores"][row["factor_id"]]
+        ), row["factor_id"]
     assert body["as_of_utc"].endswith("Z")
     assert body["data_version"].startswith("sha256:")
     assert len(body["factor_breakdown"]) == len(CORE_18_FACTORS)

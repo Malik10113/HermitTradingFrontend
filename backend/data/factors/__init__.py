@@ -62,8 +62,11 @@ DEFAULT_MIN_RESOLVED_MARKETS: int = 20
 DEFAULT_MIN_NOTIONAL_USD: float = 1000.0
 DEFAULT_TOP_K: int = 50
 
-# Walk-forward split.  Training may use anything up to and including the train
-# end; the holdout is revealed only through the existing holdout ledger.
+# Walk-forward split.  The factor model uses a fixed walk-forward window
+# (``resolved_ts <= 2026-05-31``) plus a summer/fall out-of-sample window
+# (``2026-06-01`` .. ``2026-09-30``), reported in
+# ``FactorModelSummaryResponse``.  Backtest *run* holdout reveals are a
+# separate concern and use the backtest holdout ledger.
 TRAIN_END_UTC: str = "2026-05-31T23:59:59Z"
 HOLDOUT_START_UTC: str = "2026-06-01T00:00:00Z"
 HOLDOUT_END_UTC: str = "2026-09-30T23:59:59Z"

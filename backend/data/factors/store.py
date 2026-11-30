@@ -42,6 +42,7 @@ from . import (
     DEFAULT_TOP_K,
     FACTOR_DEFINITIONS,
     FACTOR_IDS,
+    HOLDOUT_END_UTC,
     RANKING_METRICS,
 )
 from .compute import _clamped_token_flows, compute_trader_factors_as_of
@@ -388,8 +389,15 @@ def _fit_from_events(
     shrinkage_lambda: float,
     l2_alpha: float,
     l1_ratio: float,
+    as_of_ts: int | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[datetime]]:
     moments = _snapshot_moments(events, None)
+    if as_of_ts is not None:
+        # Features may only use checkpoints known at the causal cutoff, and a
+        # fit may only learn from outcomes the cutoff had already resolved.
+        moments = [
+            moment for moment in moments if int(moment.timestamp()) <= as_of_ts
+        ]
     factor_frames = [
         _factor_rows(
             events,
@@ -410,6 +418,15 @@ def _fit_from_events(
         shrinkage_lambda=shrinkage_lambda,
         factor_frames=factor_frames,
     )
+    if as_of_ts is not None:
+        # A causal early ``as_of`` must not see an outcome resolved after it,
+        # so the regression panel is cut on the outcome timestamp.
+        observations = [
+            row
+            for row in observations
+            if _finite(row.get("resolved_ts")) is not None
+            and int(row["resolved_ts"]) <= as_of_ts
+        ]
     fit = _fit_panel(observations, target=target, l2_alpha=l2_alpha, l1_ratio=l1_ratio)
     return fit, observations, moments
 
@@ -437,10 +454,22 @@ def _model_fit(
     shrinkage_lambda: float = DEFAULT_SHRINKAGE_LAMBDA,
     l2_alpha: float = 10.0,
     l1_ratio: float = 0.0,
+    as_of: str | int | float | datetime | None = None,
 ) -> dict[str, Any]:
-    cached = _load_model_fit()
-    if cached is not None and cached.get("target") in (None, target):
-        return cached
+    as_of_ts = None if as_of is None else int(as_utc(as_of).timestamp())
+    holdout_end_ts = int(as_utc(HOLDOUT_END_UTC).timestamp())
+    # The stored fit is the full walk-forward object.  It is only reusable
+    # when it was built from the current data version and the caller is not
+    # asking for an earlier, causal cutoff.
+    reusable = as_of_ts is None or as_of_ts >= holdout_end_ts
+    if reusable:
+        cached = _load_model_fit()
+        if (
+            cached is not None
+            and cached.get("target") in (None, target)
+            and cached.get("data_version") == factor_data_version()
+        ):
+            return cached
     fit, _observations, _moments = _fit_from_events(
         events,
         target=target,
@@ -450,6 +479,7 @@ def _model_fit(
         shrinkage_lambda=shrinkage_lambda,
         l2_alpha=l2_alpha,
         l1_ratio=l1_ratio,
+        as_of_ts=None if reusable else as_of_ts,
     )
     return fit
 
@@ -949,11 +979,25 @@ def get_trader_profile(
     if not owns.height:
         raise KeyError(f"wallet {wallet!r} has no trades at or before {_iso(moment)}")
 
-    # Compute the full active cohort so ``*_z`` (and therefore every
-    # ``contribution``) is a true population z-score; then pick this wallet's
-    # row.  Requesting ``wallets=[wallet]`` would standardise against a single
-    # wallet and zero every contribution.
-    factors = compute_trader_factors_as_of(moment, events, wallets=None)
+    # Score the same top-50 ranked cohort ``query_top_traders`` uses, with the
+    # requested wallet appended so a profile is always computable.  Computing
+    # the whole tape here would be O(all wallets) for one row and would make
+    # the profile z-scores incomparable with the leaderboard.
+    ranking = rank_top_traders_as_of(
+        moment,
+        events,
+        metric=metric,
+        top_k=DEFAULT_TOP_K,
+        min_resolved_markets=0,
+        min_notional_usd=0.0,
+    )
+    cohort_wallets = [row["wallet"] for row in ranking]
+    if wallet not in cohort_wallets:
+        cohort_wallets.append(wallet)
+
+    factors = compute_trader_factors_as_of(
+        moment, events, wallets=cohort_wallets
+    )
     factor_row = next(
         (
             row
@@ -962,21 +1006,48 @@ def get_trader_profile(
         ),
         {},
     )
-
-    ranking = rank_top_traders_as_of(
-        moment,
-        events,
-        metric=metric,
-        top_k=1_000_000,
-        min_resolved_markets=0,
-        min_notional_usd=0.0,
-    )
     ranked_row = next(
         (row for row in ranking if row["wallet"] == wallet), None
     )
     summary = _profile_summary(ranked_row, factor_row, wallet, metric=metric)
 
     fit = _model_fit(events, target="composite")
+    scored = score_traders_and_consensus(
+        _scoring_panel(events, factors, moment),
+        fit,
+        fills=_consensus_fills(events, moment),
+        as_of_ts=moment,
+    )
+    score = next(
+        (
+            item
+            for item in scored["trader_scores"]
+            if item.get("wallet") == wallet
+        ),
+        {},
+    )
+    # Mirror ``query_top_traders`` exactly: the profile summary carries the
+    # same score and factor fields, so the UI never shows "not available"
+    # for a value the leaderboard already computed.
+    summary.update(
+        {
+            "predicted_alpha": score.get("predicted_alpha"),
+            "confidence_score": score.get("confidence_score"),
+            "composite_skill_score": score.get("composite_skill_score"),
+            "normalized_weight": score.get("normalized_weight"),
+            "best_league": factor_row.get("best_league"),
+            "best_leg": factor_row.get("best_leg"),
+            "best_price_bucket": factor_row.get("best_price_bucket"),
+            "factors": {
+                fid: factor_row.get(fid) for fid in CORE_18_FACTORS
+            },
+            "factor_z_scores": {
+                fid: factor_row.get(f"{fid}_z") for fid in CORE_18_FACTORS
+            },
+            "factor_completeness": factor_row.get("factor_completeness"),
+        }
+    )
+
     betas = {
         str(item.get("factor_id")): float(item.get("beta") or 0.0)
         for item in fit.get("factors", [])
@@ -1115,10 +1186,14 @@ def get_factor_model_summary(
     as_of: str | int | float | datetime | None = None,
     target: str = "composite",
 ) -> dict[str, Any]:
-    """Return the stored fit, estimating it on demand when the cache is cold."""
-    del as_of  # the fit is a single walk-forward object; as_of does not refit it
+    """Return the stored fit, estimating it on demand when the cache is cold.
+
+    An ``as_of`` earlier than the fixed holdout end fits the regression panel
+    on outcomes resolved by that moment only; at or after it the single full
+    walk-forward fit is reused.
+    """
     events = _load_events()
-    fit = _model_fit(events, target=target)
+    fit = _model_fit(events, target=target, as_of=as_of)
 
     estimator = fit.get("estimator")
     if isinstance(estimator, dict):  # legacy shape: {l2_alpha, l1_ratio, ...}

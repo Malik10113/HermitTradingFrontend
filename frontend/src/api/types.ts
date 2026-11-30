@@ -791,3 +791,202 @@ export interface CancelExperimentResponse {
   experiment_id: string;
   cancelled: string[];
 }
+
+/* ------------------------------------------------------------------------- *
+ * Top-trader factor model (GET /api/factors/*)
+ *
+ * A `TopTraderRow` is a wallet's as-of snapshot; every metric is nullable
+ * because the ranking calls return a wallet that has too few resolved markets
+ * to evaluate. Null means "not available", never zero.
+ * ------------------------------------------------------------------------- */
+
+export type TraderRankingMetric = "shrunk_roi" | "net_pnl_usd" | "shrunk_clv";
+
+export const TRADER_RANKING_METRICS: TraderRankingMetric[] = [
+  "shrunk_roi",
+  "net_pnl_usd",
+  "shrunk_clv",
+];
+
+export type FactorGroup =
+  | "skill"
+  | "timing"
+  | "sizing"
+  | "specialisation"
+  | "crowd"
+  | "risk"
+  | "execution";
+
+export const FACTOR_GROUPS: FactorGroup[] = [
+  "skill",
+  "timing",
+  "sizing",
+  "specialisation",
+  "crowd",
+  "risk",
+  "execution",
+];
+
+export interface FactorDefinition {
+  id: string;
+  label: string;
+  group: FactorGroup;
+  /** Stored unit: `pts` (price points), `ratio`, `score`, `pct`, `count`. */
+  unit: string;
+  higher_is_better: boolean;
+  description: string;
+}
+
+export interface TopTraderRow {
+  rank: number;
+  wallet: string;
+  metric: TraderRankingMetric;
+  metric_value: number | null;
+  shrunk_roi: number | null;
+  raw_roi: number | null;
+  net_pnl_usd: number | null;
+  shrunk_clv: number | null;
+  raw_clv: number | null;
+  resolved_markets_count: number;
+  total_fills_count: number;
+  total_notional_usd: number;
+  win_rate: number | null;
+  maker_share: number | null;
+  predicted_alpha: number | null;
+  confidence_score: number | null;
+  composite_skill_score: number | null;
+  normalized_weight: number | null;
+  best_league: string | null;
+  best_leg: string | null;
+  best_price_bucket: string | null;
+  first_trade_ts_utc: string | null;
+  last_trade_ts_utc: string | null;
+  factors: Record<string, number | null>;
+  factor_z_scores: Record<string, number | null>;
+  factor_completeness: number | null;
+}
+
+export interface TopTradersResponse {
+  data_version: string;
+  as_of_utc: string;
+  metric: TraderRankingMetric;
+  top_k: number;
+  min_resolved_markets: number;
+  min_notional_usd: number;
+  shrinkage_lambda: number;
+  league: string | null;
+  available_snapshots: string[];
+  factor_definitions: FactorDefinition[];
+  traders: TopTraderRow[];
+}
+
+export interface TraderFactorContribution {
+  factor_id: string;
+  label: string;
+  group: FactorGroup;
+  raw_value: number | null;
+  z_score: number | null;
+  beta: number | null;
+  contribution: number | null;
+  unit: string;
+  higher_is_better: boolean;
+}
+
+export interface TraderLeagueBreakdown {
+  league: string;
+  resolved_markets: number;
+  notional_usd: number;
+  raw_roi: number | null;
+  shrunk_roi: number | null;
+  net_pnl_usd: number;
+}
+
+export interface TraderRecentMarket {
+  condition_id: string;
+  instrument_id: string | null;
+  match_key: string | null;
+  league: string | null;
+  leg: string | null;
+  token_symbol: string;
+  phase: string;
+  net_tokens: number;
+  notional_usd: number;
+  avg_exec_price: number | null;
+  clv: number | null;
+  realized_pnl_usd: number | null;
+  settled: boolean;
+  last_trade_ts_utc: string | null;
+}
+
+export interface TraderProfileResponse {
+  data_version: string;
+  as_of_utc: string;
+  wallet: string;
+  summary: TopTraderRow;
+  factor_breakdown: TraderFactorContribution[];
+  league_breakdown: TraderLeagueBreakdown[];
+  recent_markets: TraderRecentMarket[];
+}
+
+export interface FactorRegressionCoefficient {
+  factor_id: string;
+  label: string;
+  group: FactorGroup;
+  beta: number;
+  se: number | null;
+  t_stat: number | null;
+  p_value_approx: number | null;
+  normalized_weight_pct: number;
+}
+
+export interface RegressionEvalMetrics {
+  n_obs: number;
+  n_traders: number;
+  n_markets: number;
+  r2: number | null;
+  ic_spearman: number | null;
+  top_decile_spread: number | null;
+  hit_rate: number | null;
+}
+
+export interface FactorModelSummaryResponse {
+  data_version: string;
+  estimator: string;
+  target: string;
+  l2_alpha: number;
+  l1_ratio: number;
+  split_mode: string;
+  train_window: { start_utc: string | null; end_utc: string };
+  holdout_window: { start_utc: string; end_utc: string };
+  right_censored_excluded_count: number;
+  train_metrics: RegressionEvalMetrics;
+  holdout_metrics: RegressionEvalMetrics;
+  coefficients: FactorRegressionCoefficient[];
+  fixed_effects: Record<string, number>;
+}
+
+export interface MarketConsensusRow {
+  condition_id: string;
+  instrument_id: string | null;
+  slug: string | null;
+  question: string | null;
+  match_key: string | null;
+  league: string | null;
+  leg: string | null;
+  event_date_utc: string | null;
+  phase: string;
+  market_price_yes: number | null;
+  raw_crowd_prob: number | null;
+  skill_weighted_prob: number | null;
+  consensus_edge: number | null;
+  disagreement_index: number | null;
+  participating_top_traders: number;
+  settlement_value: number | null;
+}
+
+export interface MarketConsensusResponse {
+  data_version: string;
+  as_of_utc: string;
+  league: string | null;
+  markets: MarketConsensusRow[];
+}

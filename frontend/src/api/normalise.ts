@@ -13,6 +13,10 @@ import type {
   EquityPoint,
   Experiment,
   ExperimentListResponse,
+  FactorDefinition,
+  FactorGroup,
+  FactorModelSummaryResponse,
+  FactorRegressionCoefficient,
   HoldoutState,
   IndicatorParameter,
   IndicatorSpec,
@@ -21,18 +25,28 @@ import type {
   InstrumentQuality,
   LifecycleMeta,
   LifecyclePhase,
+  MarketConsensusResponse,
+  MarketConsensusRow,
   Metrics,
   PhaseMetric,
   Preset,
   PresetListResponse,
   PositionWindow,
+  RegressionEvalMetrics,
   RunDetail,
   RunListResponse,
   SignalPoint,
   SavedStrategy,
   SearchResponse,
   StrategiesResponse,
+  TopTraderRow,
+  TopTradersResponse,
   Trade,
+  TraderFactorContribution,
+  TraderLeagueBreakdown,
+  TraderProfileResponse,
+  TraderRankingMetric,
+  TraderRecentMarket,
 } from "./types";
 
 function record(value: unknown): Record<string, unknown> {
@@ -709,6 +723,290 @@ export function normaliseBars(raw: unknown): BarsResponse {
     data_version: str(source.data_version),
     bars: array(source.bars) as BarsResponse["bars"],
     has_more: bool(source.has_more) ?? false,
+  };
+}
+
+/* ------------------------------------------------------------------------- *
+ * Top-trader factor model (`/api/factors/*`)
+ *
+ * Every skill metric is nullable on the wire: a wallet below the
+ * `min_resolved_markets` / `min_notional_usd` floors is still listed but not
+ * ranked, so it has no score. Those stay `null` so the UI renders
+ * "not available" instead of a zero that would read as a real result.
+ *
+ * Fields the wire type declares non-nullable (counts, ranking echoes, model
+ * hyper-parameters) fall back to `0` / the documented server default only when
+ * a malformed payload omits them; nothing here estimates a value.
+ * ------------------------------------------------------------------------- */
+
+const RANKING_METRICS: readonly TraderRankingMetric[] = [
+  "shrunk_roi",
+  "net_pnl_usd",
+  "shrunk_clv",
+];
+
+/** Default ranking metric of the factor panel (`RANKING_METRICS[0]` upstream). */
+const DEFAULT_RANKING_METRIC: TraderRankingMetric = "shrunk_roi";
+
+function rankingMetric(value: unknown, fallback: TraderRankingMetric): TraderRankingMetric {
+  const text = str(value);
+  return text && (RANKING_METRICS as readonly string[]).includes(text)
+    ? (text as TraderRankingMetric)
+    : fallback;
+}
+
+/**
+ * The catalogue's group is preserved verbatim, including a group this build
+ * does not know yet: coercing it into a group it does not belong to would
+ * mislabel the factor. `FACTOR_GROUPS` in `types.ts` is the display order.
+ */
+function factorGroup(value: unknown): FactorGroup {
+  return (str(value) ?? "") as FactorGroup;
+}
+
+/** Per-factor maps: numeric values survive, absent ones stay explicit `null`. */
+function numMap(value: unknown): Record<string, number | null> {
+  const source = record(value);
+  const out: Record<string, number | null> = {};
+  for (const [key, raw] of Object.entries(source)) out[key] = num(raw);
+  return out;
+}
+
+function numStringMap(value: unknown): Record<string, number> {
+  const source = record(value);
+  const out: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(source)) {
+    const parsed = num(raw);
+    if (parsed != null) out[key] = parsed;
+  }
+  return out;
+}
+
+export function normaliseFactorDefinitions(raw: unknown): FactorDefinition[] {
+  return array(raw).map((item) => {
+    const source = record(item);
+    return {
+      id: str(source.id) ?? "",
+      label: str(source.label) ?? str(source.id) ?? "Factor",
+      group: factorGroup(source.group),
+      unit: str(source.unit) ?? "",
+      // The upstream catalogue is majority `higher_is_better`; an absent flag
+      // keeps the catalogued orientation rather than inverting the arrow.
+      higher_is_better: bool(source.higher_is_better) ?? true,
+      description: str(source.description) ?? "",
+    };
+  });
+}
+
+function normaliseTopTraderRow(raw: unknown, index: number, metric: TraderRankingMetric): TopTraderRow {
+  const source = record(raw);
+  return {
+    // A row omitted from an ordered ranking still has an ordinal; deriving it
+    // from the array position is the position the server returned, not a guess.
+    rank: num(source.rank) ?? index + 1,
+    wallet: str(source.wallet) ?? str(source.proxy_wallet) ?? str(source.trader) ?? "",
+    metric: rankingMetric(source.metric, metric),
+    metric_value: num(source.metric_value),
+    shrunk_roi: num(source.shrunk_roi),
+    raw_roi: num(source.raw_roi),
+    net_pnl_usd: num(source.net_pnl_usd),
+    shrunk_clv: num(source.shrunk_clv),
+    raw_clv: num(source.raw_clv),
+    resolved_markets_count:
+      num(source.resolved_markets_count) ?? num(source.resolved_markets) ?? 0,
+    total_fills_count: num(source.total_fills_count) ?? num(source.fills_count) ?? 0,
+    total_notional_usd: num(source.total_notional_usd) ?? num(source.notional_usd) ?? 0,
+    win_rate: num(source.win_rate),
+    maker_share: num(source.maker_share),
+    predicted_alpha: num(source.predicted_alpha),
+    confidence_score: num(source.confidence_score),
+    composite_skill_score: num(source.composite_skill_score),
+    normalized_weight: num(source.normalized_weight),
+    best_league: str(source.best_league),
+    best_leg: str(source.best_leg),
+    best_price_bucket: str(source.best_price_bucket),
+    first_trade_ts_utc: str(source.first_trade_ts_utc),
+    last_trade_ts_utc: str(source.last_trade_ts_utc),
+    factors: numMap(source.factors),
+    factor_z_scores: numMap(source.factor_z_scores),
+    factor_completeness: num(source.factor_completeness),
+  };
+}
+
+export function normaliseTopTraders(raw: unknown): TopTradersResponse {
+  const source = record(raw);
+  const items = Array.isArray(raw) ? raw : array(source.traders ?? source.items ?? source.rows);
+  const metric = rankingMetric(source.metric, DEFAULT_RANKING_METRIC);
+  return {
+    data_version: str(source.data_version) ?? "",
+    as_of_utc: str(source.as_of_utc) ?? str(source.as_of) ?? "",
+    metric,
+    top_k: num(source.top_k) ?? items.length,
+    min_resolved_markets: num(source.min_resolved_markets) ?? 0,
+    min_notional_usd: num(source.min_notional_usd) ?? 0,
+    shrinkage_lambda: num(source.shrinkage_lambda) ?? 0,
+    league: str(source.league),
+    available_snapshots: array(source.available_snapshots)
+      .map((snapshot) => str(snapshot))
+      .filter((snapshot): snapshot is string => snapshot != null),
+    factor_definitions: normaliseFactorDefinitions(
+      source.factor_definitions ?? source.definitions ?? source.factor_catalogue,
+    ),
+    traders: items.map((item, index) => normaliseTopTraderRow(item, index, metric)),
+  };
+}
+
+function normaliseFactorContribution(raw: unknown): TraderFactorContribution {
+  const source = record(raw);
+  return {
+    factor_id: str(source.factor_id) ?? str(source.id) ?? "",
+    label: str(source.label) ?? str(source.factor_id) ?? str(source.id) ?? "Factor",
+    group: factorGroup(source.group),
+    raw_value: num(source.raw_value) ?? num(source.value),
+    z_score: num(source.z_score),
+    beta: num(source.beta),
+    contribution: num(source.contribution),
+    unit: str(source.unit) ?? "",
+    higher_is_better: bool(source.higher_is_better) ?? true,
+  };
+}
+
+function normaliseLeagueBreakdown(raw: unknown): TraderLeagueBreakdown {
+  const source = record(raw);
+  return {
+    league: str(source.league) ?? "",
+    resolved_markets: num(source.resolved_markets) ?? num(source.resolved_markets_count) ?? 0,
+    notional_usd: num(source.notional_usd) ?? num(source.total_notional_usd) ?? 0,
+    raw_roi: num(source.raw_roi),
+    shrunk_roi: num(source.shrunk_roi),
+    net_pnl_usd: num(source.net_pnl_usd) ?? 0,
+  };
+}
+
+function normaliseRecentMarket(raw: unknown): TraderRecentMarket {
+  const source = record(raw);
+  return {
+    condition_id: str(source.condition_id) ?? str(source.market_id) ?? "",
+    instrument_id: str(source.instrument_id),
+    match_key: str(source.match_key),
+    league: str(source.league),
+    leg: str(source.leg) ?? str(source.outcome),
+    token_symbol: str(source.token_symbol) ?? str(source.token) ?? "",
+    phase: str(source.phase) ?? "unknown",
+    net_tokens: num(source.net_tokens) ?? 0,
+    notional_usd: num(source.notional_usd) ?? 0,
+    avg_exec_price: num(source.avg_exec_price) ?? num(source.avg_price),
+    clv: num(source.clv),
+    realized_pnl_usd: num(source.realized_pnl_usd),
+    settled: bool(source.settled) ?? false,
+    last_trade_ts_utc: str(source.last_trade_ts_utc) ?? str(source.last_trade_ts),
+  };
+}
+
+export function normaliseTraderProfile(raw: unknown): TraderProfileResponse {
+  const source = record(raw);
+  const metric = rankingMetric(source.metric, DEFAULT_RANKING_METRIC);
+  // The profile envelope may carry the ranked row under `summary`/`row`; when
+  // it does not, the top-level fields are the row (the server merges them).
+  const summary = source.summary ?? source.row ?? source.trader ?? null;
+  return {
+    data_version: str(source.data_version) ?? "",
+    as_of_utc: str(source.as_of_utc) ?? str(source.as_of) ?? "",
+    wallet: str(source.wallet) ?? str(record(summary).wallet) ?? "",
+    summary: normaliseTopTraderRow(summary ?? raw, 0, metric),
+    factor_breakdown: array(source.factor_breakdown ?? source.factors).map(
+      normaliseFactorContribution,
+    ),
+    league_breakdown: array(source.league_breakdown ?? source.leagues).map(
+      normaliseLeagueBreakdown,
+    ),
+    recent_markets: array(source.recent_markets ?? source.markets).map(normaliseRecentMarket),
+  };
+}
+
+function normaliseEvalMetrics(raw: unknown): RegressionEvalMetrics {
+  const source = record(raw);
+  return {
+    n_obs: num(source.n_obs) ?? num(source.n) ?? 0,
+    n_traders: num(source.n_traders) ?? 0,
+    n_markets: num(source.n_markets) ?? 0,
+    r2: num(source.r2),
+    ic_spearman: num(source.ic_spearman) ?? num(source.ic),
+    top_decile_spread: num(source.top_decile_spread),
+    hit_rate: num(source.hit_rate),
+  };
+}
+
+function normaliseCoefficient(raw: unknown): FactorRegressionCoefficient {
+  const source = record(raw);
+  return {
+    factor_id: str(source.factor_id) ?? str(source.id) ?? "",
+    label: str(source.label) ?? str(source.factor_id) ?? str(source.id) ?? "Factor",
+    group: factorGroup(source.group),
+    beta: num(source.beta) ?? num(source.coefficient) ?? 0,
+    se: num(source.se) ?? num(source.std_error),
+    t_stat: num(source.t_stat),
+    p_value_approx: num(source.p_value_approx) ?? num(source.p_value),
+    normalized_weight_pct: num(source.normalized_weight_pct) ?? num(source.weight_pct) ?? 0,
+  };
+}
+
+export function normaliseFactorModelSummary(raw: unknown): FactorModelSummaryResponse {
+  const source = record(raw);
+  const train = record(source.train_window);
+  const holdout = record(source.holdout_window ?? source.test_window);
+  return {
+    data_version: str(source.data_version) ?? "",
+    estimator: str(source.estimator) ?? "",
+    target: str(source.target) ?? "",
+    l2_alpha: num(source.l2_alpha) ?? 0,
+    l1_ratio: num(source.l1_ratio) ?? 0,
+    split_mode: str(source.split_mode) ?? "",
+    train_window: { start_utc: str(train.start_utc), end_utc: str(train.end_utc) ?? "" },
+    holdout_window: {
+      start_utc: str(holdout.start_utc) ?? "",
+      end_utc: str(holdout.end_utc) ?? "",
+    },
+    right_censored_excluded_count: num(source.right_censored_excluded_count) ?? 0,
+    train_metrics: normaliseEvalMetrics(source.train_metrics),
+    holdout_metrics: normaliseEvalMetrics(
+      source.holdout_metrics ?? source.test_metrics ?? source.oos_metrics,
+    ),
+    coefficients: array(source.coefficients).map(normaliseCoefficient),
+    fixed_effects: numStringMap(source.fixed_effects),
+  };
+}
+
+function normaliseMarketConsensusRow(raw: unknown): MarketConsensusRow {
+  const source = record(raw);
+  return {
+    condition_id: str(source.condition_id) ?? str(source.market_id) ?? "",
+    instrument_id: str(source.instrument_id),
+    slug: str(source.slug),
+    question: str(source.question),
+    match_key: str(source.match_key),
+    league: str(source.league),
+    leg: str(source.leg) ?? str(source.outcome),
+    event_date_utc: str(source.event_date_utc) ?? str(source.event_date),
+    phase: str(source.phase) ?? "unknown",
+    market_price_yes: num(source.market_price_yes) ?? num(source.market_price),
+    raw_crowd_prob: num(source.raw_crowd_prob),
+    skill_weighted_prob: num(source.skill_weighted_prob),
+    consensus_edge: num(source.consensus_edge),
+    disagreement_index: num(source.disagreement_index),
+    participating_top_traders: num(source.participating_top_traders) ?? 0,
+    settlement_value: num(source.settlement_value),
+  };
+}
+
+export function normaliseMarketConsensus(raw: unknown): MarketConsensusResponse {
+  const source = record(raw);
+  const items = Array.isArray(raw) ? raw : array(source.markets ?? source.items ?? source.rows);
+  return {
+    data_version: str(source.data_version) ?? "",
+    as_of_utc: str(source.as_of_utc) ?? str(source.as_of) ?? "",
+    league: str(source.league),
+    markets: items.map(normaliseMarketConsensusRow),
   };
 }
 

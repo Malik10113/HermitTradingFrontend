@@ -508,7 +508,9 @@ def _clamped_token_flows(df: pl.DataFrame) -> pl.DataFrame:
     ordered = df.with_columns(pl.int_range(pl.len()).alias("_seq")).sort(
         group + ["timestamp", "_seq"], maintain_order=True
     )
-    quantity = pl.col("signed_tokens")
+    # A null ``signed_tokens`` contributes no position change; without the
+    # fill the cumulative sum would turn null for the rest of the wallet.
+    quantity = pl.col("signed_tokens").fill_null(0.0)
     cumulative = quantity.cum_sum().over(group)
     # The barrier includes zero, so an all-buy sequence keeps its full
     # positive position: subtract ``min(0, running min)``.
@@ -658,8 +660,17 @@ def _population_context(
     context["inplay_markout"] = _weighted_mean(markout, post["usd_amount"].to_list())
 
     # Participation share for the liquidity factor: total USD per condition.
+    # The tape explodes every fill into a maker and a taker event carrying the
+    # same notional, so summing both double-counts market volume.  Count the
+    # taker leg only; fall back to the full frame when no role is recorded so a
+    # caller that supplies un-exploded events still gets a correct total.
     if df.height:
-        totals = df.group_by("condition_id").agg(
+        volume_df = df
+        if "role" in df.columns:
+            takers = df.filter(pl.col("role") == "taker")
+            if takers.height:
+                volume_df = takers
+        totals = volume_df.group_by("condition_id").agg(
             pl.col("usd_amount").sum().alias("condition_usd")
         )
     else:
@@ -1079,7 +1090,9 @@ def compute_trader_factors_as_of(
         table is extracted lazily from :mod:`backend.data.factors.tape`.
     wallets:
         Restrict the output rows to these wallets.  Requested wallets with no
-        events still get a row whose raw factors are ``null``.
+        events still get a row whose raw factors are ``null``.  This only
+        filters the output: the ``*_z`` columns are always standardised
+        against every active wallet in ``events`` at ``as_of``.
     shrinkage_lambda:
         Empirical-Bayes pseudo-count.
 
@@ -1106,17 +1119,29 @@ def compute_trader_factors_as_of(
     market = _market_table(normalised, as_of_ts)
     context = _population_context(normalised, market, as_of_ts)
 
-    if wallets is not None:
-        cohort = list(dict.fromkeys(str(wallet) for wallet in wallets))
-    else:
-        cohort = (
-            sorted(set(normalised["wallet"].to_list()))
-            if normalised.height
-            else []
-        )
+    requested = (
+        list(dict.fromkeys(str(wallet) for wallet in wallets))
+        if wallets is not None
+        else None
+    )
+
+    # Standardise against the full active wallet population, not merely the
+    # requested subset.  ``z_score`` and ``contribution = beta * oriented_z``
+    # are only meaningful relative to the cohort, so a one-wallet query must
+    # still compute every wallet's raw factors before filtering its output.
+    population = (
+        sorted(set(normalised["wallet"].to_list()))
+        if normalised.height
+        else []
+    )
+    computation_cohort = list(population)
+    if requested is not None:
+        for wallet in requested:
+            if wallet not in computation_cohort:
+                computation_cohort.append(wallet)
 
     rows: list[dict[str, Any]] = []
-    for wallet in cohort:
+    for wallet in computation_cohort:
         wallet_df = (
             normalised.filter(pl.col("wallet") == wallet)
             if normalised.height
@@ -1152,6 +1177,10 @@ def compute_trader_factors_as_of(
     for row in rows:
         present = sum(1 for factor in CORE_18_FACTORS if _finite(row[factor]))
         row["factor_completeness"] = present / len(CORE_18_FACTORS)
+
+    if requested is not None:
+        by_wallet = {row["wallet"]: row for row in rows}
+        rows = [by_wallet[wallet] for wallet in requested]
 
     if not rows:
         return pl.DataFrame(schema=_SCHEMA)

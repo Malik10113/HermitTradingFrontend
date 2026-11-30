@@ -31,7 +31,7 @@ const factorDefinitions = [
     id: "max_drawdown",
     label: "Max drawdown",
     group: "risk",
-    unit: "pct",
+    unit: "ratio",
     higher_is_better: false,
     description: "Deepest peak-to-trough equity decline.",
   },
@@ -163,11 +163,11 @@ function profileBody(wallet: string) {
               factor_id: "max_drawdown",
               label: "Max drawdown",
               group: "risk",
-              raw_value: 0.22,
+              raw_value: 0.23,
               z_score: -0.5,
               beta: -0.08,
               contribution: -0.0017,
-              unit: "pct",
+              unit: "ratio",
               higher_is_better: false,
             },
           ],
@@ -444,6 +444,9 @@ describe("FactorsPage top-trader workflow", () => {
     expect(screen.getByText("Stake consistency")).toBeInTheDocument();
     expect(screen.getAllByText("Skill").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Max drawdown").length).toBeGreaterThan(0);
+    // ``max_drawdown`` is stored as a 0–1 fraction and must render as a
+    // percent, not as the raw fraction or an already-scaled percent.
+    expect(screen.getByText("23.00%")).toBeInTheDocument();
 
     const leagueTable = screen.getByRole("table", { name: /league breakdown/i });
     expect(within(leagueTable).getByText("epl")).toBeInTheDocument();
@@ -540,6 +543,13 @@ describe("FactorsPage top-trader workflow", () => {
     await user.type(input, "not-a-date");
     await user.click(screen.getByRole("button", { name: "Apply as-of" }));
     expect(screen.getByRole("alert")).toHaveTextContent(/ISO-8601/);
+    expect(input).toHaveAttribute("aria-invalid", "true");
+
+    // A naive local timestamp is rejected: the API and the chart are UTC only.
+    await user.clear(input);
+    await user.type(input, "2026-03-15T12:00:00");
+    await user.click(screen.getByRole("button", { name: "Apply as-of" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/explicit Z or ±HH:MM/);
     expect(input).toHaveAttribute("aria-invalid", "true");
 
     await user.clear(input);

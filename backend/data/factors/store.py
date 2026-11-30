@@ -244,7 +244,15 @@ def _market_volume_as_of(events: pl.DataFrame, moment: datetime) -> dict[str, fl
     seen = events.filter(pl.col("timestamp") <= cutoff)
     if not seen.height:
         return {}
-    totals = seen.group_by("condition_id").agg(
+    # Each fill is exploded into matching maker and taker events with the same
+    # notional, so count the taker leg once.  When no role is present the frame
+    # is already one row per fill and is summed as-is.
+    volume = seen
+    if "role" in seen.columns:
+        takers = seen.filter(pl.col("role") == "taker")
+        if takers.height:
+            volume = takers
+    totals = volume.group_by("condition_id").agg(
         pl.col("usd_amount").sum().alias("condition_usd")
     )
     return {
@@ -941,8 +949,19 @@ def get_trader_profile(
     if not owns.height:
         raise KeyError(f"wallet {wallet!r} has no trades at or before {_iso(moment)}")
 
-    factors = compute_trader_factors_as_of(moment, events, wallets=[wallet])
-    factor_row = factors.row(0, named=True) if factors.height else {}
+    # Compute the full active cohort so ``*_z`` (and therefore every
+    # ``contribution``) is a true population z-score; then pick this wallet's
+    # row.  Requesting ``wallets=[wallet]`` would standardise against a single
+    # wallet and zero every contribution.
+    factors = compute_trader_factors_as_of(moment, events, wallets=None)
+    factor_row = next(
+        (
+            row
+            for row in factors.iter_rows(named=True)
+            if row.get("wallet") == wallet
+        ),
+        {},
+    )
 
     ranking = rank_top_traders_as_of(
         moment,

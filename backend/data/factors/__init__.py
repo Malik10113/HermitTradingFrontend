@@ -216,9 +216,9 @@ FACTOR_DEFINITIONS: list[dict[str, Any]] = [
         "id": "max_drawdown",
         "label": "Maximum drawdown",
         "group": "risk",
-        "unit": "pct",
+        "unit": "ratio",
         "higher_is_better": False,
-        "description": "Largest peak-to-trough decline of cumulative net PnL, as a positive fraction.",
+        "description": "Largest peak-to-trough decline of cumulative net PnL, as a positive fraction of peak equity.",
     },
     {
         "id": "liquidity_adjusted_return",

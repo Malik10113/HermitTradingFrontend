@@ -126,9 +126,9 @@
     "source": "Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement",
     "source_url": "local://var/factors/trader_monthly_leaderboards.json",
     "retrieved": "2026-11-30",
-    "size_bytes": 3544189,
+    "size_bytes": 5499162,
     "license": "Internal derived artifact",
     "rebuild": "uv run python scripts/build_trader_leaderboards.py",
-    "notes": "Cumulative month-end top-50 leaderboards from the start of the tape through each month end (2024-10..2026-10) for shrunk_roi, net_pnl_usd and shrunk_clv. Read by GET /api/factors/top-traders/monthly and the Factors page. The checked-in register records the 3,544,189-byte local build; the artifact lives under var/ and is absent from a clean clone until the builder runs, so its size is build-parameter dependent."
+    "notes": "Cumulative month-end top-50 leaderboards from the start of the tape through each month end (2024-10..2026-10) for shrunk_roi, net_pnl_usd and shrunk_clv, schema v2. Every row also carries notional_shrunk_roi, days_since_last_trade, active_within_31d, active_in_month, pre_kickoff_roi, in_play_roi (known kickoff only; unknown lifecycle excluded from both timing buckets), no_buy_notional_share, mid_band_notional_share, clv_coverage_ratio, is_a2_scalable_sharp and is_a3_whale_sharp. Read by GET /api/factors/top-traders/monthly (active_only, cohort) and the Factors page. The checked-in register records the 5,499,162-byte local build; the artifact lives under var/ and is absent from a clean clone until the builder runs, so its size is build-parameter dependent."
   }
 ]

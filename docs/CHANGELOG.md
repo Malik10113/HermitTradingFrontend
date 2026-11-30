@@ -16,6 +16,30 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-11-30  Notional-aware v2 leaderboards and a streaming factor build
+
+- **Changed:** `trader_monthly_leaderboards` moves to schema v2 with
+  `notional_shrunk_roi`, `days_since_last_trade`, `active_within_31d`,
+  `active_in_month`, `pre_kickoff_roi`, `in_play_roi`, `no_buy_notional_share`,
+  `mid_band_notional_share`, `clv_coverage_ratio`, `is_a2_scalable_sharp` and
+  `is_a3_whale_sharp` on every row; `GET /api/factors/top-traders/monthly`
+  gains `active_only` and `cohort`; the Factors page gains the cohort selector,
+  the active filter and the A2/A3 badges. A fill whose `match_lifecycle` row is
+  absent (`pre_kickoff IS NULL`) is now excluded from both timing buckets
+  instead of being counted as in-play, and the monthly query filters the stored
+  board before slicing `top_k`. The factor build streams one projected,
+  time-cut snapshot at a time and replaces the two per-group Python window
+  passes with vectorised numpy segments plus a DuckDB ordered clamp.
+- **Why:** the v1 board ranked thin samples on raw ROI and could not separate
+  pre-kickoff from in-play skill; the factor builder held the whole 15.5M-row
+  event table (and a sort copy) in memory and was OOM-killed on the 11 GB box.
+- **Measured:** leaderboard rebuild — 25 months, 1,227 rows per metric, 3,681
+  total, 293 distinct wallets, 169 A2 / 93 A3 wallet-months, 5,499,162 bytes,
+  peak RSS 6.85 GiB, 6m41s. `scripts/test_domains.sh --domain data|api|engine|
+  indicators|tooling` pass; `trail check` clean.
+- **Notes:** no value is invented: the timing ROIs stay `null` when a wallet has
+  no resolved fill with a known kickoff in the bucket.
+
 ## 2026-11-30  Interrogate the expanded factor model and correct the register
 
 - **Changed:** Interrogated the 25-month cumulative leaderboard artifact across

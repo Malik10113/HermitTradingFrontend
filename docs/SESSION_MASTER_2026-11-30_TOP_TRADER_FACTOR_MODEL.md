@@ -3,7 +3,7 @@
 > Supersedes the session scratch notes from the parallel factor-model run.
 > `docs/BRIEF.md` and `AGENTS.md` remain authoritative; this file records what
 > shipped, how it was gated, what the interrogation found, and what remains
-> open. Mainline is `master` at **`142d7b4`** (plus this session's doc/trail
+> open. Mainline is `master` at **`04cfb60`** (plus this session's doc/trail
 > change), pushed to `origin`.
 
 ## Goal
@@ -72,18 +72,32 @@ crossing the read-only/data boundary.
 
 | property | value |
 |---|---|
-| artifact | `var/factors/trader_monthly_leaderboards.json`, 3,544,189 bytes |
-| schema / builder | 1 / `trader_monthly_leaderboards_v1` |
+| artifact | `var/factors/trader_monthly_leaderboards.json`, 5,499,162 bytes |
+| schema / builder | 2 / `trader_monthly_leaderboards_v2` |
 | months | 25 (`2024-10..2026-10`) |
 | rows | 1,227 per metric, 3,681 total |
 | distinct wallets | 491 (ROI 293, PnL 212, CLV 197) |
 | top-k / λ / floors | 50 / 30 / 20 resolved markets, $1,000 |
 | window | 2024-10-08T15:52:23Z .. 2026-10-04T23:59:28Z |
-| build | 3m35s, 8.4 GiB peak (CHANGELOG) |
+| build | 6m41s, 6.85 GiB peak |
 
 2024-10 is a partial month with 27 eligible rows; all later months are 50.
 2025-06/07 and 2026-06/07 are byte-identical frozen boards (no fills, no
 resolutions).
+
+Every v2 row carries the notional-aware shrinkage (`notional_shrunk_roi`), the
+dormancy pair (`days_since_last_trade`, `active_within_31d`, `active_in_month`),
+the timing split (`pre_kickoff_roi`, `in_play_roi`), the style shares
+(`no_buy_notional_share`, `mid_band_notional_share`, `clv_coverage_ratio`) and
+the sharp-cohort flags (`is_a2_scalable_sharp`, `is_a3_whale_sharp`). Across the
+25 months that is 169 A2 and 93 A3 wallet-months from 82 and 44 distinct
+wallets; the final month has no A2/A3 wallet because the last board is a
+long-dormant legacy cohort (1 of 50 rows is active within 31 days).
+
+`pre_kickoff_roi` and `in_play_roi` are fill-level ROIs over resolved fills. A
+fill whose `match_lifecycle` row is absent has `pre_kickoff = NULL` and is
+excluded from **both** buckets, so a wallet with only unknown-lifecycle fills
+shows `null` for both rather than a fabricated in-play number.
 
 ## Interrogation findings (F1-E1)
 
@@ -120,17 +134,32 @@ memory/coverage probes).
    Retained wallets are active only 34% / 52% / 29% of the time, while new
    entrants are 98–99% active. Population mean ROI falls 6.1% → 1.0% while the
    top-50 median rises 4.1% → 26.6% (47× spread).
-6. **The 18-factor build is blocked by an eager-Polars OOM, not a DuckDB
-   limit.** `tape.py::_as_frame` reads all 17 columns eagerly (measured 2.09 GB
-   RSS, 2.39 GB estimated). The maker/taker explosion is 15.5M rows × 33
-   columns (~9.3 GB by scaling), and the builder is SIGKILLed at ~9.19 GB on
-   the 11 GB / 0-swap box before writing any artifact. The monthly path
-   succeeds because it selects a 14-column compact frame and lets DuckDB spill
-   (8.4 GiB peak). The panel itself would be small (~26 snapshots × eligible
-   wallets × ~40 columns); the cost is the repeated full-tape factor pass.
-   No `trader_tape_events.parquet`, `trader_factor_panel.parquet` or
-   `trader_model_fit.json` exists, so there are no real factor coefficients,
-   R², alpha or consensus weights to interrogate.
+6. **The 18-factor build was an eager-Polars memory problem, not a DuckDB
+   limit — and it is now streamed.** The v1 builder read all 33 event columns
+   into one frame (measured 5.95 GB for 15.5M rows) and handed it to
+   `compute`, which cast every column (copies), filtered it (another copy),
+   sorted it (another copy) and then partitioned ~2M condition/token groups
+   into Python frames. The peak crossed the 11 GB box and the build was
+   SIGKILLed before writing any artifact. The v2 builder:
+   - reads one **projected, time-cut** slice per checkpoint
+     (`pl.scan_parquet(...).filter(timestamp <= cutoff)`) with 24 factor
+     columns and 14 rank columns instead of the full 33;
+   - skips the redundant cutoff filter and sort when the cache already carries
+     the canonical `(wallet, condition_id, timestamp, …)` order;
+   - casts only columns whose dtype actually differs (casting an already
+     `Utf8`/`Float64` column materialised a fresh buffer: ~4 GB per snapshot);
+   - computes the flow context with **vectorised numpy segments** per
+     condition-hash chunk instead of millions of Polars partitions
+     (497 s → 26 s for the largest snapshot);
+   - runs the position clamp as one **DuckDB** partitioned/ordered window
+     query per chunk and joins the per-row result back (53 s → 5–7 s per
+     eighth of the table), with the market table aggregated in Polars exactly
+     as before;
+   - partitions one wallet at a time instead of a cohort copy.
+   The event cache itself is still streamed to Parquet (DuckDB external sort,
+   `memory_limit` 4 GB, temp spill) and never becomes a Polars frame. The
+   panel is small (~26 snapshots × top-50 wallets); the cost is the repeated
+   per-snapshot pass, now bounded.
 
 ## What was measured this session
 
@@ -139,8 +168,11 @@ memory/coverage probes).
 - Polars eager read of the tape: 2.09 GB peak RSS, 2.39 GB estimated, 2.6 s.
 - DuckDB read-only probes: count/distinct 145–184 MB / 3–4 s; kickoff split
   208 MB / 1.2 s; 1h–6h lead window 976 MB / 2.2 s.
-- `scripts/test_domains.sh --domain data --fast` and
-  `--domain tooling --fast` run before the push.
+- `scripts/test_domains.sh --domain data|api|engine|indicators|tooling --fast`
+  run before the push.
+- Factor pipeline memory probes on the real 15.5M-event cache: 3.80 GB
+  projected snapshot, 5.1 GB after normalisation, flow context 26 s / 5.0 GB
+  live, market table 50 s / 5.5 GB live (DuckDB clamp 5–7 s per 1/8 chunk).
 - `trail check` before the commit; a durable learning saved with `trail note`.
 
 ## Open questions
@@ -164,8 +196,9 @@ memory/coverage probes).
    separate read projection) and label frozen/partial months in the series.
 2. Add a conviction floor or a second board (≥$10k notional, ≥100 fills) and
    show sample size beside `shrunk_roi`.
-3. Fix the factor build with streaming event extraction; do **not** claim
-   factor/regression results until `trader_factor_panel.parquet` and
-   `trader_model_fit.json` exist.
+3. The factor build is streamlined (projected per-snapshot reads, vectorised
+   flow context, DuckDB clamp); do **not** claim factor/regression results
+   until `trader_factor_panel.parquet` and `trader_model_fit.json` are on disk
+   and interrogated.
 4. Keep the three metrics visually separate and badge every result with its
    metric, dormancy state and CLV trade count.

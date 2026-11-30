@@ -9,6 +9,7 @@ const NAV = [
   { to: "/data", label: "Data" },
   { to: "/runs", label: "Runs" },
   { to: "/presets", label: "Presets" },
+  { to: "/factors", label: "Factors" },
 ];
 
 export function AppShell() {

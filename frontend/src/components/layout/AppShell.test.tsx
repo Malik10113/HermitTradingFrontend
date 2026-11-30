@@ -50,7 +50,7 @@ describe("application shell accessibility", () => {
 
     expect(screen.getByRole("link", { name: /skip to main content/i })).toBeInTheDocument();
     const navigation = screen.getByRole("navigation", { name: "Primary" });
-    for (const label of ["Workspace", "Data", "Runs", "Presets"]) {
+    for (const label of ["Workspace", "Data", "Runs", "Presets", "Factors"]) {
       expect(screen.getByRole("link", { name: label })).toHaveAttribute(
         "href",
         label === "Workspace" ? "/" : `/${label.toLowerCase()}`,

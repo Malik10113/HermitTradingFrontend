@@ -22,7 +22,7 @@ Registered: **11 datasets** (8 raw, 3 derived), **2.7 GB** on disk at registrati
 | `espn_summary_cache` | raw | `../FundedBetBacktesting/data/events/espn/summary` | 34.1 MB | ESPN match summaries with keyEvents kickoff/end wallclock | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `espn_match_events` | raw | `../FundedBetBacktesting/data/events/match_events.parquet` | 329.1 KB | ESPN in-play match events (goals, cards, VAR, penalties) for the match spine | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `trader_factor_panel` | derived | `var/factors/trader_factor_panel.parquet` | 0 B | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
-| `trader_monthly_leaderboards` | derived | `var/factors/trader_monthly_leaderboards.json` | 0 B | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
+| `trader_monthly_leaderboards` | derived | `var/factors/trader_monthly_leaderboards.json` | 3.5 MB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
 
 ## Re-download and rebuild notes
 
@@ -174,7 +174,7 @@ Registered: **11 datasets** (8 raw, 3 derived), **2.7 GB** on disk at registrati
   ```bash
   uv run python scripts/build_trader_factors.py
   ```
-- **Notes:** Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), 18 core factors, and walk-forward Ridge/ElasticNet regression fit (`var/factors/trader_model_fit.json`).
+- **Notes:** Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), 18 core factors, and walk-forward Ridge/ElasticNet regression fit (`var/factors/trader_model_fit.json`). Registered but not built on the real tape: `scripts/build_trader_factors.py` is OOM-killed (~9.2 GB RSS, exit 137) on the 11 GB / 0-swap box while materialising the 15.5M-row wallet-event frame in Polars. Size 0 means absent, not empty.
 
 ### `trader_monthly_leaderboards`
 
@@ -182,14 +182,14 @@ Registered: **11 datasets** (8 raw, 3 derived), **2.7 GB** on disk at registrati
 - **Kind:** derived
 - **Source:** Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_monthly_leaderboards.json>
 - **Retrieved:** 2026-11-30
-- **Size:** 0 B (0 bytes)
+- **Size:** 3.5 MB (3,544,189 bytes)
 - **License:** Internal derived artifact
 - **Re-download / rebuild:**
 
   ```bash
   uv run python scripts/build_trader_leaderboards.py
   ```
-- **Notes:** Cumulative month-end top-50 leaderboards from the start of the tape through each month end (2024-10..2026-10) for shrunk_roi, net_pnl_usd and shrunk_clv. Read by GET /api/factors/top-traders/monthly and the Factors page. The artifact lives under var/, so a clean clone has no file until the builder runs; its size depends on the build parameters.
+- **Notes:** Cumulative month-end top-50 leaderboards from the start of the tape through each month end (2024-10..2026-10) for shrunk_roi, net_pnl_usd and shrunk_clv. Read by GET /api/factors/top-traders/monthly and the Factors page. The checked-in register records the 3,544,189-byte local build; the artifact lives under var/ and is absent from a clean clone until the builder runs, so its size is build-parameter dependent.
 
 ---
 

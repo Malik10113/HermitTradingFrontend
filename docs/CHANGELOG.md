@@ -16,6 +16,25 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-11-30  Interrogate the expanded factor model and correct the register
+
+- **Changed:** Interrogated the 25-month cumulative leaderboard artifact across
+  six theories (multi-metric alignment, shrinkage/lottery tail, maker vs taker,
+  CLV-to-ROI disconnect, cumulative dormancy, and the factor-build OOM). Updated
+  the session master with the findings and fixed `trader_monthly_leaderboards`
+  in the data register from 0 B to its measured 3,544,189 bytes; the
+  `trader_factor_panel` entry now records that the builder OOMs.
+- **Why:** the three boards turned out to be near-orthogonal populations and
+  roughly half of every board is dormant legacy; the factor panel and model fit
+  are absent because `tape.py::_as_frame` reads the tape eagerly.
+- **Measured:** 3,681 rows / 491 wallets; cross-metric overlap 10–14 of 50 with
+  rank correlation 0.06–0.13; 21.1% of CLV-board rows have negative PnL; 46–59%
+  of rows added no fill in their ranking month; Polars read 2.09 GB RSS and the
+  builder is SIGKILLed at ~9.19 GB. `test_domains.sh --domain data|tooling
+  --fast` passed; `trail check` clean.
+- **Notes:** full tables live in the session interrogation report; no production
+  code changed.
+
 ## 2026-11-30  Cumulative month-end top-50 trader leaderboards
 
 - **Changed:** Added a monthly cumulative leaderboard artifact and

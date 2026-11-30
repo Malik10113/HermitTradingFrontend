@@ -163,6 +163,15 @@ def test_get_trader_profile_links_markets_and_factor_contributions(
         assert row["factor_id"] in CORE_18_FACTORS
         assert row["unit"]
         assert isinstance(row["higher_is_better"], bool)
+    # A one-wallet profile must still carry cohort z-scores (not a degenerate
+    # all-zero vector) so its contributions are meaningful.
+    assert any(
+        item["z_score"] not in (None, 0.0) for item in profile["factor_breakdown"]
+    )
+    assert any(
+        item["contribution"] not in (None, 0.0)
+        for item in profile["factor_breakdown"]
+    )
     assert profile["league_breakdown"]
     assert profile["recent_markets"]
     for row in profile["recent_markets"]:

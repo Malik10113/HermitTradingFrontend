@@ -86,7 +86,14 @@ function formatMetricValue(metric: TraderRankingMetric, value: number | null): s
 /** A factor value rendered in the unit the catalogue stored, never rescaled silently. */
 function formatFactorValue(value: number | null, unit: string): string {
   if (unit === "ratio") return fmtRatio(value, 2);
-  if (unit === "pct") return fmtPct(value, 2);
+  // A legacy ``pct`` payload carries max_drawdown's 0–1 fraction, while
+  // ``fmtPct`` expects an already-scaled percent.  Route fractions through
+  // ``fmtRate`` so 0.23 still renders as 23.00%, not 0.23%.
+  if (unit === "pct") {
+    return value !== null && Math.abs(value) <= 1.0
+      ? fmtRate(value, 2)
+      : fmtPct(value, 2);
+  }
   if (unit === "pts") return formatPoints(value);
   if (unit === "count") return fmtInteger(value);
   return fmtNumber(value, 3);
@@ -237,10 +244,13 @@ export function FactorsPage() {
       setAsOfError(null);
       return;
     }
+    // UTC only (AGENTS.md §2): a bare ``2026-05-31T12:00:00`` is parsed as
+    // local time, so require an explicit ``Z`` or ``±HH:MM`` designator.
+    const hasUtcDesignator = /(?:[zZ]|[+-]\d{2}:\d{2})$/.test(trimmed);
     const parsed = new Date(trimmed);
-    if (Number.isNaN(parsed.getTime())) {
+    if (!hasUtcDesignator || Number.isNaN(parsed.getTime())) {
       setAsOfError(
-        "Enter an ISO-8601 UTC date or timestamp, for example 2026-05-31T23:59:59Z.",
+        "Enter an ISO-8601 UTC timestamp with an explicit Z or ±HH:MM offset, for example 2026-05-31T23:59:59Z.",
       );
       return;
     }

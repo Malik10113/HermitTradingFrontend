@@ -71,12 +71,12 @@ _TAPE_REQUIRED_COLUMNS: tuple[str, ...] = (
 #: writer streams chunks and lets DuckDB external-sort on exactly this key, so a
 #: streamed artefact and the eager frame agree row for row.
 _EVENT_SORT_COLUMNS: tuple[str, ...] = (
+    "wallet",
     "condition_id",
     "timestamp",
     "log_index",
     "transaction_hash",
     "role",
-    "wallet",
 )
 
 #: Rows per streamed chunk.  One chunk of the 33-column event contract is a few
@@ -1117,9 +1117,10 @@ def _clamped_token_flows(resolved: pl.DataFrame) -> pl.DataFrame:
     own in the slice.
     """
     group = ["wallet", "condition_id", "token_symbol"]
-    ordered = resolved.sort(
-        group + ["timestamp", "log_index", "transaction_hash"]
-    )
+    # Stable on the caller's row order: a frame already in the canonical event
+    # order keeps its fill-index tie-break, so ``log_index`` and
+    # ``transaction_hash`` need not be present.
+    ordered = resolved.sort(group + ["timestamp"], maintain_order=True)
     # A null or zero ``signed_tokens`` contributes no position change and no
     # cost: without the fill the cumulative sum would turn null for the rest of
     # the wallet, and pricing a token-less fill would inflate the cost basis.
@@ -1165,6 +1166,7 @@ def rank_top_traders_as_of(
     include_maker: bool = True,
     include_taker: bool = True,
     league: str | None = None,
+    assume_sorted: bool = False,
 ) -> list[dict[str, Any]]:
     """Rank wallets using only what was knowable at ``as_of``.
 
@@ -1199,23 +1201,28 @@ def rank_top_traders_as_of(
     fills = frame.filter(
         (pl.col("timestamp_utc") <= as_of_dt) & pl.col("role").is_in(roles)
     )
+    # Release the caller's frame: on a 15.5M-row table the original frame, the
+    # fill copy and the resolved copy would otherwise coexist.
+    frame = None
+    events = None
     if league is not None:
         fills = fills.filter(pl.col("league") == league)
     if fills.height == 0:
         return []
     # Stable input order makes every grouped reduction below reproducible
     # even when the caller hands us an unsorted event frame.
-    fills = fills.sort(
-        [
-            "wallet",
-            "condition_id",
-            "token_symbol",
-            "timestamp",
-            "log_index",
-            "transaction_hash",
-            "role",
-        ]
-    )
+    if not assume_sorted:
+        fills = fills.sort(
+            [
+                "wallet",
+                "condition_id",
+                "token_symbol",
+                "timestamp",
+                "log_index",
+                "transaction_hash",
+                "role",
+            ]
+        )
 
     resolved = fills.filter(
         pl.col("yes_settlement").is_not_null()
@@ -1250,7 +1257,9 @@ def rank_top_traders_as_of(
         pl.col("usd_amount").sum().alias("total_notional_usd")
     )
 
-    clv_fills = fills.filter(pl.col("clv").is_not_null())
+    clv_fills = fills.select("wallet", "clv", "usd_amount").filter(
+        pl.col("clv").is_not_null()
+    )
     clv_stats = clv_fills.group_by("wallet").agg(
         (pl.col("clv") * pl.col("usd_amount")).sum().alias("_clv_weighted"),
         pl.col("usd_amount").sum().alias("_clv_notional"),

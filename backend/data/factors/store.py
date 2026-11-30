@@ -67,20 +67,53 @@ RECENT_MARKET_LIMIT = 20
 SMALL_SPAN_DAYS = 90
 SMALL_GRID_POINTS = 4
 
-#: Event columns the panel builder never reads.  Projects them away on the one
-#: full-table read so a 15.5M-row table keeps a smaller footprint; every value
-#: the panel, ranking and factor model consume survives.
-_PANEL_OMITTED_COLUMNS = frozenset(
-    {
-        "event_date",
-        "close_price_yes",
-        "price_yes_1h",
-        "price_yes_6h",
-        "actual_end_utc",
-    }
+#: Columns the per-snapshot factor computation reads from the event cache.
+#: Sort-only columns (``log_index``, ``transaction_hash``), the derived timestamp
+#: mirrors and ``match_key`` are omitted: ``compute`` derives its own timestamps,
+#: never reads ``match_key``, and consumes the cache in its written order.
+_FACTOR_EVENT_COLUMNS = (
+    "wallet",
+    "role",
+    "condition_id",
+    "token_symbol",
+    "timestamp",
+    "side",
+    "exec_price",
+    "price_yes",
+    "signed_tokens",
+    "cost_usd",
+    "usd_amount",
+    "token_amount",
+    "phase",
+    "time_to_kickoff_s",
+    "actual_kickoff_utc",
+    "close_token_price",
+    "clv",
+    "markout_1h",
+    "markout_6h",
+    "yes_settlement",
+    "token_settlement",
+    "resolved_ts",
+    "league",
+    "leg",
 )
-_PANEL_EVENT_COLUMNS = tuple(
-    column for column in _EVENT_COLUMNS if column not in _PANEL_OMITTED_COLUMNS
+
+#: Columns the point-in-time ranking reads (a subset of the factor projection).
+_RANK_EVENT_COLUMNS = (
+    "wallet",
+    "role",
+    "condition_id",
+    "token_symbol",
+    "timestamp",
+    "signed_tokens",
+    "cost_usd",
+    "usd_amount",
+    "yes_settlement",
+    "token_settlement",
+    "resolved_ts",
+    "clv",
+    "phase",
+    "league",
 )
 
 #: Columns one observation row reads from the forward trade.
@@ -222,9 +255,28 @@ def _ensure_events_cache(
     return path
 
 
-def _read_panel_events(path: Path) -> pl.DataFrame:
-    """One projected read of the event cache for the panel builder."""
-    return pl.read_parquet(path, columns=list(_PANEL_EVENT_COLUMNS))
+def _scan_events(
+    path: Path,
+    columns: Sequence[str],
+    *,
+    cutoff: int | None = None,
+    after: int | None = None,
+    wallets: Sequence[str] | None = None,
+) -> pl.DataFrame:
+    """Read one projected, time-bounded slice of the event cache.
+
+    The predicate and projection are pushed into the Parquet scan, so a
+    checkpoint pass only materialises the rows and columns it consumes.  The
+    full 15.5M-row table never exists in memory during the build.
+    """
+    frame = pl.scan_parquet(path).select(list(columns))
+    if cutoff is not None:
+        frame = frame.filter(pl.col("timestamp") <= cutoff)
+    if after is not None:
+        frame = frame.filter(pl.col("timestamp") > after)
+    if wallets is not None:
+        frame = frame.filter(pl.col("wallet").is_in(list(wallets)))
+    return frame.collect()
 
 
 def _write_events(events: pl.DataFrame, path: Path, *, data_version: str) -> Path:
@@ -244,34 +296,19 @@ def _write_events(events: pl.DataFrame, path: Path, *, data_version: str) -> Pat
 # ---------------------------------------------------------------------------
 
 
-def _snapshot_moments(
-    events: pl.DataFrame,
+def _moments_from_bounds(
+    low: int | None,
+    high: int | None,
+    resolved_high: int | None,
     snapshots: Sequence[str | int | float | datetime] | None,
 ) -> list[datetime]:
-    """Point-in-time checkpoints to snapshot the factor model at.
-
-    A caller may pass explicit moments.  Otherwise a short tape gets four
-    evenly spaced checkpoints across its event timestamps; a long one gets
-    monthly checkpoints.  The latest knowable resolution is always included, so
-    the final snapshot sees every settled market.
-    """
+    """The checkpoint grid for one tape, from its three timestamp bounds."""
     if snapshots is not None:
         moments = sorted({as_utc(value) for value in snapshots})
         if not moments:
             raise ValueError("snapshots was empty; pass at least one checkpoint")
         return moments
 
-    # Read only the bounds: materialising 15.5M timestamps as Python ints just
-    # to keep the first and the last would cost a gigabyte for nothing.
-    bounds = (
-        events.select(
-            pl.col("timestamp").min().alias("low"),
-            pl.col("timestamp").max().alias("high"),
-        ).row(0)
-        if "timestamp" in events.columns
-        else (None, None)
-    )
-    low, high = bounds
     if low is None or high is None:
         raise ValueError("no wallet events; the factor model has nothing to snapshot")
     low, high = int(low), int(high)
@@ -292,11 +329,37 @@ def _snapshot_moments(
             cursor = _add_months(cursor, 1)
         moments.append(datetime.fromtimestamp(high, tz=timezone.utc))
 
-    if "resolved_ts" in events.columns:
-        resolved = events.get_column("resolved_ts").drop_nulls()
-        if resolved.len():
-            moments.append(datetime.fromtimestamp(int(resolved.max()), tz=timezone.utc))
+    if resolved_high is not None:
+        moments.append(datetime.fromtimestamp(int(resolved_high), tz=timezone.utc))
     return sorted({moment for moment in moments})
+
+
+def _snapshot_moments(
+    events: pl.DataFrame,
+    snapshots: Sequence[str | int | float | datetime] | None,
+) -> list[datetime]:
+    """Point-in-time checkpoints to snapshot the factor model at.
+
+    A caller may pass explicit moments.  Otherwise a short tape gets four
+    evenly spaced checkpoints across its event timestamps; a long one gets
+    monthly checkpoints.  The latest knowable resolution is always included, so
+    the final snapshot sees every settled market.
+    """
+    # Read only the bounds: materialising 15.5M timestamps as Python ints just
+    # to keep the first and the last would cost a gigabyte for nothing.
+    if "timestamp" not in events.columns:
+        return _moments_from_bounds(None, None, None, snapshots)
+    bounds = events.select(
+        pl.col("timestamp").min().alias("low"),
+        pl.col("timestamp").max().alias("high"),
+        (
+            pl.col("resolved_ts").max().alias("resolved_high")
+            if "resolved_ts" in events.columns
+            else pl.lit(None, dtype=pl.Int64).alias("resolved_high")
+        ),
+    ).row(0)
+    low, high, resolved_high = bounds
+    return _moments_from_bounds(low, high, resolved_high, snapshots)
 
 
 def _factor_rows(
@@ -380,6 +443,54 @@ def _realised_net_return(row: dict[str, Any]) -> float | None:
     return direction * (settlement - price) / price
 
 
+def _observation_frame(
+    later: pl.DataFrame,
+    factors: pl.DataFrame,
+    volume: dict[str, float],
+    moment: datetime,
+) -> pl.DataFrame:
+    """One checkpoint's forward-trade observations, or an empty frame."""
+    if factors.height == 0 or later.height == 0:
+        return pl.DataFrame()
+    by_wallet = {row["wallet"]: row for row in factors.iter_rows(named=True)}
+    moment_iso = _iso(moment)
+    rows: list[dict[str, Any]] = []
+    for trade in later.iter_rows(named=True):
+        wallet = trade.get("wallet")
+        frozen = by_wallet.get(wallet)
+        if frozen is None:
+            continue
+        settlement = _finite(trade.get("token_settlement"))
+        row: dict[str, Any] = {
+            "wallet": wallet,
+            "condition_id": trade.get("condition_id"),
+            "match_key": trade.get("match_key"),
+            "league": trade.get("league"),
+            "leg": trade.get("leg"),
+            # Regression censoring reads this integer; ``observation_ts``
+            # records when the forward trade actually happened.
+            "resolved_ts": trade.get("resolved_ts"),
+            "observation_ts": _iso(trade.get("timestamp")),
+            "token_settlement": settlement,
+            "token_symbol": trade.get("token_symbol"),
+            "exec_price": _finite(trade.get("exec_price")),
+            "time_to_kickoff_s": _finite(trade.get("time_to_kickoff_s")),
+            "log_market_volume": math.log1p(
+                volume.get(str(trade.get("condition_id")), 0.0)
+            ),
+            "is_in_play": 1.0 if trade.get("phase") == "in_play" else 0.0,
+            "future_clv": _finite(trade.get("clv")),
+            "future_markout_6h": _finite(trade.get("markout_6h")),
+            "future_net_return": _realised_net_return(trade),
+            "snapshot_utc": moment_iso,
+        }
+        for fid in CORE_18_FACTORS:
+            row[fid] = frozen.get(fid)
+            row[f"{fid}_z"] = frozen.get(f"{fid}_z")
+        rows.append(row)
+    return pl.DataFrame(rows) if rows else pl.DataFrame()
+
+
 def _observation_rows(
     events: pl.DataFrame,
     moments: Sequence[datetime],
@@ -395,10 +506,7 @@ def _observation_rows(
     For every checkpoint the wallet's factors are frozen at that checkpoint and
     each trade the same wallet executes afterwards becomes an observation of
     the forward target.  Nothing in the factor block can see the outcome.
-
-    Rows are materialised one checkpoint at a time and concatenated, so the
-    peak is one checkpoint's observations rather than the whole panel's worth of
-    Python dictionaries.
+    ``build_factor_artifacts`` streams the forward trades per snapshot instead.
     """
     if factor_frames is not None and len(factor_frames) != len(moments):
         raise ValueError("factor_frames must align one-to-one with moments")
@@ -422,54 +530,15 @@ def _observation_rows(
             )
         if factors.height == 0:
             continue
-        by_wallet = {row["wallet"]: row for row in factors.iter_rows(named=True)}
-        volume = _market_volume_as_of(volume_rows, moment)
-        # Only a ranked wallet's forward trades become observations; filtering
-        # here keeps every other wallet out of the Python row loop.
         later = events.filter(
             (pl.col("timestamp") > cutoff)
-            & pl.col("wallet").is_in(list(by_wallet))
+            & pl.col("wallet").is_in(list(factors["wallet"]))
         ).select(observation_columns)
-        if later.height == 0:
-            continue
-        moment_iso = _iso(moment)
-        rows: list[dict[str, Any]] = []
-        for trade in later.iter_rows(named=True):
-            wallet = trade.get("wallet")
-            frozen = by_wallet.get(wallet)
-            if frozen is None:
-                continue
-            settlement = _finite(trade.get("token_settlement"))
-            resolved_ts = trade.get("resolved_ts")
-            row: dict[str, Any] = {
-                "wallet": wallet,
-                "condition_id": trade.get("condition_id"),
-                "match_key": trade.get("match_key"),
-                "league": trade.get("league"),
-                "leg": trade.get("leg"),
-                # Regression censoring reads this integer; ``observation_ts``
-                # records when the forward trade actually happened.
-                "resolved_ts": resolved_ts,
-                "observation_ts": _iso(trade.get("timestamp")),
-                "token_settlement": settlement,
-                "token_symbol": trade.get("token_symbol"),
-                "exec_price": _finite(trade.get("exec_price")),
-                "time_to_kickoff_s": _finite(trade.get("time_to_kickoff_s")),
-                "log_market_volume": math.log1p(
-                    volume.get(str(trade.get("condition_id")), 0.0)
-                ),
-                "is_in_play": 1.0 if trade.get("phase") == "in_play" else 0.0,
-                "future_clv": _finite(trade.get("clv")),
-                "future_markout_6h": _finite(trade.get("markout_6h")),
-                "future_net_return": _realised_net_return(trade),
-                "snapshot_utc": moment_iso,
-            }
-            for fid in CORE_18_FACTORS:
-                row[fid] = frozen.get(fid)
-                row[f"{fid}_z"] = frozen.get(f"{fid}_z")
-            rows.append(row)
-        if rows:
-            frames.append(pl.DataFrame(rows))
+        frame = _observation_frame(
+            later, factors, _market_volume_as_of(volume_rows, moment), moment
+        )
+        if frame.height:
+            frames.append(frame)
     if not frames:
         return pl.DataFrame()
     return pl.concat(frames, how="vertical_relaxed")
@@ -681,15 +750,21 @@ def build_factor_artifacts(
 ) -> dict[str, Any]:
     """Build the event cache, the point-in-time panel and the model fit."""
     # Stream the tape into the cache instead of materialising the eager 9.3 GiB
-    # event frame; then read its projected columns exactly once.
+    # event frame.  Every checkpoint then reads only its own projected, time-cut
+    # slice, so the 15.5M-row table never exists in memory at once.
     events_path = _ensure_events_cache(
         tape_path=tape_path,
         lifecycle_path=lifecycle_path,
         settlement_path=settlement_path,
         markets_path=markets_path,
     )
-    events = _read_panel_events(events_path)
-    if events.height == 0:
+    low, high, resolved_high, event_rows = pl.scan_parquet(events_path).select(
+        pl.col("timestamp").min().alias("low"),
+        pl.col("timestamp").max().alias("high"),
+        pl.col("resolved_ts").max().alias("resolved_high"),
+        pl.len().alias("rows"),
+    ).collect().row(0)
+    if not event_rows:
         raise ValueError(
             "the football tape produced no wallet events; register the dataset "
             "before building factor artifacts (see docs/DATA_REGISTER.md)"
@@ -697,20 +772,37 @@ def build_factor_artifacts(
 
     data_version = factor_data_version()
 
-    moments = _snapshot_moments(events, snapshots)
+    moments = _moments_from_bounds(low, high, resolved_high, snapshots)
 
     snapshot_rows: list[dict[str, Any]] = []
-    factor_frames: list[pl.DataFrame] = []
+    observation_frames: list[pl.DataFrame] = []
     for moment in moments:
-        factors, ranking = _factor_rows(
-            events,
+        cutoff = int(moment.timestamp())
+        ranking = rank_top_traders_as_of(
             moment,
+            _scan_events(events_path, _RANK_EVENT_COLUMNS, cutoff=cutoff),
+            metric="shrunk_roi",
             top_k=top_k,
             min_resolved_markets=min_resolved_markets,
             min_notional_usd=min_notional_usd,
             shrinkage_lambda=shrinkage_lambda,
+            assume_sorted=True,
         )
-        factor_frames.append(factors)
+        wallets = [row["wallet"] for row in ranking] or None
+        factors = compute_trader_factors_as_of(
+            moment,
+            _scan_events(events_path, _FACTOR_EVENT_COLUMNS, cutoff=cutoff),
+            wallets=wallets,
+            shrinkage_lambda=shrinkage_lambda,
+            assume_sorted=True,
+        )
+        volume_rows = _market_volume_rows(
+            _scan_events(
+                events_path,
+                ("timestamp", "condition_id", "usd_amount", "role"),
+                cutoff=cutoff,
+            )
+        )
         ranked = {row["wallet"]: row for row in ranking}
         moment_iso = _iso(moment)
         for factor_row in factors.iter_rows(named=True):
@@ -726,6 +818,20 @@ def build_factor_artifacts(
                 }
             )
             snapshot_rows.append(row)
+        if factors.height:
+            later = _scan_events(
+                events_path,
+                _OBSERVATION_COLUMNS,
+                after=cutoff,
+                wallets=factors["wallet"].to_list(),
+            )
+            frame = _observation_frame(
+                later, factors, _market_volume_as_of(volume_rows, moment), moment
+            )
+            if frame.height:
+                observation_frames.append(frame)
+            del later
+        del factors, volume_rows
 
     if snapshot_rows:
         panel = _float_frame(pl.DataFrame(snapshot_rows)).sort(
@@ -751,14 +857,10 @@ def build_factor_artifacts(
         metadata={"data_version": data_version, "builder": "trader_factors_v1"},
     )
 
-    observations = _observation_rows(
-        events,
-        moments,
-        top_k=top_k,
-        min_resolved_markets=min_resolved_markets,
-        min_notional_usd=min_notional_usd,
-        shrinkage_lambda=shrinkage_lambda,
-        factor_frames=factor_frames,
+    observations = (
+        pl.concat(observation_frames, how="vertical_relaxed")
+        if observation_frames
+        else pl.DataFrame()
     )
     fit = _fit_panel(
         observations, target=target, l2_alpha=l2_alpha, l1_ratio=l1_ratio

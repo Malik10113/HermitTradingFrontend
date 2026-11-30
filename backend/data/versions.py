@@ -27,6 +27,7 @@ VERSION_SCHEMA = "relpath-1"
 LIFECYCLE_BUILDER_VERSION = "lifecycle-1.0.0"
 SETTLEMENT_BUILDER_VERSION = "settlement-1.0.0"
 INSTRUMENT_INDEX_BUILDER_VERSION = "instruments-1.0.0"
+FACTOR_BUILDER_VERSION = "trader_factors_v1"
 
 DATA_ROOT = config.DATA_ROOT
 
@@ -207,6 +208,23 @@ def settlement_version() -> str:
         (config.MARKETS, None),
     ]
     return cached_version("settlement", datasets, SETTLEMENT_BUILDER_VERSION)
+
+
+def factor_data_version() -> str:
+    """Version of the top-trader factor inputs: tape, results and lifecycle.
+
+    The lifecycle artifact is generated under ``var/`` and may not exist on a
+    clean checkout, so it is hashed only when present.  An absent lifecycle
+    therefore yields a different (and honest) version than a built one instead
+    of raising: no lifecycle row means ``phase = unknown`` downstream.
+    """
+    datasets: list[tuple[Path, str | None]] = [
+        (config.FOOTBALL_TAPE, "timestamp"),
+        (config.MARKETS_RESULTS, None),
+    ]
+    if config.LIFECYCLE_PATH.exists():
+        datasets.append((config.LIFECYCLE_PATH, None))
+    return cached_version("factors", datasets, FACTOR_BUILDER_VERSION)
 
 
 def lifecycle_version(

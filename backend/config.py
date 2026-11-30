@@ -29,6 +29,9 @@ FOOTBALL_TAPE = DATA_ROOT / "polymarket/football/football_moneyline_tape.parquet
 MARKETS = DATA_ROOT / "polymarket/sii/markets.parquet"
 POLYMARKET_EVENTS = DATA_ROOT / "results/polymarket_events.parquet"
 POLYMARKET_MARKETS = DATA_ROOT / "results/polymarket_markets.parquet"
+# The results/markets table carries the settlement side of every market; the
+# factor model versions it under a name that says which half it needs.
+MARKETS_RESULTS = POLYMARKET_MARKETS
 BIG4_MATCHES = DATA_ROOT / "results/big4_matches.parquet"
 BOOKS_DIR = DATA_ROOT / "cache/orderbooks_compact"
 ESPN_SUMMARY_DIR = DATA_ROOT / "events/espn/summary"
@@ -43,6 +46,10 @@ LIFECYCLE_PATH = VAR_DIR / "lifecycle/match_lifecycle.parquet"
 SETTLEMENT_PATH = VAR_DIR / "settlement/settlement.parquet"
 INDEX_PATH = VAR_DIR / "instruments/instruments.parquet"
 RUNS_DIR = VAR_DIR / "runs"
+FACTORS_DIR = VAR_DIR / "factors"
+TRADER_TAPE_EVENTS_PATH = FACTORS_DIR / "trader_tape_events.parquet"
+TRADER_FACTOR_PANEL_PATH = FACTORS_DIR / "trader_factor_panel.parquet"
+TRADER_MODEL_FIT_PATH = FACTORS_DIR / "trader_model_fit.json"
 SIGNAL_CACHE_DIR = VAR_DIR / "cache" / "signals"
 APP_DB = VAR_DIR / "app.db"
 DATA_VERSIONS_PATH = VAR_DIR / "data_versions.json"
@@ -73,6 +80,7 @@ def ensure_dirs() -> None:
         SETTLEMENT_PATH.parent,
         INDEX_PATH.parent,
         RUNS_DIR,
+        FACTORS_DIR,
         LOGS_DIR,
         SIGNAL_CACHE_DIR,
     ):

@@ -23,13 +23,18 @@ Everything the ranking needs is attached here, strictly as of the trade time:
 
 from __future__ import annotations
 
+import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+import duckdb
 import polars as pl
+import pyarrow.parquet as pq
 
 from backend import config
+from backend.data._parquet import write_table
 from backend.data.timeutil import as_utc
 
 # Lifecycle phases this module can label.  ``settled`` is not emitted here:
@@ -46,6 +51,42 @@ _TOKEN_FROM_VENUE_SIDE = {
 }
 
 _DIRECTIONS = ("BUY", "SELL")
+
+#: Every column a tape slice must carry before it can be exploded.
+_TAPE_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "condition_id",
+    "timestamp",
+    "price_yes",
+    "usd_amount",
+    "token_amount",
+    "match_key",
+    "maker",
+    "taker",
+    "maker_direction",
+    "taker_direction",
+    "nonusdc_side",
+)
+
+#: Column order the event table is sorted by, everywhere it is produced.  The
+#: writer streams chunks and lets DuckDB external-sort on exactly this key, so a
+#: streamed artefact and the eager frame agree row for row.
+_EVENT_SORT_COLUMNS: tuple[str, ...] = (
+    "condition_id",
+    "timestamp",
+    "log_index",
+    "transaction_hash",
+    "role",
+    "wallet",
+)
+
+#: Rows per streamed chunk.  One chunk of the 33-column event contract is a few
+#: hundred MiB; the full 15.5M-row table never exists in memory at once.
+DEFAULT_STREAM_CHUNK_ROWS = 500_000
+
+#: DuckDB is allowed to spill the external sort to disk rather than grow the
+#: process to the OOM point on the full 7.7M-fill tape.
+STREAM_MEMORY_LIMIT = "4GB"
+STREAM_THREADS = 1
 
 # Columns a caller may pass a pre-loaded frame with.  Extra columns are kept
 # out of the event schema on purpose: downstream consumers get one contract.
@@ -145,62 +186,15 @@ def _require_columns(frame: pl.DataFrame, columns: Iterable[str], name: str) -> 
 # ---------------------------------------------------------------------------
 
 
-def extract_wallet_events(
-    tape_path: Path | str | pl.DataFrame | None = None,
-    lifecycle_path: Path | str | pl.DataFrame | None = None,
-    settlement_path: Path | str | pl.DataFrame | None = None,
-    markets_path: Path | str | pl.DataFrame | None = None,
-    *,
-    results_path: Path | str | pl.DataFrame | None = None,
-) -> pl.DataFrame:
-    """Explode the football fill tape into one row per wallet, per token.
+def _canonical_tape(tape: pl.DataFrame) -> pl.DataFrame:
+    """Validate a tape slice and attach the derived token/side columns.
 
-    ``tape_path`` defaults to ``config.FOOTBALL_TAPE``.  The EPL tape is a
-    subset of the football tape, so it is never read here: reading both would
-    double-count every EPL fill.
+    Called once for an eager frame and once per streamed chunk, so the
+    validation sees the same union of venue values either way.
     """
-    tape = _as_frame(
-        tape_path,
-        name="football moneyline tape",
-        default=config.FOOTBALL_TAPE,
-        required=True,
-    )
-    lifecycle = _as_frame(
-        lifecycle_path,
-        name="match lifecycle",
-        default=config.LIFECYCLE_PATH,
-    )
-    settlement = _as_frame(
-        settlement_path,
-        name="settlement",
-        default=config.SETTLEMENT_PATH,
-    )
-    markets = _as_frame(
-        markets_path,
-        name="polymarket markets",
-        default=config.MARKETS,
-    )
-    results = _as_frame(
-        results_path,
-        name="polymarket results",
-        default=config.POLYMARKET_MARKETS,
-    )
-
     _require_columns(
         tape,
-        (
-            "condition_id",
-            "timestamp",
-            "price_yes",
-            "usd_amount",
-            "token_amount",
-            "match_key",
-            "maker",
-            "taker",
-            "maker_direction",
-            "taker_direction",
-            "nonusdc_side",
-        ),
+        _TAPE_REQUIRED_COLUMNS,
         "football moneyline tape",
     )
 
@@ -211,14 +205,16 @@ def extract_wallet_events(
         pl.col("token_amount").cast(pl.Float64),
         pl.col("log_index").cast(pl.Int64)
         if "log_index" in tape.columns
-        else pl.lit(0, dtype=pl.Int64),
+        else pl.lit(0, dtype=pl.Int64).alias("log_index"),
         pl.col("transaction_hash").cast(pl.Utf8)
         if "transaction_hash" in tape.columns
-        else pl.lit(""),
-        pl.col("leg").cast(pl.Utf8) if "leg" in tape.columns else pl.lit(None, dtype=pl.Utf8),
+        else pl.lit("", dtype=pl.Utf8).alias("transaction_hash"),
+        pl.col("leg").cast(pl.Utf8)
+        if "leg" in tape.columns
+        else pl.lit(None, dtype=pl.Utf8).alias("leg"),
         pl.col("event_date")
         if "event_date" in tape.columns
-        else pl.lit(None, dtype=pl.Date),
+        else pl.lit(None, dtype=pl.Date).alias("event_date"),
     )
 
     venue_sides = {
@@ -238,7 +234,7 @@ def extract_wallet_events(
         if values.difference(_DIRECTIONS):
             raise ValueError(f"unrecognised {column} values: {sorted(values)}")
 
-    canonical = canonical.with_columns(
+    return canonical.with_columns(
         pl.col("nonusdc_side")
         .cast(pl.Utf8)
         .str.to_lowercase()
@@ -248,72 +244,94 @@ def extract_wallet_events(
         pl.col("taker_direction").str.to_uppercase().alias("taker_direction"),
     )
 
-    if canonical.height == 0:
-        return pl.DataFrame(schema=_empty_event_schema())
 
-    def _wallet_events(
-        *,
-        role: str,
-        wallet_column: str,
-        direction_column: str,
-    ) -> pl.DataFrame:
-        side = pl.col(direction_column)
-        return canonical.select(
-            pl.col(wallet_column).alias("wallet"),
-            pl.lit(role).alias("role"),
-            pl.col("condition_id"),
-            pl.col("match_key"),
-            pl.col("leg"),
-            pl.col("timestamp"),
-            pl.col("log_index"),
-            pl.col("transaction_hash"),
-            pl.col("token_symbol"),
-            side.alias("side"),
-            pl.col("price_yes"),
-            pl.col("usd_amount"),
-            pl.col("token_amount"),
-            pl.col("event_date"),
-            pl.when(pl.col("token_symbol") == "YES")
-            .then(pl.col("price_yes"))
-            .otherwise(1.0 - pl.col("price_yes"))
-            .alias("exec_price"),
-            pl.when(side == "BUY")
-            .then(pl.col("token_amount"))
-            .otherwise(-pl.col("token_amount"))
-            .alias("signed_tokens"),
-            pl.when(side == "BUY")
-            .then(pl.col("usd_amount"))
-            .otherwise(-pl.col("usd_amount"))
-            .alias("cost_usd"),
-        )
-
-    events = pl.concat(
-        [
-            _wallet_events(role="taker", wallet_column="taker", direction_column="taker_direction"),
-            _wallet_events(role="maker", wallet_column="maker", direction_column="maker_direction"),
-        ]
+def _role_events(
+    canonical: pl.DataFrame,
+    *,
+    role: str,
+    wallet_column: str,
+    direction_column: str,
+) -> pl.DataFrame:
+    """One role's wallet events, expressed in the token it actually traded."""
+    side = pl.col(direction_column)
+    return canonical.select(
+        pl.col(wallet_column).alias("wallet"),
+        pl.lit(role).alias("role"),
+        pl.col("condition_id"),
+        pl.col("match_key"),
+        pl.col("leg"),
+        pl.col("timestamp"),
+        pl.col("log_index"),
+        pl.col("transaction_hash"),
+        pl.col("token_symbol"),
+        side.alias("side"),
+        pl.col("price_yes"),
+        pl.col("usd_amount"),
+        pl.col("token_amount"),
+        pl.col("event_date"),
+        pl.when(pl.col("token_symbol") == "YES")
+        .then(pl.col("price_yes"))
+        .otherwise(1.0 - pl.col("price_yes"))
+        .alias("exec_price"),
+        pl.when(side == "BUY")
+        .then(pl.col("token_amount"))
+        .otherwise(-pl.col("token_amount"))
+        .alias("signed_tokens"),
+        pl.when(side == "BUY")
+        .then(pl.col("usd_amount"))
+        .otherwise(-pl.col("usd_amount"))
+        .alias("cost_usd"),
     )
 
-    events = events.with_columns(_epoch_utc("timestamp").alias("timestamp_utc"))
 
-    # -- lifecycle ---------------------------------------------------------
-    if lifecycle.height:
-        _require_columns(
-            lifecycle, ("match_key", "actual_kickoff_utc", "actual_end_utc"), "lifecycle"
-        )
-        lifecycle_frame = lifecycle.select(
-            pl.col("match_key"),
-            _utc_expr("actual_kickoff_utc").alias("actual_kickoff_utc"),
-            _utc_expr("actual_end_utc").alias("actual_end_utc"),
-        ).unique(subset=["match_key"], keep="first")
-        events = events.join(lifecycle_frame, on="match_key", how="left")
+def _explode_roles(canonical: pl.DataFrame) -> pl.DataFrame:
+    """Both wallet roles of every fill, with the UTC mirror of the trade time."""
+    events = pl.concat(
+        [
+            _role_events(
+                canonical,
+                role="taker",
+                wallet_column="taker",
+                direction_column="taker_direction",
+            ),
+            _role_events(
+                canonical,
+                role="maker",
+                wallet_column="maker",
+                direction_column="maker_direction",
+            ),
+        ]
+    )
+    return events.with_columns(_epoch_utc("timestamp").alias("timestamp_utc"))
+
+
+def _lifecycle_frame(lifecycle: pl.DataFrame) -> pl.DataFrame | None:
+    """Observed kickoff/end per match key, or ``None`` when there is no row."""
+    if lifecycle.height == 0:
+        return None
+    _require_columns(
+        lifecycle, ("match_key", "actual_kickoff_utc", "actual_end_utc"), "lifecycle"
+    )
+    return lifecycle.select(
+        pl.col("match_key"),
+        _utc_expr("actual_kickoff_utc").alias("actual_kickoff_utc"),
+        _utc_expr("actual_end_utc").alias("actual_end_utc"),
+    ).unique(subset=["match_key"], keep="first")
+
+
+def _join_lifecycle_and_phase(
+    events: pl.DataFrame, lifecycle: pl.DataFrame | None
+) -> pl.DataFrame:
+    """Attach the observed kickoff/end and the causal lifecycle phase."""
+    if lifecycle is not None:
+        events = events.join(lifecycle, on="match_key", how="left")
     else:
         events = events.with_columns(
             pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias("actual_kickoff_utc"),
             pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias("actual_end_utc"),
         )
 
-    events = events.with_columns(
+    return events.with_columns(
         pl.when(pl.col("actual_kickoff_utc").is_null())
         .then(pl.lit("unknown"))
         .when(pl.col("timestamp_utc") < pl.col("actual_kickoff_utc"))
@@ -331,32 +349,16 @@ def extract_wallet_events(
         .alias("time_to_kickoff_s"),
     )
 
-    # -- closing price and forward markouts --------------------------------
-    trade_reference = canonical.select(
-        pl.col("condition_id"),
-        pl.col("timestamp"),
-        pl.col("log_index"),
-        pl.col("price_yes"),
-    )
 
-    cutoffs = _condition_cutoffs(canonical, lifecycle if lifecycle.height else None)
-    closing = _closing_prices(trade_reference, cutoffs)
-    events = events.join(closing, on="condition_id", how="left")
-
-    events = events.with_columns(pl.int_range(pl.len()).alias("_event_row"))
-    reference_1h = _forward_reference(events, trade_reference, window_s=3600)
-    reference_6h = _forward_reference(events, trade_reference, window_s=21600)
-    events = (
-        events.join(reference_1h, on="_event_row", how="left")
-        .join(reference_6h, on="_event_row", how="left")
-        .drop("_event_row")
-    )
-
-    # -- settlement, league, resolution time -------------------------------
-    settlement_map = _settlement_map(settlement, results)
+def _join_settlement_league_resolution(
+    events: pl.DataFrame,
+    *,
+    settlement_map: pl.DataFrame,
+    league_map: pl.DataFrame,
+    resolution: pl.DataFrame,
+) -> pl.DataFrame:
+    """Attach settlement, league and the first knowable resolution moment."""
     events = events.join(settlement_map, on="condition_id", how="left")
-
-    league_map = _league_map(results, markets)
     if league_map.height:
         events = events.join(league_map, on="condition_id", how="left")
     else:
@@ -370,11 +372,15 @@ def extract_wallet_events(
             pl.col("match_key").str.split("-").list.first(),
         ).alias("league")
     )
+    return events.join(resolution, on="condition_id", how="left")
 
-    resolution = _resolution_times(canonical, lifecycle if lifecycle.height else None)
-    events = events.join(resolution, on="condition_id", how="left")
 
-    # -- per-event derived values ------------------------------------------
+def _token_derivations(events: pl.DataFrame) -> pl.DataFrame:
+    """Token-price, settlement, CLV and forward-markout columns.
+
+    A value is null when the reference observation does not exist; nothing is
+    interpolated or carried forward.
+    """
     events = events.with_columns(
         pl.when(pl.col("token_symbol") == "YES")
         .then(pl.col("close_price_yes"))
@@ -389,7 +395,7 @@ def extract_wallet_events(
     before_kickoff = pl.col("actual_kickoff_utc").is_null() | (
         pl.col("timestamp_utc") <= pl.col("actual_kickoff_utc")
     )
-    events = events.with_columns(
+    return events.with_columns(
         pl.when(
             pl.col("close_token_price").is_not_null()
             & before_kickoff
@@ -447,12 +453,348 @@ def extract_wallet_events(
         .alias("markout_6h"),
     )
 
+
+def extract_wallet_events(
+    tape_path: Path | str | pl.DataFrame | None = None,
+    lifecycle_path: Path | str | pl.DataFrame | None = None,
+    settlement_path: Path | str | pl.DataFrame | None = None,
+    markets_path: Path | str | pl.DataFrame | None = None,
+    *,
+    results_path: Path | str | pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """Explode the football fill tape into one row per wallet, per token.
+
+    ``tape_path`` defaults to ``config.FOOTBALL_TAPE``.  The EPL tape is a
+    subset of the football tape, so it is never read here: reading both would
+    double-count every EPL fill.
+    """
+    tape = _as_frame(
+        tape_path,
+        name="football moneyline tape",
+        default=config.FOOTBALL_TAPE,
+        required=True,
+    )
+    lifecycle = _as_frame(
+        lifecycle_path,
+        name="match lifecycle",
+        default=config.LIFECYCLE_PATH,
+    )
+    settlement = _as_frame(
+        settlement_path,
+        name="settlement",
+        default=config.SETTLEMENT_PATH,
+    )
+    markets = _as_frame(
+        markets_path,
+        name="polymarket markets",
+        default=config.MARKETS,
+    )
+    results = _as_frame(
+        results_path,
+        name="polymarket results",
+        default=config.POLYMARKET_MARKETS,
+    )
+
+    canonical = _canonical_tape(tape)
+    if canonical.height == 0:
+        return pl.DataFrame(schema=_empty_event_schema())
+
+    events = _explode_roles(canonical)
+
+    lifecycle_frame = _lifecycle_frame(lifecycle)
+    events = _join_lifecycle_and_phase(events, lifecycle_frame)
+
+    # -- closing price and forward markouts --------------------------------
+    trade_reference = canonical.select(
+        pl.col("condition_id"),
+        pl.col("timestamp"),
+        pl.col("log_index"),
+        pl.col("price_yes"),
+    )
+
+    cutoffs = _condition_cutoffs(canonical, lifecycle if lifecycle.height else None)
+    closing = _closing_prices(trade_reference, cutoffs)
+    events = events.join(closing, on="condition_id", how="left")
+
+    events = events.with_columns(pl.int_range(pl.len()).alias("_event_row"))
+    reference_1h = _forward_reference(events, trade_reference, window_s=3600)
+    reference_6h = _forward_reference(events, trade_reference, window_s=21600)
+    events = (
+        events.join(reference_1h, on="_event_row", how="left")
+        .join(reference_6h, on="_event_row", how="left")
+        .drop("_event_row")
+    )
+
+    # -- settlement, league, resolution time -------------------------------
+    settlement_map = _settlement_map(settlement, results)
+    league_map = _league_map(results, markets)
+    resolution = _resolution_times(canonical, lifecycle if lifecycle.height else None)
+    events = _join_settlement_league_resolution(
+        events,
+        settlement_map=settlement_map,
+        league_map=league_map,
+        resolution=resolution,
+    )
+
+    # -- per-event derived values ------------------------------------------
+    events = _token_derivations(events)
+
     return (
         events.select(pl.col(column) for column in _EVENT_COLUMNS)
-        .sort(
-            ["condition_id", "timestamp", "log_index", "transaction_hash", "role", "wallet"]
-        )
+        .sort(list(_EVENT_SORT_COLUMNS))
     )
+
+
+def _write_events_frame(events: pl.DataFrame, destination: Path) -> Path:
+    """Atomically write a fully-materialised event frame (small tapes)."""
+    return write_table(events.to_arrow(), destination)
+
+
+def _ordered_arrow(events: pl.DataFrame):
+    """Pin a streamed chunk to the declared event contract before appending."""
+    schema = _empty_event_schema()
+    cast = events.select(
+        pl.col(column).cast(dtype, strict=False) for column, dtype in schema.items()
+    )
+    return cast.to_arrow()
+
+
+def _stream_chunk(
+    frame: pl.DataFrame,
+    *,
+    lifecycle_frame: pl.DataFrame | None,
+    closing: pl.DataFrame,
+    forward: pl.DataFrame,
+    settlement_map: pl.DataFrame,
+    league_map: pl.DataFrame,
+    resolution: pl.DataFrame,
+) -> pl.DataFrame:
+    """Explode and enrich one bounded slice of the tape."""
+    canonical = _canonical_tape(frame)
+    if canonical.height == 0:
+        return pl.DataFrame(schema=_empty_event_schema())
+    events = _explode_roles(canonical)
+    events = _join_lifecycle_and_phase(events, lifecycle_frame)
+    events = events.join(closing, on="condition_id", how="left")
+    # The forward markout only depends on ``(condition_id, timestamp)``, so the
+    # global map joins without materialising the full event table.
+    events = events.join(forward, on=["condition_id", "timestamp"], how="left")
+    events = _join_settlement_league_resolution(
+        events,
+        settlement_map=settlement_map,
+        league_map=league_map,
+        resolution=resolution,
+    )
+    events = _token_derivations(events)
+    return events.select(pl.col(column) for column in _EVENT_COLUMNS)
+
+
+def _forward_reference_map(
+    trade_reference: pl.DataFrame,
+) -> pl.DataFrame:
+    """``(condition_id, timestamp)`` -> forward YES price at 1h and 6h.
+
+    Each key is unique, so mapping by key is identical to the per-event-row
+    as-of join the eager path performs: the reference depends on nothing else.
+    """
+    keys = (
+        trade_reference.select("condition_id", "timestamp")
+        .unique(maintain_order=True)
+        .with_columns(pl.int_range(pl.len(), dtype=pl.Int64).alias("_event_row"))
+    )
+    reference_1h = _forward_reference(keys, trade_reference, window_s=3600)
+    reference_6h = _forward_reference(keys, trade_reference, window_s=21600)
+    return (
+        keys.join(reference_1h, on="_event_row", how="left")
+        .join(reference_6h, on="_event_row", how="left")
+        .drop("_event_row")
+    )
+
+
+def _sort_with_duckdb(raw_path: Path, sorted_path: Path, *, temp_directory: Path) -> None:
+    """External-sort the streamed chunks on the canonical event order.
+
+    DuckDB is capped at ``STREAM_MEMORY_LIMIT`` and spills to
+    ``temp_directory``; the 15.5M-row table is never held in Python memory.
+    """
+    order = ", ".join(f'"{column}" NULLS FIRST' for column in _EVENT_SORT_COLUMNS)
+    source = raw_path.as_posix().replace("'", "''")
+    destination = sorted_path.as_posix().replace("'", "''")
+    spill = temp_directory.as_posix().replace("'", "''")
+    connection = duckdb.connect()
+    try:
+        connection.execute(f"SET memory_limit='{STREAM_MEMORY_LIMIT}'")
+        connection.execute(f"SET threads={STREAM_THREADS}")
+        connection.execute(f"SET temp_directory='{spill}'")
+        connection.execute(
+            f"COPY (SELECT * FROM read_parquet('{source}') ORDER BY {order}) "
+            f"TO '{destination}' (FORMAT PARQUET, COMPRESSION SNAPPY)"
+        )
+    finally:
+        connection.close()
+
+
+def extract_wallet_events_to_parquet(
+    destination: Path | str,
+    tape_path: Path | str | pl.DataFrame | None = None,
+    lifecycle_path: Path | str | pl.DataFrame | None = None,
+    settlement_path: Path | str | pl.DataFrame | None = None,
+    markets_path: Path | str | pl.DataFrame | None = None,
+    *,
+    results_path: Path | str | pl.DataFrame | None = None,
+    chunk_rows: int = DEFAULT_STREAM_CHUNK_ROWS,
+) -> Path:
+    """Write the wallet-event table to one Parquet file with bounded memory.
+
+    A path tape is read in ``chunk_rows`` batches; only the small per-condition
+    lookups and one chunk's events exist in memory at a time.  Rows are
+    external-sorted by :data:`_EVENT_SORT_COLUMNS`, so the result matches
+    :func:`extract_wallet_events` row for row.  An in-memory frame keeps the
+    eager path, which is already bounded by the caller's own frame.
+    """
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if chunk_rows <= 0:
+        raise ValueError("chunk_rows must be positive")
+
+    lifecycle = _as_frame(
+        lifecycle_path, name="match lifecycle", default=config.LIFECYCLE_PATH
+    )
+    settlement = _as_frame(
+        settlement_path, name="settlement", default=config.SETTLEMENT_PATH
+    )
+    markets = _as_frame(
+        markets_path, name="polymarket markets", default=config.MARKETS
+    )
+    results = _as_frame(
+        results_path, name="polymarket results", default=config.POLYMARKET_MARKETS
+    )
+
+    if isinstance(tape_path, pl.DataFrame):
+        events = extract_wallet_events(
+            tape_path,
+            lifecycle_path=lifecycle,
+            settlement_path=settlement,
+            markets_path=markets,
+            results_path=results,
+        )
+        return _write_events_frame(events, destination)
+
+    path = Path(config.FOOTBALL_TAPE) if tape_path is None else Path(tape_path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"football moneyline tape not found at {path}; register the dataset "
+            "before the factor model reads it (see docs/DATA_REGISTER.md)"
+        )
+
+    parquet = pq.ParquetFile(path)
+    available = tuple(parquet.schema_arrow.names)
+    missing = [column for column in _TAPE_REQUIRED_COLUMNS if column not in available]
+    if missing:
+        raise ValueError(
+            f"football moneyline tape is missing required columns: {missing}"
+        )
+
+    # -- small, global lookups (never the full-width tape) ------------------
+    global_columns = [
+        column
+        for column in (
+            "condition_id",
+            "timestamp",
+            "price_yes",
+            "log_index",
+            "match_key",
+            "event_date",
+        )
+        if column in available
+    ]
+    view = pl.scan_parquet(str(path)).select(global_columns).collect()
+    if "log_index" not in view.columns:
+        view = view.with_columns(pl.lit(0, dtype=pl.Int64).alias("log_index"))
+    if "event_date" not in view.columns:
+        view = view.with_columns(pl.lit(None, dtype=pl.Date).alias("event_date"))
+    view = view.with_columns(
+        pl.col("timestamp").cast(pl.Int64),
+        pl.col("price_yes").cast(pl.Float64),
+        pl.col("log_index").cast(pl.Int64),
+    )
+
+    lifecycle_frame = _lifecycle_frame(lifecycle)
+    settlement_map = _settlement_map(settlement, results)
+    league_map = _league_map(results, markets)
+    has_lifecycle = lifecycle_frame is not None
+    cutoffs = _condition_cutoffs(view, lifecycle if has_lifecycle else None)
+    trade_reference = view.select(
+        "condition_id", "timestamp", "log_index", "price_yes"
+    )
+    closing = _closing_prices(trade_reference, cutoffs)
+    forward = _forward_reference_map(trade_reference)
+    resolution = _resolution_times(view, lifecycle if has_lifecycle else None)
+    del view, trade_reference, cutoffs
+
+    chunk_columns = [
+        column
+        for column in (
+            "condition_id",
+            "timestamp",
+            "price_yes",
+            "usd_amount",
+            "token_amount",
+            "match_key",
+            "maker",
+            "taker",
+            "maker_direction",
+            "taker_direction",
+            "nonusdc_side",
+            "log_index",
+            "transaction_hash",
+            "leg",
+            "event_date",
+        )
+        if column in available
+    ]
+
+    # -- streamed chunks -> one external-sorted artefact --------------------
+    work_root = destination.parent
+    work_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".factor-events-", dir=work_root) as temp_dir:
+        scratch = Path(temp_dir)
+        raw_path = scratch / "events_raw.parquet"
+        sorted_path = scratch / "events_sorted.parquet"
+        writer = None
+        wrote_rows = False
+        try:
+            for batch in parquet.iter_batches(
+                batch_size=chunk_rows, columns=chunk_columns
+            ):
+                events = _stream_chunk(
+                    pl.from_arrow(batch),
+                    lifecycle_frame=lifecycle_frame,
+                    closing=closing,
+                    forward=forward,
+                    settlement_map=settlement_map,
+                    league_map=league_map,
+                    resolution=resolution,
+                )
+                if events.height == 0:
+                    continue
+                table = _ordered_arrow(events)
+                if writer is None:
+                    writer = pq.ParquetWriter(raw_path, table.schema)
+                writer.write_table(table)
+                wrote_rows = True
+        finally:
+            if writer is not None:
+                writer.close()
+
+        if not wrote_rows:
+            return _write_events_frame(
+                pl.DataFrame(schema=_empty_event_schema()), destination
+            )
+
+        _sort_with_duckdb(raw_path, sorted_path, temp_directory=scratch / "duckdb")
+        os.replace(sorted_path, destination)
+    return destination
 
 
 def _empty_event_schema() -> dict[str, pl.DataType]:
@@ -1044,8 +1386,12 @@ def _iso(value: datetime | None) -> str | None:
 
 
 __all__ = [
+    "DEFAULT_STREAM_CHUNK_ROWS",
     "MARKOUT_WINDOWS_S",
     "PHASES",
+    "STREAM_MEMORY_LIMIT",
+    "STREAM_THREADS",
     "extract_wallet_events",
+    "extract_wallet_events_to_parquet",
     "rank_top_traders_as_of",
 ]

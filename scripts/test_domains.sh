@@ -74,6 +74,23 @@ dependents() {
   esac
 }
 
+# Roots the Playwright runner scans for specs. `frontend/e2e` is what the runner
+# actually globs (`cd frontend && npx playwright test`, testDir "./e2e"); the
+# `tests/e2e` root is kept so a spec moved there is still detected. Overridable
+# so the harness tests can pin the empty and populated cases without mutating
+# the checkout.
+E2E_SPEC_DIRS="${HTF_E2E_SPEC_DIRS:-tests/e2e frontend/e2e}"
+
+e2e_has_specs() {
+  local dir found
+  for dir in $E2E_SPEC_DIRS; do
+    [[ -d "$dir" ]] || continue
+    found="$(find "$dir" -type f \( -name '*.spec.ts' -o -name '*.test.ts' \) -print -quit 2>/dev/null)"
+    [[ -n "$found" ]] && return 0
+  done
+  return 1
+}
+
 map_changed() {
   local files
   files="$(changed_files)"
@@ -125,6 +142,12 @@ run_domain() {
       fi
       ;;
     e2e)
+      # Three states: nothing to run (not configured), specs present but a
+      # prerequisite is missing (blocked), or specs ran (pass/fail).
+      if ! e2e_has_specs; then
+        echo "e2e: not configured (no specs under tests/e2e)"
+        return 3
+      fi
       if [[ -n "${HTF_E2E:-}" ]]; then
         (cd frontend && npx playwright test) || failed=1
       else
@@ -170,6 +193,7 @@ STATUS=0
 PASSED=()
 BLOCKED=()
 FAILED=()
+NOT_CONFIGURED=()
 for d in "${SELECTED[@]}"; do
   run_domain "$d"
   result=$?
@@ -177,7 +201,8 @@ for d in "${SELECTED[@]}"; do
     0) PASSED+=("$d") ;;
     1) FAILED+=("$d"); STATUS=1 ;;
     2) BLOCKED+=("$d"); [[ $STATUS -eq 0 ]] && STATUS=2 ;;
+    3) NOT_CONFIGURED+=("$d") ;;
   esac
 done
-echo "== summary: passed=${PASSED[*]:-none}; blocked=${BLOCKED[*]:-none}; failed=${FAILED[*]:-none}"
+echo "== summary: passed=${PASSED[*]:-none}; blocked=${BLOCKED[*]:-none}; failed=${FAILED[*]:-none}; not configured=${NOT_CONFIGURED[*]:-none}"
 exit $STATUS

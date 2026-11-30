@@ -9,7 +9,8 @@ $ARGUMENTS
 
 Apply its parallelizability gate first. If the work has fewer than two independently mergeable
 atoms, or the skeleton plus contracts would exceed ~40% of it, name the failing condition and
-implement it normally in this session instead.
+stop multi-worktree dispatch: when `defer` is active, delegate the task to a single `implementer`
+subagent in the main checkout (Tier B); otherwise implement it normally in this session.
 
 Enforce its context-discipline rules:
 - Use `opencode-go/deepseek-v4.1-flash#high` (`recon`, `implementer`, `reviewer`) for all non-orchestration subagents.

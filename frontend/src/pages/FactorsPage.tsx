@@ -676,7 +676,7 @@ export function FactorsPage() {
                       <th
                         scope="col"
                         className="table-head px-2 py-1 text-right"
-                        title="ROI on fills placed after kickoff"
+                        title="ROI on fills placed after a known kickoff (unknown lifecycle excluded)"
                       >
                         In-Play ROI
                       </th>
@@ -697,7 +697,7 @@ export function FactorsPage() {
                       <th
                         scope="col"
                         className="table-head px-2 py-1 text-right"
-                        title="Share of resolved markets with a closing-line-value observation"
+                        title="CLV trade coverage (CLV-eligible fills / total fills)"
                       >
                         CLV coverage
                       </th>

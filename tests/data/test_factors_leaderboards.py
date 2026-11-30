@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+import polars as pl
 
 from backend import config
 from backend.data.factors import (
@@ -368,3 +369,61 @@ def test_cohort_presets_filter_and_all_is_a_no_op(wallet_factor_fixture) -> None
 def test_invalid_cohort_is_rejected_before_any_read(wallet_factor_fixture) -> None:
     with pytest.raises(ValueError, match="cohort must be one of"):
         query_top_traders_monthly(cohort="not_a_cohort")
+
+
+def test_unknown_lifecycle_fills_are_excluded_from_both_timing_buckets(
+    wallet_factor_fixture,
+) -> None:
+    """A fill without a ``match_lifecycle`` row must not become in-play.
+
+    ``pre_kickoff`` is NULL when the kickoff is unknown.  Neither the
+    pre-kickoff nor the in-play bucket may claim those fills, so their ROIs stay
+    ``None`` instead of a fabricated in-play number (AGENTS.md §5).
+    """
+    lifecycle = pl.read_parquet(wallet_factor_fixture.lifecycle)
+    kept = lifecycle.filter(pl.col("match_key") == "epl-ars-che-2025-03-01")
+    assert kept.height == 1
+    kept.write_parquet(wallet_factor_fixture.lifecycle)
+
+    payload = _build()
+    rows = _last_month_rows(payload)
+    unknown = next(row for row in rows if row["wallet"] == "0xfoxtrot")
+    # Every 0xfoxtrot fill in this month is on a condition without a kickoff.
+    assert unknown["pre_kickoff_roi"] is None
+    assert unknown["in_play_roi"] is None
+
+    known = next(row for row in rows if row["wallet"] == "0xcharlie")
+    assert known["pre_kickoff_roi"] is not None
+    assert known["in_play_roi"] is not None
+
+
+def test_filters_apply_before_the_top_k_slice(wallet_factor_fixture) -> None:
+    """A stored period may hold more rows than ``top_k``; filter first, then slice."""
+    _build()
+    path = Path(config.TRADER_MONTHLY_LEADERBOARDS_PATH)
+    payload = json.loads(path.read_text())
+    board = payload["months"][-1]["leaderboards"]["shrunk_roi"]
+    template = board[0]
+    # 40 rows, only the last 15 active: a slice-then-filter would return 0.
+    board = []
+    for index in range(40):
+        row = dict(template)
+        row["wallet"] = f"0xstored{index:02d}"
+        row["rank"] = index + 1
+        row["active_within_31d"] = index >= 25
+        row["is_a2_scalable_sharp"] = index % 2 == 0
+        board.append(row)
+    payload["months"][-1]["leaderboards"]["shrunk_roi"] = board
+    path.write_text(json.dumps(payload))
+
+    result = query_top_traders_monthly(top_k=10, active_only=True)
+    rows = result["months"][-1]["traders"]
+    assert len(rows) == 10
+    assert [row["rank"] for row in rows] == list(range(26, 36))
+    assert all(row["active_within_31d"] for row in rows)
+
+    cohort_rows = query_top_traders_monthly(
+        top_k=5, cohort="a2_scalable_sharp"
+    )["months"][-1]["traders"]
+    assert len(cohort_rows) == 5
+    assert [row["rank"] for row in cohort_rows] == [1, 3, 5, 7, 9]

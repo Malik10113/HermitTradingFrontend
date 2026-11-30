@@ -881,6 +881,12 @@ export interface TopTradersResponse {
 }
 
 /**
+ * The v2 sharp-cohort presets. `all` is the unfiltered stored top-50; the other
+ * two narrow it to wallets classified by the backend, never recomputed here.
+ */
+export type MonthlyLeaderboardCohort = "all" | "a2_scalable_sharp" | "a3_whale_sharp";
+
+/**
  * One wallet on a cumulative month-end leaderboard. Unlike `TopTraderRow` this
  * row is ranking-only: it carries no factor decomposition or model weights, so
  * the monthly view cannot imply a score the artifact did not compute.
@@ -898,6 +904,8 @@ export interface MonthlyTopTraderRow {
   raw_roi: number | null;
   population_mean_roi: number | null;
   shrunk_roi: number | null;
+  /** Notional-aware EB shrinkage; null when the v1 artifact lacks it. */
+  notional_shrunk_roi: number | null;
   raw_clv: number | null;
   shrunk_clv: number | null;
   clv_trades_count: number;
@@ -906,6 +914,16 @@ export interface MonthlyTopTraderRow {
   maker_share: number | null;
   first_trade_ts_utc: string | null;
   last_trade_ts_utc: string | null;
+  days_since_last_trade: number | null;
+  active_within_31d: boolean;
+  active_in_month: boolean;
+  pre_kickoff_roi: number | null;
+  in_play_roi: number | null;
+  no_buy_notional_share: number;
+  mid_band_notional_share: number;
+  clv_coverage_ratio: number;
+  is_a2_scalable_sharp: boolean;
+  is_a3_whale_sharp: boolean;
 }
 
 export interface MonthlyTopTraderPeriod {
@@ -927,6 +945,8 @@ export interface MonthlyTopTradersResponse {
   min_resolved_markets: number;
   min_notional_usd: number;
   shrinkage_lambda: number;
+  active_only: boolean;
+  cohort: MonthlyLeaderboardCohort;
   months: MonthlyTopTraderPeriod[];
 }
 

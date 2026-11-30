@@ -28,6 +28,7 @@ import type {
   MarketConsensusResponse,
   MarketConsensusRow,
   Metrics,
+  MonthlyLeaderboardCohort,
   MonthlyTopTraderPeriod,
   MonthlyTopTraderRow,
   MonthlyTopTradersResponse,
@@ -859,6 +860,10 @@ export function normaliseTopTraders(raw: unknown): TopTradersResponse {
   };
 }
 
+function normaliseMonthlyLeaderboardCohort(value: unknown): MonthlyLeaderboardCohort {
+  return value === "a2_scalable_sharp" || value === "a3_whale_sharp" ? value : "all";
+}
+
 function normaliseMonthlyTopTraderRow(
   raw: unknown,
   index: number,
@@ -878,6 +883,9 @@ function normaliseMonthlyTopTraderRow(
     raw_roi: num(source.raw_roi),
     population_mean_roi: num(source.population_mean_roi),
     shrunk_roi: num(source.shrunk_roi),
+    // v1 artifacts predate the notional-aware shrinkage; a missing value stays
+    // null rather than being proxied from the count-based `shrunk_roi`.
+    notional_shrunk_roi: num(source.notional_shrunk_roi),
     raw_clv: num(source.raw_clv),
     shrunk_clv: num(source.shrunk_clv),
     clv_trades_count: num(source.clv_trades_count) ?? 0,
@@ -886,6 +894,16 @@ function normaliseMonthlyTopTraderRow(
     maker_share: num(source.maker_share),
     first_trade_ts_utc: str(source.first_trade_ts_utc),
     last_trade_ts_utc: str(source.last_trade_ts_utc),
+    days_since_last_trade: num(source.days_since_last_trade),
+    active_within_31d: bool(source.active_within_31d) ?? false,
+    active_in_month: bool(source.active_in_month) ?? false,
+    pre_kickoff_roi: num(source.pre_kickoff_roi),
+    in_play_roi: num(source.in_play_roi),
+    no_buy_notional_share: num(source.no_buy_notional_share) ?? 0,
+    mid_band_notional_share: num(source.mid_band_notional_share) ?? 0,
+    clv_coverage_ratio: num(source.clv_coverage_ratio) ?? 0,
+    is_a2_scalable_sharp: bool(source.is_a2_scalable_sharp) ?? false,
+    is_a3_whale_sharp: bool(source.is_a3_whale_sharp) ?? false,
   };
 }
 
@@ -915,6 +933,8 @@ export function normaliseMonthlyTopTraders(raw: unknown): MonthlyTopTradersRespo
     min_resolved_markets: num(source.min_resolved_markets) ?? 0,
     min_notional_usd: num(source.min_notional_usd) ?? 0,
     shrinkage_lambda: num(source.shrinkage_lambda) ?? 0,
+    active_only: bool(source.active_only) ?? false,
+    cohort: normaliseMonthlyLeaderboardCohort(source.cohort),
     months,
   };
 }

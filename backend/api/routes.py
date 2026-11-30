@@ -629,6 +629,70 @@ def delete_preset(preset_id: str) -> None:
         raise not_found("preset", preset_id)
 
 
+# --------------------------------------------------------------------- factors
+
+
+@router.get("/factors/top-traders")
+def factor_top_traders(
+    as_of: str | None = None,
+    metric: str = "shrunk_roi",
+    top_k: int = Query(default=50, ge=1, le=200),
+    min_resolved_markets: int = Query(default=20, ge=0),
+    min_notional_usd: float = Query(default=1000.0, ge=0.0),
+    shrinkage_lambda: float = Query(default=30.0, ge=0.0),
+    league: str | None = None,
+    include_maker: bool = True,
+    include_taker: bool = True,
+) -> dict[str, Any]:
+    """Point-in-time top-trader leaderboard for the factor model."""
+    return services.factor_top_traders(
+        as_of=as_of,
+        metric=metric,
+        top_k=top_k,
+        min_resolved_markets=min_resolved_markets,
+        min_notional_usd=min_notional_usd,
+        shrinkage_lambda=shrinkage_lambda,
+        league=league,
+        include_maker=include_maker,
+        include_taker=include_taker,
+    )
+
+
+@router.get("/factors/traders/{wallet}")
+def factor_trader_profile(
+    wallet: str,
+    as_of: str | None = None,
+    metric: str = "shrunk_roi",
+) -> dict[str, Any]:
+    """One wallet's 18-factor breakdown, league split and recent markets."""
+    return services.factor_trader_profile(wallet, as_of=as_of, metric=metric)
+
+
+@router.get("/factors/model")
+def factor_model(
+    as_of: str | None = None,
+    target: str = "composite",
+) -> dict[str, Any]:
+    """Stored walk-forward fit: metrics, 18 coefficients and fixed effects."""
+    return services.factor_model_summary(as_of=as_of, target=target)
+
+
+@router.get("/factors/consensus")
+def factor_consensus(
+    as_of: str | None = None,
+    league: str | None = None,
+    condition_id: str | None = None,
+    limit: int = Query(default=50, ge=1, le=500),
+) -> dict[str, Any]:
+    """Weighted smart-money consensus for the listed markets."""
+    return services.factor_market_consensus(
+        as_of=as_of,
+        league=league,
+        condition_id=condition_id,
+        limit=limit,
+    )
+
+
 # ------------------------------------------------------------------- backtests
 
 

@@ -13,6 +13,10 @@ The heavy work is deliberately split in two:
 * DuckDB clamps each wallet's per-token position and aggregates per
   condition and per wallet-month, spilling to ``var/cache`` when needed.
 
+When the canonical wallet-event cache (``config.TRADER_TAPE_EVENTS_PATH``) is
+present and current, the Polars step is skipped entirely and DuckDB projects
+the compact columns straight from that Parquet file.
+
 The resulting monthly rows keep the same causal semantics as
 ``rank_top_traders_as_of``: only trades at or before the month end enter a
 month, and a market contributes only once ``resolved_ts <= month end``.  The
@@ -32,9 +36,10 @@ from typing import Any, Sequence
 
 import duckdb
 import polars as pl
+import pyarrow.parquet as pq
 
 from backend import config
-from backend.data._parquet import write_metadata_file
+from backend.data._parquet import read_metadata, write_metadata_file
 from backend.data.versions import factor_data_version
 
 from . import (
@@ -52,6 +57,7 @@ from . import (
 )
 from .tape import (
     _DIRECTIONS,
+    _EVENT_COLUMNS,
     _TOKEN_FROM_VENUE_SIDE,
     _as_frame,
     _closing_prices,
@@ -355,7 +361,7 @@ def _compact_events(
         pl.col("condition_id"),
         pl.col("timestamp"),
         pl.col("log_index"),
-        pl.col("transaction_hash").hash(seed=0).alias("tx_hash"),
+        pl.col("transaction_hash").cast(pl.Utf8).alias("tx_hash"),
         (pl.col("token_symbol") == "YES").alias("is_yes"),
         (pl.col("role") == "maker").alias("is_maker"),
         pl.col("signed_tokens"),
@@ -379,26 +385,112 @@ def _compact_events(
 
 
 # ---------------------------------------------------------------------------
+# Canonical event cache fast path
+# ---------------------------------------------------------------------------
+
+
+def _event_cache_path(
+    *,
+    tape_path: Path | pl.DataFrame | None,
+    lifecycle_path: Path | pl.DataFrame | None,
+    settlement_path: Path | pl.DataFrame | None,
+    results_path: Path | pl.DataFrame | None,
+) -> Path | None:
+    """The canonical wallet-event cache, but only when it is provably current.
+
+    The cache bakes in the default tape/lifecycle/settlement/results joins, so
+    any custom input (or an in-memory tape) falls back to ``_compact_events``.
+    A missing, empty, malformed, wrong-schema or versionless cache is never an
+    error: the caller keeps the Polars path, which computes the same numbers.
+    """
+    if isinstance(tape_path, pl.DataFrame):
+        return None
+    if tape_path is not None and Path(tape_path) != Path(config.FOOTBALL_TAPE):
+        return None
+    if any(
+        path is not None
+        for path in (lifecycle_path, settlement_path, results_path)
+    ):
+        return None
+
+    path = Path(config.TRADER_TAPE_EVENTS_PATH)
+    try:
+        if not path.exists() or path.stat().st_size <= 0:
+            return None
+        parquet = pq.ParquetFile(path)
+        metadata = parquet.metadata
+        if metadata is None or metadata.num_rows <= 0:
+            return None
+        if not set(_EVENT_COLUMNS).issubset(parquet.schema_arrow.names):
+            return None
+
+        version = factor_data_version()
+        if read_metadata(path).get("data_version") == version:
+            return path
+        sidecar = path.with_suffix(".meta.json")
+        if sidecar.exists():
+            marker = json.loads(sidecar.read_text())
+            if (
+                isinstance(marker, dict)
+                and marker.get("data_version") == version
+                and int(marker.get("row_count", -1)) == metadata.num_rows
+            ):
+                return path
+        return None
+    except Exception:  # a malformed cache footer or sidecar must never raise
+        return None
+
+
+def _cache_timestamp_bounds(path: Path) -> tuple[int, int] | None:
+    """First and last wallet-event timestamps in the cache, ``None`` if empty.
+
+    Computed before the role filter, matching ``_compact_events`` where the
+    bounds come from every exploded event.
+    """
+    connection = duckdb.connect()
+    try:
+        connection.execute("SET TimeZone='UTC'")
+        connection.execute(f"SET memory_limit='{DUCKDB_MEMORY_LIMIT}'")
+        connection.execute(f"SET threads={DUCKDB_THREADS}")
+        source = path.as_posix().replace("'", "''")
+        row = connection.execute(
+            f"SELECT MIN(timestamp), MAX(timestamp) FROM read_parquet('{source}') "
+            "WHERE role IN ('maker', 'taker')"
+        ).fetchone()
+    finally:
+        connection.close()
+    if row is None or row[0] is None or row[1] is None:
+        return None
+    return int(row[0]), int(row[1])
+
+
+# ---------------------------------------------------------------------------
 # DuckDB aggregation
 # ---------------------------------------------------------------------------
 
 
 def _aggregate(
-    events: pl.DataFrame,
+    events: pl.DataFrame | Path,
     *,
     cache_dir: Path,
+    include_maker: bool = True,
+    include_taker: bool = True,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Clamp token positions and return per-condition and wallet-month stats.
 
-    ``condition_stats`` has one row per ``(wallet, condition)`` with the final
-    realised PnL of that market, its resolved notional and the moment the
-    outcome became knowable.  ``fill_months`` has one row per
-    ``(wallet, month)`` with counts, notional, maker fills and CLV sums.
+    ``events`` is either the compact Polars frame produced by
+    ``_compact_events`` or the canonical wallet-event Parquet cache read
+    directly in DuckDB.  ``condition_stats`` has one row per
+    ``(wallet, condition)`` with the final realised PnL of that market, its
+    resolved notional and the moment the outcome became knowable.
+    ``fill_months`` has one row per ``(wallet, month)`` with counts, notional,
+    maker fills and CLV sums.
     """
+    if not include_maker and not include_taker:
+        raise ValueError("include_maker and include_taker cannot both be false")
     cache_dir.mkdir(parents=True, exist_ok=True)
     temp_path = cache_dir / f".monthly-events.{os.getpid()}.parquet"
     try:
-        events.write_parquet(temp_path, compression="zstd")
         con = duckdb.connect()
         try:
             con.execute("SET TimeZone='UTC'")
@@ -406,17 +498,65 @@ def _aggregate(
             con.execute(f"SET temp_directory='{cache_dir.as_posix()}'")
             con.execute(f"SET threads={DUCKDB_THREADS}")
             con.execute("SET preserve_insertion_order=false")
-            path = temp_path.as_posix().replace("'", "''")
-            con.execute(
-                f"""
-                CREATE TEMP TABLE events AS
-                SELECT wallet, condition_id, timestamp, log_index, tx_hash,
-                       is_yes, is_maker, signed_tokens, cost_usd, usd_amount,
-                       clv, yes_settlement, token_settlement, resolved_ts,
-                       side, exec_price, pre_kickoff
-                FROM read_parquet('{path}')
-                """
-            )
+            if isinstance(events, Path):
+                source = events.as_posix().replace("'", "''")
+                roles = ""
+                if not include_maker:
+                    roles += " AND role <> 'maker'"
+                if not include_taker:
+                    roles += " AND role <> 'taker'"
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE events AS
+                    SELECT wallet, condition_id, timestamp, log_index,
+                           transaction_hash AS tx_hash,
+                           (token_symbol = 'YES') AS is_yes,
+                           (role = 'maker') AS is_maker,
+                           signed_tokens, cost_usd, usd_amount, clv,
+                           yes_settlement, token_settlement, resolved_ts,
+                           side, exec_price,
+                           CASE WHEN actual_kickoff_utc IS NULL THEN NULL
+                                ELSE timestamp_utc <= actual_kickoff_utc
+                           END AS pre_kickoff
+                    FROM read_parquet('{source}')
+                    WHERE role IN ('maker', 'taker'){roles}
+                    """
+                )
+                if (
+                    int(con.execute("SELECT count(*) FROM events").fetchone()[0])
+                    == 0
+                ):
+                    raise ValueError("no wallet events remain after the role filter")
+            else:
+                # Deterministic scan order: the row order pins the floating
+                # point summation order, so the frame path and the cache path
+                # (written in ``tape._EVENT_SORT_COLUMNS`` order) agree bit for
+                # bit.  ``is_maker`` descending mirrors the cache's
+                # ``role`` ascending order (``maker`` before ``taker``).
+                ordered = events.sort(
+                    by=[
+                        "condition_id",
+                        "timestamp",
+                        "log_index",
+                        "tx_hash",
+                        "is_maker",
+                        "wallet",
+                    ],
+                    descending=[False, False, False, False, True, False],
+                    nulls_last=False,
+                )
+                ordered.write_parquet(temp_path, compression="zstd")
+                path = temp_path.as_posix().replace("'", "''")
+                con.execute(
+                    f"""
+                    CREATE TEMP TABLE events AS
+                    SELECT wallet, condition_id, timestamp, log_index, tx_hash,
+                           is_yes, is_maker, signed_tokens, cost_usd, usd_amount,
+                           clv, yes_settlement, token_settlement, resolved_ts,
+                           side, exec_price, pre_kickoff
+                    FROM read_parquet('{path}')
+                    """
+                )
             con.execute(
                 """
                 CREATE TEMP TABLE cum AS
@@ -1017,16 +1157,37 @@ def build_monthly_leaderboards(
     if not include_maker and not include_taker:
         raise ValueError("include_maker and include_taker cannot both be false")
 
-    events, first_ts, last_ts = _compact_events(
+    cache_dir = Path(config.VAR_DIR) / "cache" / "monthly_leaderboards"
+    cache = _event_cache_path(
         tape_path=tape_path,
         lifecycle_path=lifecycle_path,
         settlement_path=settlement_path,
         results_path=results_path,
-        include_maker=include_maker,
-        include_taker=include_taker,
     )
-    cache_dir = Path(config.VAR_DIR) / "cache" / "monthly_leaderboards"
-    conditions, fills = _aggregate(events, cache_dir=cache_dir)
+    bounds = _cache_timestamp_bounds(cache) if cache is not None else None
+    if bounds is not None:
+        first_ts, last_ts = bounds
+        conditions, fills = _aggregate(
+            cache,
+            cache_dir=cache_dir,
+            include_maker=include_maker,
+            include_taker=include_taker,
+        )
+    else:
+        events, first_ts, last_ts = _compact_events(
+            tape_path=tape_path,
+            lifecycle_path=lifecycle_path,
+            settlement_path=settlement_path,
+            results_path=results_path,
+            include_maker=include_maker,
+            include_taker=include_taker,
+        )
+        conditions, fills = _aggregate(
+            events,
+            cache_dir=cache_dir,
+            include_maker=include_maker,
+            include_taker=include_taker,
+        )
     payload = _rank_payload(
         conditions,
         fills,

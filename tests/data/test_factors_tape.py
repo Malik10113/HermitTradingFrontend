@@ -8,15 +8,19 @@ from the fixture's explicit fills, lifecycle and settlement rows.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from pathlib import Path
 
 import polars as pl
 import pytest
+from polars.testing import assert_frame_equal
 
 from backend.data.factors import (
     RANKING_METRICS,
     extract_wallet_events,
     rank_top_traders_as_of,
 )
+from backend.data.factors import tape as tape_module
+from backend.data.factors.tape import extract_wallet_events_to_parquet
 
 
 def utc(text: str) -> datetime:
@@ -364,3 +368,94 @@ def test_empty_tape_keeps_the_event_contract(wallet_factor_fixture) -> None:
     assert "clv" in events.columns
     assert events.schema["phase"] == pl.Utf8
     assert rank_top_traders_as_of("2025-03-15T00:00:00Z", events) == []
+
+
+# ---------------------------------------------------------------------------
+# Streaming extraction
+# ---------------------------------------------------------------------------
+
+
+def test_streaming_writer_matches_the_eager_extraction(
+    wallet_factor_fixture, tmp_path: Path
+) -> None:
+    eager = extract_wallet_events()
+    destination = tmp_path / "events.parquet"
+
+    written = extract_wallet_events_to_parquet(destination, chunk_rows=7)
+
+    assert written == destination
+    streamed = pl.read_parquet(destination)
+    assert streamed.columns == eager.columns
+    # Chunks of 7 fills force three batches over the 21-fill fixture; the
+    # external sort still reproduces the eager row order exactly.
+    assert_frame_equal(streamed, eager)
+
+
+def test_streaming_writer_takes_the_in_memory_frame_path(
+    wallet_factor_fixture, tmp_path: Path
+) -> None:
+    ds = wallet_factor_fixture
+    frame = pl.read_parquet(ds.tape)
+    eager = extract_wallet_events(tape_path=frame)
+
+    destination = tmp_path / "events.parquet"
+    extract_wallet_events_to_parquet(destination, tape_path=frame, chunk_rows=3)
+
+    assert_frame_equal(pl.read_parquet(destination), eager)
+
+
+def test_streaming_writer_never_reads_the_whole_tape(
+    wallet_factor_fixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds = wallet_factor_fixture
+    calls: list[str] = []
+    real_read_parquet = pl.read_parquet
+
+    def forbidden(*args, **kwargs):
+        calls.append("forbidden")
+        raise AssertionError("the streaming writer must not use the eager path")
+
+    def guarded_read(source, *args, **kwargs):
+        if Path(source) == Path(ds.tape):
+            calls.append(str(source))
+            raise AssertionError(
+                "the full tape must never be read into a Polars frame"
+            )
+        return real_read_parquet(source, *args, **kwargs)
+
+    # A path source must not fall back to a full-table tape read or to the
+    # eager extractor: either one is the 9.3 GB blow-up this atom removes.  The
+    # small lifecycle/settlement/markets tables may still be read eagerly.
+    monkeypatch.setattr(tape_module, "extract_wallet_events", forbidden)
+    monkeypatch.setattr(pl, "read_parquet", guarded_read)
+
+    destination = tmp_path / "events.parquet"
+    extract_wallet_events_to_parquet(destination, chunk_rows=5)
+
+    assert calls == []
+    rows = pl.scan_parquet(destination).select(pl.len()).collect().item()
+    assert rows == len(wallet_factor_fixture.fills) * 2 == 42
+
+
+def test_streaming_writer_writes_the_empty_contract_for_an_empty_tape(
+    wallet_factor_fixture, tmp_path: Path
+) -> None:
+    ds = wallet_factor_fixture
+    empty_tape = tmp_path / "empty_tape.parquet"
+    pl.read_parquet(ds.tape).head(0).write_parquet(empty_tape)
+
+    destination = tmp_path / "events.parquet"
+    extract_wallet_events_to_parquet(
+        destination, tape_path=empty_tape, chunk_rows=4
+    )
+
+    empty = pl.read_parquet(destination)
+    assert empty.height == 0
+    assert empty.schema == pl.DataFrame(
+        schema=tape_module._empty_event_schema()
+    ).schema
+
+
+def test_streaming_writer_rejects_a_non_positive_chunk(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        extract_wallet_events_to_parquet(tmp_path / "events.parquet", chunk_rows=0)

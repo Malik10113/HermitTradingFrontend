@@ -18,7 +18,9 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from polars.testing import assert_frame_equal
 
+from backend import config
 from backend.data.factors import (
     CORE_18_FACTORS,
     FACTOR_DEFINITIONS,
@@ -30,6 +32,8 @@ from backend.data.factors import (
     get_trader_profile,
     query_top_traders,
 )
+from backend.data.factors import store as store_module
+from backend.data.factors import tape as tape_module
 from backend.data.factors.regression import FactorRegressionError, fit_factor_regression
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -99,6 +103,74 @@ def test_build_factor_artifacts_writes_events_panel_and_fit(wallet_factor_fixtur
     ]) == set(CORE_18_FACTORS)
     assert isinstance(payload["fixed_effects_flat"], dict)
     assert payload["train_window"]["end_utc"] <= payload["holdout_window"]["end_utc"]
+
+
+# ---------------------------------------------------------------------------
+# Streaming event cache
+# ---------------------------------------------------------------------------
+
+
+def test_load_events_streams_the_cache_then_short_circuits(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    assert not cache.exists()
+
+    events = store_module._load_events()
+
+    assert cache.exists()
+    assert events.height == len(wallet_factor_fixture.fills) * 2 == 42
+    eager = extract_wallet_events()
+    assert_frame_equal(events, eager)
+
+    # The second call is a cache hit: neither extractor may run again.
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a cache hit must not re-extract the tape")
+
+    monkeypatch.setattr(
+        store_module, "extract_wallet_events_to_parquet", forbidden
+    )
+    monkeypatch.setattr(store_module, "extract_wallet_events", forbidden)
+    assert_frame_equal(store_module._load_events(), events)
+
+
+def test_load_events_without_write_cache_leaves_no_cache(
+    wallet_factor_fixture,
+) -> None:
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    events = store_module._load_events(write_cache=False)
+
+    assert events.height == 42
+    assert not cache.exists()
+
+
+def test_build_factor_artifacts_never_materialises_the_eager_event_frame(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ds = wallet_factor_fixture
+    calls: list[str] = []
+    real_read_parquet = pl.read_parquet
+
+    def forbidden(*args, **kwargs):
+        calls.append("eager")
+        raise AssertionError("build must stream the tape, never read it whole")
+
+    def guarded_read(source, *args, **kwargs):
+        if Path(source) == Path(ds.tape):
+            calls.append(str(source))
+            raise AssertionError("the full tape must never be read into a frame")
+        return real_read_parquet(source, *args, **kwargs)
+
+    monkeypatch.setattr(store_module, "extract_wallet_events", forbidden)
+    monkeypatch.setattr(tape_module, "extract_wallet_events", forbidden)
+    monkeypatch.setattr(pl, "read_parquet", guarded_read)
+
+    result = _build()
+
+    assert calls == []
+    assert Path(result["events_path"]).exists()
+    assert pl.read_parquet(result["events_path"]).height == 42
+    assert result["observation_count"] > 30
 
 
 def test_every_factor_populates_when_tape_feeds_compute(wallet_factor_fixture) -> None:

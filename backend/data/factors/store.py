@@ -23,6 +23,7 @@ from __future__ import annotations
 import calendar
 import json
 import math
+import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -52,7 +53,12 @@ from .regression import (
     fit_factor_regression,
     score_traders_and_consensus,
 )
-from .tape import extract_wallet_events, rank_top_traders_as_of
+from .tape import (
+    _EVENT_COLUMNS,
+    extract_wallet_events,
+    extract_wallet_events_to_parquet,
+    rank_top_traders_as_of,
+)
 
 #: How many recent markets a trader profile lists.
 RECENT_MARKET_LIMIT = 20
@@ -60,6 +66,40 @@ RECENT_MARKET_LIMIT = 20
 #: from a small fixed grid to monthly checkpoints.
 SMALL_SPAN_DAYS = 90
 SMALL_GRID_POINTS = 4
+
+#: Event columns the panel builder never reads.  Projects them away on the one
+#: full-table read so a 15.5M-row table keeps a smaller footprint; every value
+#: the panel, ranking and factor model consume survives.
+_PANEL_OMITTED_COLUMNS = frozenset(
+    {
+        "event_date",
+        "close_price_yes",
+        "price_yes_1h",
+        "price_yes_6h",
+        "actual_end_utc",
+    }
+)
+_PANEL_EVENT_COLUMNS = tuple(
+    column for column in _EVENT_COLUMNS if column not in _PANEL_OMITTED_COLUMNS
+)
+
+#: Columns one observation row reads from the forward trade.
+_OBSERVATION_COLUMNS = (
+    "wallet",
+    "condition_id",
+    "match_key",
+    "league",
+    "leg",
+    "resolved_ts",
+    "timestamp",
+    "token_settlement",
+    "token_symbol",
+    "exec_price",
+    "time_to_kickoff_s",
+    "phase",
+    "clv",
+    "markout_6h",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -134,14 +174,57 @@ def _float_frame(frame: pl.DataFrame) -> pl.DataFrame:
 
 
 def _load_events(*, write_cache: bool = True) -> pl.DataFrame:
-    """Read the cached wallet events, extracting and caching them when absent."""
+    """Read the cached wallet events, extracting and caching them when absent.
+
+    A path source is streamed through
+    :func:`extract_wallet_events_to_parquet`, so the eager 9.3 GiB event frame
+    is never built just to populate the cache.  An in-memory tape frame keeps
+    the eager extractor: its memory is already the caller's.
+    """
     path = Path(config.TRADER_TAPE_EVENTS_PATH)
     if path.exists():
         return pl.read_parquet(path)
-    events = extract_wallet_events()
-    if write_cache and events.height:
-        _write_events(events, path, data_version=factor_data_version())
-    return events
+    if isinstance(getattr(config, "FOOTBALL_TAPE", None), pl.DataFrame):
+        events = extract_wallet_events()
+        if write_cache and events.height:
+            _write_events(events, path, data_version=factor_data_version())
+        return events
+    if write_cache:
+        extract_wallet_events_to_parquet(path)
+        return pl.read_parquet(path)
+    with tempfile.TemporaryDirectory(prefix=".factor-events-") as temp_dir:
+        scratch = Path(temp_dir) / "events.parquet"
+        extract_wallet_events_to_parquet(scratch)
+        return pl.read_parquet(scratch)
+
+
+def _ensure_events_cache(
+    *,
+    tape_path: Path | None = None,
+    lifecycle_path: Path | None = None,
+    settlement_path: Path | None = None,
+    markets_path: Path | None = None,
+) -> Path:
+    """Stream the wallet events into the on-disk cache and return its path."""
+    path = Path(config.TRADER_TAPE_EVENTS_PATH)
+    source: Path | pl.DataFrame | None = tape_path
+    if source is None and isinstance(getattr(config, "FOOTBALL_TAPE", None), pl.DataFrame):
+        # An in-memory tape has no path to stream; the writer keeps the eager
+        # path for it, bounded by the caller's own frame.
+        source = config.FOOTBALL_TAPE
+    extract_wallet_events_to_parquet(
+        path,
+        tape_path=source,
+        lifecycle_path=lifecycle_path,
+        settlement_path=settlement_path,
+        markets_path=markets_path,
+    )
+    return path
+
+
+def _read_panel_events(path: Path) -> pl.DataFrame:
+    """One projected read of the event cache for the panel builder."""
+    return pl.read_parquet(path, columns=list(_PANEL_EVENT_COLUMNS))
 
 
 def _write_events(events: pl.DataFrame, path: Path, *, data_version: str) -> Path:
@@ -178,13 +261,20 @@ def _snapshot_moments(
             raise ValueError("snapshots was empty; pass at least one checkpoint")
         return moments
 
-    timestamps = sorted(
-        int(value) for value in events.get_column("timestamp").drop_nulls().to_list()
-    ) if "timestamp" in events.columns else []
-    if not timestamps:
+    # Read only the bounds: materialising 15.5M timestamps as Python ints just
+    # to keep the first and the last would cost a gigabyte for nothing.
+    bounds = (
+        events.select(
+            pl.col("timestamp").min().alias("low"),
+            pl.col("timestamp").max().alias("high"),
+        ).row(0)
+        if "timestamp" in events.columns
+        else (None, None)
+    )
+    low, high = bounds
+    if low is None or high is None:
         raise ValueError("no wallet events; the factor model has nothing to snapshot")
-
-    low, high = timestamps[0], timestamps[-1]
+    low, high = int(low), int(high)
     span_days = (high - low) / 86_400.0
     moments: list[datetime] = []
     if span_days <= SMALL_SPAN_DAYS:
@@ -238,22 +328,38 @@ def _factor_rows(
     return factors, ranking
 
 
-def _market_volume_as_of(events: pl.DataFrame, moment: datetime) -> dict[str, float]:
-    cutoff = int(moment.timestamp())
-    if "timestamp" not in events.columns:
-        return {}
-    seen = events.filter(pl.col("timestamp") <= cutoff)
-    if not seen.height:
-        return {}
-    # Each fill is exploded into matching maker and taker events with the same
-    # notional, so count the taker leg once.  When no role is present the frame
-    # is already one row per fill and is summed as-is.
-    volume = seen
-    if "role" in seen.columns:
-        takers = seen.filter(pl.col("role") == "taker")
+def _market_volume_rows(events: pl.DataFrame) -> pl.DataFrame:
+    """The ``(timestamp, condition_id, usd_amount)`` rows volume is read from.
+
+    Each fill is exploded into matching maker and taker events with the same
+    notional, so only the taker leg counts.  When no role is present the frame
+    is already one row per fill and is kept as-is.  Projecting once keeps the
+    per-snapshot volume lookups off the 33-column table.
+    """
+    if "timestamp" not in events.columns or "condition_id" not in events.columns:
+        return pl.DataFrame(
+            schema={
+                "timestamp": pl.Int64,
+                "condition_id": pl.Utf8,
+                "usd_amount": pl.Float64,
+            }
+        )
+    volume = events
+    if "role" in events.columns:
+        takers = events.filter(pl.col("role") == "taker")
         if takers.height:
             volume = takers
-    totals = volume.group_by("condition_id").agg(
+    return volume.select("timestamp", "condition_id", "usd_amount")
+
+
+def _market_volume_as_of(volume_rows: pl.DataFrame, moment: datetime) -> dict[str, float]:
+    cutoff = int(moment.timestamp())
+    if not volume_rows.height:
+        return {}
+    seen = volume_rows.filter(pl.col("timestamp") <= cutoff)
+    if not seen.height:
+        return {}
+    totals = seen.group_by("condition_id").agg(
         pl.col("usd_amount").sum().alias("condition_usd")
     )
     return {
@@ -283,16 +389,24 @@ def _observation_rows(
     min_notional_usd: float,
     shrinkage_lambda: float,
     factor_frames: Sequence[pl.DataFrame] | None = None,
-) -> list[dict[str, Any]]:
+) -> pl.DataFrame:
     """Pair each snapshot's factors with the wallet's later market outcomes.
 
     For every checkpoint the wallet's factors are frozen at that checkpoint and
     each trade the same wallet executes afterwards becomes an observation of
     the forward target.  Nothing in the factor block can see the outcome.
+
+    Rows are materialised one checkpoint at a time and concatenated, so the
+    peak is one checkpoint's observations rather than the whole panel's worth of
+    Python dictionaries.
     """
     if factor_frames is not None and len(factor_frames) != len(moments):
         raise ValueError("factor_frames must align one-to-one with moments")
-    rows: list[dict[str, Any]] = []
+    volume_rows = _market_volume_rows(events)
+    observation_columns = [
+        column for column in _OBSERVATION_COLUMNS if column in events.columns
+    ]
+    frames: list[pl.DataFrame] = []
     for index, moment in enumerate(moments):
         cutoff = int(moment.timestamp())
         if factor_frames is not None:
@@ -309,11 +423,17 @@ def _observation_rows(
         if factors.height == 0:
             continue
         by_wallet = {row["wallet"]: row for row in factors.iter_rows(named=True)}
-        volume = _market_volume_as_of(events, moment)
-        later = events.filter(pl.col("timestamp") > cutoff)
+        volume = _market_volume_as_of(volume_rows, moment)
+        # Only a ranked wallet's forward trades become observations; filtering
+        # here keeps every other wallet out of the Python row loop.
+        later = events.filter(
+            (pl.col("timestamp") > cutoff)
+            & pl.col("wallet").is_in(list(by_wallet))
+        ).select(observation_columns)
         if later.height == 0:
             continue
         moment_iso = _iso(moment)
+        rows: list[dict[str, Any]] = []
         for trade in later.iter_rows(named=True):
             wallet = trade.get("wallet")
             frozen = by_wallet.get(wallet)
@@ -348,7 +468,11 @@ def _observation_rows(
                 row[fid] = frozen.get(fid)
                 row[f"{fid}_z"] = frozen.get(f"{fid}_z")
             rows.append(row)
-    return rows
+        if rows:
+            frames.append(pl.DataFrame(rows))
+    if not frames:
+        return pl.DataFrame()
+    return pl.concat(frames, how="vertical_relaxed")
 
 
 # ---------------------------------------------------------------------------
@@ -357,20 +481,25 @@ def _observation_rows(
 
 
 def _fit_panel(
-    observation_rows: Sequence[dict[str, Any]],
+    observation_rows: Sequence[dict[str, Any]] | pl.DataFrame,
     *,
     target: str,
     l2_alpha: float,
     l1_ratio: float,
 ) -> dict[str, Any]:
-    if not observation_rows:
+    frame = (
+        observation_rows
+        if isinstance(observation_rows, pl.DataFrame)
+        else pl.DataFrame(observation_rows)
+    )
+    if frame.height == 0:
         raise ValueError(
             "no point-in-time observations: every snapshot precedes every trade, "
             "so there is nothing to fit; pass earlier snapshots"
         )
     try:
         return fit_factor_regression(
-            pl.DataFrame(observation_rows),
+            frame,
             target=target,
             l2_alpha=l2_alpha,
             l1_ratio=l1_ratio,
@@ -390,7 +519,7 @@ def _fit_from_events(
     l2_alpha: float,
     l1_ratio: float,
     as_of_ts: int | None = None,
-) -> tuple[dict[str, Any], list[dict[str, Any]], list[datetime]]:
+) -> tuple[dict[str, Any], pl.DataFrame, list[datetime]]:
     moments = _snapshot_moments(events, None)
     if as_of_ts is not None:
         # Features may only use checkpoints known at the causal cutoff, and a
@@ -421,12 +550,10 @@ def _fit_from_events(
     if as_of_ts is not None:
         # A causal early ``as_of`` must not see an outcome resolved after it,
         # so the regression panel is cut on the outcome timestamp.
-        observations = [
-            row
-            for row in observations
-            if _finite(row.get("resolved_ts")) is not None
-            and int(row["resolved_ts"]) <= as_of_ts
-        ]
+        observations = observations.filter(
+            pl.col("resolved_ts").is_not_null()
+            & (pl.col("resolved_ts") <= as_of_ts)
+        )
     fit = _fit_panel(observations, target=target, l2_alpha=l2_alpha, l1_ratio=l1_ratio)
     return fit, observations, moments
 
@@ -553,12 +680,15 @@ def build_factor_artifacts(
     l1_ratio: float = 0.0,
 ) -> dict[str, Any]:
     """Build the event cache, the point-in-time panel and the model fit."""
-    events = extract_wallet_events(
+    # Stream the tape into the cache instead of materialising the eager 9.3 GiB
+    # event frame; then read its projected columns exactly once.
+    events_path = _ensure_events_cache(
         tape_path=tape_path,
         lifecycle_path=lifecycle_path,
         settlement_path=settlement_path,
         markets_path=markets_path,
     )
+    events = _read_panel_events(events_path)
     if events.height == 0:
         raise ValueError(
             "the football tape produced no wallet events; register the dataset "
@@ -566,9 +696,6 @@ def build_factor_artifacts(
         )
 
     data_version = factor_data_version()
-    events_path = _write_events(
-        events, Path(config.TRADER_TAPE_EVENTS_PATH), data_version=data_version
-    )
 
     moments = _snapshot_moments(events, snapshots)
 
@@ -648,7 +775,7 @@ def build_factor_artifacts(
         "trader_count": int(panel.get_column("wallet").n_unique())
         if "wallet" in panel.columns
         else 0,
-        "observation_count": len(observations),
+        "observation_count": int(observations.height),
         "train_metrics": fit["train_metrics"],
         "holdout_metrics": fit["holdout_metrics"],
     }

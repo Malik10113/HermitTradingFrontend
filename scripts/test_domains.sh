@@ -6,7 +6,7 @@
 #   scripts/test_domains.sh --domain engine --fast
 #   scripts/test_domains.sh --all
 #
-# Exit: 0 nothing to run or all passed, 1 tests failed, 2 bad usage.
+# Exit: 0 nothing to run, all passed, or only operator skips; 1 tests failed; 2 blocked or bad usage.
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
@@ -75,11 +75,17 @@ dependents() {
 }
 
 # Roots the Playwright runner scans for specs. `frontend/e2e` is what the runner
-# actually globs (`cd frontend && npx playwright test`, testDir "./e2e"); the
-# `tests/e2e` root is kept so a spec moved there is still detected. Overridable
-# so the harness tests can pin the empty and populated cases without mutating
-# the checkout.
+# actually globs (`cd frontend && npx playwright test`, testDir "./e2e");
+# `tests/e2e` is an extra root kept so a spec moved there is still detected.
+# Overridable (test-only) so the harness tests can pin the empty case without
+# mutating the checkout.
 E2E_SPEC_DIRS="${HTF_E2E_SPEC_DIRS:-tests/e2e frontend/e2e}"
+
+# Test-only overrides for the Playwright toolchain probe: the installed package
+# and the browser cache. Production runs use the real paths, so a missing
+# toolchain is reported as blocked instead of masquerading as a test failure.
+E2E_PLAYWRIGHT_PKG="${HTF_E2E_PLAYWRIGHT_PKG:-frontend/node_modules/@playwright/test}"
+E2E_BROWSERS_DIR="${HTF_E2E_BROWSERS_DIR:-${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}}"
 
 e2e_has_specs() {
   local dir found
@@ -89,6 +95,12 @@ e2e_has_specs() {
     [[ -n "$found" ]] && return 0
   done
   return 1
+}
+
+e2e_toolchain_present() {
+  [[ -e "$E2E_PLAYWRIGHT_PKG" ]] || return 1
+  [[ -d "$E2E_BROWSERS_DIR" ]] || return 1
+  return 0
 }
 
 map_changed() {
@@ -142,17 +154,23 @@ run_domain() {
       fi
       ;;
     e2e)
-      # Three states: nothing to run (not configured), specs present but a
-      # prerequisite is missing (blocked), or specs ran (pass/fail).
-      if ! e2e_has_specs; then
-        echo "e2e: not configured (no specs under tests/e2e)"
+      # `HTF_E2E` is the operator opt-in. Unset (or `0`) means the operator has
+      # deliberately not run the suite: that is a skip (exit 0), never a pass
+      # and never a shortfall. Once opted in, a missing toolchain is blocked
+      # and a failing suite is failed.
+      if [[ "${HTF_E2E:-0}" != "1" ]]; then
+        echo "e2e: skipped (HTF_E2E not set; run with HTF_E2E=1 after installing @playwright/test)"
         return 3
       fi
-      if [[ -n "${HTF_E2E:-}" ]]; then
-        (cd frontend && npx playwright test) || failed=1
-      else
-        echo "   BLOCKED: set HTF_E2E=1 to run Playwright"
+      if ! e2e_has_specs; then
+        echo "e2e: skipped (no Playwright specs found in: $E2E_SPEC_DIRS)"
+        return 3
+      fi
+      if ! e2e_toolchain_present; then
+        echo "   BLOCKED: @playwright/test or a Playwright browser is not installed (run npm install in frontend/)"
         skipped=1
+      else
+        (cd frontend && npx playwright test) || failed=1
       fi
       ;;
     *)
@@ -193,7 +211,7 @@ STATUS=0
 PASSED=()
 BLOCKED=()
 FAILED=()
-NOT_CONFIGURED=()
+SKIPPED=()
 for d in "${SELECTED[@]}"; do
   run_domain "$d"
   result=$?
@@ -201,8 +219,8 @@ for d in "${SELECTED[@]}"; do
     0) PASSED+=("$d") ;;
     1) FAILED+=("$d"); STATUS=1 ;;
     2) BLOCKED+=("$d"); [[ $STATUS -eq 0 ]] && STATUS=2 ;;
-    3) NOT_CONFIGURED+=("$d") ;;
+    3) SKIPPED+=("$d") ;;
   esac
 done
-echo "== summary: passed=${PASSED[*]:-none}; blocked=${BLOCKED[*]:-none}; failed=${FAILED[*]:-none}; not configured=${NOT_CONFIGURED[*]:-none}"
+echo "== summary: passed=${PASSED[*]:-none}; blocked=${BLOCKED[*]:-none}; failed=${FAILED[*]:-none}; skipped=${SKIPPED[*]:-none}"
 exit $STATUS

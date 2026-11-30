@@ -55,17 +55,18 @@ crossing the read-only/data boundary.
 ## What was measured
 
 - `scripts/test_domains.sh --all` → `passed=data indicators engine api
-  frontend tooling; blocked=e2e; failed=none; not configured=none`. Frontend: 31
-  files / 270 tests.
-- `e2e` — **blocked**, not "not configured": `HTF_E2E` is unset and
-  `@playwright/test` is not installed in this checkout, so the suite cannot run.
-  There is real coverage to run: `frontend/e2e/workspace.spec.ts`, which
-  `cd frontend && npx playwright test` executes (`testDir: "./e2e"`). Only
-  `tests/e2e` is empty. The runner now distinguishes a genuinely spec-less
-  domain (`not configured`, exit 0) from specs-present-but-prerequisite-missing
-  (`blocked`, exit 2); the `not configured` state is pinned by tests but does
-  not apply to e2e here. A Playwright smoke spec (and `FactorsPage` coverage) is
-  deliberately deferred.
+  frontend tooling; blocked=none; failed=none; skipped=e2e` (exit 0).
+  Frontend: 31 files / 270 tests.
+- `e2e` — **skipped** by the operator. The suite is
+  `frontend/e2e/workspace.spec.ts`; `frontend/playwright.config.ts`
+  sets `testDir: "./e2e"`, so `cd frontend && npx playwright test` runs it.
+  `HTF_E2E` is the operator opt-in and is unset here, and `@playwright/test` is
+  not installed in this checkout, so the runner treats the unset opt-in as a
+  deliberate skip (exit 0). To run it:
+  `cd frontend && npm install && npx playwright install chromium`, then
+  `HTF_E2E=1 scripts/test_domains.sh --domain e2e`. Opting in without the
+  toolchain reports `blocked` and exits non-zero; a failing suite reports
+  `failed`. A Playwright factor-model spec is deliberately deferred.
 - `trail build` → 190 files, 2369 nodes, 6174 edges.
 - `trail check` → no conflicts; 20 keyword “worth a look” false positives.
 - `git push origin master` → `e5af42e..d504e10`.
@@ -77,8 +78,8 @@ crossing the read-only/data boundary.
   the documented relaxed floors.
 - Should the profile keep a true rank for wallets outside the top 50? Today
   such a profile returns the factor-derived summary with `rank = null`.
-- Playwright coverage for `FactorsPage` — blocked until browsers are installed
-  and `tests/e2e` or `frontend/e2e` gains a factor-model spec.
+- Playwright coverage for `FactorsPage` — deferred until the browser toolchain
+  is installed; the new spec belongs beside `frontend/e2e/workspace.spec.ts`.
 
 ## Next step
 

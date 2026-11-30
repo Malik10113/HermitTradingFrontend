@@ -19,6 +19,14 @@ revert, and width change.
   },
   "costs": { "c_seconds": 600, "notes": "seeded; replaced after first measured round trip" },
   "dirty_at_start": ["docs/CHANGELOG.md"],
+  "recon_scopes": [
+    {
+      "id": "F1-R1",
+      "scope": ["backend/data/"],
+      "status": "done",
+      "notes_file": "/tmp/opencode/parallel/1118-1402/reports/F1-R1-notes.md"
+    }
+  ],
   "waves": [
     { "n": 1, "started": 1731940000, "ended": 1731942100, "merged": 3, "reverted": 0, "t_seconds": 2100 }
   ],
@@ -117,15 +125,39 @@ reviewer defect.
 Status values: `queued`, `dispatched`, `reported`, `merged`, `reverted`, `blocked`,
 `parked`, `abandoned`. A task with no `commit` is not done, whatever the report says.
 
+## Recon report
+
+The recon agent writes extended notes to `/tmp/opencode/parallel/<run>/reports/<recon-id>-notes.md`
+and returns **only** this block (`≤ 1,500` tokens) in its final message. No full-file dumps.
+
+```text
+RECON F1-R1 DONE
+notes_file: /tmp/opencode/parallel/1118-1402/reports/F1-R1-notes.md
+files_and_symbols:
+- backend/data/sources.py:41-58 — `load_tape`: loads Parquet rows and builds CacheEntry
+existing_vs_missing:
+- existing: CacheEntry stores payload and timestamp (backend/data/sources.py:18-29)
+- missing: no version field on CacheEntry; stale entries survive adapter bumps
+dependencies:
+- backend/data/readmodel.py:102-118 reads CacheEntry attributes directly
+recommended_changes:
+- F1-E1: backend/data/sources.py#CacheEntry — add version field and read-time check
+acceptance_tests:
+- scripts/test_domains.sh --domain data --fast (assert version mismatch invalidates cache)
+```
+
 ## Executor report
 
-The executor emits this as the tail of its final message; the master copies it into the
-ledger and does not paraphrase it.
+The executor writes detailed notes and command logs to
+`/tmp/opencode/parallel/<run>/reports/<task-id>.md` and emits **only** this block (`≤ 500` tokens,
+unless a blocker requires explanation) as its final message; the master updates the ledger from it
+and never echoes the full report in the conversation.
 
 ```text
 REPORT F1-E2 DONE 3f9c1ab
 files: backend/data/sources.py:41-58
 check: pytest tests/data/test_sources.py -q -> passed (34 tests)
+report_file: /tmp/opencode/parallel/1118-1402/reports/F1-E2.md
 deviations: none
 blocker: none
 risk: CacheEntry is constructed positionally in one adapter fixture

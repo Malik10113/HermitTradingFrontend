@@ -4,7 +4,7 @@ Load this file after the skill triggers and before the first dispatch. It carrie
 detail; `SKILL.md` carries the operating rules and the gate. Paths below are relative to this
 skill's directory.
 
-## Phase 0 — Preflight
+## Phase 0 — Preflight and targeted recon
 
 ### 0.1 Facts
 
@@ -22,6 +22,34 @@ skill's directory.
    after the executor commits. `--all` belongs to the master's pre-merge gate.
 6. Record per-worktree resources: fixture paths, env files, port range, database paths, and
    test dependencies (`frontend/node_modules`, the Python env).
+
+### 0.2 Targeted recon (strictly budgeted and non-overlapping)
+
+Before reading raw source files or dispatching recon subagents, query `.trail/` (`trail ask`,
+`trail grep`, `trail skeleton`, `trail callers`). Only dispatch `recon` subagents
+(`opencode-go/deepseek-v4.1-flash#high`) when the graph and existing session context do not name
+the exact symbols and contracts needed to decompose the work.
+
+When dispatching recon:
+
+- **No overlapping scopes:** partition the investigation into disjoint directory, module, or
+  subsystem slices first and record `recon_scopes` in `ledger.json`. Two recon agents must never
+  inspect the same files or upstream areas (such as `/root/FundedBetBacktesting/`). Never repeat
+  recon for a subsystem already investigated earlier in the session.
+- **Brief on disk:** write `/tmp/opencode/parallel/<run>/briefs/<recon-id>.md` using
+  `references/recon-brief.md`.
+- **Hard output budget (`≤ 1,500` tokens):** recon agents write extended notes to
+  `/tmp/opencode/parallel/<run>/reports/<recon-id>-notes.md` and return **only** the structured
+  `RECON` block to the master:
+  1. Exact files, symbols, and line references (`path:line-range`).
+  2. Existing implementation vs. missing functionality.
+  3. Important internal and upstream dependencies.
+  4. Recommended changes mapped to candidate atoms.
+  5. Relevant acceptance tests and commands.
+  Require detailed evidence only for actual findings; forbid full-file dumps.
+- **Orchestrator discipline:** the master uses the returned `path:line` references directly when
+  authoring `plan.tsv` and executor briefs; it does not re-read the files a recon agent just
+  investigated unless a specific contract ambiguity remains.
 
 ## Phase 1 — Decompose (master, as each feature agent)
 
@@ -189,7 +217,7 @@ Write the brief to `/tmp/opencode/parallel/<run>/briefs/<task>.md` first, then s
 
 ```text
 Read /tmp/opencode/parallel/<run>/briefs/<task>.md and execute it exactly.
-Report using the REPORT block in that file. Do not edit outside your worktree.
+Write detailed notes to /tmp/opencode/parallel/<run>/reports/<task>.md and return only the REPORT block (≤ 500 tokens). Do not edit outside your worktree.
 ```
 
 ### Order: longest first
@@ -329,15 +357,37 @@ At run end, one summary: features delivered/partial/blocked, commits landed, rev
 review findings by severity, measured width vs serial estimate, and the scratch path holding the
 ledger.
 
-## Phase 8 — Cleanup
+## Phase 8 — Cleanup and session boundary
 
-Remove only worktrees whose branch is merged (`worktree_remove`), delete merged branches with
-`-D` once the cherry-pick is verified in `git log`, keep unmerged ones and say so. Discard
-hedged branches that were not chosen. Leave `/tmp/opencode/parallel/<run>/` in place as the
-audit trail. Never delete operator changes in the canonical checkout.
+1. Remove only worktrees whose branch is merged (`worktree_remove`), delete merged branches with
+   `-D` once the cherry-pick is verified in `git log`, keep unmerged ones and say so. Discard
+   hedged branches that were not chosen. Leave `/tmp/opencode/parallel/<run>/` in place as the
+   audit trail. Never delete operator changes in the canonical checkout.
+2. **Session handoff:** when the run's original objective is complete (or reaches a clean handoff
+   boundary between substantial phases, such as finishing an audit before a feature port):
+   - Write a compact session master document (`docs/SESSION_MASTER_YYYY-MM-DD_<TOPIC>.md`)
+     recording findings, landed commits, verification results, unresolved issues, and next
+     actions.
+   - Do **not** automatically begin a new unrelated task or reload the `parallel` skill in the
+     same conversation. Recommend starting a fresh orchestration session so cached context from
+     prior recon, executor, and reviewer reports does not accumulate into the next objective.
 
-## Master discipline
+## Master discipline and context control
 
+- **Working context vs. persistent state:** keep detailed state on disk (`ledger.json`,
+  `briefs/`, `reports/`, `diffs/`, and `docs/SESSION_MASTER_*.md`). In the conversation
+  transcript, carry only compact task state; give executors only their scoped brief; give
+  reviewers only `git diff <BASE>..HEAD` and the acceptance criteria.
+- **No redundant file reads:** never re-read unchanged files or reconstruct code understanding
+  that a recon agent or implementer already established. Review concise `git diff` / `git show
+  --stat` output and acceptance results; use `trail ask`, `trail grep`, `trail callers`, and
+  `trail skeleton` for targeted lookups; open raw source files at exact `file:line` spans only
+  when resolving a specific blocker or merge conflict.
+- **No report echoing:** update `ledger.json` incrementally from each subagent's `RECON`,
+  `REPORT`, or `REVIEW` block. Never echo full subagent outputs in assistant messages; emit one
+  concise consolidated summary per feature.
+- **Load once:** never reload `SKILL.md` or reference files that are already present in the
+  session context.
 - Do not write feature code while two or more executors are in flight. Allowed exceptions:
   merge conflict resolution, skeleton and contract changes, one-line verification fixes.
 - Do not run the full suite concurrently with Tier B writers in the same checkout.

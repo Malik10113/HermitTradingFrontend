@@ -16,9 +16,12 @@ strictly *before* ``t``, and a realised forward target::
 
 ``F`` is oriented so that a higher value always means "better trading", i.e.
 ``max_drawdown`` is negated because its ``higher_is_better`` flag is false.
-A caller may pass ``<factor>_z`` columns (already standardized upstream and
-assumed oriented); otherwise the raw factor column is z-scored over the
-training window, so the holdout never contributes to the scaling.
+A caller may pass raw factor columns, ``<factor>_z`` columns (the raw cohort
+z-score ``compute`` stores) or ``<factor>_z_oriented`` columns.  Raw and
+standardized columns are oriented here, once, from ``FACTOR_DEFINITIONS``'
+``higher_is_better`` flag; an ``_oriented`` column is accepted as already on
+that scale so no sign is ever flipped twice.  Raw factor columns are z-scored
+over the training window, so the holdout never contributes to the scaling.
 
 Estimation is closed-form ridge or an elastic-net coordinate descent.  The
 penalty applies to the 18 factor coefficients only: the intercept, the market
@@ -227,6 +230,9 @@ class _Spec:
 
     factor_columns: dict[str, str]
     factor_direct_z: dict[str, bool]
+    #: True when the source column is already oriented (``<fid>_z_oriented``),
+    #: so the regression must not flip its sign a second time.
+    factor_pre_oriented: dict[str, bool]
     control_columns: dict[str, str]
     league_column: str | None
     leg_column: str | None
@@ -271,15 +277,27 @@ class _Spec:
 def _resolve_spec(frame: pl.DataFrame) -> _Spec:
     factor_columns: dict[str, str] = {}
     direct_z: dict[str, bool] = {}
+    pre_oriented: dict[str, bool] = {}
     missing: list[str] = []
     for fid in CORE_18_FACTORS:
+        z_oriented_name = f"{fid}_z_oriented"
         z_name = f"{fid}_z"
-        if z_name in frame.columns:
+        if z_oriented_name in frame.columns:
+            # An explicit oriented column is already on the "higher is better"
+            # scale; the factor must not be flipped again.
+            factor_columns[fid] = z_oriented_name
+            direct_z[fid] = True
+            pre_oriented[fid] = True
+        elif z_name in frame.columns:
+            # ``compute`` stores the raw cohort z-score.  Orientation belongs
+            # here, in one place, so the raw and standardized paths agree.
             factor_columns[fid] = z_name
             direct_z[fid] = True
+            pre_oriented[fid] = False
         elif fid in frame.columns:
             factor_columns[fid] = fid
             direct_z[fid] = False
+            pre_oriented[fid] = False
         else:
             missing.append(fid)
     if missing:
@@ -305,6 +323,7 @@ def _resolve_spec(frame: pl.DataFrame) -> _Spec:
     return _Spec(
         factor_columns=factor_columns,
         factor_direct_z=direct_z,
+        factor_pre_oriented=pre_oriented,
         control_columns={name: name for name in MARKET_CONTROLS if name in frame.columns},
         league_column=league_column,
         leg_column=leg_column,
@@ -404,14 +423,13 @@ def _design(
     column_index = 1
     for fid in CORE_18_FACTORS:
         source = spec.factor_columns[fid]
-        direct = spec.factor_direct_z[fid]
         for row_index, row in enumerate(rows):
             raw = _finite(row.get(source))
             if raw is None:
                 imputed += 1
                 matrix[row_index, column_index] = 0.0
                 continue
-            if not direct:
+            if not spec.factor_pre_oriented[fid]:
                 raw = _oriented(raw, fid)
             matrix[row_index, column_index] = (raw - standardizer.mean[fid]) / standardizer.std[fid]
         column_index += 1
@@ -457,7 +475,13 @@ def _design(
     if weight_column is None:
         weights = np.ones(len(rows), dtype=float)
     else:
-        weights = np.asarray([float(row.get(weight_column) or 1.0) for row in rows], dtype=float)
+        weights_list: list[float] = []
+        for row in rows:
+            value = row.get(weight_column)
+            # An explicit 0.0 must stay 0.0 (and then fail the positivity
+            # check); only a missing weight defaults to 1.0.
+            weights_list.append(1.0 if value is None else float(value))
+        weights = np.asarray(weights_list, dtype=float)
         if np.any(weights <= 0.0) or not np.all(np.isfinite(weights)):
             raise FactorRegressionError(
                 f"{weight_column} must be strictly positive and finite on every fitted row"
@@ -1075,9 +1099,25 @@ def fit_factor_regression(
     if spec.leg_column is None:
         warnings.append("panel has no leg column; leg fixed effects were omitted")
 
+    fixed_effects_flat: dict[str, float] = {
+        f"league:{level}": value
+        for level, value in fixed_effects["league"]["coefficients"].items()
+    }
+    fixed_effects_flat.update(
+        {
+            f"leg:{level}": value
+            for level, value in fixed_effects["leg"]["coefficients"].items()
+        }
+    )
+
+    estimator_name = "elastic_net" if l1_ratio > 0.0 else "ridge"
+
     return {
         "model": "panel_elasticnet" if l1_ratio > 0.0 else "panel_ridge",
-        "estimator": {
+        # ``estimator`` is the display name the frontend reads; the full
+        # configuration lives beside it under ``estimator_config``.
+        "estimator": estimator_name,
+        "estimator_config": {
             "l2_alpha": float(l2_alpha),
             "l1_ratio": float(l1_ratio),
             "covariance": covariance,
@@ -1088,15 +1128,26 @@ def fit_factor_regression(
                 "intercept": 0.0,
             },
         },
+        "l2_alpha": float(l2_alpha),
+        "l1_ratio": float(l1_ratio),
         "target": target,
         "target_components": (
             _composite_components(rows, blocked) if target == "composite" else [target]
         ),
         "split_mode": split_mode,
         "split_note": split_note,
+        "train_start_ts": _iso(train_rows[0]["__ts__"]),
         "train_end_ts": _iso(train_end),
         "holdout_start_ts": _iso(holdout_start),
         "holdout_end_ts": _iso(holdout_end),
+        "train_window": {
+            "start_utc": _iso(train_rows[0]["__ts__"]),
+            "end_utc": _iso(train_end),
+        },
+        "holdout_window": {
+            "start_utc": _iso(holdout_start),
+            "end_utc": _iso(holdout_end),
+        },
         "n_obs": len(rows),
         "n_train_obs": len(train_rows),
         "n_holdout_obs": len(holdout_rows),
@@ -1105,8 +1156,11 @@ def fit_factor_regression(
         "factor_imputed_cells": fit.design.imputed_cells,
         "intercept": float(fit.beta[0]),
         "factors": factor_output,
+        "coefficients": factor_output,
         "controls": control_output,
         "fixed_effects": fixed_effects,
+        "fixed_effects_detail": fixed_effects,
+        "fixed_effects_flat": fixed_effects_flat,
         "train_metrics": train_metrics,
         "holdout_metrics": holdout_metrics,
         "walk_forward": {"n_folds": n_folds, "folds": folds},
@@ -1244,7 +1298,7 @@ def score_traders_and_consensus(
             if present is None:
                 standardized = 0.0
             else:
-                if not spec.factor_direct_z[fid]:
+                if not spec.factor_pre_oriented[fid]:
                     present = _oriented(present, fid)
                 standardized = (present - mean) / std
             contributions.append((fid, beta_by_factor[fid] * standardized))

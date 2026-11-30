@@ -51,7 +51,7 @@ changed_files() {
 owns() {
   local domain="$1" path="$2"
   case "$domain" in
-    data) [[ "$path" == backend/data/* || "$path" == scripts/build_bars.py || "$path" == scripts/build_catalog.py || "$path" == scripts/build_match_lifecycle.py ]] ;;
+    data) [[ "$path" == backend/data/* || "$path" == scripts/build_bars.py || "$path" == scripts/build_catalog.py || "$path" == scripts/build_match_lifecycle.py || "$path" == scripts/build_trader_factors.py ]] ;;
     indicators) [[ "$path" == backend/indicators/* ]] ;;
     engine) [[ "$path" == backend/engine/* || "$path" == backend/strategies/* || "$path" == backend/rules/* ]] ;;
     api) [[ "$path" == backend/api/* || "$path" == backend/jobs/* || "$path" == backend/main.py || "$path" == backend/config.py ]] ;;

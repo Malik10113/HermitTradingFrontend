@@ -12,6 +12,7 @@ import type {
   IndicatorSpec,
   MarketConsensusResponse,
   MetaResponse,
+  MonthlyTopTradersResponse,
   PortfolioOptimizeRequest,
   PortfolioOptimizeResponse,
   PreflightRequest,
@@ -31,6 +32,7 @@ import {
   normaliseInstrument,
   normaliseInstrumentList,
   normaliseMarketConsensus,
+  normaliseMonthlyTopTraders,
   normalisePresets,
   normaliseQuality,
   normaliseRun,
@@ -226,6 +228,14 @@ export interface TopTradersQuery {
   include_taker?: boolean;
 }
 
+export interface MonthlyTopTradersQuery {
+  metric?: TraderRankingMetric;
+  top_k?: number;
+  min_resolved_markets?: number;
+  min_notional_usd?: number;
+  shrinkage_lambda?: number;
+}
+
 export interface MarketConsensusQuery {
   as_of?: string;
   league?: string;
@@ -401,6 +411,23 @@ export const api = {
           league: query.league,
           include_maker: query.include_maker,
           include_taker: query.include_taker,
+        })}`,
+        { signal },
+      ),
+    ),
+
+  topTradersMonthly: async (
+    query: MonthlyTopTradersQuery = {},
+    signal?: AbortSignal,
+  ): Promise<MonthlyTopTradersResponse> =>
+    normaliseMonthlyTopTraders(
+      await request<unknown>(
+        `/factors/top-traders/monthly${buildQuery({
+          metric: query.metric,
+          top_k: query.top_k,
+          min_resolved_markets: query.min_resolved_markets,
+          min_notional_usd: query.min_notional_usd,
+          shrinkage_lambda: query.shrinkage_lambda,
         })}`,
         { signal },
       ),

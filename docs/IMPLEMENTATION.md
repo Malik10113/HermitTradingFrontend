@@ -286,6 +286,30 @@ Frictionless.
   blocks; the signal block reports `memory` and `disk`
   entries/bytes/hits/misses, the disk root and caps.
 
+## Top-trader factor model
+
+`backend/data/factors/` ranks Polymarket football wallets from the fill tape.
+The read contract is a point-in-time projection: factor and ranking inputs are
+computed strictly before the requested instant, and a market contributes only
+once `resolved_ts <= as_of`.
+
+- `var/factors/trader_tape_events.parquet` and
+  `var/factors/trader_factor_panel.parquet` are the factor panel;
+  `var/factors/trader_model_fit.json` is the walk-forward fit.
+- `var/factors/trader_monthly_leaderboards.json` is the cumulative month-end
+  series. For each month end from the month of the first fill through the month
+  of the last fill, it stores the top 50 for `shrunk_roi`, `net_pnl_usd` and
+  `shrunk_clv`, using every fill and resolved market from the start of the tape
+  through that month end. It is built once with
+  `uv run python scripts/build_trader_leaderboards.py`; the API reads the
+  artifact and only rebuilds it when the factor data version or a requested
+  floor differs.
+- Per-condition PnL uses the same sequential token clamp as the point-in-time
+  ranking (`_clamped_token_flows`), so a sell cannot create a naked short and
+  buying NO is never treated as an exit for YES.
+- The monthly endpoint is ranking-only: it exposes no factor decomposition or
+  model weight for a row, because the artifact does not compute them.
+
 ## Experiments
 
 `POST /api/experiments` takes a base `RunConfig` and one or two axes of
@@ -381,6 +405,11 @@ GET  /api/experiments  / POST /api/experiments
 GET  /api/experiments/{id}
 POST /api/experiments/{id}/cancel
 GET  /api/cache/stats
+GET  /api/factors/top-traders
+GET  /api/factors/top-traders/monthly?metric=&top_k=&min_resolved_markets=&min_notional_usd=&shrinkage_lambda=
+GET  /api/factors/traders/{wallet}
+GET  /api/factors/model
+GET  /api/factors/consensus
 DELETE /api/backtests/{run_id}
 ```
 

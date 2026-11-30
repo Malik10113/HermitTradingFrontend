@@ -6,7 +6,7 @@ This file is generated from [`docs/data_register.json`](data_register.json). Do 
 
 `data/` is gitignored, so a clone contains no datasets. Every path below must be restored from its source or rebuilt from the recorded command. `verify` reports `MISSING` when a path is absent and `SIZE_DRIFT` when the measured size differs from the registered size by more than 10%.
 
-Registered: **10 datasets** (8 raw, 2 derived), **2.7 GB** on disk at registration.
+Registered: **11 datasets** (8 raw, 3 derived), **2.7 GB** on disk at registration.
 
 ## Datasets
 
@@ -22,6 +22,7 @@ Registered: **10 datasets** (8 raw, 2 derived), **2.7 GB** on disk at registrati
 | `espn_summary_cache` | raw | `../FundedBetBacktesting/data/events/espn/summary` | 34.1 MB | ESPN match summaries with keyEvents kickoff/end wallclock | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `espn_match_events` | raw | `../FundedBetBacktesting/data/events/match_events.parquet` | 329.1 KB | ESPN in-play match events (goals, cards, VAR, penalties) for the match spine | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `trader_factor_panel` | derived | `var/factors/trader_factor_panel.parquet` | 0 B | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
+| `trader_monthly_leaderboards` | derived | `var/factors/trader_monthly_leaderboards.json` | 0 B | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
 
 ## Re-download and rebuild notes
 
@@ -174,6 +175,21 @@ Registered: **10 datasets** (8 raw, 2 derived), **2.7 GB** on disk at registrati
   uv run python scripts/build_trader_factors.py
   ```
 - **Notes:** Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), 18 core factors, and walk-forward Ridge/ElasticNet regression fit (`var/factors/trader_model_fit.json`).
+
+### `trader_monthly_leaderboards`
+
+- **Path:** `var/factors/trader_monthly_leaderboards.json`
+- **Kind:** derived
+- **Source:** Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_monthly_leaderboards.json>
+- **Retrieved:** 2026-11-30
+- **Size:** 0 B (0 bytes)
+- **License:** Internal derived artifact
+- **Re-download / rebuild:**
+
+  ```bash
+  uv run python scripts/build_trader_leaderboards.py
+  ```
+- **Notes:** Cumulative month-end top-50 leaderboards from the start of the tape through each month end (2024-10..2026-10) for shrunk_roi, net_pnl_usd and shrunk_clv. Read by GET /api/factors/top-traders/monthly and the Factors page. The artifact lives under var/, so a clean clone has no file until the builder runs; its size depends on the build parameters.
 
 ---
 

@@ -236,3 +236,52 @@ def test_consensus_returns_rows_and_filters_by_league_and_condition(client) -> N
     )
     assert one.status_code == 200
     assert [row["condition_id"] for row in one.json()["markets"]] == [condition]
+
+
+def test_monthly_leaderboards_cover_every_month_and_project_the_metric(client) -> None:
+    response = client.get(
+        "/api/factors/top-traders/monthly",
+        params={**RELAXED, "metric": "shrunk_roi"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+
+    assert body["data_version"].startswith("sha256:")
+    assert body["metric"] == "shrunk_roi"
+    assert body["top_k"] == 50
+    assert body["source"] in {"stored", "rebuilt"}
+    assert body["window_start_utc"].endswith("Z")
+    assert body["window_end_utc"].endswith("Z")
+    assert [period["month"] for period in body["months"]] == ["2025-02", "2025-03"]
+    assert body["months"][0]["traders"] == []
+    march = body["months"][-1]
+    assert march["as_of_utc"] == "2025-03-31T23:59:59.999999Z"
+    assert march["window_start_utc"] == body["window_start_utc"]
+    assert march["traders"]
+    assert [row["rank"] for row in march["traders"]] == list(
+        range(1, len(march["traders"]) + 1)
+    )
+    assert all(row["metric"] == "shrunk_roi" for row in march["traders"])
+
+    by_pnl = client.get(
+        "/api/factors/top-traders/monthly",
+        params={**RELAXED, "metric": "net_pnl_usd"},
+    )
+    assert by_pnl.status_code == 200
+    assert all(
+        row["metric"] == "net_pnl_usd" for row in by_pnl.json()["months"][-1]["traders"]
+    )
+
+
+def test_monthly_leaderboards_reject_bad_parameters(client) -> None:
+    bad_metric = client.get(
+        "/api/factors/top-traders/monthly", params={"metric": "sharpe"}
+    )
+    assert bad_metric.status_code == 422
+    assert bad_metric.json()["code"] == "invalid_parameter"
+    assert bad_metric.json()["details"]["field"] == "metric"
+
+    too_many = client.get(
+        "/api/factors/top-traders/monthly", params={"top_k": 99}
+    )
+    assert too_many.status_code == 422

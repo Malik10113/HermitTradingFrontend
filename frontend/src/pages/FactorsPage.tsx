@@ -175,6 +175,7 @@ export function FactorsPage() {
   const [customAsOf, setCustomAsOf] = useState("");
   const [asOfError, setAsOfError] = useState<string | null>(null);
   const [selectedWallet, setSelectedWallet] = useState<string | null>(null);
+  const [selectedMonth, setSelectedMonth] = useState("");
 
   const topTraders = useApiResource(
     (signal) =>
@@ -188,6 +189,15 @@ export function FactorsPage() {
         signal,
       ),
     [asOf, metric, league],
+  );
+
+  // The monthly series is cumulative from the first month of the tape through
+  // each month end. It is part of the same factor contract, so it follows the
+  // metric toggle but deliberately ignores the single-snapshot and league
+  // filters (the artifact is built for the whole Big-4 universe).
+  const monthly = useApiResource(
+    (signal) => api.topTradersMonthly({ metric, top_k: 50 }, signal),
+    [metric],
   );
 
   const traders = topTraders.data?.traders ?? [];
@@ -236,6 +246,13 @@ export function FactorsPage() {
     if (!asOf || snapshots.includes(asOf)) return snapshots;
     return [asOf, ...snapshots];
   }, [asOf, snapshots]);
+
+  const monthlyPeriods = monthly.data?.months ?? [];
+  const activeMonth =
+    monthlyPeriods.find((period) => period.month === selectedMonth) ??
+    monthlyPeriods[monthlyPeriods.length - 1] ??
+    null;
+  const monthlyTraders = activeMonth?.traders ?? [];
 
   const applyCustomAsOf = () => {
     const trimmed = customAsOf.trim();
@@ -507,7 +524,167 @@ export function FactorsPage() {
         </div>
       </Panel>
 
-      {/* Panel B — selected trader ------------------------------------------- */}
+      {/* Panel B — monthly cumulative leaderboards --------------------------- */}
+      <Panel
+        title="Monthly top-50 — cumulative from data start"
+        actions={
+          <span className="badge normal-case tracking-normal">
+            {fmtInteger(monthlyTraders.length)} ranked ·{" "}
+            {fmtInteger(monthlyPeriods.length)} month ends
+          </span>
+        }
+        bodyClassName=""
+      >
+        {monthly.loading ? (
+          <LoadingState rows={5} label="Loading monthly leaderboards" />
+        ) : monthly.error ? (
+          <ErrorState
+            error={monthly.error}
+            title="Monthly leaderboards unavailable"
+            onRetry={monthly.reload}
+          />
+        ) : !activeMonth ? (
+          <EmptyState
+            title="No monthly leaderboards yet"
+            message="The monthly artifact has no month ends. Build it with scripts/build_trader_leaderboards.py, then refresh."
+          />
+        ) : (
+          <>
+            <div className="flex flex-wrap items-end gap-3 border-b border-line px-2 py-2">
+              <label>
+                <span className="label">Month end</span>
+                <select
+                  className="input mt-1 w-auto"
+                  value={activeMonth.month}
+                  onChange={(event) => setSelectedMonth(event.target.value)}
+                  aria-label="Monthly leaderboard month end"
+                  title="Cumulative ranking from the start of the tape through this month end"
+                >
+                  {monthlyPeriods.map((period) => (
+                    <option key={period.month} value={period.month}>
+                      {period.month} · {fmtTimestamp(period.as_of_utc)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="numeric text-[10px] text-ink-muted">
+                window {fmtTimestamp(activeMonth.window_start_utc)} →{" "}
+                {fmtTimestamp(activeMonth.as_of_utc)}
+              </span>
+              <span className="badge normal-case tracking-normal">
+                {metricLabel(metric, monthly.data?.shrinkage_lambda)}
+              </span>
+              <span className="numeric text-[10px] text-ink-faint">
+                {monthly.data?.source === "rebuilt"
+                  ? "rebuilt from the current data version"
+                  : "stored artifact"}
+              </span>
+            </div>
+            {monthlyTraders.length === 0 ? (
+              <EmptyState
+                title="No ranked traders at this month end"
+                message="No wallet clears the resolved-market and notional floors by this month end. Choose a later month."
+              />
+            ) : (
+              <div className="max-h-[48vh] overflow-auto">
+                <table className="w-full border-collapse text-[11px]">
+                  <caption className="sr-only">
+                    Cumulative top traders from {fmtTimestamp(activeMonth.window_start_utc)} to{" "}
+                    {fmtTimestamp(activeMonth.as_of_utc)}
+                  </caption>
+                  <thead className="sticky top-0 bg-surface-raised">
+                    <tr className="border-b border-line">
+                      <th scope="col" className="table-head px-2 py-1 text-right">Rank</th>
+                      <th scope="col" className="table-head px-2 py-1">Wallet</th>
+                      <th scope="col" className="table-head px-2 py-1 text-right">
+                        {metricLabel(metric, monthly.data?.shrinkage_lambda)}
+                      </th>
+                      <th scope="col" className="table-head px-2 py-1 text-right">Shrunk ROI</th>
+                      <th scope="col" className="table-head px-2 py-1 text-right">
+                        Realized Net PnL (USD)
+                      </th>
+                      <th scope="col" className="table-head px-2 py-1 text-right">
+                        Shrunk CLV
+                      </th>
+                      <th scope="col" className="table-head px-2 py-1 text-right">
+                        Resolved markets
+                      </th>
+                      <th scope="col" className="table-head px-2 py-1 text-right">
+                        Notional (USD)
+                      </th>
+                      <th scope="col" className="table-head px-2 py-1 text-right">Win rate</th>
+                      <th scope="col" className="table-head px-2 py-1">Last trade</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {monthlyTraders.map((trader) => (
+                      <tr
+                        key={`${activeMonth.month}-${trader.wallet}`}
+                        className="border-b border-line/60 hover:bg-surface-sunken/60"
+                      >
+                        <td className="numeric px-2 py-1 text-right">{trader.rank}</td>
+                        <td className="px-2 py-1">
+                          <span className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              className="numeric truncate text-left text-ink hover:underline"
+                              aria-label={`Inspect monthly trader ${trader.wallet}`}
+                              title={`Inspect ${trader.wallet} as of ${fmtTimestamp(activeMonth.as_of_utc)}`}
+                              onClick={() => {
+                                setSelectedWallet(trader.wallet);
+                                setAsOf(activeMonth.as_of_utc);
+                              }}
+                            >
+                              {shortWallet(trader.wallet)}
+                            </button>
+                            <CopyButton value={trader.wallet} />
+                          </span>
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {formatMetricValue(metric, trader.metric_value)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtRatio(trader.shrunk_roi, 2)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtUsd(trader.net_pnl_usd)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {formatPoints(trader.shrunk_clv)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtInteger(trader.resolved_markets_count)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtUsd(trader.total_notional_usd, { digits: 0 })}
+                        </td>
+                        <td className="numeric px-2 py-1 text-right">
+                          {fmtRatio(trader.win_rate)}
+                        </td>
+                        <td className="numeric px-2 py-1 text-[10px] text-ink-muted">
+                          {fmtTimestamp(trader.last_trade_ts_utc)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div className="border-t border-line px-2 py-1">
+              <SourceNote>
+                Each month is reranked from the start of the tape through that month end, using
+                only resolved markets and fills at or before it. Select a wallet to inspect its
+                factor profile at the same instant. The monthly artifact covers the whole Big-4
+                universe; the league filter applies to the snapshot table above. Floors:{" "}
+                {fmtInteger(monthly.data?.min_resolved_markets)} resolved markets,{" "}
+                {fmtUsd(monthly.data?.min_notional_usd, { digits: 0 })} notional.
+              </SourceNote>
+            </div>
+          </>
+        )}
+      </Panel>
+
+      {/* Panel C — selected trader ------------------------------------------- */}
       <Panel
         title="Selected trader — 18-factor decomposition"
         actions={

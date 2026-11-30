@@ -16,6 +16,25 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-11-30  Cumulative month-end top-50 trader leaderboards
+
+- **Changed:** Added a monthly cumulative leaderboard artifact and
+  `GET /api/factors/top-traders/monthly`. For every month end from the first
+  fill through the last, it ranks the top 50 by `shrunk_roi`, `net_pnl_usd` or
+  `shrunk_clv`, using all fills and resolved markets from the start of the tape.
+  The Factors page renders the series and links a row to that month-end profile.
+- **Why:** the existing top-trader endpoint ranks one `as_of` instant; the
+  requested range view did not exist, and re-running the old ranking per month
+  rescans 15.5M wallet events and OOMs.
+- **Measured:** `uv run python scripts/build_trader_leaderboards.py` built 25
+  month ends (2024-10..2026-10) against the real 7.76M-fill tape in 3m35s,
+  peak RSS 8.4 GiB, writing 3.4 MiB. Fixture tests compare every month-end
+  metric against `rank_top_traders_as_of` with matching wallet order and
+  values. `scripts/test_domains.sh --changed` is run before the push.
+- **Notes:** the builder stores all three metrics so the UI toggle needs no
+  rebuild. A stale data version or a different floor rebuilds on first read.
+  The artifact lives under `var/` and is registered as a derived dataset.
+
 ## 2026-11-29  Live experiment status and variant labels
 
 - **Changed:** The workspace rail's Experiment mode now shows the recent

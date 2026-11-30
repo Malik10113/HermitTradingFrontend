@@ -917,11 +917,19 @@ def factor_top_traders_monthly(
     min_resolved_markets: int | None = None,
     min_notional_usd: float | None = None,
     shrinkage_lambda: float | None = None,
+    active_only: bool = False,
+    cohort: str = "all",
 ) -> dict[str, Any]:
     """Cumulative month-end top-trader leaderboards for the whole tape."""
-    from backend.data.factors import query_top_traders_monthly
+    from backend.data.factors import MONTHLY_COHORT_PRESETS, query_top_traders_monthly
 
     _ranking_metric(metric)
+    if cohort not in MONTHLY_COHORT_PRESETS:
+        raise bad_request(
+            "invalid_parameter",
+            f"cohort must be one of {list(MONTHLY_COHORT_PRESETS)}, got {cohort!r}",
+            {"field": "cohort", "allowed": list(MONTHLY_COHORT_PRESETS)},
+        )
     try:
         return query_top_traders_monthly(
             metric=metric,
@@ -929,6 +937,8 @@ def factor_top_traders_monthly(
             min_resolved_markets=min_resolved_markets,
             min_notional_usd=min_notional_usd,
             shrinkage_lambda=shrinkage_lambda,
+            active_only=active_only,
+            cohort=cohort,
         )
     except (FileNotFoundError, ValueError) as exc:
         raise _factor_failure(exc) from exc

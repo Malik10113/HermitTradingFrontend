@@ -23,6 +23,10 @@ from backend.data.factors.walkforward import (
     FORWARD_COLUMNS,
     PANEL_COLUMNS,
     RANDOM_SEED,
+    _bucket_aggregates,
+    _empty_forward_fill_part,
+    _load_events,
+    _prepared_forward,
     build_wallet_month_panel,
     exclude_top_wallets,
     forward_returns,
@@ -248,6 +252,9 @@ def forward_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     var = tmp_path / "var"
     monkeypatch.setattr(config, "VAR_DIR", var)
     monkeypatch.setattr(config, "LIFECYCLE_PATH", tmp_path / "absent_lifecycle.parquet")
+    # The markets table sets ``resolved_ts``; an absent one keeps the fallback
+    # (``event_date + 1 day``) and keeps the tests off the real sibling data.
+    monkeypatch.setattr(config, "MARKETS", tmp_path / "absent_markets.parquet")
     monkeypatch.setattr(
         config, "POLYMARKET_MARKETS", tmp_path / "absent_results.parquet"
     )
@@ -915,3 +922,213 @@ def test_an_empty_forward_window_keeps_naked_magnitudes_null(
     assert row["forward_naked_notional_usd"] is None
     assert row["forward_naked_share"] is None
 
+
+
+# ---------------------------------------------------------------------------
+# Markets provenance: the resolution instant is a versioned, named input
+# ---------------------------------------------------------------------------
+
+
+def _markets_file(path: Path, rows: list[dict]) -> Path:
+    """A markets table with the two columns the resolution rule reads."""
+    pl.DataFrame(
+        rows,
+        schema={
+            "condition_id": pl.Utf8,
+            "end_date": pl.Datetime("us", "UTC"),
+        },
+    ).write_parquet(path)
+    return path
+
+
+def _one_resolving_buy() -> pl.DataFrame:
+    """One January YES buy in ``c01`` that the settlement then resolves."""
+    return pl.DataFrame(
+        [
+            _fill(
+                condition_id="c01",
+                moment=JAN_FILL_TS,
+                log_index=0,
+                price_yes=0.40,
+                usd_amount=40.0,
+                token="YES",
+                taker="W",
+                maker="0xmm-a",
+                event_date=JAN_EVENT_DATE,
+            )
+        ],
+        schema=TAPE_SCHEMA,
+    )
+
+
+def test_a_markets_edit_changes_the_data_version(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """Blocker-1: ``resolved_ts`` comes from the markets table, so it is hashed.
+
+    The same path rewritten with one more row is the same paths with different
+    content — the version must move with it, or two different ``resolved_ts``
+    outputs would share one version.
+    """
+    settlement_path = _naked_settlement(tmp_path / "settlement_markets.parquet")
+    tape = _one_resolving_buy()
+    markets = _markets_file(
+        tmp_path / "markets.parquet",
+        [
+            {
+                "condition_id": "c01",
+                "end_date": datetime(2025, 1, 5, tzinfo=timezone.utc),
+            }
+        ],
+    )
+
+    first = forward_returns(
+        _single_month_panel("W"),
+        tape,
+        settlement_path=settlement_path,
+        markets_path=markets,
+    )
+    assert first.get_column("markets_path").unique().to_list() == [str(markets)]
+    assert first.get_column("data_version").unique().to_list()[0].startswith(
+        "sha256:"
+    )
+
+    _markets_file(
+        markets,
+        [
+            {
+                "condition_id": "c01",
+                "end_date": datetime(2025, 1, 5, tzinfo=timezone.utc),
+            },
+            {
+                "condition_id": "c99",
+                "end_date": datetime(2025, 1, 6, tzinfo=timezone.utc),
+            },
+        ],
+    )
+    edited = forward_returns(
+        _single_month_panel("W"),
+        tape,
+        settlement_path=settlement_path,
+        markets_path=markets,
+    )
+
+    assert (
+        edited.get_column("data_version")[0]
+        != first.get_column("data_version")[0]
+    )
+    assert edited.get_column("markets_path").unique().to_list() == [str(markets)]
+
+    # Omitted, the configured table is named — never an anonymous default.
+    default = forward_returns(
+        _single_month_panel("W"), tape, settlement_path=settlement_path
+    )
+    assert default.get_column("markets_path").unique().to_list() == [
+        str(config.MARKETS)
+    ]
+
+
+def test_a_custom_markets_path_moves_the_resolution_instant(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """Major-4: the caller's markets table decides when the outcome is known.
+
+    ``end_date`` after the fill and after ``event_date + 1 day`` is the latest
+    bound on knowability.  Early, the January window settles the position; late,
+    the same fill's outcome is not knowable inside the window, so nothing is
+    marked — the ambient table never overrides the one the caller passed.
+    """
+    settlement_path = _naked_settlement(tmp_path / "settlement_window.parquet")
+    tape = tmp_path / "tape_window.parquet"
+    _one_resolving_buy().write_parquet(tape)
+
+    early = _markets_file(
+        tmp_path / "markets_early.parquet",
+        [
+            {
+                "condition_id": "c01",
+                "end_date": datetime(2025, 1, 5, tzinfo=timezone.utc),
+            }
+        ],
+    )
+    late = _markets_file(
+        tmp_path / "markets_late.parquet",
+        [
+            {
+                "condition_id": "c01",
+                "end_date": datetime(2025, 2, 20, tzinfo=timezone.utc),
+            }
+        ],
+    )
+
+    settled = forward_returns(
+        _single_month_panel("W"),
+        tape,
+        settlement_path=settlement_path,
+        markets_path=early,
+    )
+    assert settled.get_column("markets_path").unique().to_list() == [str(early)]
+    settled_row = settled.filter(pl.col("cohort") == "active_10k").row(0, named=True)
+    # 100 YES at 0.40 settling at 0.0: the position is marked at -40 USD.
+    assert settled_row["forward_notional_usd"] == pytest.approx(40.0)
+    assert settled_row["forward_pnl_usd"] == pytest.approx(-40.0)
+
+    unresolved = forward_returns(
+        _single_month_panel("W"),
+        tape,
+        settlement_path=settlement_path,
+        markets_path=late,
+    )
+    assert unresolved.get_column("markets_path").unique().to_list() == [str(late)]
+    unresolved_row = unresolved.filter(pl.col("cohort") == "active_10k").row(
+        0, named=True
+    )
+    # The fill is still exposure inside the window, but its outcome is not
+    # knowable until February, so there is no settlement mark to book.
+    assert unresolved_row["forward_notional_usd"] == pytest.approx(40.0)
+    assert unresolved_row["forward_pnl_usd"] == pytest.approx(0.0)
+
+
+def test_the_empty_fill_part_declares_the_full_bucket_schema(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """Minor-2: an empty bucket part must carry every column the join needs.
+
+    ``_forward_aggregates`` concatenates the per-bucket fill parts and then
+    joins them against the settlement marks; the empty part is the frame that
+    stands in when no bucket produced rows, so its schema has to match a real
+    bucket's column for column — a missing ``forward_notional_usd`` (or any of
+    the forward columns) is a ``ColumnNotFoundError``, not an empty result.
+    """
+    settlement_path = _naked_settlement(tmp_path / "settlement_empty_part.parquet")
+    events = _load_events(
+        _one_resolving_buy(), settlement_path=settlement_path
+    )
+    prepared = _prepared_forward(events)
+    bucket = prepared.drop("wallet", "_bucket").rename({"_wallet_key": "wallet"})
+    fill_part, marks = _bucket_aggregates(
+        bucket,
+        horizon_months=1,
+        months=range(DEC_MONTH_INDEX, DEC_MONTH_INDEX + 2),
+    )
+    assert fill_part.height > 0, "the bucket must produce a real fill row"
+    assert marks, "the bucket must produce a settlement mark"
+
+    empty = _empty_forward_fill_part()
+    assert empty.height == 0
+    assert empty.columns == fill_part.columns
+    assert dict(empty.schema) == dict(fill_part.schema)
+    # The columns the aggregate's own join/fill_null step reads by name.
+    for column in (
+        "forward_fills",
+        "forward_naked_sells",
+        "forward_n_fully_naked_sells",
+        "forward_naked_tokens",
+        "forward_naked_notional_usd",
+        "_sell_notional_usd",
+        "forward_notional_usd",
+        "forward_realised_usd",
+        "forward_clv_weighted",
+        "forward_clv_notional",
+    ):
+        assert column in empty.columns

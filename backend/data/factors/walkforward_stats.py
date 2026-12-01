@@ -31,6 +31,10 @@ Conventions
 * Every resample draws from ``numpy.random.default_rng(seed)``; the same frame,
   seed and ``n_boot`` give the same interval on every machine and every run.
 * No function reads the clock, the disk or an environment variable.
+* No function returns ``inf`` or ``NaN``.  A statistic that has no finite value
+  (a t-statistic over a zero-spread paired sample, an interval of a degenerate
+  bootstrap) is reported as ``None``; it is never clipped, and never serialised
+  as the invalid JSON literals ``Infinity``/``NaN``.
 
 Nothing in this module is a claim of profitability: it reports how uncertain a
 historical estimate is, not what a strategy will earn.
@@ -105,6 +109,14 @@ def _quantile(values: np.ndarray, probability: float) -> float:
     return float(np.quantile(values, probability, method="linear"))
 
 
+def _finite(value: float | None) -> float | None:
+    """A finite float, or ``None`` — no result carries NaN or an infinity."""
+    if value is None:
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
 # ---------------------------------------------------------------------------
 # clustered bootstrap
 # ---------------------------------------------------------------------------
@@ -118,7 +130,7 @@ def clustered_bootstrap_ci(
     n_boot: int = 1000,
     seed: int = 0,
     alpha: float = 0.05,
-) -> dict[str, float]:
+) -> dict[str, float | None]:
     """Percentile confidence interval for a mean, resampling whole clusters.
 
     Parameters
@@ -143,7 +155,7 @@ def clustered_bootstrap_ci(
 
     Returns
     -------
-    dict[str, float]
+    dict[str, float | None]
         ``mean`` (the observed pooled mean), ``ci_low``, ``ci_high`` and
         ``n_clusters``.  ``n_clusters`` is returned as a float so the whole
         result is one numeric mapping.
@@ -212,10 +224,10 @@ def clustered_bootstrap_ci(
         draws[index] = float(sums[picked].sum() / counts[picked].sum())
 
     return {
-        "mean": point,
-        "ci_low": _quantile(draws, alpha / 2.0),
-        "ci_high": _quantile(draws, 1.0 - alpha / 2.0),
-        "n_clusters": float(n_clusters),
+        "mean": _finite(point),
+        "ci_low": _finite(_quantile(draws, alpha / 2.0)),
+        "ci_high": _finite(_quantile(draws, 1.0 - alpha / 2.0)),
+        "n_clusters": _finite(float(n_clusters)),
     }
 
 
@@ -232,7 +244,7 @@ def paired_month_uplift(
     value_col: str,
     *,
     min_months: int = 6,
-) -> dict[str, float]:
+) -> dict[str, float | None]:
     """Paired month-to-month uplift of cohort A over cohort B.
 
     Each month is reduced to one number per cohort: the mean of ``value_col``
@@ -263,12 +275,14 @@ def paired_month_uplift(
 
     Returns
     -------
-    dict[str, float]
+    dict[str, float | None]
         ``mean_diff_pp`` (the paired mean difference in percentage points, i.e.
         ``100 * mean(A - B)``), ``t_stat`` (the paired t-statistic across
         months, ``mean / (sd / sqrt(n))`` with the sample standard deviation,
-        ``ddof=1``), ``n_months`` and ``positive_month_rate`` (the share of
-        shared months with ``A > B``; a tie is not positive).
+        ``ddof=1``, or ``None`` when the differences have zero spread),
+        ``n_months`` and ``positive_month_rate`` (the share of shared months
+        with ``A > B``; a tie is not positive).  A value that is not finite is
+        returned as ``None``.
 
     Raises
     ------
@@ -279,10 +293,11 @@ def paired_month_uplift(
 
     Notes
     -----
-    A set of paired differences with zero spread has no finite standard error.
-    It is reported honestly rather than clipped: ``t_stat`` is ``0.0`` when the
-    common difference is zero and an infinite value with the sign of the mean
-    otherwise.
+    A set of paired differences with zero spread has a standard error of zero,
+    so the t-statistic has no finite value.  It is reported as ``None`` rather
+    than clipped: ``0.0`` would read as "no difference found" and ``±inf`` is
+    not representable in JSON.  ``mean_diff_pp`` stays the honest arithmetic
+    mean, ``0.0`` when every paired difference is zero.
     """
 
     frame = _require_frame(frame)
@@ -343,15 +358,21 @@ def paired_month_uplift(
     mean_diff = float(differences.mean())
     deviation = float(differences.std(ddof=1))
     if deviation > 0.0:
-        t_stat = mean_diff / (deviation / math.sqrt(n_months))
+        # A ratio that overflows is caught by ``_finite`` below and reported null.
+        t_stat: float | None = mean_diff / (deviation / math.sqrt(n_months))
     else:
-        t_stat = 0.0 if mean_diff == 0.0 else math.copysign(math.inf, mean_diff)
+        # Zero spread: the standard error is zero, so the statistic has no finite
+        # value.  Reporting 0 for "no evidence of a difference" would invent a
+        # result, and reporting ±inf is not representable in JSON.
+        t_stat = None
 
     return {
-        "mean_diff_pp": 100.0 * mean_diff,
-        "t_stat": float(t_stat),
-        "n_months": float(n_months),
-        "positive_month_rate": float(np.count_nonzero(differences > 0.0) / n_months),
+        "mean_diff_pp": _finite(100.0 * mean_diff),
+        "t_stat": _finite(t_stat),
+        "n_months": _finite(float(n_months)),
+        "positive_month_rate": _finite(
+            float(np.count_nonzero(differences > 0.0) / n_months)
+        ),
     }
 
 
@@ -378,7 +399,7 @@ def concentration_stats(
     pnl_col: str,
     *,
     top_n: int = 5,
-) -> dict[str, float]:
+) -> dict[str, float | None]:
     """How much of the forward PnL sits with the largest wallets.
 
     The PnL is summed per wallet first; every statistic is computed on that
@@ -396,7 +417,7 @@ def concentration_stats(
 
     Returns
     -------
-    dict[str, float]
+    dict[str, float | None]
         ``top_n_pnl_share``, ``positive_wallet_share``, ``n_wallets`` and
         ``gini_pnl``.
 
@@ -462,8 +483,10 @@ def concentration_stats(
     shifted = pnl - min(float(pnl.min()), 0.0)
 
     return {
-        "top_n_pnl_share": float(head.sum() / total),
-        "positive_wallet_share": float(np.count_nonzero(pnl > 0.0) / n_wallets),
-        "n_wallets": float(n_wallets),
-        "gini_pnl": _gini(shifted),
+        "top_n_pnl_share": _finite(float(head.sum() / total)),
+        "positive_wallet_share": _finite(
+            float(np.count_nonzero(pnl > 0.0) / n_wallets)
+        ),
+        "n_wallets": _finite(float(n_wallets)),
+        "gini_pnl": _finite(_gini(shifted)),
     }

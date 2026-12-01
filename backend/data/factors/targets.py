@@ -41,10 +41,12 @@ Definitions, all derived from the two frames and nothing else:
 ``naked_tokens_{h}d`` / ``naked_notional_usd_{h}d``
     The magnitude of those unmatched sells: the token quantity that found no
     inventory and its USD value at the fill price, on the same
-    ``quantity * exec_price`` basis the matched exposure uses.  Zero when
-    nothing was naked, null when censored.  Nothing is fabricated on the buy
-    side to absorb them: Polymarket conversions are not in the tape, so a sell
-    may legitimately exceed the mints and buys that are recorded.
+    ``quantity * exec_price`` basis the matched exposure uses.  Null when the
+    window has no sell at all (nothing to be naked) and null when censored;
+    zero when the window sold something and all of it matched.  Nothing is
+    fabricated on the buy side to absorb them: Polymarket conversions are not
+    in the tape, so a sell may legitimately exceed the mints and buys that are
+    recorded.
 
 ``naked_share_{h}d``
     ``naked_notional_usd`` over the window's total sell USD (same basis).  Null,
@@ -251,12 +253,12 @@ def snapshot_target_summary(targets: pl.DataFrame) -> pl.DataFrame:
     a horizon with no non-null ROI reports null, never zero.
 
     The artifact's naked-sell magnitude is reported alongside as
-    ``naked_notional_usd`` (the horizon's total unmatched sell USD, over every
-    row that is not censored) and ``naked_share`` (the mean row-level share).
-    The frame carries no per-row sell notional, so an exact notional-weighted
+    ``naked_notional_usd`` (the horizon's total unmatched sell USD, over the
+    *usable* rows) and ``naked_share`` (the mean of those rows' shares).  The
+    frame carries no per-row sell notional, so an exact notional-weighted
     ratio cannot be reconstructed here; the row mean is used instead of
-    inventing one.  Both are null, never ``0.0``, when no row in the horizon
-    has a sell at all.
+    inventing one.  Both are null, never ``0.0``, when no usable row in the
+    horizon has a sell at all.
     """
     if targets.height == 0:
         raise ValueError("snapshot_target_summary got an empty target frame")
@@ -269,8 +271,8 @@ def snapshot_target_summary(targets: pl.DataFrame) -> pl.DataFrame:
         naked_share_column = f"naked_share_{horizon}d"
         usable = targets.filter(~pl.col(censored_column).fill_null(True))
         values = usable.get_column(roi_column).drop_nulls()
-        naked_usd = targets.get_column(naked_usd_column).drop_nulls()
-        naked_shares = targets.get_column(naked_share_column).drop_nulls()
+        naked_usd = usable.get_column(naked_usd_column).drop_nulls()
+        naked_shares = usable.get_column(naked_share_column).drop_nulls()
         rows.append(
             {
                 "horizon_d": horizon,
@@ -681,14 +683,20 @@ def _window_metrics(
     ``n_fully_naked_sells``), ``n_unresolved``, and, when ``diagnostics`` is
     set, ``clv`` and ``path`` -- the ``(timestamp, pnl)`` steps the drawdown
     walks.
+
+    Counts of events that did not happen are zero; a magnitude is not.  A
+    window with no sell at all reports ``naked_tokens`` and
+    ``naked_notional_usd`` as ``None``, matching the forward twins in
+    ``walkforward.py``, because "nothing was sold" and "every sell matched"
+    are different facts.
     """
     metrics: dict[str, Any] = {
         "pnl": 0.0,
         "notional": 0.0,
         "n_fills": 0,
         "n_naked_sells": 0,
-        "naked_tokens": 0.0,
-        "naked_notional_usd": 0.0,
+        "naked_tokens": None,
+        "naked_notional_usd": None,
         "naked_share": None,
         "n_fully_naked_sells": 0,
         "n_unresolved": 0,
@@ -756,14 +764,15 @@ def _window_metrics(
     metrics["notional"] = float(joined["_notional_in"].sum())
     metrics["n_fills"] = int(joined["_n_fills"].sum())
     metrics["n_naked_sells"] = int(joined["_n_naked"].sum())
-    metrics["naked_tokens"] = float(joined["_naked_tokens_in"].sum())
-    metrics["naked_notional_usd"] = float(joined["_naked_usd_in"].sum())
     metrics["n_fully_naked_sells"] = int(joined["_n_fully_naked_in"].sum())
-    # A window with no sells has no share to report: null, never zero.
+    # A window with no sell flow has no naked magnitude to report -- neither a
+    # token count nor a USD value -- and no share to divide by: null, never
+    # zero.  A window that sold something but matched all of it reports 0.0.
     sold_usd = float(joined["_sold_usd_in"].sum())
-    metrics["naked_share"] = (
-        None if sold_usd <= 0.0 else metrics["naked_notional_usd"] / sold_usd
-    )
+    if sold_usd > 0.0:
+        metrics["naked_tokens"] = float(joined["_naked_tokens_in"].sum())
+        metrics["naked_notional_usd"] = float(joined["_naked_usd_in"].sum())
+        metrics["naked_share"] = metrics["naked_notional_usd"] / sold_usd
     metrics["n_unresolved"] = int(
         joined.filter(pl.col("_unresolved"))["_condition_key"].n_unique()
     )

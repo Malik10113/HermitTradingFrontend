@@ -92,26 +92,33 @@ settlement artifact. These fields say *when data arrived*, not *when the market
 resolved*, and the difference matters for any factor or backtest that reads a
 timestamp other than `end_date`.
 
-- **`resolved_ts` is a synthetic match end**, computed as
-  `max(coalesce(actual_end_utc, event_date + 1 d), last_trade_ts)`. It means
-  "the match finished", never "the outcome was published". Nothing may treat it
-  as a resolution or publication time.
+- **`resolved_ts` is a synthetic match end**, computed as the lower bound
+  `max(coalesce(actual_end_utc, event_date + 1 d), last_trade_ts, markets.end_date)`.
+  Every term can only push it later, so adding one never moves a condition
+  earlier. It means "the match finished", never "the outcome was published".
+  Nothing may treat it as a resolution or publication time.
 - **`settled_ts_utc` is a row-update proxy**, built from `markets.updated_at`.
   It is later than `resolved_ts` for 5,655 settled conditions (mean +3,565 h,
   max +13,039 h) and earlier for 3 (min −1.76 h). Because it tracks a row
   update, it never set an expiry: `markets.end_date` remains the instrument
   expiry, and `updated_at` never inflates a holding period (see
   `docs/IMPLEMENTATION.md` §Settlement).
-- **Resolution basis prefers `markets.end_date`.** Three postponed fixtures with
-  a stale `event_date` of 2026-09-16 and `end_date` of 2026-10-09…21 previously
-  resolved on the last fill; `markets.end_date` now takes precedence over that
-  synthetic match end.
+- **Resolution basis is a lower bound, not a preference.** `markets.end_date`
+  joins the `max(...)` as one more lower bound rather than replacing the last
+  fill. Three postponed fixtures with a stale `event_date` of 2026-09-16 and
+  `end_date` of 2026-10-09…21 previously resolved on the last fill;
+  `markets.end_date` now carries them to the fixture's real end. The same rule
+  keeps the 198 conditions with no lifecycle row at their last-fill lower bound
+  instead of moving them earlier, which a preference rule would have done.
 - **123 of 5,781 conditions (2.13%) carry `resolved_ts` with no settlement.**
   All 123 are `closed=false`, `settlement_status='unresolved'` and null
   `settlement_value` in the results table, with `markets.closed=0` at capture.
-  One-sided notional is $162,425.70 across 1,218 wallets; the tape double-counts
+  One-sided notional is $162,425.73 across 1,218 wallets; the tape double-counts
   counterparties, so the raw join shows 4,698 fills as 9,396 rows and
-  $324,851.50. Zero conditions are closed with a null settlement, so this repo's
+  $324,851.46 (probe 2026-12-01: football tape grouped by `condition_id`,
+  left-joined to `var/settlement/settlement.parquet`, filtered to a null
+  `yes_settlement`; one-sided is the `role='taker'` sum, total is all rows).
+  Zero conditions are closed with a null settlement, so this repo's
   join has **no settlement-mapping gap**: the gap is upstream, in the captured
   market state, not in the mapping. The affected positions stay null — no value
   or timestamp is imputed — and the factor fit excludes them as right-censored

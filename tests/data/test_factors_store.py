@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import runpy
+from datetime import datetime, timezone
 from pathlib import Path
 
 import polars as pl
@@ -277,16 +278,51 @@ def test_get_trader_profile_links_markets_and_factor_contributions(
         get_trader_profile("0xnot-a-wallet")
 
 
+@pytest.fixture()
+def causal_as_of_fixture(wallet_factor_fixture):
+    """The wallet fixture with one observed end postponed past the cutoff.
+
+    ``resolved_ts`` is floored at ``event_date + 1 day``, so the two fixtures
+    played on 2025-03-09 (``cond-lal-away``, ``cond-fl1-away``) resolve at
+    2025-03-10T00:00Z even though their observed ends land earlier that
+    evening.  Postponing the Bun fixture's observed end to 2025-03-11T00:00Z
+    leaves exactly one outcome past the cutoff, which keeps the as-of boundary
+    exercised instead of trivially including every resolution.
+    """
+    lifecycle = Path(wallet_factor_fixture.lifecycle)
+    frame = pl.read_parquet(lifecycle).with_columns(
+        pl.when(pl.col("match_key") == "bun-bay-bvb-2025-03-01")
+        .then(pl.lit(datetime(2025, 3, 11, tzinfo=timezone.utc)))
+        .otherwise(pl.col("actual_end_utc"))
+        .alias("actual_end_utc")
+    )
+    frame.write_parquet(lifecycle)
+    return wallet_factor_fixture
+
+
 def test_get_factor_model_summary_honours_a_causal_as_of(
-    wallet_factor_fixture,
+    causal_as_of_fixture,
 ) -> None:
     _build()
-    cutoff = "2025-03-09T23:59:59Z"
+    cutoff = "2025-03-10T00:00:00Z"
     summary = get_factor_model_summary(as_of=cutoff)
     # No snapshot feature and no resolved outcome after the cutoff may enter
     # the fit, so both windows must end at or before it.
     assert summary["train_window"]["end_utc"] <= cutoff
     assert summary["holdout_window"]["end_utc"] <= cutoff
+    # The floored 2025-03-09 legs resolve exactly at the cutoff and stay in the
+    # panel; the postponed Bun match is the one outcome the cutoff must drop.
+    cutoff_ts = int(datetime(2025, 3, 10, tzinfo=timezone.utc).timestamp())
+    resolved = {
+        row["condition_id"]: row["resolved_ts"]
+        for row in store_module._load_events()
+        .select("condition_id", "resolved_ts")
+        .unique()
+        .iter_rows(named=True)
+    }
+    assert resolved["cond-bun-home"] > cutoff_ts
+    assert resolved["cond-lal-away"] == cutoff_ts
+    assert resolved["cond-fl1-away"] == cutoff_ts
 
 
 def test_get_factor_model_summary_uses_the_frontend_aliases(wallet_factor_fixture) -> None:

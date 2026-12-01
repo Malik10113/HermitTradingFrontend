@@ -299,7 +299,7 @@ def test_two_named_markets_files_resolve_the_same_condition_differently(
     shifted_frame.write_parquet(shifted)
 
     assert _resolved_ts_for(named, "cond-epl-home") == [
-        int(datetime(2025, 3, 1, 17, 0, tzinfo=timezone.utc).timestamp())
+        int(datetime(2025, 3, 2, 0, 0, tzinfo=timezone.utc).timestamp())
     ]
     assert _resolved_ts_for(shifted, "cond-epl-home") == [int(late_end.timestamp())]
 

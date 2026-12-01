@@ -283,6 +283,39 @@ def test_right_censored_rows_are_excluded_and_counted() -> None:
     assert any("right-censored" in warning for warning in fit["warnings"])
 
 
+def test_unresolved_settlement_guard_right_censors_a_finished_match() -> None:
+    """``resolved_ts`` set with a null outcome must drop the observation.
+
+    A match can finish before its outcome is published.  Such a row is
+    right-censored -- excluded and counted -- and its forward target is never
+    imputed to zero, which would smuggle it into the fit.
+    """
+    rows = _synthetic_panel(n_wallets=20, n_dates=12, markets_per_date=2)
+    baseline = _fitted(rows)
+
+    finished: list[dict[str, object]] = []
+    for offset in range(3):
+        row = dict(rows[offset])
+        row["resolved_ts"] = f"2026-04-0{offset + 1}T12:00:00Z"
+        row["token_settlement"] = None
+        finished.append(row)
+
+    fit = _fitted([*rows, *finished])
+
+    assert fit["right_censored_excluded_count"] == 3
+    assert fit["missing_target_excluded_count"] == baseline[
+        "missing_target_excluded_count"
+    ]
+    # Excluded, not zero-filled: a 0 imputation would raise n_obs by three and
+    # move the coefficients.
+    assert fit["n_obs"] == baseline["n_obs"]
+    assert fit["n_train_obs"] == baseline["n_train_obs"]
+    assert _factor(fit, "net_clv")["beta"] == pytest.approx(
+        _factor(baseline, "net_clv")["beta"]
+    )
+    assert any("right-censored" in warning for warning in fit["warnings"])
+
+
 def test_calendar_split_falls_back_to_chronological_cut() -> None:
     rows = _synthetic_panel(
         n_wallets=20, n_dates=12, markets_per_date=2,

@@ -630,6 +630,99 @@ def test_role_filters_match_on_the_cache_path(
         )
 
 
+def test_unresolved_settlement_guard_keeps_a_finished_market_out_of_the_month_bucket(
+    tmp_path,
+) -> None:
+    """A condition with ``resolved_ts`` but no settlement is not a resolved market.
+
+    ``resolved_ts`` records the match ending, not the outcome being published.
+    The month bucket filters on settlement *and* the resolution timestamp, so a
+    wallet holding only such a condition must not enter the leaderboard.
+    """
+
+    def compact(
+        wallet: str,
+        condition_id: str,
+        *,
+        yes_settlement: float | None,
+        timestamp: int,
+    ) -> dict[str, object]:
+        settlement = (
+            None if yes_settlement is None else float(yes_settlement)
+        )
+        return {
+            "wallet": wallet,
+            "condition_id": condition_id,
+            "timestamp": timestamp,
+            "log_index": 0,
+            "tx_hash": f"tx-{wallet}-{condition_id}",
+            "is_yes": True,
+            "is_maker": False,
+            "signed_tokens": 100.0,
+            "cost_usd": 60.0,
+            "usd_amount": 60.0,
+            "clv": None,
+            "yes_settlement": settlement,
+            "token_settlement": settlement,
+            "resolved_ts": timestamp + 3_600,
+            "side": "BUY",
+            "exec_price": 0.60,
+            "pre_kickoff": None,
+        }
+
+    march_first = int(datetime(2025, 3, 3, 12, tzinfo=timezone.utc).timestamp())
+    march_last = int(datetime(2025, 3, 20, 12, tzinfo=timezone.utc).timestamp())
+    events = pl.DataFrame(
+        [
+            # Settled: a real resolved market in March.
+            compact(
+                "0xsettled",
+                "cond-settled",
+                yes_settlement=1.0,
+                timestamp=march_first,
+            ),
+            # Match finished (resolved_ts set) but the outcome is still null.
+            compact(
+                "0xfinished",
+                "cond-finished",
+                yes_settlement=None,
+                timestamp=march_first + 60,
+            ),
+        ]
+    )
+
+    conditions, fills = leaderboards_module._aggregate(
+        events, cache_dir=tmp_path / "aggregate"
+    )
+    assert conditions.filter(
+        pl.col("wallet") == "0xfinished"
+    )["resolved_ts"].is_not_null().all()
+    assert conditions.filter(
+        pl.col("wallet") == "0xfinished"
+    )["yes_settlement"].is_null().all()
+
+    payload = leaderboards_module._rank_payload(
+        conditions,
+        fills,
+        first_ts=march_first,
+        last_ts=march_last,
+        top_k=50,
+        min_resolved_markets=1,
+        min_notional_usd=0.0,
+        shrinkage_lambda=0.05,
+    )
+    month = payload["months"][-1]
+    assert month["month"] == "2025-03"
+    for metric in RANKING_METRICS:
+        rows = month["leaderboards"][metric]
+        assert [row["wallet"] for row in rows] == ["0xsettled"], metric
+        assert rows[0]["resolved_markets_count"] == 1, metric
+
+    # The unresolved wallet still traded March: it is present in the fill
+    # aggregate, so its absence above is a settlement decision, not a dropout.
+    assert fills.filter(pl.col("wallet") == "0xfinished").height == 1
+
+
 def test_cache_tie_break_matches_the_single_as_of_ranking(
     wallet_factor_fixture, monkeypatch, tmp_path
 ) -> None:

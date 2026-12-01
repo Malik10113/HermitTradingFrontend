@@ -54,6 +54,12 @@ revert, and width change.
           "commit": "3f9c1ab",
           "started": 1731940000,
           "ended": 1731940340,
+          "budget_s": 1800,
+          "model": "opencode-go/deepseek-v4.1-flash#high",
+          "attempt": 1,
+          "verdict": "OK",
+          "steers": [],
+          "progress": { "at": 1731940180, "phase": "test", "last": "pytest tests/data/test_sources.py" },
           "check": "python3 -m unittest tests.test_store -v -> OK",
           "blocker": null,
           "notes": "one commit, no deviations"
@@ -82,17 +88,20 @@ revert, and width change.
 ### Plan file
 
 `plan.tsv` sits beside the ledger and is the dispatch schedule `plan_check.mjs` reads. Five
-tab-separated fields, one task per line, `#` comments and blank lines ignored:
+tab-separated fields plus an optional `budget_s`, one task per line, `#` comments and blank lines
+ignored:
 
 ```text
-# id	wave	kind	imports	write_set
-F1-E1	1	atom	-	backend/data/sources.py tests/data/test_sources.py
-F1-DOC	1	docs	-	docs/DATA_TRACE.md
-F1-E5	2	facade	F1-E1,F1-E2,F1-E3	backend/api/routes.py tests/api/test_routes.py
+# id	wave	kind	imports	write_set	budget_s
+F1-E1	1	atom	-	backend/data/sources.py tests/data/test_sources.py	1800
+F1-DOC	1	docs	-	docs/DATA_TRACE.md	600
+F1-E5	2	facade	F1-E1,F1-E2,F1-E3	backend/api/routes.py tests/api/test_routes.py	1800
 ```
 
 `imports` lists task ids whose modules this task imports, or `-`. `write_set` is
-space-separated. The ledger carries the same `wave`, `kind` and `imports` fields, plus the
+space-separated. `budget_s`, when present, is a whole number of seconds between 60 and 14 400;
+`plan_check.mjs` rejects anything else as malformed, and `watch_run.mjs` uses it as the task's
+wall-clock cap. The ledger carries the same `wave`, `kind` and `imports` fields, plus the
 `test_scope` domains the task runs; if the first three disagree, the plan is wrong and
 `plan_check.mjs` is the arbiter.
 
@@ -122,8 +131,39 @@ behaviours the diff decided that no test pins; carry them forward until they are
 declared intentional. A review that returns `BLOCK` without at least one blocker is a
 reviewer defect.
 
-Status values: `queued`, `dispatched`, `reported`, `merged`, `reverted`, `blocked`,
+Status values: `queued`, `dispatched`, `reported`, `steered`, `merged`, `reverted`, `blocked`,
 `parked`, `abandoned`. A task with no `commit` is not done, whatever the report says.
+
+### Supervision fields
+
+Four fields make an atom supervisable without reading its transcript:
+
+| Field | Written when | Meaning |
+| --- | --- | --- |
+| `budget_s` | dispatch | wall-clock cap; `plan.tsv` field 6 wins if it disagrees |
+| `model` | dispatch | model actually used; a second attempt may raise it |
+| `attempt` | re-brief | 1 for the first executive, 2+ for a narrowed successor |
+| `steers` | each steer | `{at, directive, outcome}`; two steers then escalate |
+
+`verdict` mirrors the last `watch_run.mjs` result (`OK`, `OVERDUE`, `STALE`, `MISSING`,
+`STEERED`). `progress` holds the last `PROGRESS` line the executor appended to its report file.
+
+### Progress and steer records
+
+The executor appends to `reports/<task-id>.md` (never to the conversation):
+
+```text
+PROGRESS <epoch_s> phase=<read|change|test|commit|report> last=<command or file> next=<action>
+```
+
+The master sends, in the same session, a bounded directive and records it:
+
+```text
+STEER <task-id> <fact> | boundary: <write set unchanged|narrowed to …> | next: <one action> | report: <line expected>
+```
+
+A `STEER` must stay under 120 words and must not restate the child's work. Its `outcome` is
+recorded after the next report as `committed`, `no-change`, `blocked` or `escalated`.
 
 ## Recon report
 
@@ -158,6 +198,7 @@ REPORT F1-E2 DONE 3f9c1ab
 files: backend/data/sources.py:41-58
 check: pytest tests/data/test_sources.py -q -> passed (34 tests)
 report_file: /tmp/opencode/parallel/1118-1402/reports/F1-E2.md
+elapsed_s: 412 / 1800
 deviations: none
 blocker: none
 risk: CacheEntry is constructed positionally in one adapter fixture
@@ -193,8 +234,8 @@ Next: merge F1-E2 at wave 3; width held at 2 until the queue drains.
 ```
 
 Cause vocabulary: `under-specified brief`, `missing contract`, `merge collision`,
-`external dependency`, `failing verification`, `saturation`. One line each, specific to the
-feature; never a general apology.
+`external dependency`, `failing verification`, `saturation`, `overdue atom` (steered or
+narrowed), `abandoned atom`. One line each, specific to the feature; never a general apology.
 
 ## Run summary
 

@@ -3,15 +3,17 @@
 //
 // Usage: node plan_check.mjs <plan.tsv> [--help]
 //
-// The plan is tab-separated, one task per line, five fields:
+// The plan is tab-separated, one task per line, five fields plus an optional sixth:
 //
-//   id <TAB> wave <TAB> kind <TAB> imports <TAB> write_set
+//   id <TAB> wave <TAB> kind <TAB> imports <TAB> write_set [<TAB> budget_s]
 //
 //   id        task id, e.g. F1-E3
 //   wave      1, 2 or 3
 //   kind      skeleton | atom | facade | docs
 //   imports   comma-separated task ids, or "-" for none
 //   write_set space-separated paths (no spaces in paths)
+//   budget_s  optional wall-clock budget in whole seconds (60..14400); the watchdog
+//             (watch_run.mjs) intervenes when an executor exceeds it
 //
 // Blank lines and lines starting with # are ignored. CRLF plans are accepted.
 //
@@ -29,6 +31,8 @@
 import { readFileSync } from "node:fs";
 
 const FACADE_IMPORTS = 3;
+const BUDGET_MIN_S = 60;
+const BUDGET_MAX_S = 14_400;
 
 export function isDoc(path) {
   const text = String(path).trim().replace(/\\/g, "/").toLowerCase();
@@ -47,17 +51,28 @@ export function validate(text) {
     if (!raw.trim() || raw.trim().startsWith("#")) return;
 
     const fields = raw.split("\t").map((field) => field.trim());
-    if (fields.length < 5) {
-      problems.push(`line ${lineNo}: expected 5 tab-separated fields, got ${fields.length}`);
+    if (fields.length < 5 || fields.length > 6) {
+      problems.push(
+        `line ${lineNo}: expected 5 or 6 tab-separated fields (id, wave, kind, imports, write_set, [budget_s]), got ${fields.length}`
+      );
       malformed += 1;
       return;
     }
 
-    const [id, wave, kind, importsRaw, writeRaw] = fields;
+    const [id, wave, kind, importsRaw, writeRaw, budgetRaw = ""] = fields;
     if (!id) {
       problems.push(`line ${lineNo}: empty task id`);
       malformed += 1;
       return;
+    }
+    if (budgetRaw) {
+      const budget = Number(budgetRaw);
+      if (!Number.isInteger(budget) || budget < BUDGET_MIN_S || budget > BUDGET_MAX_S) {
+        problems.push(
+          `${id}: budget_s must be a whole number of seconds between ${BUDGET_MIN_S} and ${BUDGET_MAX_S} (got "${budgetRaw}")`
+        );
+        malformed += 1;
+      }
     }
     if (seen.has(id)) {
       problems.push(`${id}: duplicate task id`);
@@ -114,11 +129,13 @@ const USAGE = `plan_check — validate a /parallel plan
 
 Usage: node plan_check.mjs <plan.tsv>
 
-Five tab-separated fields per task:
-  id  wave  kind  imports  write_set
+Five tab-separated fields per task, plus an optional budget:
+  id  wave  kind  imports  write_set  [budget_s]
 
 Rules: R1 wave-1 imports nothing, R2 facade is wave 2 and docs-free,
 R3 write sets disjoint, R4 docs in wave 1.
+budget_s, when present, is a whole number of seconds (60..14400) that
+watch_run.mjs uses to flag an overdue executor.
 
 Exit: 0 clean, 1 rule violation, 2 usage or malformed plan.`;
 

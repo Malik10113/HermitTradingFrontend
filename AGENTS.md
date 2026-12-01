@@ -325,6 +325,18 @@ Until it lands, run the suite for the area you touched directly:
     subagent in the main checkout (Tier B) rather than executed by the
     orchestrator. Push and update trails after each discrete change via
     subagent.
+    **Supervision is orchestration, not implementation.** The orchestrator owns
+    each delegated atom's `budget_s`, runs
+    `node .opencode/skills/parallel/scripts/watch_run.mjs <run>` between
+    dispatches, and intervenes when an atom is overdue or off-track: first a
+    `STEER` to the same `sessionID` (≤ 120 words: fact, boundary, one next
+    action), then `NARROW` to a fresh executor with a smaller write set, then
+    `SPLIT` or `ABANDON`. It must never copy a subagent's transcript, report, or
+    diff into its own context or into a successor's prompt: hand off exact
+    `path:line` facts, the contract, and the failing command instead. Model
+    choice is per attempt — attempt 1 is the pinned flash model; a second
+    attempt on the same atom may raise it only together with a narrower write
+    set.
   - **wrapup**: write one master doc for the session, delete redundant session
     docs, update trails, push.
 

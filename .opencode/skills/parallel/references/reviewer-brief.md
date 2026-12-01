@@ -44,6 +44,9 @@ backwards from it, and report what is wrong or unproven.
 - Severity: `blocker` (wrong result, data loss, broken contract), `major` (edge case or
   contract drift a user will hit), `minor` (fragile but correct), `nit` (style).
 - If you cannot tell whether something is wrong, say so and name the missing test.
+- Budget: <budget_s> s wall clock. If the diff is larger than the brief says, stop and return
+  `REVIEW <run>/<wave> BLOCK` with `unpinned: diff exceeds brief (<n> files)`. A review that
+  cannot finish is a routing event, not a silent timeout.
 
 ## REVIEW
 REVIEW <run>/<wave> <APPROVE|BLOCK>

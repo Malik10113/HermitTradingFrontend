@@ -106,11 +106,14 @@ the docs out removes ~55 s from the critical path at zero coupling cost.
 Write the plan beside the ledger as tab-separated lines:
 
 ```text
-# id	wave	kind	imports	write_set
-F1-E1	1	atom	-	backend/data/sources.py tests/data/test_sources.py
-F1-DOC	1	docs	-	docs/DATA_TRACE.md
-F1-E5	2	facade	F1-E1,F1-E2,F1-E3	backend/api/routes.py tests/api/test_routes.py
+# id	wave	kind	imports	write_set	budget_s
+F1-E1	1	atom	-	backend/data/sources.py tests/data/test_sources.py	1800
+F1-DOC	1	docs	-	docs/DATA_TRACE.md	600
+F1-E5	2	facade	F1-E1,F1-E2,F1-E3	backend/api/routes.py tests/api/test_routes.py	1800
 ```
+
+`budget_s` is optional but expected for every dispatched atom: the wall-clock cap the watchdog
+enforces. Omit it only for a skeleton or a docs atom that needs no supervision.
 
 Then, from this skill's base directory:
 
@@ -226,6 +229,9 @@ Read /tmp/opencode/parallel/<run>/briefs/<task>.md and execute it exactly.
 Write detailed notes to /tmp/opencode/parallel/<run>/reports/<task>.md and return only the REPORT block (≤ 500 tokens). Do not edit outside your worktree.
 ```
 
+Record `started` (epoch seconds), `budget_s` and `model` on the ledger task at dispatch. Those
+three fields are what `watch_run.mjs` reads; a dispatch without them is unsupervisable.
+
 ### Order: longest first
 
 Sort ready atoms by estimated duration, descending, and dispatch in that order. Estimate from
@@ -274,6 +280,69 @@ another atom is waiting on if a second copy would delay that dependent.
 Hedging is the only duplication the run permits. It buys a quality choice on the one atom most
 likely to be the tail, for one extra executor.
 
+## Phase 3.5 — Supervise an in-flight atom
+
+The master supervises from three cheap signals on disk; it does not import the child's chat log:
+
+| Signal | Source | Read cost |
+| --- | --- | --- |
+| Elapsed vs budget | `ledger.json` `started`, `budget_s` | one JSON read |
+| Liveness | mtime/size of `reports/<task>.md` | one `stat` |
+| Scope drift | `git status --porcelain` in the worktree | one git call |
+
+Run the watchdog between dispatches and after each report:
+
+```sh
+node scripts/watch_run.mjs /tmp/opencode/parallel/<run> --plan /tmp/opencode/parallel/<run>/plan.tsv
+```
+
+It prints `WATCH <run> HOLD|INTERVENE`, one line per live task (`elapsed`, `budget`, report age,
+verdict `OK|OVERDUE|STALE|MISSING|STEERED`), and a summary count. Add `--json` when you need the
+fields; add `--now <epoch>` only in tests. The script exits 0 either way — the verdict is advice,
+the routing below is the decision.
+
+### Intervention ladder
+
+At most **two** steers per atom, then escalate one rung. Every rung is recorded on the ledger
+task (`steers[]`, `verdict`), so a later session can see why the atom moved.
+
+1. **STEER — same session, bounded directive.** Continue the existing child by passing its
+   `sessionID` to `subagent` with a message of ≤ 120 words containing, in this order: the fact
+   (what the watchdog or report showed), the boundary (the write set, unchanged), the single next
+   command or file, and the report line expected. Do not summarise the child's work back to it
+   and do not ask it to explain itself; it already holds that context. Record
+   `steers += {at, directive, outcome}`.
+2. **NARROW — fresh child, smaller atom.** Order a stop-and-report (`PARTIAL` is acceptable),
+   discard the branch (`git branch -D` after the worktree is removed), and re-brief a new
+   executor with a strictly smaller write set and the failing check as its acceptance. The new
+   brief cites `path:line` facts and the contract — never the predecessor's prose, REPORT text or
+   transcript. Record `attempt: 2` and the narrowed write set on the ledger.
+3. **SPLIT — two atoms.** Apply the split ladder from Phase 1 to the failing write set; do not
+   split mid-function.
+4. **ABANDON — drop the atom.** Remove worktree and branch, mark the task `abandoned` with the
+   classified cause, and re-plan the feature. Report the loss in the feature progress report.
+
+### Triggers
+
+| Trigger | Default threshold | First response |
+| --- | --- | --- |
+| Overdue | `elapsed > 1.5 × budget_s` | STEER with a narrower next step |
+| Silent | report mtime older than `--stale-s` (300 s) while elapsed exceeds it | STEER: demand a `PROGRESS` line and the next command |
+| No progress after steers | two steers, no new commit | NARROW |
+| Scope drift | `git status` shows a path outside the write set | STEER to revert the path; NARROW if repeated |
+| Repeated failure | the same command failing twice | SPLIT if the atom is too large, else NARROW |
+| Long command | a build/test expected > 60 s with no `timeout` in the brief | STEER to stop, then fix the brief |
+
+Escalating the model is a property of the NARROW rung, not a substitute for it: a second attempt
+may name a stronger model **and** must carry the smaller write set.
+
+### What the master must not do
+
+- Request the child's message log, or ask it to paste that log into this chat.
+- Copy a `REPORT`, report file, or diff into a fresh executor's prompt as context.
+- Dispatch a replacement while the old worktree is still the same write set (Tier C).
+- Intervene by editing the worktree itself while an executor may still be writing it.
+
 ## Phase 4 — Collect and route blockers
 
 On each executor report: update the ledger, then act by status.
@@ -285,6 +354,7 @@ On each executor report: update the ledger, then act by status.
 | Blocker kind | Owner | Action |
 | --- | --- | --- |
 | Ambiguous or under-specified brief | Same `F` | Rewrite narrower; dispatch a **new** executor (fresh context) with a tighter write set and acceptance check. Retry the same brief at most once. |
+| No blocker, but overdue / off-track | Master (protocol Phase 3.5) | STEER once; if that fails, NARROW with a fresh executor, then SPLIT. Never absorb the child's context to "help" it. |
 | Missing contract / interface / schema | Seam owner — the skeleton atom's feature | Signature change as a spine task; dependents parked; re-dispatch them after it merges. Master writes this one. |
 | Same-file collision found late | `F` owning the contested region | Serialize: one writer proceeds, the other parks; or re-split by symbol. Never "merge and hope". |
 | Cross-feature dependency | `F` owning the depended-on code (new `F` if unowned) | Record the edge; park dependents; dispatch the blocker task under the **owner**, not the blocked feature. |
@@ -356,8 +426,8 @@ Template in `references/ledger-and-reports.md`. Every report carries: intent, st
 commits with one-line summaries, high-level implementation notes (design choices, new
 interfaces, files), open work, blockers with routing, the review verdict, and — for a delay —
 the classified cause (`under-specified brief`, `missing contract`, `merge collision`, `external
-dependency`, `failing verification`, `saturation`). State delays plainly; no blame, no padding,
-no false ETA.
+dependency`, `failing verification`, `saturation`, `overdue atom`, `abandoned atom`). State
+delays plainly; no blame, no padding, no false ETA.
 
 At run end, one summary: features delivered/partial/blocked, commits landed, reverted merges,
 review findings by severity, measured width vs serial estimate, and the scratch path holding the
@@ -385,6 +455,11 @@ ledger.
   **orchestration only** — zero direct repo file reads, zero direct repo edits/writes, and zero
   direct test runs. Delegate recon to `recon`, single-atom or skeleton edits and verification to
   `implementer` (Tier B when serial, Tier A when parallel), and reviews to `reviewer`.
+- **Supervision is part of orchestration:** under `defer` the master still owns `budget_s`,
+  `watch_run.mjs`, steering a child by `sessionID`, narrowing a brief, splitting or abandoning an
+  atom (Phase 3.5). Those are orchestration actions, not implementation. Intervening must never
+  mean copying a child's context into the master or into a successor brief; hand off `path:line`,
+  the contract, and the failing command.
 - **Working context vs. persistent state:** keep detailed state on disk (`ledger.json`,
   `briefs/`, `reports/`, `diffs/`, and `docs/SESSION_MASTER_*.md`). In the conversation
   transcript, carry only compact task state; give executors only their scoped brief; give

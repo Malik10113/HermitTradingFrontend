@@ -173,6 +173,24 @@ run_domain() {
         (cd frontend && npx playwright test) || failed=1
       fi
       ;;
+    tooling)
+      # The vendored /parallel skill ships its own zero-dependency node tests;
+      # they gate the plan checker and the in-flight watchdog.
+      local skill=".opencode/skills/parallel/scripts"
+      if [[ -f "$skill/test_plan_check.mjs" ]]; then
+        node "$skill/test_plan_check.mjs" || failed=1
+      fi
+      if [[ -f "$skill/test_watch_run.mjs" ]]; then
+        node "$skill/test_watch_run.mjs" || failed=1
+      fi
+      if [[ -d "tests/tooling" ]] && find "tests/tooling" -name 'test_*.py' -o -name '*_test.py' | grep -q .; then
+        if [[ $FAST -eq 1 ]]; then
+          (uv run pytest "tests/tooling" -q -x --no-header -m 'not slow') || failed=1
+        else
+          (uv run pytest "tests/tooling" -q) || failed=1
+        fi
+      fi
+      ;;
     *)
       if [[ -d "tests/$domain" ]] && find "tests/$domain" -name 'test_*.py' -o -name '*_test.py' | grep -q .; then
         if [[ $FAST -eq 1 ]]; then

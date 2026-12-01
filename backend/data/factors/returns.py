@@ -11,23 +11,30 @@ Accounting conventions (they mirror ``compute._market_table`` and
 ``leaderboards._aggregate``, so a wallet's monthly figure reconciles with the
 panel):
 
-* A fill's **notional** is its ``usd_amount`` (unsigned USD traded), booked in
-  the UTC calendar month of ``timestamp``.
+* A fill's **notional** is its ``usd_amount`` (unsigned USD traded).
 * A condition's **realised PnL** is ``sum(net_tokens * token_settlement) -
   sum(net_cash)`` over its token legs, with the sequential position clamp of
   ``compute._clamped_token_flows`` (a sell larger than the tokens held only
   reduces the position to zero; no naked short is ever priced).
-* PnL is booked in the month it becomes **knowable**: the later of the
-  condition's ``resolved_ts`` month and its last fill month.  A condition whose
-  outcome is only known in the following month therefore contributes nothing to
-  the earlier month -- no look-ahead -- and is counted once, in the later one.
-  The gate ``resolved_ts <= month_end`` is applied explicitly; it can only fail
-  for malformed input (a fill after its own resolution).
+* A condition's **notional travels with its PnL**: both are booked in the month
+  the outcome becomes **knowable**, the later of the condition's ``resolved_ts``
+  month and its last fill month.  This is the ``leaderboards._aggregate``
+  convention, which rolls ``condition_stats`` -- notional *and* PnL summed per
+  condition -- into the ``resolved_ts`` month, so a wallet's monthly figure
+  reconciles with the panel.  A condition filled in January and resolved in
+  February contributes its whole notional and its PnL to February, never a
+  notional to one month and a PnL to another: split attribution would leave
+  ``roi`` undefined in both months.  It is counted once, in the later month, so
+  no look-ahead leaks into the earlier one.  The gate ``resolved_ts <=
+  month_end`` is applied explicitly; it can only fail for malformed input (a
+  fill after its own resolution).
+* The fills of a condition that never settles in the frame stay with their own
+  fill month: they were traded, but nothing about them is knowable yet, so that
+  month carries notional and a null ``pnl_usd``.
 * A month with no settled condition has ``pnl_usd = null``, never ``0``: an
   unrealised month is not a flat month.
 * ``roi = pnl_usd / notional_usd`` and is null when the month's notional is
-  zero (a PnL-only month, e.g. the resolution of a position opened in an earlier
-  month), because a ratio with no denominator has no value.
+  zero, because a ratio with no denominator has no value.
 
 ``month`` is the ISO ``YYYY-MM`` string of the UTC calendar month; it sorts
 chronologically as text and survives JSON unchanged.
@@ -124,12 +131,20 @@ def _as_frame(frame: pl.DataFrame | Iterable[dict[str, Any]], name: str) -> pl.D
 
 
 def _epoch_seconds(frame: pl.DataFrame, column: str) -> pl.DataFrame:
-    """Coerce a timestamp column to integer epoch seconds (UTC)."""
+    """Coerce a timestamp column to integer epoch seconds (UTC).
+
+    A naive ``pl.Datetime`` column is a bug and is rejected, matching
+    :mod:`backend.data.microstructure.imbalance`; a date or an explicit
+    timezone string is unambiguous and accepted.
+    """
     dtype = frame.schema[column]
     if dtype in (pl.Int64, pl.Int32, pl.UInt32, pl.UInt64):
         return frame.with_columns(pl.col(column).cast(pl.Int64).alias(column))
     if isinstance(dtype, pl.Datetime):
-        # A naive datetime is interpreted as UTC, the repo-wide convention.
+        if dtype.time_zone is None:
+            raise ValueError(
+                f"{column} is naive; all timestamps must be UTC-aware"
+            )
         return frame.with_columns(
             pl.col(column).dt.epoch("s").cast(pl.Int64).alias(column)
         )
@@ -246,22 +261,28 @@ def wallet_month_returns(
     events:
         The shared wallet-event frame: one row per wallet fill, with
         ``wallet, condition_id, token_symbol, side``, ``timestamp`` (epoch
-        seconds, a UTC datetime or a date string), ``usd_amount``,
+        seconds, a UTC-aware datetime or a date string), ``usd_amount``,
         ``signed_tokens``, ``cost_usd``, ``token_settlement`` and
-        ``resolved_ts``.
+        ``resolved_ts``.  A naive datetime is a bug and raises ``ValueError``.
     min_notional_usd:
         Drop wallet-months whose traded notional is below this threshold.  The
-        default of ``0.0`` keeps every row; a positive threshold also drops
-        PnL-only months, which carry no notional by construction.
+        default of ``0.0`` keeps every row; a positive threshold also drops a
+        month whose only booked condition carried no notional at all.
 
     Returns
     -------
     A frame with ``wallet, month, notional_usd, pnl_usd, roi, n_conditions``,
     one row per observed ``(wallet, month)``, sorted by ``wallet`` then
-    ``month``.  A month appears when the wallet traded in it or when a
-    condition the wallet held became known in it.  ``pnl_usd`` is null when
-    nothing settled for that wallet by that month's end, and ``roi`` is null
-    when the month carries no notional.
+    ``month``.  A month appears when the wallet filled a condition that is
+    still unsettled anywhere in the window, or when a condition it held became
+    knowable in it; a month whose only fills belong to conditions booked later
+    has nothing left to report.  A condition's notional and PnL are booked
+    together, in the month the outcome became knowable, so a cross-month trade
+    has one defined ``roi`` instead of two undefined ones.  ``pnl_usd`` is null
+    when nothing settled for that wallet by that month's end, and ``roi`` is
+    null when the month carries no notional.
+    ``n_conditions`` counts the conditions the wallet traded or had booked in
+    the month.
     """
     if not math.isfinite(min_notional_usd):
         raise ValueError("min_notional_usd must be finite")
@@ -290,6 +311,7 @@ def wallet_month_returns(
     last_fill = flows.group_by(["wallet", "condition_id"]).agg(
         pl.col("timestamp").max().alias("_last_fill_ts"),
         pl.col("resolved_ts").max().alias("_resolved_ts"),
+        pl.col("usd_amount").sum().alias("_notional_usd"),
     )
     conditions = conditions.join(
         last_fill, on=["wallet", "condition_id"], how="left"
@@ -311,6 +333,14 @@ def wallet_month_returns(
         )
         # No look-ahead: an outcome known after the month end never enters it.
         .filter(pl.col("_resolved_ts") <= _month_end(pl.col("_book_ts")))
+        .select(
+            "wallet",
+            "condition_id",
+            "_month_idx",
+            "month",
+            pl.col("_notional_usd").alias("notional_usd"),
+            "pnl_usd",
+        )
     )
 
     fills = frame.with_columns(
@@ -318,10 +348,21 @@ def wallet_month_returns(
         _month_label(pl.col("timestamp")).alias("month"),
     )
 
-    fill_rows = fills.group_by(["wallet", "_month_idx", "month"]).agg(
-        pl.col("usd_amount").sum().alias("notional_usd"),
+    keys = ["wallet", "_month_idx", "month"]
+
+    # A booked condition's notional was moved to its booking month above, so
+    # only the fills of still-unsettled conditions stay with the fill month.
+    open_fills = (
+        fills.join(
+            booked.select("wallet", "condition_id"),
+            on=["wallet", "condition_id"],
+            how="anti",
+        )
+        .group_by(keys)
+        .agg(pl.col("usd_amount").sum().alias("notional_usd"))
     )
-    booked_rows = booked.group_by(["wallet", "_month_idx", "month"]).agg(
+    booked_rows = booked.group_by(keys).agg(
+        pl.col("notional_usd").sum().alias("notional_usd"),
         pl.col("pnl_usd").sum().alias("pnl_usd"),
     )
 
@@ -341,19 +382,23 @@ def wallet_month_returns(
             ),
         ]
     ).unique()
-    observed_rows = observed.group_by(["wallet", "_month_idx", "month"]).agg(
+    observed_rows = observed.group_by(keys).agg(
         pl.len().cast(pl.Int64).alias("n_conditions")
     )
 
     rows = (
-        fill_rows.join(
-            booked_rows, on=["wallet", "_month_idx", "month"], how="full", coalesce=True
+        booked_rows.join(
+            open_fills, on=keys, how="full", coalesce=True, suffix="_open"
         )
-        .join(observed_rows, on=["wallet", "_month_idx", "month"], how="left")
         .with_columns(
-            pl.col("notional_usd").fill_null(0.0),
-            pl.col("n_conditions").fill_null(0).cast(pl.Int64),
+            (
+                pl.col("notional_usd").fill_null(0.0)
+                + pl.col("notional_usd_open").fill_null(0.0)
+            ).alias("notional_usd")
         )
+        .drop("notional_usd_open")
+        .join(observed_rows, on=keys, how="left")
+        .with_columns(pl.col("n_conditions").fill_null(0).cast(pl.Int64))
     )
     rows = rows.with_columns(
         pl.when((pl.col("notional_usd") > 0.0) & pl.col("pnl_usd").is_not_null())

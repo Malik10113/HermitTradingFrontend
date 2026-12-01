@@ -2,9 +2,11 @@
 
 Every fixture is inline and hand-computed: no network, no ``var/`` and no
 sibling repository is touched.  The accounting convention under test is the one
-in :mod:`backend.data.factors.returns` -- notional by fill month, realised PnL
-by the month the outcome became knowable (the later of ``resolved_ts`` and the
-last fill), never a value invented for a month that has not settled.
+in :mod:`backend.data.factors.returns` -- a condition's notional and its
+realised PnL are booked together in the month the outcome became knowable (the
+later of ``resolved_ts`` and the last fill, the ``leaderboards._aggregate``
+convention), the fills of an unsettled condition stay with their fill month, and
+no value is invented for a month that has not settled.
 """
 
 from __future__ import annotations
@@ -120,21 +122,23 @@ def test_wallet_month_returns_matches_hand_computation() -> None:
     }
 
     january = rows[("w1", "2024-01")]
-    # Both January fills count as notional; only the settled one as PnL.
-    assert january["notional_usd"] == pytest.approx(170.0)
+    # c-jan is booked in January, so its notional is here; c-late's notional
+    # travels with its PnL to February.
+    assert january["notional_usd"] == pytest.approx(120.0)
     assert january["pnl_usd"] == pytest.approx(80.0)  # 200 * 1.0 - 120
-    assert january["roi"] == pytest.approx(80.0 / 170.0)
+    assert january["roi"] == pytest.approx(80.0 / 120.0)
     assert january["n_conditions"] == 2
 
     # The condition resolving on 2024-02-05 is excluded from January ...
     assert rows[("w2", "2024-01")]["pnl_usd"] == pytest.approx(-60.0)
     assert rows[("w2", "2024-01")]["roi"] == pytest.approx(-1.0)
 
-    # ... and counted once, in February, where it carries no notional.
+    # ... and booked once, in February, where its notional joins its PnL: 50
+    # paid for 100 YES worth 100.  Neither month is left with a lone half.
     february = rows[("w1", "2024-02")]
-    assert february["notional_usd"] == pytest.approx(0.0)
+    assert february["notional_usd"] == pytest.approx(50.0)
     assert february["pnl_usd"] == pytest.approx(50.0)  # 100 * 1.0 - 50
-    assert february["roi"] is None
+    assert february["roi"] == pytest.approx(1.0)
     assert february["n_conditions"] == 1
 
     # An unsettled condition contributes notional only: null PnL, never zero.
@@ -161,11 +165,12 @@ def test_wallet_month_returns_min_notional_filter() -> None:
     filtered = wallet_month_returns(EVENTS, min_notional_usd=100.0)
 
     keys = {(row["wallet"], row["month"]) for row in filtered.to_dicts()}
-    # w1 January (170) survives; w2 January (60) and the PnL-only month drop.
+    # w1 January (120) survives; w2 January (60), w1 February (50) and w2
+    # February (40) all fall below the threshold.
     assert keys == {("w1", "2024-01")}
 
 
-def test_wallet_month_returns_accepts_datetime_timestamps() -> None:
+def test_wallet_month_returns_accepts_tz_aware_datetimes_and_rejects_naive() -> None:
     naive = EVENTS.with_columns(
         pl.from_epoch(pl.col("timestamp"), time_unit="s").alias("timestamp"),
         pl.from_epoch(pl.col("resolved_ts"), time_unit="s").alias("resolved_ts"),
@@ -174,7 +179,15 @@ def test_wallet_month_returns_accepts_datetime_timestamps() -> None:
         pl.col("timestamp").dt.replace_time_zone("UTC"),
         pl.col("resolved_ts").dt.replace_time_zone("UTC"),
     )
-    assert wallet_month_returns(naive).equals(wallet_month_returns(EVENTS))
+    # A naive datetime is a bug: it is never silently reinterpreted as UTC.
+    with pytest.raises(ValueError, match="timestamp is naive"):
+        wallet_month_returns(naive)
+    with pytest.raises(ValueError, match="resolved_ts is naive"):
+        wallet_month_returns(
+            EVENTS.with_columns(
+                pl.from_epoch(pl.col("resolved_ts"), time_unit="s").alias("resolved_ts")
+            )
+        )
     assert wallet_month_returns(aware).equals(wallet_month_returns(EVENTS))
 
 

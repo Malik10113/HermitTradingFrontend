@@ -245,14 +245,17 @@ def test_thirty_day_roi_is_hand_computed_from_realised_fills() -> None:
     targets = build_forward_snapshot_targets(panel, events)
 
     row = targets.row(0, named=True)
-    # Only the 0xa fill realises inside (T0, T0 + 30d].
+    # Only 0xa realises inside (T0, T0 + 30d]; 0xb is held and unresolved at
+    # the window end, so it adds exposure but no PnL.
     assert row["censored_30d"] is False
-    assert row["n_forward_fills_30d"] == 1
-    assert row["forward_notional_usd_30d"] == pytest.approx(100.0)
-    assert row["forward_net_roi_30d"] == pytest.approx(150.0 / 100.0)
+    assert row["n_forward_fills_30d"] == 2
+    assert row["n_unresolved_30d"] == 1
+    assert row["forward_notional_usd_30d"] == pytest.approx(160.0)
+    assert row["forward_net_roi_30d"] == pytest.approx(150.0 / 160.0)
 
     # By day 60 both fills have settled: (+150 - 60) / (100 + 60).
     assert row["censored_60d"] is False
+    assert row["n_unresolved_60d"] == 0
     assert row["forward_net_roi_60d"] == pytest.approx(90.0 / 160.0)
 
     # Seven days covers only the first fill as well.
@@ -264,6 +267,8 @@ def test_window_with_no_realised_fill_reports_null_not_zero() -> None:
     panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
     events = _events(
         [
+            # Traded inside the window but not resolved until day 40: the
+            # outcome is not knowable, so it is unresolved, not censoring.
             _fill(timestamp=_after(3), resolved_ts=_after(40)),
             _fill(timestamp=_after(70), resolved_ts=_after(80)),
         ]
@@ -273,9 +278,13 @@ def test_window_with_no_realised_fill_reports_null_not_zero() -> None:
 
     row = targets.row(0, named=True)
     assert row["censored_30d"] is False
+    assert row["n_unresolved_30d"] == 1
     assert row["forward_net_roi_30d"] is None
-    assert row["forward_notional_usd_30d"] == pytest.approx(0.0)
-    assert row["n_forward_fills_30d"] == 0
+    # The exposure was taken, so it stays in the base even though nothing is
+    # realised yet; the null ROI is what says the outcome is unknown.
+    assert row["forward_notional_usd_30d"] == pytest.approx(100.0)
+    assert row["n_forward_fills_30d"] == 1
+    assert row["n_naked_sells_30d"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +409,7 @@ def test_drawdown_is_the_largest_peak_to_trough_of_the_pnl_path() -> None:
     panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
     # Per-fill PnL +10, -4, +2 => cumulative 10, 6, 8 => trough 4 below peak.
     events = _drawdown_fixture(
-        [(10.0, 90.0, "BUY", 0.9), (-4.0, 14.0, "BUY", 0.7), (2.0, 6.0, "SELL", 0.6)]
+        [(10.0, 90.0, "BUY", 0.9), (-4.0, 14.0, "BUY", 0.7), (2.0, 6.0, "BUY", 0.6)]
     )
 
     targets = build_forward_snapshot_targets(panel, events)
@@ -409,15 +418,246 @@ def test_drawdown_is_the_largest_peak_to_trough_of_the_pnl_path() -> None:
     notional = 90.0 + 14.0 + 6.0
     assert row["forward_notional_usd_30d"] == pytest.approx(notional)
     assert row["forward_max_drawdown_30d"] == pytest.approx(4.0 / notional)
+    assert row["n_naked_sells_30d"] == 0
 
 
 def test_monotonic_pnl_path_has_zero_drawdown() -> None:
     panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
-    events = _drawdown_fixture([(10.0, 90.0, "BUY", 0.9), (2.0, 6.0, "SELL", 0.6)])
+    events = _drawdown_fixture([(10.0, 90.0, "BUY", 0.9), (2.0, 6.0, "BUY", 0.6)])
 
     targets = build_forward_snapshot_targets(panel, events)
 
     assert targets["forward_max_drawdown_30d"][0] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# (e2) position clamp: no fabricated short profit
+# ---------------------------------------------------------------------------
+
+
+def test_naked_sell_books_no_fabricated_profit() -> None:
+    panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
+    # The reviewer's case: 500 tokens sold at 0.60 that were never held, with
+    # the token settling at 0.  The naive formula books +300 on the sale.
+    events = _events(
+        [
+            _fill(
+                side="SELL",
+                exec_price=0.60,
+                usd_amount=300.0,
+                token_amount=500.0,
+                token_settlement=0.0,
+                resolved_ts=_after(2),
+            ),
+            _tape_tail(),
+        ]
+    )
+
+    targets = build_forward_snapshot_targets(panel, events)
+    row = targets.row(0, named=True)
+
+    assert row["n_naked_sells_30d"] == 1
+    assert row["n_forward_fills_30d"] == 0
+    assert row["forward_notional_usd_30d"] == pytest.approx(0.0)
+    # Nothing was realised, and certainly not +1.0 on a 300 USD "sale".
+    assert row["forward_net_roi_30d"] is None
+    assert row["forward_max_drawdown_30d"] is None
+
+
+def test_oversized_sell_only_realises_the_matched_part() -> None:
+    panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
+    events = _events(
+        [
+            # 200 tokens bought at 0.50 for 100 USD ...
+            _fill(
+                timestamp=_after(1),
+                exec_price=0.50,
+                usd_amount=100.0,
+                token_amount=200.0,
+                token_settlement=1.0,
+                resolved_ts=_after(9),
+            ),
+            # ... then an oversized 500-token sell at 0.60 for 300 USD.
+            _fill(
+                timestamp=_after(2),
+                side="SELL",
+                exec_price=0.60,
+                usd_amount=300.0,
+                token_amount=500.0,
+                token_settlement=1.0,
+                resolved_ts=_after(9),
+            ),
+            _tape_tail(),
+        ]
+    )
+
+    targets = build_forward_snapshot_targets(panel, events)
+    row = targets.row(0, named=True)
+
+    # Only the 200 held tokens close: +0.10 * 200 = +20, on 100 USD of buy
+    # exposure plus the 120 USD matched exit.
+    assert row["n_naked_sells_30d"] == 1
+    assert row["forward_notional_usd_30d"] == pytest.approx(220.0)
+    assert row["forward_net_roi_30d"] == pytest.approx(20.0 / 220.0)
+
+
+def test_position_opened_before_the_snapshot_realises_its_round_trip() -> None:
+    panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
+    events = _events(
+        [
+            # Bought before the snapshot: the entry price is known at snapshot
+            # time, so the round trip is point-in-time safe.
+            _fill(
+                timestamp=T0 - 2 * DAY,
+                exec_price=0.50,
+                usd_amount=100.0,
+                token_amount=200.0,
+                token_settlement=1.0,
+                resolved_ts=_after(9),
+            ),
+            # Closed inside the window at 0.80, for 160 USD of exit notional.
+            _fill(
+                timestamp=_after(5),
+                side="SELL",
+                exec_price=0.80,
+                usd_amount=160.0,
+                token_amount=200.0,
+                token_settlement=1.0,
+                resolved_ts=_after(9),
+            ),
+            _tape_tail(),
+        ]
+    )
+
+    targets = build_forward_snapshot_targets(panel, events)
+    row = targets.row(0, named=True)
+
+    assert row["censored_30d"] is False
+    assert row["n_naked_sells_30d"] == 0
+    assert row["n_forward_fills_30d"] == 1
+    assert row["forward_notional_usd_30d"] == pytest.approx(160.0)
+    # (exit - entry) * tokens = (0.80 - 0.50) * 200 = +60.
+    assert row["forward_net_roi_30d"] == pytest.approx(60.0 / 160.0)
+
+
+# ---------------------------------------------------------------------------
+# (e3) unresolved is not censored
+# ---------------------------------------------------------------------------
+
+
+def test_traded_but_unresolved_market_is_not_censoring() -> None:
+    panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
+    events = _events(
+        [
+            # Traded on day 2 and never resolved: the tape is observed past the
+            # 30-day window (the tail), but this outcome is not knowable.
+            _fill(timestamp=_after(2), resolved_ts=None),
+            _tape_tail(),
+        ]
+    )
+
+    targets = build_forward_snapshot_targets(panel, events)
+    row = targets.row(0, named=True)
+
+    assert row["censored_30d"] is False
+    assert row["n_unresolved_30d"] == 1
+    assert row["n_forward_fills_30d"] == 1
+    assert row["forward_notional_usd_30d"] == pytest.approx(100.0)
+    assert row["forward_net_roi_30d"] is None
+    # Censoring is about the window, so the shorter horizon reports the same.
+    assert row["censored_7d"] is False
+    assert row["n_unresolved_7d"] == 1
+
+
+def test_drawdown_is_null_when_the_window_has_no_notional() -> None:
+    panel = _panel(
+        [
+            {"wallet": "0xaaa", "as_of_ts": T0},
+            {"wallet": "0xbbb", "as_of_ts": T0},
+        ]
+    )
+    events = _events(
+        [
+            # 0xaaa only sells tokens it never held: no exposure at all.
+            _fill(
+                wallet="0xaaa",
+                side="SELL",
+                exec_price=0.60,
+                usd_amount=300.0,
+                token_amount=500.0,
+                token_settlement=0.0,
+                resolved_ts=_after(2),
+            ),
+            # 0xbbb simply does not trade inside the window.
+            _fill(wallet="0xbbb", timestamp=_after(40), resolved_ts=_after(41)),
+            _tape_tail(wallet="0xbbb"),
+        ]
+    )
+
+    targets = build_forward_snapshot_targets(panel, events)
+
+    by_wallet = {row["wallet"]: row for row in targets.iter_rows(named=True)}
+    for wallet in ("0xaaa", "0xbbb"):
+        assert by_wallet[wallet]["forward_notional_usd_30d"] == pytest.approx(0.0)
+        assert by_wallet[wallet]["forward_max_drawdown_30d"] is None
+        assert by_wallet[wallet]["forward_net_roi_30d"] is None
+
+
+# ---------------------------------------------------------------------------
+# (e4) timestamp dtypes
+# ---------------------------------------------------------------------------
+
+
+def _as_utc_datetime(events: pl.DataFrame, *columns: str) -> pl.DataFrame:
+    return events.with_columns(
+        [
+            (pl.col(name).cast(pl.Int64) * 1_000_000)
+            .cast(pl.Datetime("us"))
+            .dt.replace_time_zone("UTC")
+            .alias(name)
+            for name in columns
+        ]
+    )
+
+
+def test_timezone_aware_datetime_columns_are_accepted() -> None:
+    panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
+    events = _as_utc_datetime(
+        _events([_fill(timestamp=_after(1), resolved_ts=_after(2)), _tape_tail()]),
+        "timestamp",
+        "resolved_ts",
+    )
+
+    targets = build_forward_snapshot_targets(panel, events)
+    row = targets.row(0, named=True)
+
+    # Epoch seconds, not the microsecond physical value: the fill stays inside
+    # the window and the tape stays observed far past the 30-day horizon.
+    assert row["censored_30d"] is False
+    assert row["forward_net_roi_7d"] == pytest.approx(1.0)
+    assert row["forward_net_roi_30d"] == pytest.approx(1.0)
+
+
+def test_naive_datetime_timestamp_is_rejected_by_name() -> None:
+    panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
+    events = _events([_fill(), _tape_tail()]).with_columns(
+        (pl.col("timestamp").cast(pl.Int64) * 1_000_000)
+        .cast(pl.Datetime("us"))
+        .alias("timestamp")
+    )
+
+    with pytest.raises(ValueError, match="timestamp"):
+        build_forward_snapshot_targets(panel, events)
+
+
+def test_non_temporal_timestamp_dtype_is_rejected_by_name() -> None:
+    panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
+    events = _events([_fill(), _tape_tail()]).with_columns(
+        pl.col("timestamp").cast(pl.Float64)
+    )
+
+    with pytest.raises(ValueError, match="timestamp"):
+        build_forward_snapshot_targets(panel, events)
 
 
 # ---------------------------------------------------------------------------

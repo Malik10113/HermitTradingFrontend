@@ -29,6 +29,7 @@ from backend.data.factors import (
 )
 from backend.data.factors import leaderboards as leaderboards_module
 from backend.data.factors.tape import extract_wallet_events_to_parquet
+from backend.data.sources import MissingDatasetError
 from backend.data.versions import factor_data_version
 
 
@@ -259,6 +260,89 @@ def test_the_explicit_markets_path_is_honoured_and_projected(
         payload["markets_path"],
         projected.stat().st_size,
     ]
+
+
+def _resolved_ts_for(markets_path, condition_id: str) -> list[int]:
+    """The ``resolved_ts`` values ``_compact_events`` derives for a condition."""
+    events, _first_ts, _last_ts = leaderboards_module._compact_events(
+        markets_path=markets_path
+    )
+    return (
+        events.filter(pl.col("condition_id") == condition_id)
+        .get_column("resolved_ts")
+        .unique()
+        .sort()
+        .to_list()
+    )
+
+
+def test_two_named_markets_files_resolve_the_same_condition_differently(
+    wallet_factor_fixture, tmp_path
+) -> None:
+    """The named markets file, not any default, must drive ``resolved_ts``.
+
+    The same conditions are written twice and one condition's ``end_date`` is
+    pushed past the last month end.  A build that ignored the named file (or
+    silently fell back to ``event_date + 1 day``) would yield identical
+    resolution instants and identical rankings.
+    """
+    named = Path(wallet_factor_fixture.markets)
+    frame = pl.read_parquet(named)
+    late_end = datetime(2025, 6, 15, tzinfo=timezone.utc)
+    shifted_frame = frame.with_columns(
+        pl.when(pl.col("condition_id") == "cond-epl-home")
+        .then(pl.lit(late_end, dtype=frame.schema["end_date"]))
+        .otherwise(pl.col("end_date"))
+        .alias("end_date")
+    )
+    shifted = tmp_path / "markets_shifted_end_date.parquet"
+    shifted_frame.write_parquet(shifted)
+
+    assert _resolved_ts_for(named, "cond-epl-home") == [
+        int(datetime(2025, 3, 1, 17, 0, tzinfo=timezone.utc).timestamp())
+    ]
+    assert _resolved_ts_for(shifted, "cond-epl-home") == [int(late_end.timestamp())]
+
+    baseline = _build(markets_path=named, write=False)
+    after = _build(markets_path=shifted, write=False)
+    assert after["markets_path"] == str(shifted)
+    assert baseline["months"][-1]["month"] == "2025-03"
+    assert (
+        baseline["months"][-1]["leaderboards"]
+        != after["months"][-1]["leaderboards"]
+    )
+
+
+def test_a_missing_markets_file_fails_loudly(wallet_factor_fixture, tmp_path) -> None:
+    """An absent markets table named by the caller is an error, not a silence."""
+    absent = tmp_path / "absent_markets.parquet"
+    with pytest.raises(MissingDatasetError) as excinfo:
+        _build(markets_path=absent, write=False)
+    message = str(excinfo.value)
+    assert "polymarket_markets" in message
+    assert str(absent) in message
+    assert "docs/DATA_REGISTER.md" in message
+
+
+def test_a_markets_file_without_end_date_fails_loudly(tmp_path) -> None:
+    """A table missing ``end_date`` cannot derive ``resolved_ts``; say so."""
+    malformed = tmp_path / "markets_without_end_date.parquet"
+    pl.DataFrame({"condition_id": ["cond-epl-home"]}).write_parquet(malformed)
+    with pytest.raises(MissingDatasetError) as excinfo:
+        leaderboards_module._markets_frame(malformed)
+    message = str(excinfo.value)
+    assert "polymarket_markets" in message
+    assert "end_date" in message
+    assert str(malformed) in message
+
+
+def test_a_markets_frame_without_the_resolution_columns_fails_loudly() -> None:
+    """The in-memory path fails the same way as a malformed file."""
+    with pytest.raises(MissingDatasetError) as excinfo:
+        leaderboards_module._markets_frame(
+            pl.DataFrame({"condition_id": ["cond-epl-home"]})
+        )
+    assert "end_date" in str(excinfo.value)
 
 
 def test_month_ends_cover_every_month_of_the_tape() -> None:

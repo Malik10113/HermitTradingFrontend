@@ -40,6 +40,7 @@ import pyarrow.parquet as pq
 
 from backend import config
 from backend.data._parquet import read_metadata, write_metadata_file
+from backend.data.sources import MissingDatasetError
 from backend.data.versions import factor_data_version, fingerprint
 
 from . import (
@@ -74,6 +75,9 @@ ARTIFACT_SCHEMA_VERSION = 3
 #: is 4.05 M rows wide, so the parquet read projects these two instead of
 #: materialising the full width.
 MARKETS_RESOLUTION_COLUMNS: tuple[str, ...] = ("condition_id", "end_date")
+#: Register entry the markets input belongs to; a missing table or column is
+#: reported under this name so the error points at ``docs/DATA_REGISTER.md``.
+MARKETS_DATASET = "polymarket_markets"
 #: DuckDB is allowed to spill to disk rather than grow the process to the OOM
 #: point on the full 7.7M-fill tape.
 DUCKDB_MEMORY_LIMIT = "4GB"
@@ -146,25 +150,50 @@ def _markets_frame(
 
     ``_resolution_times`` reads ``condition_id`` and ``end_date`` and nothing
     else, so a path is read with those columns projected instead of
-    materialising the full 4.05 M-row width, and a frame is cut down to
-    whichever of them it carries.  A missing file or column is an explicit
-    absence (an empty frame) — never a fallback to a different source.
+    materialising the full 4.05 M-row width.
+
+    The markets table is a registered input to ``resolved_ts``, so absence is
+    loud: a file named by the caller that does not exist, or any table (file or
+    frame) without those columns, raises
+    :class:`~backend.data.sources.MissingDatasetError` naming the registered
+    dataset and the missing column.  An empty frame there would silently drop
+    the ``end_date`` lower bound.  The one tolerated absence is the *default*
+    (``config.MARKETS``), which the factor layer treats as an explicit absence
+    exactly as ``tape._as_frame`` documents: only that un-restored default lets
+    ``resolved_ts`` fall back to ``event_date + 1 day``.
     """
     if isinstance(markets_path, pl.DataFrame):
-        columns = [
+        missing = [
             column
             for column in MARKETS_RESOLUTION_COLUMNS
-            if column in markets_path.columns
+            if column not in markets_path.columns
         ]
-        return markets_path.select(columns) if columns else pl.DataFrame()
+        if missing:
+            raise MissingDatasetError(
+                MARKETS_DATASET,
+                Path(config.MARKETS),
+                f"The markets frame lacks the required column(s) {missing}; "
+                "resolved_ts cannot be derived without them.",
+            )
+        return markets_path.select(list(MARKETS_RESOLUTION_COLUMNS))
+    named = markets_path is not None
     path = _resolve_markets_path(markets_path)
     if not path.exists():
+        if named:
+            raise MissingDatasetError(MARKETS_DATASET, path)
         return pl.DataFrame()
     available = pq.ParquetFile(path).schema_arrow.names
-    columns = [column for column in MARKETS_RESOLUTION_COLUMNS if column in available]
-    if not columns:
-        return pl.DataFrame()
-    return pl.read_parquet(path, columns=columns)
+    missing = [
+        column for column in MARKETS_RESOLUTION_COLUMNS if column not in available
+    ]
+    if missing:
+        raise MissingDatasetError(
+            MARKETS_DATASET,
+            path,
+            f"The table lacks the required column(s) {missing}; "
+            "resolved_ts cannot be derived without them.",
+        )
+    return pl.read_parquet(path, columns=list(MARKETS_RESOLUTION_COLUMNS))
 
 
 def _markets_inputs(
@@ -172,12 +201,12 @@ def _markets_inputs(
 ) -> dict[str, Any]:
     """Path plus content fingerprint of the markets table, for the artifact.
 
-    ``factor_data_version`` hashes the tape, the results table and the
-    lifecycle but not the markets table, although ``resolved_ts`` is derived
-    from its ``end_date``.  Recording the same ``(path, size, mtime_ns, rows)``
-    fingerprint the rest of the data layer uses lets the read path notice a
-    changed markets file and rebuild, instead of serving rankings computed on
-    the previous one.  An unchanged file keeps an identical fingerprint.
+    ``factor_data_version`` hashes the markets table too, so a markets edit
+    already changes the data version.  The ``(path, size, mtime_ns, rows)``
+    fingerprint the rest of the data layer uses is kept as belt and braces: it
+    records which file the stored artifact's ``resolved_ts`` was derived from
+    and lets the read path reject that artifact even before the version is
+    recalculated.  An unchanged file keeps an identical fingerprint.
     """
     if isinstance(markets_path, pl.DataFrame):
         return {"markets_path": None, "markets_fingerprint": None}
@@ -1242,8 +1271,11 @@ def build_monthly_leaderboards(
 
     ``markets_path`` is the markets table the resolution instants come from;
     it defaults to ``config.MARKETS`` (resolved at call time) and is recorded
-    with its content fingerprint on the artifact, because that input is not
-    part of ``factor_data_version``.
+    with its content fingerprint on the artifact.  That fingerprint is belt and
+    braces on top of ``factor_data_version``, which hashes the markets table
+    too: a stored artifact built on a previous file is caught even before the
+    version is recalculated.  A missing or malformed markets table raises
+    ``MissingDatasetError`` rather than degrading to a shorter resolution bound.
 
     ``write=False`` is used by the read path when the artifact is absent or its
     ``data_version`` is stale; the computed payload is still returned.
@@ -1357,8 +1389,9 @@ def query_top_traders_monthly(
         or artifact.get("data_version") != current_version
         or artifact.get("schema_version") != ARTIFACT_SCHEMA_VERSION
         # ``resolved_ts`` is derived from the markets table, which
-        # ``factor_data_version`` does not hash; the recorded fingerprint is
-        # what tells a current artifact from one built on another file.
+        # ``factor_data_version`` hashes too; the recorded path and
+        # fingerprint are belt and braces, so a stored artifact built on a
+        # previous file is caught even before version recalculation.
         or artifact.get("markets_path") != current_inputs["markets_path"]
         or artifact.get("markets_fingerprint") != current_inputs["markets_fingerprint"]
     ):

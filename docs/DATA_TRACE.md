@@ -85,6 +85,38 @@ The 2026-10-19 report sampled 200 matches / 600 condition_ids:
 This is a price-data quality check, not an execution check. It does not create a
 pre/post split.
 
+## Settlement and resolution provenance
+
+Measured 2026-12-01 against the results table, `sii/markets.parquet` and the
+settlement artifact. These fields say *when data arrived*, not *when the market
+resolved*, and the difference matters for any factor or backtest that reads a
+timestamp other than `end_date`.
+
+- **`resolved_ts` is a synthetic match end**, computed as
+  `max(coalesce(actual_end_utc, event_date + 1 d), last_trade_ts)`. It means
+  "the match finished", never "the outcome was published". Nothing may treat it
+  as a resolution or publication time.
+- **`settled_ts_utc` is a row-update proxy**, built from `markets.updated_at`.
+  It is later than `resolved_ts` for 5,655 settled conditions (mean +3,565 h,
+  max +13,039 h) and earlier for 3 (min −1.76 h). Because it tracks a row
+  update, it never set an expiry: `markets.end_date` remains the instrument
+  expiry, and `updated_at` never inflates a holding period (see
+  `docs/IMPLEMENTATION.md` §Settlement).
+- **Resolution basis prefers `markets.end_date`.** Three postponed fixtures with
+  a stale `event_date` of 2026-09-16 and `end_date` of 2026-10-09…21 previously
+  resolved on the last fill; `markets.end_date` now takes precedence over that
+  synthetic match end.
+- **123 of 5,781 conditions (2.13%) carry `resolved_ts` with no settlement.**
+  All 123 are `closed=false`, `settlement_status='unresolved'` and null
+  `settlement_value` in the results table, with `markets.closed=0` at capture.
+  One-sided notional is $162,425.70 across 1,218 wallets; the tape double-counts
+  counterparties, so the raw join shows 4,698 fills as 9,396 rows and
+  $324,851.50. Zero conditions are closed with a null settlement, so this repo's
+  join has **no settlement-mapping gap**: the gap is upstream, in the captured
+  market state, not in the mapping. The affected positions stay null — no value
+  or timestamp is imputed — and the factor fit excludes them as right-censored
+  rows.
+
 ## Implications for this dashboard (Polymarket MVP)
 
 1. **Bars and backtests can use the full tape**, 2024-10 → 2026-10. The fills are

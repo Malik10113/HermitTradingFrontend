@@ -552,13 +552,13 @@ def test_matched_sells_report_a_zero_share_and_zero_naked_notional() -> None:
     assert row["n_fully_naked_sells_30d"] == 0
 
 
-def test_window_with_no_sells_reports_a_null_naked_share() -> None:
+def test_window_with_no_sells_reports_null_naked_magnitudes_and_share() -> None:
     panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
     events = _events(
         [
-            # A buy-only window: nothing was sold, so there is no sell base to
-            # divide by and the share is null, never a zero that would read as
-            # "every sell matched".
+            # A buy-only window: nothing was sold, so there is no naked token
+            # count, no naked USD and no sell base to divide by.  All three are
+            # null, never a zero that would read as "every sell matched".
             _fill(timestamp=_after(3), resolved_ts=_after(40)),
             _fill(timestamp=_after(70), resolved_ts=_after(80)),
         ]
@@ -569,9 +569,9 @@ def test_window_with_no_sells_reports_a_null_naked_share() -> None:
 
     assert row["censored_30d"] is False
     assert row["n_naked_sells_30d"] == 0
+    assert row["naked_tokens_30d"] is None
+    assert row["naked_notional_usd_30d"] is None
     assert row["naked_share_30d"] is None
-    assert row["naked_tokens_30d"] == pytest.approx(0.0)
-    assert row["naked_notional_usd_30d"] == pytest.approx(0.0)
     assert row["n_fully_naked_sells_30d"] == 0
 
 
@@ -774,8 +774,8 @@ def test_summary_counts_nulls_and_censored_separately() -> None:
     assert primary["mean_roi"] == pytest.approx(1.0)
     assert primary["median_roi"] == pytest.approx(1.0)
     # Every fill in this fixture is a buy, so the horizon has no sell base:
-    # the artifact-level share is null and the total notional is zero.
-    assert primary["naked_notional_usd"] == pytest.approx(0.0)
+    # the artifact-level magnitude and share are both null, never 0.0.
+    assert primary["naked_notional_usd"] is None
     assert primary["naked_share"] is None
 
     seventy = summary.filter(pl.col("horizon_d") == 7).row(0, named=True)

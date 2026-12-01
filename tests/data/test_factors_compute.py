@@ -335,6 +335,74 @@ def test_settlement_dependent_timing_factor_skips_unresolved_markets():
     assert resolved_row["pre_vs_inplay_edge"] == pytest.approx(0.20)
 
 
+def test_unresolved_settlement_guard_keeps_a_finished_match_unrealised():
+    """``resolved_ts`` is when the match ended, never that the outcome published.
+
+    A condition can carry a resolution timestamp while its settlement is still
+    null.  Past ``as_of`` such a fill must stay unrealised: no PnL, no ROI and
+    no calibration observation.
+    """
+    finished_only = pl.DataFrame(
+        [
+            _trade(
+                "w",
+                "cond-finished",
+                timestamp=1_000,
+                settlement=None,
+                resolved_ts=9_000,
+            )
+        ]
+    )
+    row = _row(compute_trader_factors_as_of(AS_OF, finished_only), "w")
+    assert row["total_fills_count"] == 1
+    assert row["resolved_markets_count"] == 0
+    assert row["net_pnl_usd"] is None
+    assert row["net_roi"] is None
+    assert row["calibration_brier_skill"] is None
+
+    settled = pl.DataFrame(
+        [
+            _trade(
+                "w",
+                "cond-known",
+                timestamp=1_200,
+                settlement=1.0,
+                resolved_ts=9_000,
+            )
+        ]
+    )
+    baseline = _row(compute_trader_factors_as_of(AS_OF, settled), "w")
+    assert baseline["calibration_brier_skill"] is not None
+
+    combined = pl.DataFrame(
+        [
+            _trade(
+                "w",
+                "cond-finished",
+                timestamp=1_000,
+                settlement=None,
+                resolved_ts=9_000,
+            ),
+            _trade(
+                "w",
+                "cond-known",
+                timestamp=1_200,
+                settlement=1.0,
+                resolved_ts=9_000,
+            ),
+        ]
+    )
+    mixed = _row(compute_trader_factors_as_of(AS_OF, combined), "w")
+    assert mixed["total_fills_count"] == 2
+    # The finished-but-unsettled condition is not a resolved market ...
+    assert mixed["resolved_markets_count"] == 1
+    assert mixed["net_pnl_usd"] == pytest.approx(100.0)
+    # ... and it contributes no calibration observation of its own.
+    assert mixed["calibration_brier_skill"] == pytest.approx(
+        baseline["calibration_brier_skill"]
+    )
+
+
 # ---------------------------------------------------------------------------
 # Empirical-Bayes shrinkage, numerically
 # ---------------------------------------------------------------------------

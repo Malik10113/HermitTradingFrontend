@@ -238,6 +238,67 @@ def test_wallet_month_returns_requires_event_columns() -> None:
         wallet_month_returns(EVENTS.drop("signed_tokens"))
 
 
+def test_unresolved_settlement_guard_books_no_wallet_month_pnl() -> None:
+    """A finished match without a published outcome realises nothing.
+
+    ``resolved_ts`` may already lie in the past while ``token_settlement`` is
+    still null.  The condition's notional stays with its fill month, its PnL is
+    never booked (nor imputed to zero), and the month it resolved in is not
+    created.
+    """
+    frame = pl.DataFrame(
+        [
+            # Settled inside January: 200 YES at 0.60, paid 120, worth 200.
+            event("w1", "c-done", month=1, day=10, usd=120.0, tokens=200.0,
+                  settlement=1.0, resolved_month=1, resolved_day=20),
+            # Filled in January, "finished" in February, outcome still null.
+            event("w1", "c-finished", month=1, day=12, usd=70.0, tokens=100.0,
+                  settlement=None, resolved_month=2, resolved_day=25),
+            # A wallet whose only condition is finished but unsettled.
+            event("w2", "c-finished", month=1, day=12, usd=70.0, tokens=100.0,
+                  settlement=None, resolved_month=2, resolved_day=25),
+        ]
+    )
+
+    result = wallet_month_returns(frame)
+    rows = {(row["wallet"], row["month"]): row for row in result.to_dicts()}
+    # Neither wallet has a February row: a finished-but-unsettled condition is
+    # never booked, so the month its resolved_ts falls in is not created.
+    assert set(rows) == {("w1", "2024-01"), ("w2", "2024-01")}
+    assert result.filter(pl.col("month") == "2024-02").height == 0
+
+    january = rows[("w1", "2024-01")]
+    assert january["notional_usd"] == pytest.approx(190.0)
+    # Only the settled condition realises its 80 USD; the unresolved leg books
+    # no PnL at all rather than a fabricated zero.
+    assert january["pnl_usd"] == pytest.approx(80.0)
+    assert january["roi"] == pytest.approx(80.0 / 190.0)
+    assert january["n_conditions"] == 2
+
+    # A wallet holding only the still-open condition keeps its notional and a
+    # null PnL: no row invents a zero for it.
+    open_only = rows[("w2", "2024-01")]
+    assert open_only["notional_usd"] == pytest.approx(70.0)
+    assert open_only["pnl_usd"] is None
+    assert open_only["roi"] is None
+
+
+def test_unresolved_settlement_guard_alone_leaves_the_month_unrealised() -> None:
+    frame = pl.DataFrame(
+        [
+            event("solo", "c-open", month=1, day=10, usd=40.0, tokens=80.0,
+                  settlement=None, resolved_month=1, resolved_day=20),
+        ]
+    )
+    result = wallet_month_returns(frame)
+    assert result.height == 1
+    row = result.to_dicts()[0]
+    assert (row["wallet"], row["month"]) == ("solo", "2024-01")
+    assert row["notional_usd"] == pytest.approx(40.0)
+    assert row["pnl_usd"] is None
+    assert row["roi"] is None
+
+
 # ---------------------------------------------------------------------------
 # wallet_correlation
 # ---------------------------------------------------------------------------

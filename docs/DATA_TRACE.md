@@ -92,11 +92,15 @@ settlement artifact. These fields say *when data arrived*, not *when the market
 resolved*, and the difference matters for any factor or backtest that reads a
 timestamp other than `end_date`.
 
-- **`resolved_ts` is a synthetic match end**, computed as the lower bound
-  `max(coalesce(actual_end_utc, event_date + 1 d), last_trade_ts, markets.end_date)`.
-  Every term can only push it later, so adding one never moves a condition
-  earlier. It means "the match finished", never "the outcome was published".
-  Nothing may treat it as a resolution or publication time.
+- **`resolved_ts` is a synthetic match end**, computed as the null-aware latest
+  lower bound
+  `max(greatest(actual_end_utc, event_date + 1 d), markets.end_date, last_trade_ts)`.
+  End terms are floors, never preferences: `event_date + 1 d` is not a fallback
+  for a missing observed end, and `markets.end_date` never replaces the observed
+  end or the last fill. Every term can only push the instant later, so adding
+  one never moves a condition earlier. It means "the match finished", never
+  "the outcome was published". Nothing may treat it as a resolution or
+  publication time.
 - **`settled_ts_utc` is a row-update proxy**, built from `markets.updated_at`.
   It is later than `resolved_ts` for 5,655 settled conditions (mean +3,565 h,
   max +13,039 h) and earlier for 3 (min −1.76 h). Because it tracks a row
@@ -104,12 +108,16 @@ timestamp other than `end_date`.
   expiry, and `updated_at` never inflates a holding period (see
   `docs/IMPLEMENTATION.md` §Settlement).
 - **Resolution basis is a lower bound, not a preference.** `markets.end_date`
-  joins the `max(...)` as one more lower bound rather than replacing the last
-  fill. Three postponed fixtures with a stale `event_date` of 2026-09-16 and
-  `end_date` of 2026-10-09…21 previously resolved on the last fill;
-  `markets.end_date` now carries them to the fixture's real end. The same rule
-  keeps the 198 conditions with no lifecycle row at their last-fill lower bound
-  instead of moving them earlier, which a preference rule would have done.
+  joins the `max(...)` as one more floor rather than replacing the last fill.
+  Three match keys clear `end_date > event_date + 1 d` in the results table:
+  `epl-lee-eve-2025-08-18`, `lal-cel-osa-2026-08-16` and
+  `lal-lev-bil-2026-09-16` — not all October. The 2026-09-16 case is **one**
+  fixture, not three: its 3 conditions (`end_date` 2026-10-21) previously
+  resolved on their last fill and now resolve at the fixture's real end. The
+  same rule moves the 243 conditions with no lifecycle row to
+  `max(event_date + 1 d, markets.end_date)`, later than their last fill for 201
+  of the 243 and never earlier. Against the pre-change artifact the regression
+  moves 180 conditions later and none earlier.
 - **123 of 5,781 conditions (2.13%) carry `resolved_ts` with no settlement.**
   All 123 are `closed=false`, `settlement_status='unresolved'` and null
   `settlement_value` in the results table, with `markets.closed=0` at capture.

@@ -221,7 +221,196 @@ Registered: **13 datasets** (8 raw, 5 derived), **3.6 GB** on disk at registrati
   ```bash
   uv run python scripts/build_trader_factors.py
   ```
-- **Notes:** One row per (fill, role) wallet event: 15,527,630 rows of the 35-column contract (the 35th is `settlement_known`), streamed from the football tape in 500k-row chunks and external-sorted by DuckDB into the canonical wallet-first order. The on-disk `var/factors/trader_tape_events.parquet` predates the `settlement_known` column and is a 34-column artifact; rebuild it with `uv run python scripts/build_trader_factors.py` (AGENTS.md §4). Read only through projections (24 factor columns, 14 rank columns, 14 observation columns) with a timestamp cutoff per snapshot. The checked-in size is the final 2026-12-01 local build (876,745,439 bytes, Snappy Parquet); the file lives under var/ and is absent from a clean clone. **Naked sells and conversions (measured 2026-12-01, read-only over the football tape):** the tape records no conversion, merge or CTF event, and `neg_risk = 1` for all 5,781 conditions, so that flag does not discriminate conversions either. A sell with no recorded buy therefore has cause `unknown`; buy-side quantity is never fabricated (AGENTS.md §2). Over 15,527,630 rows (7,763,815 fills × 2 roles; 260,228 wallets, 5,781 conditions), (wallet, condition, token) pairs classify as `no_buy_any` 2,235,128 pairs (61.7%, $650.5 M sell notional, 1,299.4 M naked tokens), `sell_gt_buy` 248,124 (6.9%, $327.4 M, 376.9 M tokens) and matched 1,138,923 (31.4%); pairs whose sells exceed buys total 2,483,252 (68.6%). The classes are the ordering-based clamp of `tape.wallet_inventory_completeness` (same `(wallet, condition, token)` grouping and `(timestamp, log_index, tie-break)` order): `no_buy_any` has sells and no buy on the pair at all, `sell_gt_buy` has both legs but an ordered sell still exceeded the on-tape buys, matched is the rest. Derive them with `uv run --no-sync python -c "import polars as pl; from backend.data.factors.tape import wallet_inventory_completeness as w; e = pl.read_parquet('var/factors/trader_tape_events.parquet'); print(w(e).select(pl.col('n_no_buy_pairs').sum(), pl.col('n_both_legs_naked_pairs').sum()))"` over the registered tape. At fill level 6,318,556 sells carry naked quantity, 5,791,317 of them fully naked, and $904.5 M of $1,115.4 M sell notional (81.1%) is naked; complementary-token purchases explain only 275,990 of the 2,235,128 `no_buy` legs (12.3%). Position-clamped PnL remains the only safe accounting: the sanctioned exposure surface is naked-sell magnitude telemetry (naked tokens/USD/share, fully-naked counts, and wallet inventory completeness with `cause='unknown'`), never a reconstructed buy. The WS3 30-day "30,084 unmatched sells" figure is a count of window fills summed over overlapping snapshots; it is not comparable with the fill-level counts here, and the two must not be mixed.
+- **Notes:** One row per (fill, role) wallet event: 15,527,630 rows of the 35-column contract (the 32nd of 35 columns is `settlement_known`; the 35th is `event_date`), streamed from the football tape in 500k-row chunks and external-sorted by DuckDB into the canonical wallet-first order. The on-disk `var/factors/trader_tape_events.parquet` predates the `settlement_known` column and is a 34-column artifact; rebuild it with `uv run python scripts/build_trader_factors.py` (AGENTS.md §4). Read only through projections (24 factor columns, 14 rank columns, 14 observation columns) with a timestamp cutoff per snapshot. The checked-in size is the final 2026-12-01 local build (876,745,439 bytes, Snappy Parquet); the file lives under var/ and is absent from a clean clone. **Naked sells and conversions (measured 2026-12-01, read-only over the football tape):** the tape records no conversion, merge or CTF event, and `neg_risk = 1` for all 5,781 conditions, so that flag does not discriminate conversions either. A sell with no recorded buy therefore has cause `unknown`; buy-side quantity is never fabricated (AGENTS.md §2). Over 15,527,630 rows (7,763,815 fills × 2 roles; 260,228 wallets, 5,781 conditions) the same 3,622,175 `(wallet, condition, token)` pairs are classified two ways; both are measured 2026-12-01, read-only, over the registered tape, and their class USD must not be added across views. **Shipped-clamp view** (`tape.wallet_inventory_completeness`; ordering-based, what the code computes): `no_buy_any` **2,235,128** pairs (61.7%, $650.5 M sell notional, 1,299.4 M naked tokens) and both legs present but an ordered sell still exceeding the on-tape buys **≈323,097** pairs, with matched pairs making up the rest of the 3,622,175; fill-level naked notional is **$904,478,577** of **$1,115,404,000** total sell USD (81.1%). **Order-independent view** (the earlier probe definition, kept for continuity with the WS3 research numbers): pairs with both legs where sells exceed buys **248,160** (±36 float-tie pairs against the previously documented 248,124/248,157), a **376,905,200**-token deficit, **$327,475,447** sell USD in the class and **$237,909,671** clamp-naked USD. Tie-order epsilon: events sharing `(timestamp, log_index, transaction_hash)` order arbitrarily, so a replica differs by ~0.1 % on a bucket (36,440 vs 36,472 in the Polars spot-check); a 2026-12-01 DuckDB replication run gives 2,235,128 `no_buy_any` pairs, 323,123 both-legs-naked pairs (Δ26), 248,159 sell-exceeds-buy pairs (Δ1), 376,905,236 deficit tokens (Δ36), $327,481,754 class sell USD (0.002 %) and $237,909,671 clamp-naked USD. Reproduce the shipped-clamp view with this bucketed DuckDB replica (one scan into a scratch table, then 64 `hash(wallet) % 64` buckets, `SET memory_limit='4GB'`, scratch under `/tmp`; measured 96 s, under the 600 s bound):
+
+```bash
+uv run --no-sync python - <<'PY'
+from __future__ import annotations
+
+import shutil
+import time
+from pathlib import Path
+
+import duckdb
+
+TAPE = "/root/FundedBetBacktesting/data/polymarket/football/football_moneyline_tape.parquet"
+WORK = Path("/tmp/opencode/wf3d_pairs.duckdb")
+BUCKETS = 64
+TMP = Path("/tmp/opencode/wf3d_duckdb_tmp")
+
+
+def main() -> None:
+    started = time.perf_counter()
+    if WORK.exists():
+        WORK.unlink()
+    if TMP.exists():
+        shutil.rmtree(TMP)
+    TMP.mkdir(parents=True)
+    c = duckdb.connect(str(WORK))
+    c.execute("SET memory_limit='4GB'")
+    c.execute("SET threads=4")
+    c.execute(f"SET temp_directory='{TMP}'")
+    c.execute("SET preserve_insertion_order=false")
+
+    c.execute(
+        f"""
+        CREATE TABLE ev AS
+        WITH tape AS (
+            SELECT condition_id, timestamp, log_index, transaction_hash,
+                   nonusdc_side, price_yes, token_amount, maker, taker,
+                   maker_direction, taker_direction
+            FROM read_parquet('{TAPE}')
+        ),
+        mapped AS (
+            SELECT condition_id, timestamp, log_index, transaction_hash,
+                   CASE nonusdc_side WHEN 'token1' THEN 'YES'
+                                     WHEN 'token2' THEN 'NO'
+                                     WHEN 'yes' THEN 'YES'
+                                     WHEN 'no' THEN 'NO' END AS token_symbol,
+                   CASE WHEN token_symbol IS NULL THEN NULL
+                        WHEN token_symbol = 'YES' THEN price_yes
+                        ELSE 1.0 - price_yes END AS exec_price,
+                   maker, taker, maker_direction, taker_direction,
+                   token_amount
+            FROM tape
+        ),
+        roles AS (
+            SELECT taker AS wallet, condition_id, token_symbol, timestamp,
+                   log_index, transaction_hash,
+                   CASE WHEN taker_direction = 'BUY' THEN token_amount
+                        ELSE -token_amount END AS signed_tokens,
+                   exec_price
+            FROM mapped
+            UNION ALL
+            SELECT maker AS wallet, condition_id, token_symbol, timestamp,
+                   log_index, transaction_hash,
+                   CASE WHEN maker_direction = 'BUY' THEN token_amount
+                        ELSE -token_amount END AS signed_tokens,
+                   exec_price
+            FROM mapped
+        )
+        SELECT *, hash(wallet) % {BUCKETS} AS bucket FROM roles
+        """
+    )
+    rows = c.execute("SELECT count(*) FROM ev").fetchone()[0]
+    print(f"events: {rows:,} ({time.perf_counter() - started:.1f}s)", flush=True)
+
+    pair_bounds = {
+        "n_pairs": "count(*)",
+        "n_no_buy_pairs": (
+            "count(*) FILTER (WHERE sell_tokens > 0 AND buy_tokens = 0)"
+        ),
+        "n_both_legs_naked_pairs": (
+            "count(*) FILTER (WHERE buy_tokens > 0 AND sell_tokens > 0 "
+            "AND naked_tokens > 0)"
+        ),
+        "sell_usd": "sum(sell_usd)",
+        "naked_usd": "sum(naked_usd)",
+        "n_sell_gt_buy_pairs": (
+            "count(*) FILTER (WHERE buy_tokens > 0 AND sell_tokens > buy_tokens)"
+        ),
+        "deficit_tokens": (
+            "sum(CASE WHEN buy_tokens > 0 AND sell_tokens > buy_tokens "
+            "THEN sell_tokens - buy_tokens ELSE 0 END)"
+        ),
+        "gt_sell_usd": (
+            "sum(CASE WHEN buy_tokens > 0 AND sell_tokens > buy_tokens "
+            "THEN sell_usd ELSE 0 END)"
+        ),
+        "gt_naked_usd": (
+            "sum(CASE WHEN buy_tokens > 0 AND sell_tokens > buy_tokens "
+            "THEN naked_usd ELSE 0 END)"
+        ),
+    }
+    select = ",\n".join(f"{expr} AS {name}" for name, expr in pair_bounds.items())
+    totals = None
+    for bucket in range(BUCKETS):
+        q = f"""
+        WITH ordered AS (
+            SELECT *,
+                   sum(signed_tokens) OVER w AS cum
+            FROM ev
+            WHERE bucket = {bucket}
+            WINDOW w AS (PARTITION BY wallet, condition_id, token_symbol
+                         ORDER BY timestamp, log_index, transaction_hash
+                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+        ),
+        positions AS (
+            SELECT *,
+                   cum - least(
+                       min(cum) OVER (PARTITION BY wallet, condition_id,
+                                      token_symbol
+                                      ORDER BY timestamp, log_index,
+                                               transaction_hash
+                                      ROWS BETWEEN UNBOUNDED PRECEDING
+                                               AND CURRENT ROW),
+                       0.0) AS position
+            FROM ordered
+        ),
+        deltas AS (
+            SELECT *,
+                   position - coalesce(
+                       lag(position) OVER (PARTITION BY wallet, condition_id,
+                                           token_symbol
+                                           ORDER BY timestamp, log_index,
+                                                    transaction_hash),
+                       0.0) AS delta
+            FROM positions
+        ),
+        fills AS (
+            SELECT *,
+                   delta - signed_tokens AS uncovered,
+                   CASE WHEN delta - signed_tokens
+                             > greatest(abs(signed_tokens), 1.0) * 1e-12
+                        THEN delta - signed_tokens ELSE 0.0 END AS naked_tokens,
+                   CASE WHEN signed_tokens < 0 THEN -signed_tokens ELSE 0.0 END
+                       AS sell_tokens,
+                   CASE WHEN signed_tokens > 0 THEN signed_tokens ELSE 0.0 END
+                       AS buy_tokens,
+                   CASE WHEN signed_tokens < 0
+                        THEN -signed_tokens * exec_price ELSE 0.0 END AS sell_usd
+            FROM deltas
+        ),
+        pairs AS (
+            SELECT wallet, condition_id, token_symbol,
+                   sum(buy_tokens) AS buy_tokens,
+                   sum(sell_tokens) AS sell_tokens,
+                   sum(sell_usd) AS sell_usd,
+                   sum(naked_tokens) AS naked_tokens,
+                   sum(naked_tokens * exec_price) AS naked_usd
+            FROM fills
+            GROUP BY 1, 2, 3
+        )
+        SELECT {select} FROM pairs
+        """
+        got = c.execute(q).fetchone()
+        cols = list(pair_bounds)
+        row = dict(zip(cols, got, strict=True))
+        if totals is None:
+            totals = row
+        else:
+            for key, value in row.items():
+                totals[key] += value
+        if bucket % 8 == 7:
+            print(f"bucket {bucket + 1}/{BUCKETS} "
+                  f"({time.perf_counter() - started:.1f}s)", flush=True)
+
+    print(f"elapsed_s: {time.perf_counter() - started:.1f}")
+    for key, value in totals.items():
+        if isinstance(value, float):
+            print(f"{key}: {value:,.0f}")
+        else:
+            print(f"{key}: {value:,}")
+    c.close()
+    WORK.unlink(missing_ok=True)
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
+PY```
+
+At fill level 6,318,556 sells carry naked quantity, 5,791,317 of them fully naked, and $904.5 M of $1,115.4 M sell notional (81.1%) is naked; complementary-token purchases explain only 275,990 of the 2,235,128 `no_buy` legs (12.3%). Position-clamped PnL remains the only safe accounting: the sanctioned exposure surface is naked-sell magnitude telemetry (naked tokens/USD/share, fully-naked counts, and wallet inventory completeness with `cause='unknown'`), never a reconstructed buy. The WS3 30-day "30,084 unmatched sells" figure is a count of window fills summed over overlapping snapshots; it is not comparable with the fill-level counts here, and the two must not be mixed.
 
 ---
 

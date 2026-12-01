@@ -10,39 +10,77 @@ days?
 Definitions, all derived from the two frames and nothing else:
 
 ``forward_net_roi_{h}d``
-    Realised PnL of the fills placed in ``(snapshot_ts, snapshot_ts + h days]``
-    whose market also resolved inside that same window, divided by the notional
-    of those fills.  Null when no fill qualifies.
+    Realised PnL of the wallet's fills placed in
+    ``(snapshot_ts, snapshot_ts + h days]`` divided by the notional of those
+    same fills.  A fill counts only when its round trip is *closed* inside the
+    window: a sell that matches held tokens, or a position still held at the
+    window end whose market settles inside the window (marked at settlement).
+    Null when the window produced no such realised outcome, and null when the
+    window is censored; never zero-filled.
 
 ``censored_{h}d``
-    True when the window end lies beyond the last event *or* resolution
-    timestamp the frame knows about: the future is not observed yet, so every
-    target for that horizon is null.  A censored horizon is never zero-filled.
+    True when the window end lies beyond the last instant the frame knows about
+    (the latest event *or* resolution timestamp): the future is not observed
+    yet, so every target for that horizon is null.  A censored horizon is never
+    zero-filled.  A market that was traded inside a *fully observed* window but
+    has not resolved yet is **not** censoring; it is reported separately by
+    ``n_unresolved_{h}d``.
+
+``n_unresolved_{h}d``
+    Distinct conditions traded inside the window whose resolution is missing or
+    later than the window end: the window is observed, those outcomes are not
+    knowable yet.  Null when censored.  It separates "traded but not yet
+    knowable" from "no eligible fills at all".
+
+``n_naked_sells_{h}d``
+    Sells inside the window that found less inventory than they sold, including
+    sells with no inventory at all.  The unmatched tokens are excluded from both
+    PnL and notional, so an oversized sell can never book a fabricated profit.
+    Null when censored.
 
 ``forward_clv_30d``
-    Notional-weighted CLV of the same 30-day fill set, using the
-    ``compute.py`` convention ``direction * (close_token_price - exec_price)``
-    with the closing price being the last observed pre-kickoff trade.
+    Notional-weighted CLV of the 30-day fills, using the ``compute.py``
+    convention ``direction * (close_token_price - exec_price)`` with the closing
+    price being the last observed pre-kickoff trade.  CLV is a price mark per
+    fill and does not depend on position size.
 
 ``forward_max_drawdown_30d``
-    Largest peak-to-trough fall of the running cumulative realised PnL of those
-    fills, expressed as a positive fraction of the window's notional.  The
-    running peak starts at zero cumulative PnL, so a window that only loses
-    money records its loss as drawdown; a path that never falls below its peak
-    returns ``0.0``.  Null when no fill qualifies.
+    Largest peak-to-trough fall of the running cumulative realised PnL of the
+    window's closed round trips (sell PnL in fill order, then any settlement
+    mark at its resolution instant), expressed as a positive fraction of the
+    window's notional.  The running peak starts at zero cumulative PnL, so a
+    window that only loses money records its loss as drawdown; a path that never
+    falls below its peak returns ``0.0``.  Null when censored or when the window
+    has no notional to divide by.
 
 ``forward_notional_usd_30d`` / ``n_forward_fills_30d``
-    The exposure base of the 30-day target (the same qualifying fills), so
+    The exposure base of the 30-day target: every eligible fill, meaning buys
+    and the matched part of sells, so
     ``net_pnl = forward_net_roi_30d * forward_notional_usd_30d`` reconstructs
     the realised PnL.  Null when censored, zero when the window simply traded
     nothing.
 
-Per-fill PnL uses the same accounting as ``compute._market_table``: a fill buys
-or sells ``tokens`` at ``exec_price`` and the position settles at
-``token_settlement``, so the realised contribution of the fill is
-``direction * (settlement - exec_price) * tokens``.  Buys and sells of the same
-position therefore sum to the closed round-trip PnL while every fill keeps its
-own timestamp, which is what the forward window and the drawdown path need.
+Position accounting mirrors ``compute._market_table``.  Fills are replayed per
+``(wallet, token)`` in ``(timestamp, row order)`` through the same reflecting
+barrier at zero that ``compute._clamped_token_flows`` applies: a sell only
+reduces tokens already held and never opens a short.  The position carries an
+average cost, so a sell realises ``matched * (exec_price - average_cost)`` and a
+position still held at the window end realises
+``held * (settlement - average_cost)`` when its market settles inside the
+window.  A position opened before the snapshot and closed inside the window
+therefore realises its full ``exit - entry`` round trip: the entry price and
+cost basis are part of the position state known at snapshot time, so the target
+stays point-in-time safe.
+
+Two consequences are deliberate and worth stating:
+
+* a token held at the window end whose market has **no** settlement inside the
+  window contributes no realised PnL, but its in-window notional stays in the
+  exposure base -- the ROI is diluted by exposure whose outcome is not knowable
+  yet, and ``n_unresolved_{h}d`` reports how many conditions that is;
+* a token whose whole position predates the snapshot and merely settles inside
+  the window contributes nothing: the window measures only the tokens the
+  wallet actually traded in it.
 """
 
 from __future__ import annotations
@@ -91,7 +129,9 @@ def build_forward_snapshot_targets(
     keys = _grid_keys(panel, epochs)
 
     prepared = _prepared_fills(events)
-    last_known = _last_known_ts(prepared, events)
+    # Read the tape's horizon off the whole frame, before the grid filter: a
+    # wallet with no forward fills still needs to know how far observation goes.
+    last_known = _last_known_ts(prepared)
     # Only the wallets on the grid need a slice: the tape is 15.5M rows and the
     # panel grid a little over a thousand, so the per-wallet leaves stay small.
     grid_wallets = list(dict.fromkeys(wallet for wallet, _ in keys))
@@ -99,12 +139,15 @@ def build_forward_snapshot_targets(
         prepared = prepared.filter(pl.col("wallet").is_in(grid_wallets))
     else:
         prepared = prepared.clear()
+    prepared = _with_position_ledger(prepared)
     slices = _wallet_slices(prepared)
 
     columns: dict[str, list[Any]] = {}
     for horizon in windows:
         columns[f"forward_net_roi_{horizon}d"] = []
         columns[f"censored_{horizon}d"] = []
+        columns[f"n_unresolved_{horizon}d"] = []
+        columns[f"n_naked_sells_{horizon}d"] = []
     if PRIMARY_HORIZON_DAYS in windows:
         columns[f"forward_clv_{PRIMARY_HORIZON_DAYS}d"] = []
         columns[f"forward_max_drawdown_{PRIMARY_HORIZON_DAYS}d"] = []
@@ -120,28 +163,39 @@ def build_forward_snapshot_targets(
             window = (
                 None
                 if censored
-                else _window_fills(wallet_fills, snapshot_ts, window_end)
+                else _window_metrics(
+                    wallet_fills,
+                    snapshot_ts,
+                    window_end,
+                    diagnostics=horizon == PRIMARY_HORIZON_DAYS,
+                )
             )
             columns[f"forward_net_roi_{horizon}d"].append(
                 None if window is None else _window_roi(window)
             )
+            # A censored window is unobserved, so every diagnostic for it is
+            # null; an observed window always reports its counts.
+            columns[f"n_unresolved_{horizon}d"].append(
+                None if window is None else window["n_unresolved"]
+            )
+            columns[f"n_naked_sells_{horizon}d"].append(
+                None if window is None else window["n_naked_sells"]
+            )
             if horizon != PRIMARY_HORIZON_DAYS:
                 continue
             columns[f"forward_clv_{PRIMARY_HORIZON_DAYS}d"].append(
-                None if window is None else _window_clv(window)
+                None if window is None else window["clv"]
             )
             columns[f"forward_max_drawdown_{PRIMARY_HORIZON_DAYS}d"].append(
-                None if window is None else _window_drawdown(window)
+                None if window is None else _path_drawdown(window)
             )
             # Censored means "not observed yet" (null); an observed window that
             # simply traded nothing reports a zero exposure, never a null one.
             columns[f"forward_notional_usd_{PRIMARY_HORIZON_DAYS}d"].append(
-                None
-                if censored
-                else (0.0 if window is None else float(window["notional"].sum()))
+                None if window is None else window["notional"]
             )
             columns[f"n_forward_fills_{PRIMARY_HORIZON_DAYS}d"].append(
-                None if censored else (0 if window is None else int(window.height))
+                None if window is None else window["n_fills"]
             )
 
     target_frame = _target_columns(columns, windows)
@@ -268,7 +322,12 @@ def _snapshot_epochs(panel: pl.DataFrame) -> pl.Series:
 
 
 def _prepared_fills(events: pl.DataFrame) -> pl.DataFrame:
-    """Normalise the tape frame to the five columns the windows need."""
+    """Normalise the tape frame to the columns the position ledger needs.
+
+    ``timestamp`` accepts epoch seconds (any integer width) or a timezone-aware
+    ``Datetime``; a naive datetime or any other dtype is rejected by name rather
+    than cast to whatever its physical representation happens to be.
+    """
     missing = [name for name in _REQUIRED_EVENT_COLUMNS if name not in events.columns]
     if missing:
         raise ValueError(
@@ -292,38 +351,57 @@ def _prepared_fills(events: pl.DataFrame) -> pl.DataFrame:
     resolved = _resolved_column(events)
     prepared = events.select(
         pl.col("wallet").cast(pl.Utf8).alias("wallet"),
-        pl.col("timestamp").cast(pl.Int64).alias("timestamp"),
+        _epoch_seconds_column(events, "timestamp", "events").alias("timestamp"),
         direction.alias("_dir"),
         pl.col("exec_price").cast(pl.Float64).alias("exec_price"),
         pl.col("usd_amount").cast(pl.Float64).abs().alias("notional"),
         tokens.alias("_tokens"),
         settlement.alias("_settlement"),
         resolved.alias("resolved_ts"),
-        *[
-            pl.col(name)
-            for name in ("condition_id", "token_symbol")
-            if name in events.columns
-        ],
+        _token_key_column(events).alias("_token_key"),
+        _condition_key_column(events).alias("_condition_key"),
         _clv_column(events, direction).alias("_clv"),
     )
+    return prepared.sort(["_token_key", "timestamp"], maintain_order=True)
 
-    prepared = prepared.with_columns(
-        pl.when(pl.col("_settlement").is_not_null())
-        .then(
-            pl.col("_dir")
-            * (pl.col("_settlement") - pl.col("exec_price"))
-            * pl.col("_tokens")
-        )
-        .otherwise(None)
-        .alias("_pnl")
+
+def _epoch_seconds_column(frame: pl.DataFrame, name: str, owner: str) -> pl.Expr:
+    """Epoch-second ints from an integer column or a tz-aware datetime one."""
+    dtype = frame.schema[name]
+    if isinstance(dtype, pl.Datetime):
+        if dtype.time_zone is None:
+            raise ValueError(
+                f"{owner} '{name}' is a naive datetime; it must be timezone-aware "
+                "UTC so the forward windows are unambiguous"
+            )
+        return pl.col(name).dt.epoch("s").cast(pl.Int64)
+    if dtype.is_integer():
+        return pl.col(name).cast(pl.Int64)
+    raise ValueError(
+        f"{owner} '{name}' has dtype {dtype}; expected epoch-second integers or a "
+        "timezone-aware Datetime column"
     )
 
-    order = [
-        name
-        for name in ("timestamp", "condition_id", "token_symbol")
-        if name in prepared.columns
-    ]
-    return prepared.sort(order, maintain_order=True)
+
+def _token_key_column(events: pl.DataFrame) -> pl.Expr:
+    """Per-fill token identity for the position ledger."""
+    if "condition_id" in events.columns and "token_symbol" in events.columns:
+        return (
+            pl.col("condition_id").cast(pl.Utf8)
+            + pl.lit("|")
+            + pl.col("token_symbol").cast(pl.Utf8)
+        )
+    for name in ("condition_id", "token_symbol"):
+        if name in events.columns:
+            return pl.col(name).cast(pl.Utf8)
+    return pl.lit("__all__")
+
+
+def _condition_key_column(events: pl.DataFrame) -> pl.Expr:
+    for name in ("condition_id", "token_symbol"):
+        if name in events.columns:
+            return pl.col(name).cast(pl.Utf8)
+    return pl.lit("__all__")
 
 
 def _settlement_column(events: pl.DataFrame) -> pl.Expr:
@@ -354,7 +432,11 @@ def _settlement_column(events: pl.DataFrame) -> pl.Expr:
 
 def _resolved_column(events: pl.DataFrame) -> pl.Expr:
     if "resolved_ts" in events.columns:
-        resolved = pl.col("resolved_ts").cast(pl.Int64, strict=False)
+        resolved = (
+            _epoch_seconds_column(events, "resolved_ts", "events")
+            if isinstance(events.schema["resolved_ts"], pl.Datetime)
+            else pl.col("resolved_ts").cast(pl.Int64, strict=False)
+        )
         if "resolved_ts_utc" in events.columns:
             return pl.coalesce(
                 resolved,
@@ -392,22 +474,107 @@ def _clv_column(events: pl.DataFrame, direction: pl.Expr) -> pl.Expr:
     return derived if derived is not None else pl.lit(None, dtype=pl.Float64)
 
 
-def _last_known_ts(prepared: pl.DataFrame, events: pl.DataFrame) -> int | None:
+def _last_known_ts(prepared: pl.DataFrame) -> int | None:
     """The latest instant the frame can observe: an event or a resolution.
 
-    Read off ``events`` rather than the filled subset so a wallet with no
-    forward fills still knows how far the tape reaches.
+    Read off the whole normalised tape, before the grid filter, so a wallet with
+    no forward fills still knows how far observation reaches.  A window ending
+    after this instant is censored; a market that merely resolves later is not.
     """
     stamps: list[int] = []
-    timestamp = events.get_column("timestamp")
-    highest = timestamp.max()
-    if highest is not None:
-        stamps.append(int(highest))
-    if "resolved_ts" in prepared.columns:
-        resolved = prepared.get_column("resolved_ts").drop_nulls()
-        if resolved.len():
-            stamps.append(int(resolved.max()))
+    for column in ("timestamp", "resolved_ts"):
+        values = prepared.get_column(column).drop_nulls()
+        if values.len():
+            stamps.append(int(values.max()))
     return max(stamps) if stamps else None
+
+
+def _with_position_ledger(fills: pl.DataFrame) -> pl.DataFrame:
+    """Replay each ``(wallet, token)`` position and price every fill.
+
+    The arithmetic is the one ``compute._clamped_token_flows`` and
+    ``_market_table`` use: a reflecting barrier at zero keeps the position
+    non-negative, so a sell only reduces held tokens.  The after-fill position
+    and cash basis are carried so a later window can read the state at any
+    cut-off without re-deriving it.
+
+    Emitted columns
+    ----------------
+    ``_position`` / ``_cash``
+        Held tokens and their signed cost basis *after* the fill.
+    ``_realised``
+        ``matched * (exec_price - average_cost)`` on sells, ``0.0`` on buys.
+    ``_naked``
+        Tokens a sell could not match against inventory (``0.0`` on buys).
+    ``_exposure`` / ``_eligible``
+        The fill's contribution to the window's notional base and whether it
+        has one at all -- a fully naked sell has neither.
+    """
+    group = ["wallet", "_token_key"]
+    if fills.height == 0:
+        return fills.with_columns(
+            pl.lit(0.0).alias("_position"),
+            pl.lit(0.0).alias("_cash"),
+            pl.lit(0.0).alias("_realised"),
+            pl.lit(0.0).alias("_naked"),
+            pl.lit(0.0).alias("_exposure"),
+            pl.lit(False).alias("_eligible"),
+            pl.lit(False).alias("_closes"),
+        )
+
+    ordered = fills.with_row_index("_seq").sort(
+        group + ["timestamp", "_seq"], maintain_order=True
+    )
+    signed = (
+        pl.when(pl.col("_dir") > 0.0)
+        .then(pl.col("_tokens"))
+        .otherwise(-pl.col("_tokens"))
+    )
+    quantity = signed.cum_sum().over(group)
+    floor = pl.min_horizontal(quantity.cum_min().over(group), pl.lit(0.0))
+    position = quantity - floor
+    previous = position.shift(1).over(group).fill_null(0.0)
+    delta = position - previous
+    # A sell can only reduce held tokens: ``matched`` is the reduction that
+    # actually happened, ``naked`` the part of the order that found no
+    # inventory and is therefore ignored.
+    matched = pl.when(signed < 0.0).then(-delta).otherwise(0.0)
+    naked = (
+        pl.when(signed < 0.0)
+        .then((-signed - matched).clip(lower_bound=0.0))
+        .otherwise(0.0)
+    )
+    cash_flow = (
+        pl.when(signed < 0.0)
+        .then(delta * pl.col("exec_price"))
+        .otherwise(pl.col("_tokens") * pl.col("exec_price"))
+    )
+    running_cash = cash_flow.cum_sum().over(group)
+    cash_before = running_cash.shift(1).over(group).fill_null(0.0)
+    average_cost = (
+        pl.when(previous > 0.0).then(cash_before / previous).otherwise(None)
+    )
+    realised = (
+        pl.when(signed < 0.0)
+        .then((-delta) * (pl.col("exec_price") - average_cost))
+        .otherwise(0.0)
+        .fill_null(0.0)
+    )
+    exposure = (
+        pl.when(signed < 0.0)
+        .then(-delta * pl.col("exec_price"))
+        .otherwise(pl.col("notional"))
+    )
+    closes = (signed < 0.0) & (-delta > 0.0)
+    return ordered.with_columns(
+        position.alias("_position"),
+        running_cash.alias("_cash"),
+        realised.alias("_realised"),
+        naked.alias("_naked"),
+        exposure.alias("_exposure"),
+        ((signed > 0.0) | closes).alias("_eligible"),
+        closes.alias("_closes"),
+    ).sort(["timestamp", "_seq"], maintain_order=True)
 
 
 def _wallet_slices(prepared: pl.DataFrame) -> dict[str, pl.DataFrame]:
@@ -423,28 +590,117 @@ def _wallet_slices(prepared: pl.DataFrame) -> dict[str, pl.DataFrame]:
 # ---------------------------------------------------------------------------
 
 
-def _window_fills(
-    wallet_fills: pl.DataFrame | None, snapshot_ts: int, window_end: int
-) -> pl.DataFrame | None:
-    """Fills placed AND resolved inside ``(snapshot_ts, window_end]``."""
+def _window_metrics(
+    wallet_fills: pl.DataFrame | None,
+    snapshot_ts: int,
+    window_end: int,
+    *,
+    diagnostics: bool = False,
+) -> dict[str, Any]:
+    """Everything one horizon needs from one wallet's fills.
+
+    Returns ``pnl`` (realised, closed round trips only), ``notional`` (the
+    eligible exposure base), ``n_fills``, ``n_naked_sells``, ``n_unresolved``,
+    and, when ``diagnostics`` is set, ``clv`` and ``path`` -- the
+    ``(timestamp, pnl)`` steps the drawdown walks.
+    """
+    metrics: dict[str, Any] = {
+        "pnl": 0.0,
+        "notional": 0.0,
+        "n_fills": 0,
+        "n_naked_sells": 0,
+        "n_unresolved": 0,
+        "clv": None,
+        "path": [],
+        "has_outcome": False,
+    }
     if wallet_fills is None or wallet_fills.height == 0:
-        return None
-    window = wallet_fills.filter(
-        (pl.col("timestamp") > snapshot_ts)
-        & (pl.col("timestamp") <= window_end)
-        & pl.col("resolved_ts").is_not_null()
-        & (pl.col("resolved_ts") > snapshot_ts)
-        & (pl.col("resolved_ts") <= window_end)
-        & pl.col("_pnl").is_not_null()
+        return metrics
+
+    # Fills up to the window end establish the position state; only the ones
+    # after the snapshot are the window's exposure.
+    history = wallet_fills.filter(pl.col("timestamp") <= window_end)
+    in_window = history.filter(pl.col("timestamp") > snapshot_ts)
+    if in_window.height == 0:
+        return metrics
+
+    state = history.group_by("_token_key").agg(
+        pl.col("_position").last().alias("_pos_end"),
+        pl.col("_cash").last().alias("_cash_end"),
+        pl.col("_settlement").max().alias("_settlement"),
+        pl.col("resolved_ts").max().alias("_resolved_ts"),
     )
-    return window if window.height else None
+    traded = in_window.group_by("_token_key").agg(
+        pl.col("_condition_key").last().alias("_condition_key"),
+        pl.col("_realised").sum().alias("_pnl_in"),
+        pl.col("_exposure").filter(pl.col("_eligible")).sum().alias("_notional_in"),
+        pl.col("_eligible").sum().alias("_n_fills"),
+        (pl.col("_naked") > 0.0).sum().alias("_n_naked"),
+        pl.col("_closes").sum().alias("_n_closes"),
+    )
+    joined = traded.join(state, on="_token_key", how="left").with_columns(
+        # Held at the window end and settled inside it: the round trip is
+        # completed by resolution, so the remaining position is marked at
+        # settlement.
+        (
+            (pl.col("_pos_end") > 0.0)
+            & pl.col("_settlement").is_not_null()
+            & pl.col("_resolved_ts").is_not_null()
+            & (pl.col("_resolved_ts") > snapshot_ts)
+            & (pl.col("_resolved_ts") <= window_end)
+        ).alias("_settled"),
+        (
+            pl.col("_resolved_ts").is_null() | (pl.col("_resolved_ts") > window_end)
+        ).alias("_unresolved"),
+    )
+    joined = joined.with_columns(
+        pl.when(pl.col("_settled"))
+        .then(
+            pl.col("_pos_end").fill_null(0.0)
+            * (
+                pl.col("_settlement")
+                - pl.col("_cash_end") / pl.col("_pos_end")
+            )
+        )
+        .otherwise(0.0)
+        .alias("_mark")
+    )
+
+    metrics["pnl"] = float(joined["_pnl_in"].sum() + joined["_mark"].sum())
+    metrics["notional"] = float(joined["_notional_in"].sum())
+    metrics["n_fills"] = int(joined["_n_fills"].sum())
+    metrics["n_naked_sells"] = int(joined["_n_naked"].sum())
+    metrics["n_unresolved"] = int(
+        joined.filter(pl.col("_unresolved"))["_condition_key"].n_unique()
+    )
+    metrics["has_outcome"] = bool(
+        int(joined["_n_closes"].sum()) or bool(joined["_settled"].any())
+    )
+    if not diagnostics:
+        return metrics
+
+    path = [
+        (int(ts), float(pnl))
+        for ts, pnl in in_window.filter(pl.col("_closes"))
+        .select("timestamp", "_realised")
+        .rows()
+    ]
+    for ts, pnl in (
+        joined.filter(pl.col("_settled")).select("_resolved_ts", "_mark").rows()
+    ):
+        path.append((int(ts), float(pnl)))
+    path.sort()
+    metrics["path"] = path
+    metrics["clv"] = _window_clv(in_window)
+    return metrics
 
 
-def _window_roi(window: pl.DataFrame) -> float | None:
-    notional = float(window["notional"].sum())
-    if notional <= 0.0:
+def _window_roi(window: dict[str, Any]) -> float | None:
+    """Realised PnL over the exposure base, null when nothing was realised."""
+    notional = float(window["notional"])
+    if notional <= 0.0 or not window["has_outcome"]:
         return None
-    return float(window["_pnl"].sum()) / notional
+    return float(window["pnl"]) / notional
 
 
 def _window_clv(window: pl.DataFrame) -> float | None:
@@ -460,14 +716,15 @@ def _window_clv(window: pl.DataFrame) -> float | None:
     return weighted / total
 
 
-def _window_drawdown(window: pl.DataFrame) -> float:
-    notional = float(window["notional"].sum())
-    if notional <= 0.0:
-        return 0.0
+def _path_drawdown(window: dict[str, Any]) -> float | None:
+    """Peak-to-trough of the realised PnL path, as a fraction of notional."""
+    notional = float(window["notional"])
+    if notional <= 0.0 or not window["path"]:
+        return None
     cumulative = 0.0
     peak = 0.0
     worst = 0.0
-    for pnl in window["_pnl"].to_list():
+    for _, pnl in window["path"]:
         cumulative += float(pnl)
         peak = max(peak, cumulative)
         worst = max(worst, peak - cumulative)
@@ -486,6 +743,8 @@ _TARGET_DTYPES: dict[str, pl.DataType] = {
     "forward_max_drawdown": pl.Float64,
     "forward_notional_usd": pl.Float64,
     "n_forward_fills": pl.Int64,
+    "n_naked_sells": pl.Int64,
+    "n_unresolved": pl.Int64,
 }
 
 
@@ -507,6 +766,9 @@ def _target_columns(
         ordered[f"censored_{horizon}d"] = pl.Series(
             columns[f"censored_{horizon}d"], dtype=pl.Boolean
         )
+        for prefix in ("n_unresolved", "n_naked_sells"):
+            name = f"{prefix}_{horizon}d"
+            ordered[name] = pl.Series(columns[name], dtype=pl.Int64)
     for name in (
         f"forward_clv_{PRIMARY_HORIZON_DAYS}d",
         f"forward_max_drawdown_{PRIMARY_HORIZON_DAYS}d",

@@ -211,7 +211,14 @@ def settlement_version() -> str:
 
 
 def factor_data_version() -> str:
-    """Version of the top-trader factor inputs: tape, results and lifecycle.
+    """Version of the top-trader factor inputs: tape, results, markets and lifecycle.
+
+    ``config.MARKETS`` carries each condition's ``end_date``, which is a term of
+    the ``resolved_ts`` lower bound; a markets edit therefore changes the derived
+    event rows and must change this version too, so the wallet-event cache
+    (``trader_tape_events.meta.json`` stores this version) is rebuilt instead of
+    silently reused.  Its row count and ``end_date`` coverage are part of the
+    fingerprint, matching the timestamp coverage hashed for the tape.
 
     The lifecycle artifact is generated under ``var/`` and may not exist on a
     clean checkout, so it is hashed only when present.  An absent lifecycle
@@ -221,6 +228,7 @@ def factor_data_version() -> str:
     datasets: list[tuple[Path, str | None]] = [
         (config.FOOTBALL_TAPE, "timestamp"),
         (config.MARKETS_RESULTS, None),
+        (config.MARKETS, "end_date"),
     ]
     if config.LIFECYCLE_PATH.exists():
         datasets.append((config.LIFECYCLE_PATH, None))

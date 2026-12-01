@@ -7,6 +7,7 @@ from the fixture's explicit fills, lifecycle and settlement rows.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -912,3 +913,49 @@ def test_wallet_inventory_completeness_keeps_an_empty_contract() -> None:
         "naked_share": pl.Float64,
         "cause": pl.Utf8,
     }
+
+
+def test_event_cache_gate_rebuilds_when_the_markets_fingerprint_changes(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A markets edit moves ``factor_data_version``, so the cache is rebuilt.
+
+    ``resolved_ts`` reads ``config.MARKETS.end_date``; the on-disk event cache
+    keys its reuse decision on ``factor_data_version`` (stored in the sidecar),
+    so the markets input must invalidate a cache built from other markets.
+    """
+    from backend import config
+    from backend.data.factors import store as store_module
+    from backend.data.versions import factor_data_version
+
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    store_module._ensure_events_cache()
+    baseline = factor_data_version()
+
+    calls: list[int] = []
+    real_extract = store_module.extract_wallet_events_to_parquet
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real_extract(*args, **kwargs)
+
+    monkeypatch.setattr(store_module, "extract_wallet_events_to_parquet", counting)
+
+    # Unchanged markets: the gate accepts the cache without re-extracting.
+    store_module._ensure_events_cache()
+    assert calls == []
+
+    # A markets edit that only moves the published end_date later.
+    markets = Path(config.MARKETS)
+    later = pl.read_parquet(markets).with_columns(
+        (pl.col("end_date") + pl.duration(days=1)).alias("end_date")
+    )
+    later.write_parquet(markets)
+    edited = factor_data_version()
+    assert edited != baseline
+
+    store_module._ensure_events_cache()
+    assert calls
+    payload = json.loads(store_module._events_meta_path(cache).read_text())
+    assert payload["data_version"] == edited
+

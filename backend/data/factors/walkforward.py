@@ -34,12 +34,12 @@ yields a null ROI and a null CLV, and a wallet without a shrunk CLV can never
 be classified A2/A3.
 
 Both frames carry provenance — the resolved ``tape_path``, ``settlement_path``,
-``lifecycle_path`` and ``results_path`` they were built from plus the
-``data_version`` of exactly those files — so a panel and a forward frame built
-from different inputs can never be silently joined.  ``forward_returns``
-refuses a panel whose provenance disagrees with the sources it is about to
-read, including when the two frames name the same paths but the content behind
-them changed (the ``data_version`` comparison).
+``lifecycle_path``, ``results_path`` and ``markets_path`` they were built from
+plus the ``data_version`` of exactly those files — so a panel and a forward
+frame built from different inputs can never be silently joined.
+``forward_returns`` refuses a panel whose provenance disagrees with the sources
+it is about to read, including when the two frames name the same paths but the
+content behind them changed (the ``data_version`` comparison).
 """
 
 from __future__ import annotations
@@ -74,6 +74,7 @@ from .leaderboards import (
     _month_index,
     month_ends_between,
 )
+from .tape import _as_frame, _resolution_times
 
 
 BUILDER_VERSION = "walk_forward_cohorts_v1"
@@ -107,6 +108,7 @@ PROVENANCE_COLUMNS: tuple[str, ...] = (
     "settlement_path",
     "lifecycle_path",
     "results_path",
+    "markets_path",
     "data_version",
 )
 
@@ -217,11 +219,19 @@ def _empty_forward_fill_part() -> pl.DataFrame:
     """One bucket's empty fill aggregate, including the internal denominator.
 
     ``_sell_notional_usd`` is the total sell flow of the bucket; it never leaves
-    :func:`_forward_aggregates`, where it becomes ``forward_naked_share``.
+    :func:`_forward_aggregates`, where it becomes ``forward_naked_share``.  Every
+    column :func:`_bucket_aggregates` produces for a non-empty bucket is
+    declared here too, with the same dtype: an empty bucket part is concatenated
+    with the others and then joined against the settlement marks, so a missing
+    column (or a ``wallet`` that is a name instead of the ledger's integer code)
+    would raise instead of contributing no rows.
     """
     return pl.DataFrame(
         schema={
-            "wallet": pl.Utf8,
+            # ``_prepared_forward`` codes the wallet address as ``UInt32``; the
+            # empty part has to carry the same key dtype or it cannot concat
+            # with a real bucket or join the names back on.
+            "wallet": pl.UInt32,
             "month_index": pl.Int32,
             "forward_fills": pl.Int64,
             "forward_naked_sells": pl.Int64,
@@ -229,6 +239,10 @@ def _empty_forward_fill_part() -> pl.DataFrame:
             "forward_naked_tokens": pl.Float64,
             "forward_naked_notional_usd": pl.Float64,
             "_sell_notional_usd": pl.Float64,
+            "forward_notional_usd": pl.Float64,
+            "forward_realised_usd": pl.Float64,
+            "forward_clv_weighted": pl.Float64,
+            "forward_clv_notional": pl.Float64,
         }
     )
 
@@ -281,26 +295,30 @@ def _provenance(
     settlement_path: Path | str | pl.DataFrame | None,
     lifecycle_path: Path | str | pl.DataFrame | None,
     results_path: Path | str | pl.DataFrame | None = None,
+    markets_path: Path | str | pl.DataFrame | None = None,
 ) -> dict[str, str | None]:
     """Resolved source paths plus the content version of those sources.
 
     ``data_version`` is the shared :func:`backend.data.versions.compute_version`
     fingerprint over exactly the files this module reads: the tape, the
-    lifecycle artifact, the settlement artifact and the Polymarket results
+    lifecycle artifact, the settlement artifact, the Polymarket results
     table (``config.MARKETS_RESULTS``, the same dataset
     :func:`backend.data.versions.factor_data_version` hashes and
-    ``_settlement_map`` reads).  It is computed over the paths the call actually
+    ``_settlement_map`` reads) and the Polymarket markets table
+    (``config.MARKETS``, whose ``end_date`` sets the ``resolved_ts`` the
+    forward window is cut on).  It is computed over the paths the call actually
     resolves — the caller's overrides, not the ``config`` defaults — so a
     custom-source panel is never labelled with the default data version.
 
-    The results default is read off ``config`` at call time rather than captured
-    at import, so a caller (or a test) that overrides the default is hashed as
-    read instead of as imported.
+    The results and markets defaults are read off ``config`` at call time
+    rather than captured at import, so a caller (or a test) that overrides the
+    default is hashed as read instead of as imported.
     """
     tape = _resolved_path(tape_path, config.FOOTBALL_TAPE)
     lifecycle = _resolved_path(lifecycle_path, config.LIFECYCLE_PATH)
     settlement = _resolved_path(settlement_path, config.SETTLEMENT_PATH)
     results = _resolved_path(results_path, config.POLYMARKET_MARKETS)
+    markets = _resolved_path(markets_path, config.MARKETS)
     datasets: list[tuple[Path, str | None]] = []
     if tape is not None:
         datasets.append((tape, "timestamp"))
@@ -310,11 +328,14 @@ def _provenance(
         datasets.append((settlement, None))
     if results is not None:
         datasets.append((results, None))
+    if markets is not None:
+        datasets.append((markets, None))
     return {
         "tape_path": str(tape) if tape is not None else None,
         "settlement_path": str(settlement) if settlement is not None else None,
         "lifecycle_path": str(lifecycle) if lifecycle is not None else None,
         "results_path": str(results) if results is not None else None,
+        "markets_path": str(markets) if markets is not None else None,
         "data_version": compute_version(datasets, BUILDER_VERSION),
     }
 
@@ -352,6 +373,7 @@ def _check_panel_provenance(
         "settlement_path",
         "lifecycle_path",
         "results_path",
+        "markets_path",
     )
     for column in path_columns:
         if column not in panel.columns:
@@ -792,25 +814,89 @@ def build_wallet_month_panel(
 # ---------------------------------------------------------------------------
 
 
+def _explicit_resolution(
+    *,
+    tape_path: Path | str | pl.DataFrame | None,
+    lifecycle_path: Path | str | pl.DataFrame | None,
+    markets_path: Path | str | pl.DataFrame | None,
+) -> pl.DataFrame:
+    """``condition_id -> resolved_ts`` from the markets table the caller named.
+
+    :func:`backend.data.factors.leaderboards._compact_events` derives the
+    resolution instant from ``config.MARKETS``; a caller that names a different
+    markets table must not silently get the ambient one, so the tape's
+    resolution columns are re-read and
+    :func:`backend.data.factors.tape._resolution_times` is re-run with the
+    explicit table.  Only the four columns that rule needs are read, never the
+    tape's full 33-column contract, and the frame carries the same
+    ``condition_id``/``resolved_ts`` pair ``_compact_events`` joins on.
+    """
+    if isinstance(tape_path, pl.DataFrame):
+        tape = tape_path
+    else:
+        path = Path(config.FOOTBALL_TAPE) if tape_path is None else Path(tape_path)
+        if not path.exists():
+            raise FileNotFoundError(
+                f"football moneyline tape not found at {path}; register the "
+                "dataset before the factor model reads it "
+                "(see docs/DATA_REGISTER.md)"
+            )
+        available = set(pl.scan_parquet(path).collect_schema().names())
+        columns = [
+            column
+            for column in ("condition_id", "match_key", "timestamp", "event_date")
+            if column in available
+        ]
+        tape = pl.read_parquet(path, columns=columns)
+    missing = sorted(
+        {"condition_id", "match_key", "timestamp"}.difference(tape.columns)
+    )
+    if missing:
+        raise ValueError(
+            f"football moneyline tape is missing required columns: {missing}"
+        )
+    if "event_date" not in tape.columns:
+        tape = tape.with_columns(pl.lit(None, dtype=pl.Date).alias("event_date"))
+    lifecycle = _as_frame(
+        lifecycle_path, name="match lifecycle", default=config.LIFECYCLE_PATH
+    )
+    markets = _as_frame(markets_path, name="polymarket markets", default=config.MARKETS)
+    return _resolution_times(
+        tape.select("condition_id", "match_key", "timestamp", "event_date"),
+        lifecycle if lifecycle.height else None,
+        markets,
+    )
+
+
 def _load_events(
     tape_path: Path | str | pl.DataFrame | None,
     *,
     settlement_path: Path | str | pl.DataFrame | None = None,
     lifecycle_path: Path | str | pl.DataFrame | None = None,
+    markets_path: Path | str | pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Per-fill events with settlement, resolution time and CLV.
 
     The canonical wallet-event cache is used only when it is provably current
-    for the sources this call reads; a custom tape, settlement or lifecycle
-    input therefore disables the cache and the same Polars extraction the
-    monthly leaderboards use runs on the caller's inputs.  Only the columns the
-    forward window needs are kept.
+    for the sources this call reads; a custom tape, settlement, lifecycle or
+    markets input therefore disables the cache and the same Polars extraction
+    the monthly leaderboards use runs on the caller's inputs.  Only the columns
+    the forward window needs are kept.
+
+    ``markets_path`` names the markets table the resolution instant is derived
+    from.  When it is given, ``resolved_ts`` is recomputed from that table (see
+    :func:`_explicit_resolution`) instead of keeping the ambient
+    ``config.MARKETS`` value ``_compact_events`` already joined.
     """
-    cache = _event_cache_path(
-        tape_path=tape_path,
-        lifecycle_path=lifecycle_path,
-        settlement_path=settlement_path,
-        results_path=None,
+    cache = (
+        _event_cache_path(
+            tape_path=tape_path,
+            lifecycle_path=lifecycle_path,
+            settlement_path=settlement_path,
+            results_path=None,
+        )
+        if markets_path is None
+        else None
     )
     base = (
         "wallet",
@@ -853,6 +939,19 @@ def _load_events(
             .otherwise(pl.lit("NO"))
             .alias("token_symbol")
         ).drop("is_yes")
+    if markets_path is not None and frame.height:
+        # The caller named the markets table, so its ``end_date`` — not the
+        # configured one — sets when each outcome became knowable.
+        resolution = _explicit_resolution(
+            tape_path=tape_path,
+            lifecycle_path=lifecycle_path,
+            markets_path=markets_path,
+        )
+        frame = frame.drop("resolved_ts").join(
+            resolution.select("condition_id", "resolved_ts"),
+            on="condition_id",
+            how="left",
+        )
     return frame.select(*[pl.col(column) for column in base], pl.col("token_symbol"))
 
 
@@ -1329,7 +1428,10 @@ def _forward_aggregates(
         if mark_frames
         else pl.DataFrame(
             schema={
-                "wallet": pl.Utf8,
+                # The wallet is the ledger's ``UInt32`` code, never a name, so
+                # this empty placeholder joins an empty fill part and a real
+                # fill part alike.
+                "wallet": pl.UInt32,
                 "month_index": pl.Int32,
                 "forward_mark_usd": pl.Float64,
             }
@@ -1411,6 +1513,7 @@ def forward_returns(
     horizon_months: int = 1,
     settlement_path: Path | str | pl.DataFrame | None = None,
     lifecycle_path: Path | str | pl.DataFrame | None = None,
+    markets_path: Path | str | pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Realised forward PnL, ROI and CLV for every cohort member per month end.
 
@@ -1428,13 +1531,17 @@ def forward_returns(
     ``forward_naked_share``, and a position still open at the window end is
     marked at settlement.
 
-    ``tape_path``, ``settlement_path`` and ``lifecycle_path`` are the sources
-    the fills, settlement and resolution time come from; they default to the
-    configured datasets, so a custom-source panel must name the same custom
-    sources here.  When the panel records provenance that disagrees with these
-    resolved sources — including a ``data_version`` that no longer matches the
-    content behind the same paths — the call raises instead of mixing two
-    sources into one forward frame.
+    ``tape_path``, ``settlement_path``, ``lifecycle_path`` and ``markets_path``
+    are the sources the fills, settlement and resolution time come from; they
+    default to the configured datasets, so a custom-source panel must name the
+    same custom sources here.  ``markets_path`` names the markets table whose
+    ``end_date`` sets ``resolved_ts`` — the instant the forward window is cut
+    on — so a run is never scored against a resolution instant derived from a
+    table it did not name; when omitted the configured ``config.MARKETS`` is
+    used, exactly as before.  When the panel records provenance that disagrees
+    with these resolved sources — including a ``data_version`` that no longer
+    matches the content behind the same paths — the call raises instead of
+    mixing two sources into one forward frame.
     """
     if horizon_months < 1:
         raise ValueError("horizon_months must be at least 1")
@@ -1446,6 +1553,7 @@ def forward_returns(
         tape_path=tape_path,
         settlement_path=settlement_path,
         lifecycle_path=lifecycle_path,
+        markets_path=markets_path,
     )
     _check_panel_provenance(panel, provenance)
     if panel.height == 0:
@@ -1456,6 +1564,7 @@ def forward_returns(
             tape_path,
             settlement_path=settlement_path,
             lifecycle_path=lifecycle_path,
+            markets_path=markets_path,
         ),
         horizon_months=horizon_months,
     )

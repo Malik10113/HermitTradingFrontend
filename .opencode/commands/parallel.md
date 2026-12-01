@@ -16,5 +16,10 @@ Enforce its context-discipline rules:
 - Use `opencode-go/deepseek-v4.1-flash#high` (`recon`, `implementer`, `reviewer`) for all non-orchestration subagents.
 - Partition recon scopes with zero overlap and cap recon reports at ≤ 1,500 tokens (extended notes on disk).
 - Cap executor reports at ≤ 500 tokens (detailed notes on disk).
+- Give every atom a `budget_s` (plan field 6 and the brief's `## Budget`); supervise in flight with
+  `node .opencode/skills/parallel/scripts/watch_run.mjs <run> --plan <run>/plan.tsv`.
+- On `INTERVENE` (overdue, silent, or scope drift): `STEER` the same `sessionID` once with a ≤ 120-word
+  directive, then `NARROW` a fresh executor to a smaller write set, then `SPLIT` or `ABANDON`. Never copy
+  a child's transcript, report, or diff into your context or a successor's prompt — hand off `path:line`.
 - Avoid re-reading unchanged files; use `trail` tools and concise diffs.
 - When this objective finishes, write a compact `docs/SESSION_MASTER_YYYY-MM-DD_<TOPIC>.md` and recommend a fresh session before starting any unrelated objective.

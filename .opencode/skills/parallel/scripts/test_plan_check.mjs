@@ -108,7 +108,36 @@ test("comments and blank lines are ignored", () => {
 test("malformed line exits 2", () => {
   const { code, out } = run(plan("F1-E1\t1\tatom\tpl/core.py"));
   assert.equal(code, malformed, out);
-  assert.match(out, /expected 5 tab-separated fields/);
+  assert.match(out, /expected 5 or 6 tab-separated fields/);
+});
+
+test("optional budget_s is accepted", () => {
+  const { code, out } = run(plan("F1-E1\t1\tatom\t-\tpl/core.py\t900"));
+  assert.equal(code, okExit, out);
+});
+
+test("non-integer budget_s is malformed", () => {
+  const { code, out } = run(plan("F1-E1\t1\tatom\t-\tpl/core.py\t9m"));
+  assert.equal(code, malformed, out);
+  assert.match(out, /budget_s must be a whole number/);
+});
+
+test("budget_s below the floor is malformed", () => {
+  const { code, out } = run(plan("F1-E1\t1\tatom\t-\tpl/core.py\t30"));
+  assert.equal(code, malformed, out);
+  assert.match(out, /between 60 and 14400/);
+});
+
+test("budget_s above the ceiling is malformed", () => {
+  const { code, out } = run(plan("F1-E1\t1\tatom\t-\tpl/core.py\t20000"));
+  assert.equal(code, malformed, out);
+  assert.match(out, /between 60 and 14400/);
+});
+
+test("a seventh field is malformed", () => {
+  const { code, out } = run(plan("F1-E1\t1\tatom\t-\tpl/core.py\t900\textra"));
+  assert.equal(code, malformed, out);
+  assert.match(out, /expected 5 or 6/);
 });
 
 test("bad wave value", () => {

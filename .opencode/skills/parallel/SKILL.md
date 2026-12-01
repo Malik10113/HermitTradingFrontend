@@ -33,6 +33,11 @@ All non-orchestration subagents (`recon`, `implementer`, `reviewer`, `explore`, 
 **DeepSeek V4.1 Flash 1017** (`opencode-go/deepseek-v4.1-flash#high`). Never spend the
 orchestrator's model on a child session.
 
+Model choice is per **attempt**, not per session: attempt 1 always uses the pinned flash model.
+Only a second attempt on the *same atom* may name a stronger model, and that attempt must also
+carry a narrower write set; record `model` on the ledger task. Never swap models mid-attempt and
+never escalate a third time without splitting the atom first.
+
 ## Gate — run before anything else
 
 Parallelize only if **all four** hold:
@@ -79,6 +84,37 @@ Context accumulation is the main driver of orchestration cost. Keep working stat
      unresolved issues, and next steps, then **stop and recommend a fresh session** before
      starting a new objective or unrelated feature work.
 
+## Supervision — budgets, steering, intervention
+
+A dispatched child does not stream progress back to the master, so supervision works from
+bounded state on disk, never by absorbing the child's transcript.
+
+- **Budget every atom.** `plan.tsv` field 6 (`budget_s`) and the brief's `## Budget` both carry
+  the wall-clock cap. Defaults: 600 s docs, 900 s single-file atom, 1800 s multi-file atom;
+  ceiling 14 400 s. An atom without a budget is not dispatch-ready.
+- **Checkpoints.** The executor appends a `PROGRESS` line to its report file before every command
+  it expects to run longer than 60 s, and after each completed step. That file's mtime is the
+  only liveness signal the master reads.
+- **Watch.** Between dispatches and on every report, run
+  `node scripts/watch_run.mjs /tmp/opencode/parallel/<run> --plan <run>/plan.tsv`. It reads
+  `ledger.json` and report-file mtimes, and prints `HOLD` or `INTERVENE` with the overdue or
+  stalled task.
+- **Intervene in this order, at most twice per atom:**
+  1. `STEER` — continue the *same* `sessionID` with a directive of ≤ 120 words: the fact, the
+     boundary, the single next command or file, and the report line expected. The child keeps its
+     own context; the master imports none of it.
+  2. `NARROW` — order a stop-and-report, discard the branch, and re-brief a **fresh** executor
+     with a smaller write set. The fresh child gets the brief and `path:line` facts, never the
+     predecessor's prose.
+  3. `SPLIT` — apply the split ladder (protocol, Phase 1) to the failing atom.
+  4. `ABANDON` — remove the worktree, mark the task `abandoned` with the cause, re-plan.
+- **Triggers:** elapsed > 1.5 × budget; two steers with no commit; report silent past
+  `--stale-s`; `git status` in the worktree showing a path outside the write set; the same command
+  failing twice.
+- **Context hygiene.** Copying a child's transcript or report into another child's prompt is a
+  defect: it re-imports the drift the re-brief exists to remove. Reconstruct the handoff from
+  `path:line`, the contract, and the acceptance command.
+
 ## Worktrees and non-negotiables
 
 - **Tier A (default):** one bootstrapped worktree per writer (`git switch -c pll/<run>/<task>` first;
@@ -94,6 +130,12 @@ Context accumulation is the main driver of orchestration cost. Keep working stat
 - Do not dispatch without a brief on disk or before `node scripts/plan_check.mjs <plan.tsv>`
   passes (R1: wave-1 has no cross-atom imports; R2: facade with ≥3 imports is wave 2 and
   docs-free; R3: disjoint write sets; R4: docs in wave 1).
+- Do not dispatch an atom without a `budget_s` (plan field 6 and the brief's `## Budget`). A
+  brief that authorizes a full-dataset build or any command expected to exceed 60 s must name
+  the `timeout`, the expected peak RSS, and the artifact it may write.
+- Do not leave a dispatched atom unsupervised: run `watch_run.mjs` between dispatches and steer,
+  narrow, split or abandon on the triggers above rather than waiting for a report that may never
+  come.
 - Scope executor tests to touched domains only (`scripts/test_domains.sh --domain <d> [--fast]`);
   never `--all` or `--changed` in a subagent. A `skip` or `nothing to run` is `BLOCKED`, not a
   pass. The master runs `--all` before a wave merges.
@@ -112,4 +154,5 @@ Context accumulation is the main driver of orchestration cost. Keep working stat
 | `references/executor-brief.md` | Writing an atomic task brief (`≤ 500`-token report budget) |
 | `references/reviewer-brief.md` | Dispatching a wave reviewer |
 | `references/ledger-and-reports.md` | Creating or updating `ledger.json`, `plan.tsv`, or reports |
-| `scripts/plan_check.mjs` | Validating `plan.tsv` before dispatch |
+| `scripts/plan_check.mjs` | Validating `plan.tsv` before dispatch (incl. optional `budget_s`) |
+| `scripts/watch_run.mjs` | Supervising in-flight atoms: `HOLD` / `INTERVENE`, no transcript read |

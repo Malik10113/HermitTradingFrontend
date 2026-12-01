@@ -16,6 +16,21 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-01  Orchestrator supervision: per-atom budgets, watchdog, bounded steering
+
+- **Changed:** `plan.tsv` takes an optional sixth field `budget_s` (validated by
+  `plan_check.mjs`); new `watch_run.mjs` reports `HOLD|INTERVENE` from `ledger.json` and
+  report-file mtimes; `SKILL.md`, `protocol.md` (Phase 3.5), all brief templates, and the
+  `defer` clause in `AGENTS.md` now define a STEER → NARROW → SPLIT → ABANDON ladder, a
+  `PROGRESS` checkpoint line, and per-attempt model escalation.
+- **Why:** a dispatched executor can run for an hour at 8 GB without the master noticing, and
+  the only remedy left was reading its transcript — which re-imports the drift. Supervision
+  needed bounded on-disk state and a rule that keeps child context on the child.
+- **Measured:** `node scripts/test_plan_check.mjs` 27/27, `node scripts/test_watch_run.mjs`
+  10/10. No behavioural change to factor code; docs and skill scripts only.
+- **Notes:** the watchdog reads ledger fields and `stat()` only — never a subagent transcript.
+  Intervening on an overdue atom is explicitly orchestration, so it is allowed under `defer`.
+
 ## 2026-12-01  Materialise the 18-factor panel, fit and v2 leaderboards
 
 - **Changed:** The factor build now assembles the regression design matrix

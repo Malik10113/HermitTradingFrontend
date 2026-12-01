@@ -30,9 +30,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import polars as pl
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from backend.config import TRADER_TAPE_EVENTS_PATH
+from backend.data.factors import MID_BAND_PRICE_HIGH, MID_BAND_PRICE_LOW
 from backend.data.microstructure import DEFAULT_BATCH_ROWS, iter_event_batches
 
 __all__ = [
@@ -49,9 +51,15 @@ MARKOUT_WINDOWS_S: tuple[int, ...] = (60, 300, 1800, 3600, 21600)
 #: Column suffix used for the settlement reference (not a time window).
 SETTLEMENT_LABEL = "settlement"
 
-#: Price band edges for :func:`roi_by_regime`.  Six edges produce seven bands:
-#: two tails (``<=0.05``, ``>0.95``) and five interior bands.
-PRICE_BAND_EDGES: tuple[float, ...] = (0.05, 0.30, 0.35, 0.65, 0.70, 0.95)
+#: Price band edges for :func:`roi_by_regime`: a low tail, the two edges of the
+#: frozen mid band (``MID_BAND_PRICE_LOW``/``MID_BAND_PRICE_HIGH``, inclusive on
+#: both ends) and a high tail.  Four edges produce five bands.
+PRICE_BAND_EDGES: tuple[float, ...] = (
+    0.05,
+    MID_BAND_PRICE_LOW,
+    MID_BAND_PRICE_HIGH,
+    0.95,
+)
 
 #: Candidate names of the epoch-time column, in priority order.  The tape calls
 #: it ``timestamp``; a projected research frame calls it ``ts``.
@@ -268,12 +276,23 @@ def compute_markouts(
 
 
 def _band_labels(edges: Sequence[float]) -> list[str]:
-    """Labels for right-closed bands (n edges → n+1 bands)."""
+    """Labels for the band partition (n edges → n+1 bands).
+
+    Boundary rule: an edge is owned by the band **below** it (right-closed),
+    except the mid band's lower edge (``MID_BAND_PRICE_LOW``), which is owned by
+    the mid band so the mid band is closed at both ends.  The mid band's upper
+    edge is right-closed already, so a value exactly on a shared edge lands in
+    the mid band and no value is dropped.
+    """
     labels: list[str] = []
     previous: float | None = None
     for edge in edges:
         if previous is None:
             labels.append(f"<={edge:.2f}")
+        elif previous == MID_BAND_PRICE_LOW:
+            labels.append(f"[{previous:.2f},{edge:.2f}]")
+        elif edge == MID_BAND_PRICE_LOW:
+            labels.append(f"({previous:.2f},{edge:.2f})")
         else:
             labels.append(f"({previous:.2f},{edge:.2f}]")
         previous = edge
@@ -282,11 +301,23 @@ def _band_labels(edges: Sequence[float]) -> list[str]:
 
 
 def _price_band(edges: Sequence[float]) -> pl.Expr:
-    """Right-closed price band label for ``exec_price`` (null stays null)."""
+    """Price band label for ``exec_price`` (null stays null).
+
+    The mid band ``[MID_BAND_PRICE_LOW, MID_BAND_PRICE_HIGH]`` is inclusive at
+    both ends; every other band is open on the side facing it, so the bands
+    partition the price axis and ``0.30`` is a mid-band fill, not a low-band one.
+    """
     labels = _band_labels(edges)
-    expression = pl.when(pl.col("exec_price").is_null()).then(pl.lit(None, dtype=pl.Utf8))
-    for index, edge in enumerate(edges):
-        expression = expression.when(pl.col("exec_price") <= edge).then(
+    price = pl.col("exec_price")
+    expression = pl.when(price.is_null()).then(pl.lit(None, dtype=pl.Utf8))
+    expression = expression.when(price <= edges[0]).then(
+        pl.lit(labels[0], dtype=pl.Utf8)
+    )
+    for index in range(1, len(edges)):
+        lower, upper = edges[index - 1], edges[index]
+        lower_ok = price >= lower if lower == MID_BAND_PRICE_LOW else price > lower
+        upper_ok = price < upper if upper == MID_BAND_PRICE_LOW else price <= upper
+        expression = expression.when(lower_ok & upper_ok).then(
             pl.lit(labels[index], dtype=pl.Utf8)
         )
     return expression.otherwise(pl.lit(labels[-1], dtype=pl.Utf8))
@@ -308,9 +339,20 @@ def _stream_columns(names: Sequence[str]) -> tuple[list[str], str]:
 
 
 def _empty_markout_frame(
-    columns: Sequence[str], windows: Sequence[int], include_settlement: bool
+    schema: pa.Schema,
+    columns: Sequence[str],
+    windows: Sequence[int],
+    include_settlement: bool,
 ) -> pl.DataFrame:
-    frame = pl.DataFrame({name: [] for name in columns})
+    """Zero-row markout frame carrying the populated path's dtypes.
+
+    The keys keep the tape's own arrow dtypes rather than defaulting to
+    ``Null``, so an empty tape yields exactly the schema a non-empty one does.
+    """
+    selected = pa.schema([schema.field(name) for name in columns])
+    frame = pl.from_arrow(pa.Table.from_batches([], schema=selected))
+    if not isinstance(frame, pl.DataFrame):  # pragma: no cover - a Table is a frame
+        raise TypeError(f"expected a DataFrame from the tape schema, got {type(frame)!r}")
     for window in windows:
         frame = frame.with_columns(
             pl.lit(None, dtype=pl.Float64).alias(f"markout_{window}s")
@@ -351,7 +393,8 @@ def compute_markouts_from_tape(
     if not path.exists():
         raise FileNotFoundError(f"trader tape events not found: {path}")
 
-    names = list(pq.ParquetFile(path).schema_arrow.names)
+    schema = pq.ParquetFile(path).schema_arrow
+    names = list(schema.names)
     needed, time_column = _stream_columns(names)
     requested = set(columns or []) | set(needed)
     # Keep the tape's own column order so a streamed frame and the in-memory
@@ -470,7 +513,7 @@ def compute_markouts_from_tape(
         _emit(pending)
 
     if not emitted:
-        return _empty_markout_frame(effective, horizons, include_settlement)
+        return _empty_markout_frame(schema, effective, horizons, include_settlement)
     return pl.concat(emitted, how="vertical").sort("_stream_row").drop("_stream_row")
 
 
@@ -480,28 +523,44 @@ def compute_markouts_from_tape(
 
 
 def _with_signed_flow(frame: pl.DataFrame) -> pl.DataFrame:
-    """Attach ``_signed_tokens`` / ``_cost_usd`` following the tape convention."""
+    """Attach ``_signed_tokens`` / ``_cost_usd`` and the ``_side_known`` flag.
+
+    The tape's convention is ``+token_amount`` on a buy and ``-token_amount`` on
+    a sell.  A null (or otherwise unrecognised) ``side`` has no sign at all: it
+    is never guessed as a sell, and ``_side_known`` marks it for exclusion.
+    """
     if {"signed_tokens", "cost_usd"}.issubset(frame.columns):
-        return frame.with_columns(
+        frame = frame.with_columns(
             pl.col("signed_tokens").cast(pl.Float64).alias("_signed_tokens"),
             pl.col("cost_usd").cast(pl.Float64).alias("_cost_usd"),
         )
-    _require_columns(
-        frame,
-        ("side", "token_amount", "usd_amount"),
-        what="roi_by_regime (no signed_tokens/cost_usd)",
+    else:
+        _require_columns(
+            frame,
+            ("side", "token_amount", "usd_amount"),
+            what="roi_by_regime (no signed_tokens/cost_usd)",
+        )
+        buy = pl.col("side").cast(pl.Utf8).str.to_uppercase() == "BUY"
+        frame = frame.with_columns(
+            pl.when(buy)
+            .then(pl.col("token_amount").cast(pl.Float64))
+            .otherwise(-pl.col("token_amount").cast(pl.Float64))
+            .alias("_signed_tokens"),
+            pl.when(buy)
+            .then(pl.col("usd_amount").cast(pl.Float64))
+            .otherwise(-pl.col("usd_amount").cast(pl.Float64))
+            .alias("_cost_usd"),
+        )
+    if "side" not in frame.columns:
+        return frame.with_columns(pl.lit(True).alias("_side_known"))
+    known = (
+        pl.col("side")
+        .cast(pl.Utf8)
+        .str.to_uppercase()
+        .is_in(["BUY", "SELL"])
+        .fill_null(False)
     )
-    buy = pl.col("side").cast(pl.Utf8).str.to_uppercase() == "BUY"
-    return frame.with_columns(
-        pl.when(buy)
-        .then(pl.col("token_amount").cast(pl.Float64))
-        .otherwise(-pl.col("token_amount").cast(pl.Float64))
-        .alias("_signed_tokens"),
-        pl.when(buy)
-        .then(pl.col("usd_amount").cast(pl.Float64))
-        .otherwise(-pl.col("usd_amount").cast(pl.Float64))
-        .alias("_cost_usd"),
-    )
+    return frame.with_columns(known.alias("_side_known"))
 
 
 def roi_by_regime(
@@ -511,17 +570,22 @@ def roi_by_regime(
 ) -> pl.DataFrame:
     """Realised ROI of every fill, held to settlement, by execution regime.
 
-    Grouping keys are ``role`` (taker/maker), ``price_band`` (the fill's own
-    ``exec_price``, banded by ``price_band_edges``), ``phase`` and
-    ``token_symbol``.  A fill's realised PnL is its signed tokens valued at
-    ``token_settlement`` minus the cash it cost: ``signed_tokens *
-    token_settlement - cost_usd`` — the tape's convention, so buying NO at ``c``
-    pays the NO settlement, never the YES one.
+    Grouping keys are ``role`` (taker/maker, a null role groups as
+    ``"unknown"``), ``price_band`` (the fill's own ``exec_price``, banded by
+    ``price_band_edges``), ``phase`` and ``token_symbol``.  A fill's realised PnL
+    is its signed tokens valued at ``token_settlement`` minus the cash it cost:
+    ``signed_tokens * token_settlement - cost_usd`` — the tape's convention, so
+    buying NO at ``c`` pays the NO settlement, never the YES one.
 
-    ``notional_usd`` is gross traded cash (``|cost_usd|``) over *all* fills in
-    the group; ``pnl_usd`` covers resolved fills only and ``n_unresolved`` counts
-    the rest.  ``roi`` is ``pnl_usd / notional_usd`` and is null — never zero —
-    when the notional is zero or nothing in the group resolved.
+    Only *resolved* fills with a known side enter the money columns: a fill with
+    no ``token_settlement`` has no realised PnL, and a fill with a null side has
+    no sign at all (it is counted in ``n_unknown_side``, never guessed as a
+    sell).  ``notional_usd`` is therefore gross traded cash (``|cost_usd|``) over
+    exactly the resolved, side-known fills, ``pnl_usd`` covers the same set, and
+    ``roi`` is ``pnl_usd / notional_usd`` — null, never zero, when that notional
+    is zero.  ``n_fills`` counts every row in the group, ``n_resolved`` and
+    ``n_unresolved`` split it by settlement, and ``n_unknown_side`` counts the
+    rows the money columns skip.
     """
     frame = _with_signed_flow(events)
     _require_columns(
@@ -541,6 +605,7 @@ def roi_by_regime(
     )
 
     resolved = pl.col("token_settlement").is_not_null()
+    usable = resolved & pl.col("_side_known")
     realised = (
         pl.col("_signed_tokens") * pl.col("token_settlement").cast(pl.Float64)
         - pl.col("_cost_usd")
@@ -549,21 +614,26 @@ def roi_by_regime(
     return (
         frame.with_columns(
             band.cast(pl.Utf8).fill_null("unknown").alias("price_band"),
+            pl.col("role").cast(pl.Utf8).fill_null("unknown").alias("role"),
             phase.fill_null("unknown").alias("phase"),
-            pl.col("_cost_usd").abs().alias("_notional_usd"),
-            pl.when(resolved).then(realised).otherwise(None).alias("_pnl_usd"),
+            pl.when(usable).then(pl.col("_cost_usd").abs()).otherwise(None).alias(
+                "_notional_usd"
+            ),
+            pl.when(usable).then(realised).otherwise(None).alias("_pnl_usd"),
         )
         .group_by(["role", "price_band", "phase", "token_symbol"])
         .agg(
             pl.col("_notional_usd").sum().alias("notional_usd"),
             pl.col("_pnl_usd").sum().alias("pnl_usd"),
             pl.len().alias("n_fills"),
+            resolved.sum().alias("n_resolved"),
             (~resolved).sum().alias("n_unresolved"),
-            resolved.sum().alias("_n_resolved"),
+            (~pl.col("_side_known")).sum().alias("n_unknown_side"),
+            pl.col("_pnl_usd").is_not_null().sum().alias("_n_priced"),
         )
         .with_columns(
-            # An all-unresolved group has no realised PnL at all: null, not 0.
-            pl.when(pl.col("_n_resolved") > 0)
+            # A group with nothing priced has no realised PnL at all: null, not 0.
+            pl.when(pl.col("_n_priced") > 0)
             .then(pl.col("pnl_usd"))
             .otherwise(None)
             .alias("pnl_usd"),
@@ -583,7 +653,9 @@ def roi_by_regime(
             "pnl_usd",
             "roi",
             "n_fills",
+            "n_resolved",
             "n_unresolved",
+            "n_unknown_side",
         )
         .sort(["role", "price_band", "phase", "token_symbol"])
     )

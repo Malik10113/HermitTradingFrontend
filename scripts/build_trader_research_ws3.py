@@ -67,10 +67,16 @@ from backend.data.factors.targets import (  # noqa: E402
     snapshot_target_summary,
 )
 
-# The canonical artifact tree this run reads.  It is deliberately an absolute
-# default: the worktree has no ``var/factors`` of its own, and the bootstrap is
-# read-only.
-BOOTSTRAP_FACTORS_DIR = Path("/root/HermitTradingFrontend/var/factors")
+# Input tree.  Derived from ``backend.config`` so the layout has one definition:
+# the canonical tree is ``<HTF_VAR>/factors`` (``/root/HermitTradingFrontend/var``
+# in practice), selectable with ``HTF_VAR`` or ``--factors-dir``.  Everything
+# read from it is opened read-only; the only write is ``--out``.
+DEFAULT_FACTORS_DIR: Path = config.FACTORS_DIR
+
+# Bumped whenever ``backend.data.factors.returns`` changes the meaning of a
+# value it writes, so a cache built by different code can never be reused
+# silently.  It is part of the returns cache fingerprint.
+RETURNS_BUILDER_VERSION = "2"
 
 RETURN_COLUMNS: tuple[str, ...] = (
     "wallet",
@@ -319,6 +325,7 @@ def _fingerprint(tape: Path, buckets: int) -> dict[str, Any]:
         "size": stat.st_size,
         "mtime_ns": stat.st_mtime_ns,
         "buckets": buckets,
+        "returns_builder_version": RETURNS_BUILDER_VERSION,
     }
 
 
@@ -356,8 +363,10 @@ def build_returns(
     whole event frame; the concatenated result is identical to one pass.
 
     The result is cached under ``cache_path`` with the tape's
-    (size, mtime_ns) fingerprint so a replay over unchanged data does not pay
-    the 7-minute scan again.  A fingerprint mismatch rebuilds from the tape.
+    (size, mtime_ns) fingerprint and ``RETURNS_BUILDER_VERSION`` so a replay over
+    unchanged data with unchanged code does not pay the 7-minute scan again.  A
+    mismatch on any key component -- including the builder version, so a panel
+    written by older semantics is never reused -- rebuilds from the tape.
     """
     cached = _cached_returns(tape, buckets=buckets, cache_path=cache_path)
     if cached is not None:
@@ -921,6 +930,7 @@ def audit_block(tape: Path, panel_path: Path) -> dict[str, Any]:
           SELECT condition_id,
                  max(token_settlement) AS settlement,
                  sum(usd_amount) AS usd,
+                 count(*) AS n_rows,
                  count(resolved_ts) AS resolved_rows
           FROM {_tape_scan(tape)} GROUP BY 1
         )
@@ -934,7 +944,11 @@ def audit_block(tape: Path, panel_path: Path) -> dict[str, Any]:
                sum(CASE WHEN settlement IS NULL THEN 1 ELSE 0 END)
                  AS unresolved_conditions,
                sum(CASE WHEN settlement IS NULL AND resolved_rows > 0 THEN 1 ELSE 0 END)
-                 AS resolved_without_settlement
+                 AS resolved_without_settlement,
+               sum(CASE WHEN settlement IS NULL AND resolved_rows > 0
+                        THEN n_rows ELSE 0 END) AS resolved_without_settlement_rows,
+               sum(CASE WHEN settlement IS NULL AND resolved_rows > 0
+                        THEN usd ELSE 0 END) AS resolved_without_settlement_usd
         FROM c
         """
     ).fetchall()[0]
@@ -943,6 +957,17 @@ def audit_block(tape: Path, panel_path: Path) -> dict[str, Any]:
     payload["settlement_off_grid_conditions"] = int(condition[3])
     payload["unresolved_conditions"] = int(condition[4])
     payload["resolved_without_settlement_conditions"] = int(condition[5])
+    # Shares of the 123 resolved-but-unsettled conditions, taken over the whole
+    # tape exactly as the condition count is: rows and notional of the
+    # conditions themselves, not of every null-settlement cell.
+    payload["resolved_without_settlement_rows"] = int(condition[6])
+    payload["resolved_without_settlement_usd"] = float(condition[7])
+    payload["resolved_without_settlement_row_share"] = (
+        condition[6] / payload["n_rows"] if payload["n_rows"] else None
+    )
+    payload["resolved_without_settlement_notional_share"] = (
+        condition[7] / payload["usd_total"] if payload["usd_total"] else None
+    )
 
     panel_cov = con.sql(
         f"""
@@ -1105,11 +1130,44 @@ def two_stage_block() -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tape", type=Path, default=BOOTSTRAP_FACTORS_DIR / "trader_tape_events.parquet")
-    parser.add_argument("--panel", type=Path, default=BOOTSTRAP_FACTORS_DIR / "trader_factor_panel.parquet")
-    parser.add_argument("--fit", type=Path, default=BOOTSTRAP_FACTORS_DIR / "trader_model_fit.json")
-    parser.add_argument("--meta", type=Path, default=BOOTSTRAP_FACTORS_DIR / "trader_tape_events.meta.json")
-    parser.add_argument("--out", type=Path, default=config.FACTORS_DIR / "trader_research_ws3.json")
+    parser.add_argument(
+        "--factors-dir",
+        type=Path,
+        default=DEFAULT_FACTORS_DIR,
+        help="read-only input tree (default: backend.config.FACTORS_DIR, i.e. "
+        "<HTF_VAR>/factors; the canonical tree is "
+        "/root/HermitTradingFrontend/var/factors, selected with "
+        "HTF_VAR=/root/HermitTradingFrontend/var)",
+    )
+    parser.add_argument(
+        "--tape",
+        type=Path,
+        default=None,
+        help="default: <factors-dir>/trader_tape_events.parquet",
+    )
+    parser.add_argument(
+        "--panel",
+        type=Path,
+        default=None,
+        help="default: <factors-dir>/trader_factor_panel.parquet",
+    )
+    parser.add_argument(
+        "--fit",
+        type=Path,
+        default=None,
+        help="default: <factors-dir>/trader_model_fit.json",
+    )
+    parser.add_argument(
+        "--meta",
+        type=Path,
+        default=None,
+        help="default: <factors-dir>/trader_tape_events.meta.json",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=config.FACTORS_DIR / "trader_research_ws3.json",
+    )
     parser.add_argument("--buckets", type=int, default=DEFAULT_BUCKETS)
     parser.add_argument(
         "--returns-cache",
@@ -1124,6 +1182,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="ignore the returns cache and rebuild from the tape",
     )
     args = parser.parse_args(argv)
+
+    factors_dir: Path = args.factors_dir
+    args.tape = args.tape or factors_dir / "trader_tape_events.parquet"
+    args.panel = args.panel or factors_dir / "trader_factor_panel.parquet"
+    args.fit = args.fit or factors_dir / "trader_model_fit.json"
+    args.meta = args.meta or factors_dir / "trader_tape_events.meta.json"
 
     if args.buckets < 1:
         parser.error("--buckets must be >= 1")
@@ -1175,9 +1239,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     meta_path = args.meta
     tape_meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    # The data version comes from the tape's own metadata only.  There is no
+    # fallback: a missing version is recorded as null and reported, never
+    # filled from another artifact.
     data_version = tape_meta.get("data_version")
     if data_version is None:
-        data_version = returns_meta.get("data_version")
+        print(
+            f"WARNING no data_version in {meta_path}; the artifact records null",
+            flush=True,
+        )
 
     top_wallets = correlation["wallets"]
     payload: dict[str, Any] = {
@@ -1227,7 +1297,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         block.pop("pairs", None)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    # Atomic: a crash never leaves a half-written artifact where a reader
+    # expects a complete one.
+    temp_out = args.out.with_name(f"{args.out.name}.tmp")
+    temp_out.write_text(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    temp_out.replace(args.out)
     print(f"artifact={args.out}", flush=True)
     print(
         f"elapsed_s={payload['timings_s']['total_s']:.1f} "

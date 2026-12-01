@@ -735,6 +735,13 @@ def test_naked_sell_books_no_fabricated_profit(
     assert row["forward_pnl_usd"] is None
     assert row["forward_roi"] is None
 
+    # Magnitude telemetry: 500 tokens, the whole sell flow naked, priced at the
+    # fill's own 0.60 — no buy-side quantity is invented to absorb it.
+    assert row["forward_naked_tokens"] == pytest.approx(500.0)
+    assert row["forward_naked_notional_usd"] == pytest.approx(300.0)
+    assert row["forward_naked_share"] == pytest.approx(1.0)
+    assert row["forward_n_fully_naked_sells"] == row["forward_naked_sells"] == 1
+
 
 def test_oversized_sell_only_realises_the_matched_part(
     forward_fixture: dict, tmp_path: Path
@@ -784,4 +791,127 @@ def test_oversized_sell_only_realises_the_matched_part(
     # Realised: 100 * (0.60 - 0.40) = 20 USD, no open position left to mark.
     assert row["forward_pnl_usd"] == pytest.approx(20.0)
     assert row["forward_roi"] == pytest.approx(20.0 / 100.0)
+    # Of the 500 sold tokens only the 400 with no inventory are naked, priced
+    # at the sell's own 0.60; the 100 matched tokens are not.
+    assert row["forward_naked_tokens"] == pytest.approx(400.0)
+    assert row["forward_naked_notional_usd"] == pytest.approx(240.0)
+    assert row["forward_naked_share"] == pytest.approx(240.0 / 300.0)
+    # The position was not empty when the sell printed: not fully naked.
+    assert row["forward_n_fully_naked_sells"] == 0
+
+
+def test_a_fully_matched_sell_has_no_naked_magnitude(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """Every sold token was held: zero magnitude, and a real 0.0 share."""
+    settlement_path = _naked_settlement(tmp_path / "settlement_matched.parquet")
+    tape = pl.DataFrame(
+        [
+            _fill(
+                condition_id="c01",
+                moment=JAN_FILL_TS,
+                log_index=0,
+                price_yes=0.40,
+                usd_amount=40.0,
+                token="YES",
+                taker="W",
+                maker="0xmm-a",
+                event_date=JAN_EVENT_DATE,
+            ),
+            _fill(
+                condition_id="c01",
+                moment=datetime(2025, 1, 20, 10, 0, tzinfo=timezone.utc),
+                log_index=1,
+                price_yes=0.60,
+                usd_amount=60.0,
+                token="YES",
+                taker="W",
+                maker="0xmm-b",
+                event_date=JAN_EVENT_DATE,
+                direction="SELL",
+            ),
+        ],
+        schema=TAPE_SCHEMA,
+    )
+
+    forward = forward_returns(
+        _single_month_panel("W"), tape, settlement_path=settlement_path
+    )
+    row = forward.filter(pl.col("cohort") == "active_10k").row(0, named=True)
+
+    assert row["forward_naked_sells"] == 0
+    assert row["forward_n_fully_naked_sells"] == 0
+    assert row["forward_naked_tokens"] == pytest.approx(0.0)
+    assert row["forward_naked_notional_usd"] == pytest.approx(0.0)
+    # Sell flow exists, so the share is a real 0.0 — not the null "no sells".
+    assert row["forward_naked_share"] == pytest.approx(0.0)
+
+
+def test_a_window_without_sells_reports_null_magnitudes_not_zero(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """No sell flow in the window: the naked magnitude is null, never 0.0."""
+    settlement_path = _naked_settlement(tmp_path / "settlement_buy_only.parquet")
+    tape = pl.DataFrame(
+        [
+            _fill(
+                condition_id="c01",
+                moment=JAN_FILL_TS,
+                log_index=0,
+                price_yes=0.40,
+                usd_amount=40.0,
+                token="YES",
+                taker="W",
+                maker="0xmm-a",
+                event_date=JAN_EVENT_DATE,
+            )
+        ],
+        schema=TAPE_SCHEMA,
+    )
+
+    forward = forward_returns(
+        _single_month_panel("W"), tape, settlement_path=settlement_path
+    )
+    row = forward.filter(pl.col("cohort") == "active_10k").row(0, named=True)
+
+    assert row["forward_fills"] == 1
+    assert row["forward_naked_sells"] == 0
+    assert row["forward_naked_tokens"] is None
+    assert row["forward_naked_notional_usd"] is None
+    assert row["forward_naked_share"] is None
+
+
+def test_an_empty_forward_window_keeps_naked_magnitudes_null(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """A bucket with no fills at all: no naked magnitude, null not 0.0."""
+    settlement_path = _naked_settlement(tmp_path / "settlement_empty.parquet")
+    tape = pl.DataFrame(
+        [
+            # The only fill sits in February, outside the December window.
+            _fill(
+                condition_id="c01",
+                moment=FEB_FILL_TS,
+                log_index=0,
+                price_yes=0.40,
+                usd_amount=40.0,
+                token="YES",
+                taker="W",
+                maker="0xmm-a",
+                event_date=FEB_EVENT_DATE,
+            )
+        ],
+        schema=TAPE_SCHEMA,
+    )
+
+    forward = forward_returns(
+        _single_month_panel("W"), tape, settlement_path=settlement_path
+    )
+    row = forward.filter(pl.col("cohort") == "active_10k").row(0, named=True)
+
+    assert row["forward_fills"] == 0
+    assert row["forward_naked_sells"] == 0
+    assert row["forward_naked_tokens"] is None
+    assert row["forward_naked_notional_usd"] is None
+    assert row["forward_naked_share"] is None
 

@@ -182,11 +182,11 @@ _ROI_SCHEMA: dict[str, pl.DataType] = {
 
 def _roi_row(
     *,
-    role: str,
+    role: str | None,
     token_symbol: str,
     phase: str,
     exec_price: float,
-    side: str,
+    side: str | None,
     token_amount: float,
     usd_amount: float,
     token_settlement: float | None,
@@ -240,7 +240,7 @@ def test_roi_by_regime_hand_computed_with_no_side_sign() -> None:
                 usd_amount=40.0,
                 token_settlement=0.0,
             ),
-            # same maker NO band, unresolved: notional counted, pnl not.
+            # same maker NO band, unresolved: counted, but not in notional or pnl.
             _roi_row(
                 role="maker",
                 token_symbol="NO",
@@ -298,14 +298,16 @@ def test_roi_by_regime_hand_computed_with_no_side_sign() -> None:
         "pnl_usd",
         "roi",
         "n_fills",
+        "n_resolved",
         "n_unresolved",
+        "n_unknown_side",
     ]
     assert table.select("role", "price_band", "phase", "token_symbol").rows() == [
-        ("maker", "(0.35,0.65]", "in_play", "NO"),
         ("maker", ">0.95", "unknown", "YES"),
-        ("taker", "(0.35,0.65]", "in_play", "YES"),
-        ("taker", "(0.70,0.95]", "pre_match", "YES"),
+        ("maker", "[0.30,0.65]", "in_play", "NO"),
+        ("taker", "(0.65,0.95]", "pre_match", "YES"),
         ("taker", "<=0.05", "pre_match", "YES"),
+        ("taker", "[0.30,0.65]", "in_play", "YES"),
     ]
 
     by_key = {
@@ -313,21 +315,27 @@ def test_roi_by_regime_hand_computed_with_no_side_sign() -> None:
         for row in table.to_dicts()
     }
 
-    in_play_yes = by_key[("taker", "(0.35,0.65]", "in_play", "YES")]
+    in_play_yes = by_key[("taker", "[0.30,0.65]", "in_play", "YES")]
     assert in_play_yes["n_fills"] == 2
+    assert in_play_yes["n_resolved"] == 2
     assert in_play_yes["n_unresolved"] == 0
+    assert in_play_yes["n_unknown_side"] == 0
     assert in_play_yes["notional_usd"] == pytest.approx(70.0)
     assert in_play_yes["pnl_usd"] == pytest.approx(30.0)
     assert in_play_yes["roi"] == pytest.approx(30.0 / 70.0)
 
-    maker_no = by_key[("maker", "(0.35,0.65]", "in_play", "NO")]
+    # The unresolved 20 USD fill is outside both the pnl and the denominator:
+    # -40 realised on the resolved 40 USD fill alone.
+    maker_no = by_key[("maker", "[0.30,0.65]", "in_play", "NO")]
     assert maker_no["n_fills"] == 2
+    assert maker_no["n_resolved"] == 1
     assert maker_no["n_unresolved"] == 1
-    assert maker_no["notional_usd"] == pytest.approx(60.0)
+    assert maker_no["n_unknown_side"] == 0
+    assert maker_no["notional_usd"] == pytest.approx(40.0)
     assert maker_no["pnl_usd"] == pytest.approx(-40.0)
-    assert maker_no["roi"] == pytest.approx(-40.0 / 60.0)
+    assert maker_no["roi"] == pytest.approx(-1.0)
 
-    pre_yes = by_key[("taker", "(0.70,0.95]", "pre_match", "YES")]
+    pre_yes = by_key[("taker", "(0.65,0.95]", "pre_match", "YES")]
     assert pre_yes["pnl_usd"] == pytest.approx(-9.5)
     assert pre_yes["roi"] == pytest.approx(-1.0)
 
@@ -336,10 +344,108 @@ def test_roi_by_regime_hand_computed_with_no_side_sign() -> None:
     assert tail["roi"] == pytest.approx(24.0)
 
     unresolved_only = by_key[("maker", ">0.95", "unknown", "YES")]
+    assert unresolved_only["n_fills"] == 1
+    assert unresolved_only["n_resolved"] == 0
     assert unresolved_only["n_unresolved"] == 1
-    assert unresolved_only["notional_usd"] == pytest.approx(9.7)
+    assert unresolved_only["notional_usd"] == pytest.approx(0.0)
     assert unresolved_only["pnl_usd"] is None
     assert unresolved_only["roi"] is None
+
+
+def test_roi_by_regime_bands_the_frozen_mid_band_inclusive() -> None:
+    """0.30 and 0.65 are mid-band fills; the bands either side stay a partition."""
+
+    def band_of(price: float) -> str:
+        frame = pl.DataFrame(
+            [
+                _roi_row(
+                    role="taker",
+                    token_symbol="YES",
+                    phase="in_play",
+                    exec_price=price,
+                    side="BUY",
+                    token_amount=100.0,
+                    usd_amount=price * 100.0,
+                    token_settlement=1.0,
+                )
+            ],
+            schema=_ROI_SCHEMA,
+        )
+        return roi_by_regime(frame).to_dicts()[0]["price_band"]
+
+    # MID_BAND_PRICE_LOW/HIGH are 0.30/0.65 and the band is closed at both ends.
+    assert band_of(0.30) == "[0.30,0.65]"
+    assert band_of(0.65) == "[0.30,0.65]"
+    assert band_of(0.50) == "[0.30,0.65]"
+    # The neighbours stop at the mid band's edges: no value falls in two bands.
+    assert band_of(0.2999) == "(0.05,0.30)"
+    assert band_of(0.6501) == "(0.65,0.95]"
+    # The tails keep the outer edges.
+    assert band_of(0.04) == "<=0.05"
+    assert band_of(0.05) == "<=0.05"
+    assert band_of(0.06) == "(0.05,0.30)"
+    assert band_of(0.95) == "(0.65,0.95]"
+    assert band_of(0.96) == ">0.95"
+
+
+def test_roi_by_regime_null_side_is_counted_not_signed() -> None:
+    """A null side has no sign: excluded from pnl/roi, counted in n_unknown_side."""
+    events = pl.DataFrame(
+        [
+            _roi_row(
+                role="taker",
+                token_symbol="YES",
+                phase="in_play",
+                exec_price=0.50,
+                side="BUY",
+                token_amount=100.0,
+                usd_amount=50.0,
+                token_settlement=1.0,
+            ),
+            # Same group, no side: guessing SELL would flip +50 into -50.
+            _roi_row(
+                role="taker",
+                token_symbol="YES",
+                phase="in_play",
+                exec_price=0.50,
+                side=None,
+                token_amount=100.0,
+                usd_amount=50.0,
+                token_settlement=1.0,
+            ),
+        ],
+        schema=_ROI_SCHEMA,
+    )
+
+    row = roi_by_regime(events).to_dicts()[0]
+    assert row["n_fills"] == 2
+    assert row["n_resolved"] == 2
+    assert row["n_unknown_side"] == 1
+    assert row["notional_usd"] == pytest.approx(50.0)
+    assert row["pnl_usd"] == pytest.approx(50.0)
+    assert row["roi"] == pytest.approx(1.0)
+
+
+def test_roi_by_regime_null_role_groups_as_unknown() -> None:
+    events = pl.DataFrame(
+        [
+            _roi_row(
+                role=None,
+                token_symbol="YES",
+                phase="in_play",
+                exec_price=0.50,
+                side="BUY",
+                token_amount=100.0,
+                usd_amount=50.0,
+                token_settlement=1.0,
+            )
+        ],
+        schema=_ROI_SCHEMA,
+    )
+
+    row = roi_by_regime(events).to_dicts()[0]
+    assert row["role"] == "unknown"
+    assert row["roi"] == pytest.approx(1.0)
 
 
 def test_roi_by_regime_prefers_explicit_signed_flow_columns() -> None:
@@ -359,7 +465,8 @@ def test_roi_by_regime_prefers_explicit_signed_flow_columns() -> None:
     row = roi_by_regime(events).to_dicts()[0]
     assert row["pnl_usd"] == pytest.approx(70.0)
     assert row["roi"] == pytest.approx(70.0 / 30.0)
-    assert row["price_band"] == "(0.05,0.30]"
+    assert row["price_band"] == "[0.30,0.65]"
+    assert row["n_unknown_side"] == 0
 
 
 def test_roi_by_regime_empty_frame_returns_empty_table() -> None:
@@ -367,6 +474,23 @@ def test_roi_by_regime_empty_frame_returns_empty_table() -> None:
     table = roi_by_regime(events)
     assert table.height == 0
     assert table.columns[:4] == ["role", "price_band", "phase", "token_symbol"]
+
+
+def test_empty_tape_returns_the_populated_schema(tmp_path) -> None:
+    """An empty tape keeps the tape's own dtypes, not all-null key columns."""
+    path = tmp_path / "tape.parquet"
+    pl.DataFrame(schema=_SCHEMA).write_parquet(path)
+
+    empty = compute_markouts_from_tape(path)
+    populated = compute_markouts(
+        _events([_row(ts=1000, exec_price=0.60, token_settlement=1.0)])
+    )
+
+    assert empty.height == 0
+    assert empty.columns == populated.columns
+    assert empty.schema == populated.schema
+    assert empty.schema["condition_id"] == pl.String
+    assert empty.schema["ts"] == pl.Int64
 
 
 def test_streaming_matches_in_memory_across_batches(tmp_path) -> None:

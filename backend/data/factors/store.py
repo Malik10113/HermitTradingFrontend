@@ -574,6 +574,55 @@ def _realised_net_return(row: dict[str, Any]) -> float | None:
     return direction * (settlement - price) / price
 
 
+def _finite_expr(frame: pl.DataFrame, column: str) -> pl.Expr:
+    """Columnar twin of :func:`_finite`: null for null, NaN and infinity."""
+
+    if column not in frame.columns:
+        return pl.lit(None, dtype=pl.Float64)
+    values = pl.col(column).cast(pl.Float64, strict=False)
+    return pl.when(values.is_finite()).then(values).otherwise(None)
+
+
+def _realised_return_expr(frame: pl.DataFrame) -> pl.Expr:
+    """Columnar twin of :func:`_realised_net_return`.
+
+    ``_OBSERVATION_COLUMNS`` never projects ``side``, so the per-row helper
+    always resolved a long direction here; the expression keeps that.
+    """
+
+    settlement = _finite_expr(frame, "token_settlement")
+    price = _finite_expr(frame, "exec_price")
+    usable = settlement.is_not_null() & price.is_not_null() & (price > 0.0)
+    return (
+        pl.when(usable)
+        .then(1.0 * (settlement - price) / price)
+        .otherwise(None)
+        .cast(pl.Float64)
+    )
+
+
+def _iso_timestamp_expr(frame: pl.DataFrame, column: str) -> pl.Expr | None:
+    """Columnar :func:`_iso` for an epoch-seconds or datetime column."""
+
+    dtype = frame.schema.get(column)
+    if isinstance(dtype, pl.Datetime):
+        return pl.col(column).dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if dtype in (
+        pl.Int8,
+        pl.Int16,
+        pl.Int32,
+        pl.Int64,
+        pl.UInt8,
+        pl.UInt16,
+        pl.UInt32,
+        pl.UInt64,
+    ):
+        return pl.from_epoch(pl.col(column), time_unit="s").dt.strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+    return None
+
+
 def _observation_rows(
     events: pl.DataFrame,
     moments: Sequence[datetime],
@@ -594,7 +643,9 @@ def _observation_rows(
 
     Rows are materialised one checkpoint at a time and concatenated, so the
     peak is one checkpoint's observations rather than the whole panel's worth of
-    Python dictionaries.
+    Python dictionaries.  Everything except the snapshot label and the volume
+    lookup is a columnar join, so a checkpoint with 370k forward trades costs
+    a few arrays instead of 370k dicts.
     """
     if factor_frames is not None and len(factor_frames) != len(moments):
         raise ValueError("factor_frames must align one-to-one with moments")
@@ -607,6 +658,12 @@ def _observation_rows(
         column for column in _OBSERVATION_COLUMNS if column in events.columns
     ]
     clv_column = "_source_clv" if "_source_clv" in observation_columns else "clv"
+    factor_columns = [
+        "wallet",
+        *CORE_18_FACTORS,
+        *(f"{fid}_z" for fid in CORE_18_FACTORS),
+    ]
+    timestamp_iso = _iso_timestamp_expr(events, "timestamp")
     frames: list[pl.DataFrame] = []
     for index, moment in enumerate(moments):
         cutoff = int(moment.timestamp())
@@ -623,62 +680,122 @@ def _observation_rows(
             )
         if factors.height == 0:
             continue
-        by_wallet = {row["wallet"]: row for row in factors.iter_rows(named=True)}
+        # Only a ranked wallet's forward trades become observations; filtering
+        # here keeps every other wallet out of the join.
+        allowed = set(factors["wallet"].to_list())
+        if wallets is not None:
+            allowed &= wallets
+        if not allowed:
+            continue
+        later = events.filter(
+            (pl.col("timestamp") > cutoff) & pl.col("wallet").is_in(list(allowed))
+        ).select(observation_columns)
+        if later.height == 0:
+            continue
         if condition_volume is not None:
             volume = condition_volume[index]
         else:
             volume = _market_volume_as_of(volume_rows, moment)
-        # Only a ranked wallet's forward trades become observations; filtering
-        # here keeps every other wallet out of the Python row loop.
-        allowed = set(by_wallet)
-        if wallets is not None:
-            allowed &= wallets
-        later = events.filter(
-            (pl.col("timestamp") > cutoff)
-            & pl.col("wallet").is_in(list(allowed))
-        ).select(observation_columns)
-        if later.height == 0:
-            continue
+        # ``math.log1p`` per distinct market keeps the value bit-identical to
+        # the per-row helper; there are only a few thousand markets.
+        log_volume = {
+            str(key): math.log1p(float(value)) for key, value in volume.items()
+        }
         moment_iso = _iso(moment)
-        rows: list[dict[str, Any]] = []
-        for trade in later.iter_rows(named=True):
-            wallet = trade.get("wallet")
-            frozen = by_wallet.get(wallet)
-            if frozen is None:
-                continue
-            settlement = _finite(trade.get("token_settlement"))
-            resolved_ts = trade.get("resolved_ts")
-            row: dict[str, Any] = {
-                "wallet": wallet,
-                "condition_id": trade.get("condition_id"),
-                "match_key": trade.get("match_key"),
-                "league": trade.get("league"),
-                "leg": trade.get("leg"),
-                # Regression censoring reads this integer; ``observation_ts``
-                # records when the forward trade actually happened.
-                "resolved_ts": resolved_ts,
-                "observation_ts": _iso(trade.get("timestamp")),
-                "token_settlement": settlement,
-                "token_symbol": trade.get("token_symbol"),
-                "exec_price": _finite(trade.get("exec_price")),
-                "time_to_kickoff_s": _finite(trade.get("time_to_kickoff_s")),
-                "log_market_volume": math.log1p(
-                    volume.get(str(trade.get("condition_id")), 0.0)
-                ),
-                "is_in_play": 1.0 if trade.get("phase") == "in_play" else 0.0,
-                "future_clv": _finite(trade.get(clv_column)),
-                "future_markout_6h": _finite(trade.get("markout_6h")),
-                "future_net_return": _realised_net_return(trade),
-                "snapshot_utc": moment_iso,
-            }
-            for fid in CORE_18_FACTORS:
-                row[fid] = frozen.get(fid)
-                row[f"{fid}_z"] = frozen.get(f"{fid}_z")
-            rows.append(row)
-        if rows:
-            # Full inference: a column that is null for the first hundred rows
-            # must not fix the schema for the rest of the checkpoint.
-            frames.append(pl.DataFrame(rows, infer_schema_length=None))
+        if timestamp_iso is None:
+            derived_observation_ts = pl.Series(
+                "observation_ts",
+                [_iso(value) for value in later["timestamp"].to_list()],
+                dtype=pl.Utf8,
+            )
+        else:
+            derived_observation_ts = timestamp_iso.alias("observation_ts")
+        frame = later.with_columns(
+            [
+                pl.lit(1.0).alias("is_in_play")
+                if "phase" not in later.columns
+                else pl.when(pl.col("phase") == "in_play")
+                .then(1.0)
+                .otherwise(0.0)
+                .alias("is_in_play"),
+                _finite_expr(later, clv_column).alias("future_clv"),
+                _finite_expr(later, "markout_6h").alias("future_markout_6h"),
+                _realised_return_expr(later).alias("future_net_return"),
+                derived_observation_ts,
+                pl.lit(moment_iso).alias("snapshot_utc"),
+            ]
+        )
+        frame = frame.with_columns(
+            [
+                pl.col("condition_id")
+                .cast(pl.Utf8)
+                .replace_strict(log_volume, default=0.0)
+                .alias("log_market_volume"),
+                _finite_expr(later, "token_settlement").alias("token_settlement"),
+                _finite_expr(later, "exec_price").alias("exec_price"),
+                _finite_expr(later, "time_to_kickoff_s").alias("time_to_kickoff_s"),
+            ]
+        )
+        frame = frame.with_row_index("__observation_order__")
+        frame = frame.with_columns(pl.col("wallet").cast(pl.Utf8))
+        # A factor id can also be an observation column (``markout_6h``), so
+        # the joined factor block is namespaced and renamed back on selection.
+        factor_frame = factors.select(
+            [
+                pl.col("wallet").cast(pl.Utf8),
+                *[
+                    pl.col(name).alias(f"__factor_{name}")
+                    for name in factor_columns
+                    if name != "wallet"
+                ],
+            ]
+        )
+        frame = frame.join(
+            factor_frame,
+            on="wallet",
+            how="left",
+            validate="m:1",
+            maintain_order="left",
+        ).sort("__observation_order__")
+
+        def label(name: str) -> pl.Expr:
+            # The per-row path read every string cell into a Python ``str``;
+            # a categorical source column must collapse to plain UTF-8.
+            if name not in frame.columns:
+                return pl.lit(None, dtype=pl.Utf8).alias(name)
+            return pl.col(name).cast(pl.Utf8).alias(name)
+
+        frames.append(
+            frame.select(
+                [
+                    label("wallet"),
+                    label("condition_id"),
+                    label("match_key"),
+                    label("league"),
+                    label("leg"),
+                    pl.col("resolved_ts"),
+                    label("observation_ts"),
+                    pl.col("token_settlement"),
+                    label("token_symbol"),
+                    pl.col("exec_price"),
+                    pl.col("time_to_kickoff_s"),
+                    pl.col("log_market_volume"),
+                    pl.col("is_in_play"),
+                    pl.col("future_clv"),
+                    pl.col("future_markout_6h"),
+                    pl.col("future_net_return"),
+                    label("snapshot_utc"),
+                    *[
+                        name
+                        for fid in CORE_18_FACTORS
+                        for name in (
+                            pl.col(f"__factor_{fid}").alias(fid),
+                            pl.col(f"__factor_{fid}_z").alias(f"{fid}_z"),
+                        )
+                    ],
+                ]
+            )
+        )
     if not frames:
         return pl.DataFrame()
     return pl.concat(frames, how="vertical_relaxed")

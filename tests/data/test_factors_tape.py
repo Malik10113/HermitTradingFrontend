@@ -743,6 +743,89 @@ def test_market_end_date_is_the_resolution_basis(wallet_factor_fixture) -> None:
     assert row["resolved_ts_utc"] >= row["actual_end_utc"]
 
 
+def test_earlier_market_end_date_never_pulls_resolution_forward(
+    wallet_factor_fixture,
+) -> None:
+    """``end_date`` is a lower bound, never a preference over the observed end.
+
+    198 upstream conditions carry no lifecycle row and their ``end_date`` sits
+    *before* the resolution basis the earlier rule used, so treating
+    ``end_date`` as the basis moved ``resolved_ts`` earlier than the data
+    supports.  Both shapes are pinned here.
+    """
+    ds = wallet_factor_fixture
+    condition = "cond-epl-home"
+    early_end = datetime(2025, 3, 1, 12, 0, tzinfo=timezone.utc)
+    markets = pl.read_parquet(ds.markets).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(early_end))
+        .otherwise(pl.col("end_date"))
+        .alias("end_date")
+    )
+
+    # Observed end present: kickoff 15:00 + 115' = 16:55 wins over 12:00.
+    events = extract_wallet_events(markets_path=markets)
+    row = events.filter(pl.col("condition_id") == condition).row(0, named=True)
+    observed_end = utc("2025-03-01T16:55:00Z")
+    assert row["resolved_ts_utc"] == observed_end
+    assert row["resolved_ts_utc"] > early_end
+
+    # No lifecycle row for that match: the fallback (2025-03-02T00:00) wins,
+    # because the earlier ``end_date`` cannot pull it forward either.
+    lifecycle = pl.read_parquet(ds.lifecycle).filter(
+        pl.col("match_key") != "epl-ars-che-2025-03-01"
+    )
+    no_lifecycle = extract_wallet_events(lifecycle_path=lifecycle, markets_path=markets)
+    row = no_lifecycle.filter(pl.col("condition_id") == condition).row(0, named=True)
+    assert row["actual_end_utc"] is None
+    assert row["resolved_ts_utc"] == utc("2025-03-02T00:00:00Z")
+    assert row["resolved_ts_utc"] > early_end
+
+
+def test_half_published_settlement_is_not_known(wallet_factor_fixture) -> None:
+    """``settlement_known`` needs both published sides, as ``coverage`` counts them."""
+    ds = wallet_factor_fixture
+    results = pl.read_parquet(ds.results)
+    yes_only = results.filter(pl.col("selection_index") == 0)
+    no_only = results.filter(pl.col("selection_index") == 1)
+    # The stored index keeps the absent side null, exactly as the builder does.
+    no_side_missing = pl.read_parquet(ds.settlement).with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("no_settlement")
+    )
+    yes_side_missing = pl.read_parquet(ds.settlement).with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("yes_settlement")
+    )
+
+    # YES only: the value survives, the flag does not claim a settled market.
+    events = extract_wallet_events(
+        settlement_path=no_side_missing, results_path=yes_only
+    )
+    assert events.get_column("settlement_known").null_count() == 0
+    assert not events.get_column("settlement_known").any()
+    assert events.get_column("yes_settlement").null_count() == 0
+
+    # NO only: the unchanged derivation still pins YES to ``1 - NO`` and the
+    # flag stays false, because half a market is not a settlement.
+    events = extract_wallet_events(
+        settlement_path=yes_side_missing, results_path=no_only
+    )
+    assert not events.get_column("settlement_known").any()
+    no_legs = pl.read_parquet(ds.results).filter(pl.col("selection_index") == 1)
+    published = dict(
+        zip(
+            no_legs.get_column("market_id").to_list(),
+            no_legs.get_column("settlement_value").to_list(),
+        )
+    )
+    for row in events.select("condition_id", "yes_settlement").unique().to_dicts():
+        assert row["yes_settlement"] == pytest.approx(
+            1.0 - published[row["condition_id"]]
+        )
+
+    # Both sides published: every fixture condition is settled.
+    assert extract_wallet_events().get_column("settlement_known").all()
+
+
 def test_wallet_inventory_completeness_flags_naked_sells(
     wallet_factor_fixture,
 ) -> None:

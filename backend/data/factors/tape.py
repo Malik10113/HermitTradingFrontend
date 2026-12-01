@@ -380,10 +380,12 @@ def _join_settlement_league_resolution(
     events = events.join(resolution, on="condition_id", how="left")
     # ``resolved_ts_utc`` is the first moment the outcome is *knowable*, never a
     # claim that a value exists: 123 upstream conditions carry a non-null
-    # resolution time and a null settlement.  This flag is the only honest
-    # statement of settlement knowledge, and no value is imputed behind it.
+    # resolution time and a null settlement.  ``settlement_known`` requires
+    # *both* published sides, the same test ``settlement.coverage`` applies — a
+    # half-published condition is not settled, so the flag is false rather than
+    # reporting half a market as known.  No value is imputed behind it.
     return events.with_columns(
-        pl.col("yes_settlement").is_not_null().alias("settlement_known")
+        pl.col("settlement_both_sides").fill_null(False).alias("settlement_known")
     )
 
 
@@ -959,33 +961,60 @@ def _forward_reference(
 def _settlement_map(settlement: pl.DataFrame, results: pl.DataFrame) -> pl.DataFrame:
     frames: list[pl.DataFrame] = []
     if settlement.height and {"condition_id", "yes_settlement"}.issubset(settlement.columns):
+        # The stored index keeps the two published sides apart, so the flag
+        # mirrors ``settlement.coverage``: settled means YES *and* NO both carry
+        # a value.  The index is authoritative and is joined first.
+        both_sides = (
+            pl.col("yes_settlement").is_not_null()
+            & pl.col("no_settlement").is_not_null()
+            if "no_settlement" in settlement.columns
+            else pl.lit(False)
+        )
         frames.append(
             settlement.select(
                 pl.col("condition_id").cast(pl.Utf8),
                 pl.col("yes_settlement").cast(pl.Float64),
+                both_sides.alias("settlement_both_sides"),
             )
         )
     if results.height and {"market_id", "selection_index", "settlement_value"}.issubset(
         results.columns
     ):
-        yes_rows = results.filter(
-            pl.col("selection_index").cast(pl.Int64) == 0
-        ).select(
+        legs = results.select(
             pl.col("market_id").cast(pl.Utf8).alias("condition_id"),
-            pl.col("settlement_value").cast(pl.Float64).alias("yes_settlement"),
+            pl.col("selection_index").cast(pl.Int64),
+            pl.col("settlement_value").cast(pl.Float64),
+        ).filter(pl.col("selection_index").is_in([0, 1]))
+        frames.append(
+            legs.group_by("condition_id")
+            .agg(
+                pl.col("settlement_value")
+                .filter(pl.col("selection_index") == 0)
+                .max()
+                .alias("_yes_leg"),
+                pl.col("settlement_value")
+                .filter(pl.col("selection_index") == 1)
+                .max()
+                .alias("_no_leg"),
+            )
+            .select(
+                pl.col("condition_id"),
+                # A one-sided publication that only carries the NO leg still
+                # pins YES to ``1 - NO`` without inventing the missing leg.
+                pl.coalesce(
+                    pl.col("_yes_leg"), 1.0 - pl.col("_no_leg")
+                ).alias("yes_settlement"),
+                (pl.col("_yes_leg").is_not_null() & pl.col("_no_leg").is_not_null())
+                .alias("settlement_both_sides"),
+            )
         )
-        # A one-sided publication that only carries the NO leg still pins YES
-        # to ``1 - NO`` without inventing the missing leg.
-        no_rows = results.filter(
-            pl.col("selection_index").cast(pl.Int64) == 1
-        ).select(
-            pl.col("market_id").cast(pl.Utf8).alias("condition_id"),
-            (1.0 - pl.col("settlement_value").cast(pl.Float64)).alias("yes_settlement"),
-        )
-        frames.extend([yes_rows, no_rows])
     if not frames:
         return pl.DataFrame(
-            schema={"condition_id": pl.Utf8, "yes_settlement": pl.Float64}
+            schema={
+                "condition_id": pl.Utf8,
+                "yes_settlement": pl.Float64,
+                "settlement_both_sides": pl.Boolean,
+            }
         )
     return (
         pl.concat(frames)
@@ -1032,13 +1061,16 @@ def _resolution_times(
 ) -> pl.DataFrame:
     """When an outcome becomes knowable.
 
-    ``max(observed end, scheduled market end, last_trade_ts)``.  The scheduled
-    end is the markets table's ``end_date``; ``event_date + 1 day`` is only the
-    fallback when that row carries no ``end_date`` at all.  A postponed fixture
-    keeps its stale ``event_date``, so the market's own ``end_date`` is what
-    stops ``resolved_ts`` firing on the last fill before the rescheduled
-    kickoff.  A market is never treated as resolved before its last trade or
-    before the match ended.
+    ``max(coalesce(observed end, event_date + 1 day), market end, last trade)``.
+    Every term is a *lower* bound and the latest one wins: ``event_date + 1 day``
+    is the bound when no observed end exists, and the markets table's
+    ``end_date`` can only ever move the instant later, never replace the
+    observed end.  A postponed fixture keeps its stale ``event_date``, so its
+    later ``end_date`` is what stops ``resolved_ts`` firing on the last fill
+    before the rescheduled kickoff, while an ``end_date`` published earlier
+    than the observed end (198 upstream conditions carry no lifecycle row at
+    all) never pulls the instant forward.  A market is never treated as
+    resolved before its last trade or before the match ended.
 
     The markets table defaults to the registered ``config.MARKETS`` so every
     caller — the extractor and the monthly leaderboard's compact path — derives
@@ -1095,11 +1127,14 @@ def _resolution_times(
     fallback_utc = (
         pl.col("event_date").cast(pl.Datetime("us")) + pl.duration(days=1)
     ).dt.replace_time_zone("UTC")
-    scheduled_end = pl.coalesce(pl.col("market_end_utc"), fallback_utc)
+    # The observed end when the lifecycle row exists, otherwise the day after
+    # the scheduled event date.  ``end_date`` is joined as a lower bound only:
+    # ``max_horizontal`` keeps it from ever pulling the instant forward.
+    known_end = pl.coalesce(pl.col("actual_end_utc"), fallback_utc)
     # Every bound is a lower bound on knowability; the latest one wins.  Nulls
-    # are ignored by ``max_horizontal``, so an absent lifecycle row or an
-    # absent market row simply drops out of the maximum.
-    base_utc = pl.max_horizontal(pl.col("actual_end_utc"), scheduled_end)
+    # are ignored by ``max_horizontal``, so an absent market row simply drops
+    # out of the maximum.
+    base_utc = pl.max_horizontal(known_end, pl.col("market_end_utc"))
 
     base = base.join(last_trade, on="condition_id", how="left").with_columns(
         base_utc.alias("_base_utc"),

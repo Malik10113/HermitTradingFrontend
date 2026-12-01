@@ -39,7 +39,9 @@ plus the ``data_version`` of exactly those files — so a panel and a forward
 frame built from different inputs can never be silently joined.
 ``forward_returns`` refuses a panel whose provenance disagrees with the sources
 it is about to read, including when the two frames name the same paths but the
-content behind them changed (the ``data_version`` comparison).
+recorded version no longer matches the current version inputs — the content
+behind them changed, or the version definition did (the ``data_version``
+comparison).
 """
 
 from __future__ import annotations
@@ -70,6 +72,7 @@ from .leaderboards import (
     _cache_timestamp_bounds,
     _compact_events,
     _event_cache_path,
+    _markets_frame,
     _month_end,
     _month_index,
     month_ends_between,
@@ -289,6 +292,24 @@ def _resolved_path(
     return Path(value) if value is not None else Path(default)
 
 
+def _same_markets_basis(
+    markets_path: Path | str | pl.DataFrame | None,
+) -> bool:
+    """Whether a named markets input is the ambient table the caches carry.
+
+    ``None`` is ``config.MARKETS`` itself, and a path spelling of that same file
+    (relative or absolute) resolves to the same basis: the event cache already
+    holds the ``resolved_ts`` either would derive, so naming it must not throw
+    the cache away.  An in-memory frame has no path and can never be proven
+    identical to the configured table, so it always counts as another basis.
+    """
+    if markets_path is None:
+        return True
+    if isinstance(markets_path, pl.DataFrame):
+        return False
+    return Path(markets_path).resolve() == Path(config.MARKETS).resolve()
+
+
 def _provenance(
     *,
     tape_path: Path | str | pl.DataFrame | None,
@@ -365,8 +386,9 @@ def _check_panel_provenance(
     A panel without the provenance columns (or with only nulls, i.e. built
     entirely from in-memory frames) cannot prove agreement and is accepted;
     a panel that names a source must name the one ``forward_returns`` reads.
-    After the paths agree, the ``data_version`` must agree too: the same path
-    holding changed content is still a different dataset.
+    After the paths agree, the ``data_version`` must agree too: the recorded
+    version is a fingerprint of the version inputs, so a rebuilt source or a
+    changed version definition is still a different dataset.
     """
     path_columns = (
         "tape_path",
@@ -403,9 +425,10 @@ def _check_panel_provenance(
         if value != expected_version:
             raise ValueError(
                 f"panel was built from data_version={value!r} but "
-                f"forward_returns resolved {expected_version!r}: the same "
-                "paths now hold different content; refusing to mix them in "
-                "one forward frame"
+                f"forward_returns resolved {expected_version!r}: the recorded "
+                "data_version no longer matches the current version inputs (a "
+                "changed version definition or changed content behind the same "
+                "paths); refusing to mix them in one forward frame"
             )
 
 
@@ -758,6 +781,7 @@ def build_wallet_month_panel(
     tape_path: Path | str | pl.DataFrame | None = None,
     lifecycle_path: Path | str | pl.DataFrame | None = None,
     settlement_path: Path | str | pl.DataFrame | None = None,
+    markets_path: Path | None = None,
 ) -> pl.DataFrame:
     """Every eligible wallet at every month end with its cohort flags.
 
@@ -772,6 +796,12 @@ def build_wallet_month_panel(
     ``shrunk_clv`` are the same shrinkage the leaderboard applies (the
     population mean is recomputed per month over the eligible wallets), and
     ``notional_shrunk_roi`` is the notional-aware v2 variant.
+
+    ``markets_path`` names the markets table ``resolved_ts`` — and therefore
+    which month a market resolves in — is derived from.  It defaults to the
+    registered ``config.MARKETS`` and is recorded in the panel's provenance
+    together with its content version, so :func:`forward_returns` must be given
+    the same path to be allowed to join the panel.
     """
     if DEFAULT_MIN_RESOLVED_MARKETS < 0 or DEFAULT_MIN_NOTIONAL_USD < 0:
         raise ValueError("eligibility floors must be non-negative")
@@ -780,12 +810,19 @@ def build_wallet_month_panel(
         tape_path=tape_path,
         settlement_path=settlement_path,
         lifecycle_path=lifecycle_path,
+        markets_path=markets_path,
     )
-    cache = _event_cache_path(
-        tape_path=tape_path,
-        lifecycle_path=lifecycle_path,
-        settlement_path=settlement_path,
-        results_path=None,
+    # The cache holds the ``resolved_ts`` the ambient markets table produced, so
+    # only a named table that resolves to another basis may invalidate it.
+    cache = (
+        _event_cache_path(
+            tape_path=tape_path,
+            lifecycle_path=lifecycle_path,
+            settlement_path=settlement_path,
+            results_path=None,
+        )
+        if _same_markets_basis(markets_path)
+        else None
     )
     cache_dir = Path(config.VAR_DIR) / "cache" / "walkforward"
     bounds = _cache_timestamp_bounds(cache) if cache is not None else None
@@ -797,6 +834,7 @@ def build_wallet_month_panel(
             tape_path=tape_path,
             lifecycle_path=lifecycle_path,
             settlement_path=settlement_path,
+            markets_path=markets_path,
         )
         conditions, fills = _aggregate(events, cache_dir=cache_dir)
     panel = _panel_from_aggregates(
@@ -829,7 +867,10 @@ def _explicit_resolution(
     :func:`backend.data.factors.tape._resolution_times` is re-run with the
     explicit table.  Only the four columns that rule needs are read, never the
     tape's full 33-column contract, and the frame carries the same
-    ``condition_id``/``resolved_ts`` pair ``_compact_events`` joins on.
+    ``condition_id``/``resolved_ts`` pair ``_compact_events`` joins on.  The
+    markets table is read with only ``condition_id,end_date`` projected (the
+    same projection the monthly leaderboard applies): the other eighteen
+    columns of the 4.05 M-row table are never materialised.
     """
     if isinstance(tape_path, pl.DataFrame):
         tape = tape_path
@@ -860,7 +901,7 @@ def _explicit_resolution(
     lifecycle = _as_frame(
         lifecycle_path, name="match lifecycle", default=config.LIFECYCLE_PATH
     )
-    markets = _as_frame(markets_path, name="polymarket markets", default=config.MARKETS)
+    markets = _markets_frame(markets_path)
     return _resolution_times(
         tape.select("condition_id", "match_key", "timestamp", "event_date"),
         lifecycle if lifecycle.height else None,
@@ -884,10 +925,13 @@ def _load_events(
     the forward window needs are kept.
 
     ``markets_path`` names the markets table the resolution instant is derived
-    from.  When it is given, ``resolved_ts`` is recomputed from that table (see
-    :func:`_explicit_resolution`) instead of keeping the ambient
-    ``config.MARKETS`` value ``_compact_events`` already joined.
+    from.  When it names a table other than the ambient ``config.MARKETS``,
+    ``resolved_ts`` is recomputed from that table (see
+    :func:`_explicit_resolution`) instead of keeping the ``config.MARKETS``
+    value ``_compact_events`` already joined.  Naming the ambient table (in any
+    spelling of the same file) is not a different basis and keeps the cache.
     """
+    explicit_basis = not _same_markets_basis(markets_path)
     cache = (
         _event_cache_path(
             tape_path=tape_path,
@@ -895,7 +939,7 @@ def _load_events(
             settlement_path=settlement_path,
             results_path=None,
         )
-        if markets_path is None
+        if not explicit_basis
         else None
     )
     base = (
@@ -939,8 +983,8 @@ def _load_events(
             .otherwise(pl.lit("NO"))
             .alias("token_symbol")
         ).drop("is_yes")
-    if markets_path is not None and frame.height:
-        # The caller named the markets table, so its ``end_date`` — not the
+    if explicit_basis and frame.height:
+        # The caller named another markets table, so its ``end_date`` — not the
         # configured one — sets when each outcome became knowable.
         resolution = _explicit_resolution(
             tape_path=tape_path,

@@ -9,6 +9,7 @@ observable CLV (only post-cutoff fills) and one with a losing forward month.
 
 from __future__ import annotations
 
+import importlib.util
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from polars.testing import assert_frame_equal
 
 from backend import config
 from backend.data.factors import build_monthly_leaderboards
+from backend.data.factors import walkforward as walkforward_module
 from backend.data.factors.walkforward import (
     COHORT_NAMES,
     FORWARD_COLUMNS,
@@ -1132,3 +1134,244 @@ def test_the_empty_fill_part_declares_the_full_bucket_schema(
         "forward_clv_notional",
     ):
         assert column in empty.columns
+
+
+# ---------------------------------------------------------------------------
+# A named markets table: panel round trip, projected read, cache basis
+# ---------------------------------------------------------------------------
+
+
+def _persisted_panel(fixture: dict, markets: Path, tmp_path: Path) -> pl.DataFrame:
+    """Build the panel from a named markets table and read it back from disk.
+
+    The runner's second phase reads the panel from parquet, so the provenance
+    columns — ``markets_path`` included — have to survive the round trip for
+    ``_check_panel_provenance`` to still see the table the panel was built on.
+    """
+    panel = build_wallet_month_panel(
+        tape_path=fixture["tape"],
+        settlement_path=fixture["settlement"],
+        markets_path=markets,
+    )
+    path = tmp_path / "panel_round_trip.parquet"
+    panel.write_parquet(path)
+    return pl.read_parquet(path)
+
+
+def test_a_persisted_panel_names_the_markets_table_it_was_built_on(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """Major-1: the builder takes the markets table ``forward_returns`` takes.
+
+    Before the fix the builder had no ``markets_path``, so a panel always
+    recorded ``config.MARKETS`` and any other table was refused by
+    ``_check_panel_provenance`` — the new input was unusable on a persisted
+    panel.  Built and passed the same way, the round trip is accepted.
+    """
+    markets = _markets_file(
+        tmp_path / "markets_panel.parquet",
+        [
+            {
+                "condition_id": "c01",
+                "end_date": datetime(2025, 1, 5, tzinfo=timezone.utc),
+            }
+        ],
+    )
+    panel = _persisted_panel(forward_fixture, markets, tmp_path)
+    assert panel.get_column("markets_path").unique().to_list() == [str(markets)]
+
+    forward = forward_returns(
+        panel,
+        forward_fixture["tape"],
+        settlement_path=forward_fixture["settlement"],
+        markets_path=markets,
+    )
+    assert forward.height > 0
+    assert forward.get_column("markets_path").unique().to_list() == [str(markets)]
+    # Provenance still agrees after the round trip, so the forward frame keeps
+    # the panel's own version instead of being refused.
+    assert forward.get_column("data_version").unique().to_list() == (
+        panel.get_column("data_version").unique().to_list()
+    )
+
+
+def test_the_explicit_markets_read_projects_only_the_resolution_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Major-3: the markets table is read at two columns, never full width.
+
+    The file carries only ``condition_id``/``end_date`` — the columns
+    ``_resolution_times`` reads — so a full-width read of the real table is
+    provably unnecessary, and the projection is asserted on the read itself.
+    """
+    markets = _markets_file(
+        tmp_path / "markets_projected.parquet",
+        [
+            {
+                "condition_id": "c01",
+                "end_date": datetime(2025, 1, 5, tzinfo=timezone.utc),
+            }
+        ],
+    )
+    assert sorted(pl.read_parquet_schema(markets)) == ["condition_id", "end_date"]
+
+    reads: list[tuple[str, list[str] | None]] = []
+    real_read = pl.read_parquet
+
+    def spy(path, *args, **kwargs):
+        reads.append((str(path), kwargs.get("columns")))
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(pl, "read_parquet", spy)
+    settlement_path = _naked_settlement(tmp_path / "settlement_projected.parquet")
+    forward = forward_returns(
+        _single_month_panel("W"),
+        _one_resolving_buy(),
+        settlement_path=settlement_path,
+        markets_path=markets,
+    )
+    assert forward.height > 0, "the projected read must still resolve c01"
+    markets_reads = [
+        columns for path, columns in reads if path == str(markets)
+    ]
+    assert markets_reads == [["condition_id", "end_date"]]
+
+
+def _sentinel_cache(path: Path) -> Path:
+    """A wallet-event cache holding one row no tape in these tests contains."""
+    pl.DataFrame(
+        [
+            {
+                "wallet": "CACHE_ONLY",
+                "condition_id": "c01",
+                "timestamp": int(JAN_FILL_TS.timestamp()),
+                "usd_amount": 10.0,
+                "clv": 0.0,
+                "token_settlement": 0.0,
+                "exec_price": 0.5,
+                "signed_tokens": 20.0,
+                "resolved_ts": int(JAN_ANCHOR_TS.timestamp()),
+                "token_symbol": "YES",
+            }
+        ],
+        schema={
+            "wallet": pl.Utf8,
+            "condition_id": pl.Utf8,
+            "timestamp": pl.Int64,
+            "usd_amount": pl.Float64,
+            "clv": pl.Float64,
+            "token_settlement": pl.Float64,
+            "exec_price": pl.Float64,
+            "signed_tokens": pl.Float64,
+            "resolved_ts": pl.Int64,
+            "token_symbol": pl.Utf8,
+        },
+    ).write_parquet(path)
+    return path
+
+
+def test_naming_the_configured_markets_table_keeps_the_event_cache(
+    forward_fixture: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Major-3 b: only a *different* basis may invalidate the event cache.
+
+    The cache already carries the ``resolved_ts`` the ambient table produced,
+    so naming that same table — a path spelling of ``config.MARKETS`` — must
+    not throw it away; naming another table must, because its rows would be
+    labelled with a resolution instant it never derived.
+    """
+    cache = _sentinel_cache(tmp_path / "tape_events.parquet")
+    monkeypatch.setattr(
+        walkforward_module, "_event_cache_path", lambda **_: cache
+    )
+    tape = forward_fixture["tape"]
+    settlement = forward_fixture["settlement"]
+
+    def wallets(markets_path) -> list[str]:
+        frame = _load_events(
+            tape, settlement_path=settlement, markets_path=markets_path
+        )
+        return frame.get_column("wallet").unique().to_list()
+
+    # Omitted: the cache is consulted, exactly as before.
+    assert wallets(None) == ["CACHE_ONLY"]
+    # Named, but the same table: still the cache.
+    assert wallets(Path(config.MARKETS)) == ["CACHE_ONLY"]
+    # Another table: recomputed from the tape, never the cached rows.
+    other = _markets_file(
+        tmp_path / "markets_other.parquet",
+        [
+            {
+                "condition_id": "c01",
+                "end_date": datetime(2025, 1, 5, tzinfo=timezone.utc),
+            }
+        ],
+    )
+    recomputed = wallets(other)
+    assert "CACHE_ONLY" not in recomputed
+    assert recomputed, "the tape path must still produce the real wallets"
+
+
+def _load_walkforward_cli():
+    path = Path(config.ROOT) / "scripts" / "build_trader_walkforward.py"
+    spec = importlib.util.spec_from_file_location("htf_build_trader_walkforward", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_cli_accepts_a_markets_flag_and_forwards_it(
+    forward_fixture: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Major-1 b: ``--markets`` exists, defaults to the config, and is used.
+
+    The panel phase is stubbed so the assertion is on the wiring only: the
+    option's default, and the ``markets_path`` the builder is handed.
+    """
+    script = _load_walkforward_cli()
+    parser = script.build_parser()
+    assert parser.parse_args([]).markets is None
+
+    markets = _markets_file(
+        tmp_path / "markets_cli.parquet",
+        [
+            {
+                "condition_id": "c01",
+                "end_date": datetime(2025, 1, 5, tzinfo=timezone.utc),
+            }
+        ],
+    )
+    tape = tmp_path / "tape_cli.parquet"
+    forward_fixture["tape"].write_parquet(tape)
+    args = parser.parse_args(
+        [
+            "--tape",
+            str(tape),
+            "--settlement",
+            str(forward_fixture["settlement"]),
+            "--markets",
+            str(markets),
+            "--panel-cache",
+            str(tmp_path / "panel.parquet"),
+            "--panel-only",
+        ]
+    )
+    assert args.markets == str(markets)
+
+    captured: dict = {}
+
+    def fake_panel(**kwargs) -> pl.DataFrame:
+        captured.update(kwargs)
+        return pl.DataFrame(
+            {
+                "wallet": ["W1"],
+                "month": ["2024-12"],
+                "data_version": ["sha256:cli-fixture"],
+            }
+        )
+
+    monkeypatch.setattr(script, "build_wallet_month_panel", fake_panel)
+    assert script.build_artifact(args) is None
+    assert captured["markets_path"] == str(markets)
+    assert captured["tape_path"] == str(tape)

@@ -460,6 +460,7 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
             tape_path=args.tape,
             lifecycle_path=args.lifecycle,
             settlement_path=args.settlement,
+            markets_path=args.markets,
         )
         if panel.height == 0:
             raise SystemExit("panel is empty: no eligible wallet-month in the tape")
@@ -494,6 +495,7 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
         horizon_months=args.horizon_months,
         settlement_path=args.settlement,
         lifecycle_path=args.lifecycle,
+        markets_path=args.markets,
     )
     if forward.height == 0:
         raise SystemExit("forward frame is empty: no cohort member month")
@@ -633,7 +635,9 @@ def print_summary(artifact: dict[str, Any]) -> None:
     print(f"peak_rss_mb={peak:.1f}")
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """The CLI contract: one flag per source the run reads, plus the knobs."""
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--tape", default=None, help="football moneyline tape (default: config)"
@@ -647,6 +651,14 @@ def main(argv: list[str] | None = None) -> int:
         "--lifecycle",
         default=None,
         help="match lifecycle parquet (default: config)",
+    )
+    parser.add_argument(
+        "--markets",
+        default=None,
+        help=(
+            "polymarket markets parquet whose end_date sets the resolution "
+            "instant (default: config)"
+        ),
     )
     parser.add_argument(
         "--output",
@@ -691,6 +703,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="read --panel-cache instead of rebuilding the panel (phase 2)",
     )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.horizon_months < 1:

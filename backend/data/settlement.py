@@ -164,3 +164,94 @@ def get_settlement(condition_id: str, path: Path | None = None) -> Settlement | 
 def settlement_version(path: Path | None = None) -> str:
     """Version recorded on the cached artifact (empty when never built)."""
     return read_metadata(_path(path)).get("settlement_version", "")
+
+
+# A condition counts as settled only when every published side carries a value.
+# The index never infers a complement (see the module docstring), so a
+# half-published condition cannot be valued and stays unsettled.
+_SETTLED_SQL = "i.yes_settlement IS NOT NULL AND i.no_settlement IS NOT NULL"
+
+
+def coverage(settlement_path: Path | None = None) -> dict[str, Any]:
+    """Audit the stored settlement index against the results table.
+
+    The artifact does not carry the results table's ``closed`` flag, so this
+    joins back to the same ``polymarket_results_markets`` rows
+    :func:`build_settlement` indexed, on the same key (``market_id`` =
+    ``condition_id``).  Every count is read from stored data; nothing is
+    inferred.
+
+    ``n_closed_but_unsettled`` counts conditions the publisher reports as
+    closed while the settlement value is null: a non-zero value means the
+    index is missing an outcome, not that a value was guessed.
+    ``n_settled_ts_null`` counts settled conditions without a ``settled_ts_utc``
+    (the timestamp is only known when ``markets.parquet`` says closed).
+    """
+    destination = _path(settlement_path)
+    if not destination.exists():
+        build_settlement(destination)
+    results_path = sources.require_file("polymarket_results_markets")
+
+    con = duckdb.connect()
+    try:
+        row = con.sql(
+            f"""
+            WITH closed_flags AS (
+                SELECT
+                    market_id AS condition_id,
+                    bool_or(CAST(closed AS BOOLEAN)) AS closed
+                FROM read_parquet(?)
+                GROUP BY 1
+            ),
+            indexed AS (
+                SELECT condition_id, yes_settlement, no_settlement, settled_ts_utc
+                FROM read_parquet(?)
+            )
+            SELECT
+                count(*) AS n_conditions,
+                count(*) FILTER (WHERE {_SETTLED_SQL}) AS n_settled,
+                count(*) FILTER (WHERE NOT ({_SETTLED_SQL})) AS n_unsettled,
+                count(*) FILTER (
+                    WHERE coalesce(c.closed, false) AND NOT ({_SETTLED_SQL})
+                ) AS n_closed_but_unsettled,
+                count(*) FILTER (
+                    WHERE {_SETTLED_SQL} AND i.settled_ts_utc IS NULL
+                ) AS n_settled_ts_null
+            FROM indexed AS i
+            LEFT JOIN closed_flags AS c USING (condition_id)
+            """,
+            params=[str(results_path), str(destination)],
+        ).fetchall()[0]
+    finally:
+        con.close()
+
+    return {
+        "n_conditions": int(row[0]),
+        "n_settled": int(row[1]),
+        "n_unsettled": int(row[2]),
+        "n_closed_but_unsettled": int(row[3]),
+        "n_settled_ts_null": int(row[4]),
+        "data_version": settlement_version(destination),
+    }
+
+
+def unsettled_condition_ids(settlement_path: Path | None = None) -> list[str]:
+    """Sorted condition ids whose settlement value is not fully published."""
+    destination = _path(settlement_path)
+    if not destination.exists():
+        build_settlement(destination)
+
+    con = duckdb.connect()
+    try:
+        rows = con.sql(
+            f"""
+            SELECT condition_id
+            FROM read_parquet(?) AS i
+            WHERE NOT ({_SETTLED_SQL})
+            ORDER BY condition_id
+            """,
+            params=[str(destination)],
+        ).fetchall()
+    finally:
+        con.close()
+    return [str(row[0]) for row in rows]

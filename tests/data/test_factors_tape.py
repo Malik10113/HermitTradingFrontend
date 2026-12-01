@@ -24,7 +24,10 @@ from backend.data.factors.compute import (
     compute_trader_factors_as_of,
     prepare_event_frame,
 )
-from backend.data.factors.tape import extract_wallet_events_to_parquet
+from backend.data.factors.tape import (
+    extract_wallet_events_to_parquet,
+    wallet_inventory_completeness,
+)
 
 
 def utc(text: str) -> datetime:
@@ -371,6 +374,7 @@ def test_empty_tape_keeps_the_event_contract(wallet_factor_fixture) -> None:
     assert events.height == 0
     assert "clv" in events.columns
     assert events.schema["phase"] == pl.Utf8
+    assert events.schema["settlement_known"] == pl.Boolean
     assert rank_top_traders_as_of("2025-03-15T00:00:00Z", events) == []
 
 
@@ -657,3 +661,171 @@ def test_prepare_event_frame_subset_matches_the_whole_frame(
         rel_tol=1e-9,
         abs_tol=1e-12,
     )
+
+
+# ---------------------------------------------------------------------------
+# Settlement knowledge, resolution basis and inventory completeness
+# ---------------------------------------------------------------------------
+
+
+def test_resolution_time_is_not_settlement_knowledge(wallet_factor_fixture) -> None:
+    """A knowable moment is not a published value: the flag says which one it is."""
+    ds = wallet_factor_fixture
+    settled = extract_wallet_events()
+    # Every fixture condition has a genuine result, so the flag is true and the
+    # resolution time is still emitted.
+    assert settled.get_column("settlement_known").all()
+    assert settled.get_column("resolved_ts").null_count() == 0
+    assert settled.get_column("yes_settlement").null_count() == 0
+
+    # Upstream withholds the value while the condition still resolves: the
+    # resolution time survives, the settlement stays null, and the flag is the
+    # only thing that says so.  Nothing is imputed.
+    unresolved = pl.read_parquet(ds.results).with_columns(
+        pl.lit(None, dtype=pl.Float64).alias("settlement_value")
+    )
+    empty_settlement = pl.read_parquet(ds.settlement).head(0)
+    events = extract_wallet_events(
+        settlement_path=empty_settlement, results_path=unresolved
+    )
+
+    assert events.height == len(ds.fills) * 2
+    assert events.get_column("resolved_ts").null_count() == 0
+    assert events.get_column("yes_settlement").null_count() == events.height
+    assert events.get_column("token_settlement").null_count() == events.height
+    assert events.get_column("settlement_known").null_count() == 0
+    assert not events.get_column("settlement_known").any()
+
+
+def test_postponed_fixture_resolves_no_earlier_than_its_market_end_date(
+    wallet_factor_fixture,
+) -> None:
+    """A stale ``event_date`` must not let a rescheduled market resolve early."""
+    ds = wallet_factor_fixture
+    condition = "cond-epl-home"
+    # The market itself says 2026-10-21; the tape's ``event_date`` is stale
+    # (2026-09-16), exactly the shape of the three real postponed fixtures.
+    postponed_end = datetime(2026, 10, 21, 19, 0, tzinfo=timezone.utc)
+    markets = pl.read_parquet(ds.markets).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(postponed_end))
+        .otherwise(pl.col("end_date"))
+        .alias("end_date")
+    )
+    tape = pl.read_parquet(ds.tape).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(datetime(2026, 9, 16).date()))
+        .otherwise(pl.col("event_date"))
+        .alias("event_date")
+    )
+
+    events = extract_wallet_events(tape_path=tape, markets_path=markets)
+    row = events.filter(pl.col("condition_id") == condition).row(0, named=True)
+
+    end_epoch = int(postponed_end.timestamp())
+    assert row["resolved_ts"] >= end_epoch
+    assert row["resolved_ts"] == end_epoch
+    assert row["resolved_ts_utc"] == postponed_end
+    # The stale event date plus one day (2026-09-17) is not the basis any more.
+    stale_fallback = int(datetime(2026, 9, 17, tzinfo=timezone.utc).timestamp())
+    assert row["resolved_ts"] > stale_fallback
+    # Settlement knowledge is independent of the resolution time.
+    assert row["settlement_known"] is True
+
+
+def test_market_end_date_is_the_resolution_basis(wallet_factor_fixture) -> None:
+    """Without a postponement the markets ``end_date`` already bounds the clock."""
+    events = extract_wallet_events()
+    row = events.filter(pl.col("condition_id") == "cond-epl-home").row(0, named=True)
+    # Kickoff 15:00 + 115' observed end is 16:55; the market's own end_date is
+    # 17:00, so resolution never precedes the market's scheduled end.
+    assert row["resolved_ts_utc"] == utc("2025-03-01T17:00:00Z")
+    assert row["resolved_ts_utc"] >= row["actual_end_utc"]
+
+
+def test_wallet_inventory_completeness_flags_naked_sells(
+    wallet_factor_fixture,
+) -> None:
+    ds = wallet_factor_fixture
+    events = extract_wallet_events()
+    table = wallet_inventory_completeness(events)
+
+    assert table.columns == [
+        "wallet",
+        "buy_tokens",
+        "sell_tokens",
+        "naked_tokens",
+        "naked_notional_usd",
+        "n_no_buy_pairs",
+        "n_both_legs_naked_pairs",
+        "naked_share",
+        "cause",
+    ]
+    assert table.height == len(ds.wallets)
+    assert table.get_column("wallet").to_list() == sorted(ds.wallets)
+    # Nothing in the tape identifies a conversion, so the cause is never guessed.
+    assert table.get_column("cause").unique().to_list() == ["unknown"]
+
+    rows = by_wallet(table.to_dicts())
+
+    # A pure seller: every token sold is absent from its on-tape inventory.
+    charlie = rows["0xcharlie"]
+    assert approx(charlie["naked_tokens"], charlie["sell_tokens"], 1e-4)
+    assert charlie["naked_notional_usd"] > 0.0
+    assert charlie["naked_share"] == 1.0
+    assert charlie["n_no_buy_pairs"] >= 1
+    assert charlie["n_both_legs_naked_pairs"] >= 1
+
+    # A partly covered wallet: some tokens are on the tape, some are not.
+    alpha = rows["0xalpha"]
+    assert 0.0 < alpha["naked_share"] < 1.0
+    assert alpha["naked_tokens"] < alpha["sell_tokens"]
+    assert alpha["n_no_buy_pairs"] >= 1
+
+    # A fully covered slice: the fixture's alpha buys 1400 USD of cond-fl1-home
+    # YES and only later sells 1100 USD of the same token, so nothing is naked.
+    covered = wallet_inventory_completeness(
+        events.filter(
+            (pl.col("wallet") == "0xalpha")
+            & (pl.col("condition_id") == "cond-fl1-home")
+        )
+    )
+    assert covered.height == 1
+    matched = covered.row(0, named=True)
+    assert matched["naked_tokens"] == 0.0
+    assert matched["naked_notional_usd"] == 0.0
+    assert matched["naked_share"] == 0.0
+    assert matched["n_no_buy_pairs"] == 0
+    assert matched["n_both_legs_naked_pairs"] == 0
+    assert matched["cause"] == "unknown"
+    # No hidden buys were invented: the buy leg is the fixture's own notional.
+    assert approx(matched["buy_tokens"], 1400.0 / 0.62, 1e-4)
+    assert approx(matched["sell_tokens"], 1100.0 / 0.64, 1e-4)
+
+    # A wallet with buys but no sells has no share at all, rather than zero.
+    buys_only = wallet_inventory_completeness(
+        events.filter(
+            (pl.col("wallet") == "0xalpha")
+            & (pl.col("condition_id") == "cond-epl-home")
+        )
+    ).row(0, named=True)
+    assert buys_only["sell_tokens"] == 0.0
+    assert buys_only["naked_tokens"] == 0.0
+    assert buys_only["naked_share"] is None
+
+
+def test_wallet_inventory_completeness_keeps_an_empty_contract() -> None:
+    empty = pl.DataFrame(schema=tape_module._empty_event_schema())
+    table = wallet_inventory_completeness(empty)
+    assert table.height == 0
+    assert table.schema == {
+        "wallet": pl.Utf8,
+        "buy_tokens": pl.Float64,
+        "sell_tokens": pl.Float64,
+        "naked_tokens": pl.Float64,
+        "naked_notional_usd": pl.Float64,
+        "n_no_buy_pairs": pl.Int64,
+        "n_both_legs_naked_pairs": pl.Int64,
+        "naked_share": pl.Float64,
+        "cause": pl.Utf8,
+    }

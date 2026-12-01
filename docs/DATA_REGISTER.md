@@ -6,7 +6,7 @@ This file is generated from [`docs/data_register.json`](data_register.json). Do 
 
 `data/` is gitignored, so a clone contains no datasets. Every path below must be restored from its source or rebuilt from the recorded command. `verify` reports `MISSING` when a path is absent and `SIZE_DRIFT` when the measured size differs from the registered size by more than 10%.
 
-Registered: **12 datasets** (8 raw, 4 derived), **4.2 GB** on disk at registration.
+Registered: **13 datasets** (8 raw, 5 derived), **3.6 GB** on disk at registration.
 
 ## Datasets
 
@@ -21,9 +21,10 @@ Registered: **12 datasets** (8 raw, 4 derived), **4.2 GB** on disk at registrati
 | `espn_fixture_map` | raw | `../FundedBetBacktesting/data/events/fixture_map.parquet` | 32.9 KB | ESPN fixture spine (match_key to event id) | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `espn_summary_cache` | raw | `../FundedBetBacktesting/data/events/espn/summary` | 34.1 MB | ESPN match summaries with keyEvents kickoff/end wallclock | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `espn_match_events` | raw | `../FundedBetBacktesting/data/events/match_events.parquet` | 329.1 KB | ESPN in-play match events (goals, cards, VAR, penalties) for the match spine | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
-| `trader_factor_panel` | derived | `var/factors/trader_factor_panel.parquet` | 0 B | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
+| `trader_factor_panel` | derived | `var/factors/trader_factor_panel.parquet` | 366.1 KB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
+| `trader_model_fit` | derived | `var/factors/trader_model_fit.json` | 20.8 KB | Derived from trader_factor_panel, the wallet-event cache, polymarket_markets, match_lifecycle, and settlement | 2026-12-01 | Internal derived artifact |
 | `trader_monthly_leaderboards` | derived | `var/factors/trader_monthly_leaderboards.json` | 5.5 MB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
-| `trader_tape_events` | derived | `var/factors/trader_tape_events.parquet` | 1.5 GB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
+| `trader_tape_events` | derived | `var/factors/trader_tape_events.parquet` | 876.7 MB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
 
 ## Re-download and rebuild notes
 
@@ -168,14 +169,29 @@ Registered: **12 datasets** (8 raw, 4 derived), **4.2 GB** on disk at registrati
 - **Kind:** derived
 - **Source:** Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_factor_panel.parquet>
 - **Retrieved:** 2026-11-30
-- **Size:** 0 B (0 bytes)
+- **Size:** 366.1 KB (366,099 bytes)
 - **License:** Internal derived artifact
 - **Re-download / rebuild:**
 
   ```bash
   uv run python scripts/build_trader_factors.py
   ```
-- **Notes:** Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), the 18 core factors and the walk-forward Ridge/ElasticNet fit (`var/factors/trader_model_fit.json`). The builder is now streamed: one projected, time-cut snapshot at a time, a vectorised flow context and a DuckDB position clamp, so the 15.5M-row event table is never materialised. Size 0 means the file is absent on this box, not empty: the 2026-11-30 rebuild was OOM-killed while a concurrent 7 GB job held the box, so the panel and model fit are not materialised yet. Re-run `uv run python scripts/build_trader_factors.py` on a quiet box.
+- **Notes:** Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), the 18 core factors and their cohort z-scores. Materialised as 1,251 (snapshot, wallet) rows across 26 monthly checkpoints (2024-10..2026-10) and 308 distinct wallets. The companion fit is `var/factors/trader_model_fit.json` (20,819 bytes). The panel is small because it holds one row per checkpoint per ranked wallet; the regression expands each checkpoint's later fills into observations (1,485,536 raw, see the model-fit register entry). The builder streams one projected, time-cut snapshot at a time and never materialises the 15.5M-row event table; the production build completed in 2m36s at 3.68 GiB peak RSS after the columnar numpy/Polars rewrite.
+
+### `trader_model_fit`
+
+- **Path:** `var/factors/trader_model_fit.json`
+- **Kind:** derived
+- **Source:** Derived from trader_factor_panel, the wallet-event cache, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_model_fit.json>
+- **Retrieved:** 2026-12-01
+- **Size:** 20.8 KB (20,819 bytes)
+- **License:** Internal derived artifact
+- **Re-download / rebuild:**
+
+  ```bash
+  uv run python scripts/build_trader_factors.py
+  ```
+- **Notes:** Walk-forward panel Ridge fit of the 18 factors (l2_alpha=10, HC1 covariance, league/leg fixed effects, composite target from clv + markout_6h + net_return). 1,485,536 raw observations; 293 right-censored rows excluded, leaving 1,485,243 fitted observations (1,364,035 train through 2026-05-31, 121,208 holdout 2026-06-01..2026-09-30). Train r2=0.0028 / holdout r2=-0.0626; Spearman IC=-0.186 train / -0.381 holdout; 37,794 missing factor/control cells imputed to the training mean. The fit is descriptive, not a profitability claim. The file lives under var/ and is absent from a clean clone until the builder runs.
 
 ### `trader_monthly_leaderboards`
 
@@ -183,14 +199,14 @@ Registered: **12 datasets** (8 raw, 4 derived), **4.2 GB** on disk at registrati
 - **Kind:** derived
 - **Source:** Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_monthly_leaderboards.json>
 - **Retrieved:** 2026-11-30
-- **Size:** 5.5 MB (5,499,162 bytes)
+- **Size:** 5.5 MB (5,497,080 bytes)
 - **License:** Internal derived artifact
 - **Re-download / rebuild:**
 
   ```bash
   uv run python scripts/build_trader_leaderboards.py
   ```
-- **Notes:** Cumulative month-end top-50 leaderboards from the start of the tape through each month end (2024-10..2026-10) for shrunk_roi, net_pnl_usd and shrunk_clv, schema v2. Every row also carries notional_shrunk_roi, days_since_last_trade, active_within_31d, active_in_month, pre_kickoff_roi, in_play_roi (known kickoff only; unknown lifecycle excluded from both timing buckets), no_buy_notional_share, mid_band_notional_share, clv_coverage_ratio, is_a2_scalable_sharp and is_a3_whale_sharp. Read by GET /api/factors/top-traders/monthly (active_only, cohort) and the Factors page. The checked-in register records the 5,499,162-byte local build; the artifact lives under var/ and is absent from a clean clone until the builder runs, so its size is build-parameter dependent.
+- **Notes:** Cumulative month-end top-50 leaderboards from the start of the tape through each month end (2024-10..2026-10; 25 months) for shrunk_roi, net_pnl_usd and shrunk_clv, schema v2. 1,227 rows per metric (3,681 total) across 491 distinct wallets. Every row also carries notional_shrunk_roi, days_since_last_trade, active_within_31d, active_in_month, pre_kickoff_roi, in_play_roi (known kickoff only; unknown lifecycle excluded from both timing buckets), no_buy_notional_share, mid_band_notional_share, clv_coverage_ratio, is_a2_scalable_sharp and is_a3_whale_sharp. Read by GET /api/factors/top-traders/monthly (active_only, cohort) and the Factors page. Median over 2,983 unique wallet-months: shrunk_roi 7.32%, notional_shrunk_roi 5.10%, pre_kickoff_roi 15.97%, in_play_roi 4.47%, no_buy_notional_share 30.23%, mid_band_notional_share 37.21%, clv_coverage_ratio 93.87%. The ROI board flags 169 A2 and 93 A3 wallet-months (82 and 44 distinct wallets). The artifact lives under var/ and is absent from a clean clone until the builder runs.
 
 ### `trader_tape_events`
 
@@ -198,14 +214,14 @@ Registered: **12 datasets** (8 raw, 4 derived), **4.2 GB** on disk at registrati
 - **Kind:** derived
 - **Source:** Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_tape_events.parquet>
 - **Retrieved:** 2026-11-30
-- **Size:** 1.5 GB (1,500,779,646 bytes)
+- **Size:** 876.7 MB (876,745,439 bytes)
 - **License:** Internal derived artifact
 - **Re-download / rebuild:**
 
   ```bash
   uv run python scripts/build_trader_factors.py
   ```
-- **Notes:** One row per (fill, role) wallet event: 15,527,630 rows of the 33-column contract, streamed from the football tape in 500k-row chunks and external-sorted by DuckDB into the canonical wallet-first order. Read only through projections (24 factor columns, 14 rank columns, 14 observation columns) with a timestamp cutoff per snapshot. The checked-in size is the 2026-11-30 local build; the file lives under var/ and is absent from a clean clone.
+- **Notes:** One row per (fill, role) wallet event: 15,527,630 rows of the 34-column contract, streamed from the football tape in 500k-row chunks and external-sorted by DuckDB into the canonical wallet-first order. Read only through projections (24 factor columns, 14 rank columns, 14 observation columns) with a timestamp cutoff per snapshot. The checked-in size is the final 2026-12-01 local build (876,745,439 bytes, Snappy Parquet); the file lives under var/ and is absent from a clean clone.
 
 ---
 

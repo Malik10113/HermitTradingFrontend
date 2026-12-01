@@ -16,6 +16,42 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-01  Materialise the 18-factor panel, fit and v2 leaderboards
+
+- **Changed:** The factor build now assembles the regression design matrix
+  column-wise (a Polars join for the factor block and a `_Rows` view over
+  float64 columns) instead of one Python dict per observation and a per-row
+  fit loop. `trader_monthly_leaderboards` reads the wallet-event cache directly
+  in DuckDB. The artifacts are now on disk: panel 1,251 rows / 26 checkpoints /
+  308 wallets (366,099 bytes), fit 20,819 bytes, v2 leaderboards 5,497,080
+  bytes (25 months, 1,227 rows per metric, 3,681 total, 491 wallets), event
+  cache 15,527,630 rows (876,745,439 bytes). The register records the fit as
+  its own derived entry and the panel/leaderboard sizes and row counts.
+- **Why:** The eager 15.5M-row Polars frame and the 1.49M-entry dict/loop
+  regression path were SIGKILLed at ~9.2 GB on the 11 GB box, so the panel and
+  fit had never been produced. The v2 board also needed one DuckDB pass over
+  the cache rather than re-reading 15.5M events per month.
+- **Measured:** Production build 2m36s at 3.68 GiB peak RSS (down from the
+  OOM/>9.2 GB path; isolated observation+fit benchmark 156 s / 3.86 GiB with a
+  byte-identical frame). Fit: 1,485,536 raw observations, 293 right-censored
+  excluded, 1,485,243 fitted (1,364,035 train / 121,208 holdout); train
+  r²=0.0028, holdout r²=−0.0626; Spearman IC −0.186 train / −0.381 holdout.
+  Largest Ridge weights: `liquidity_adjusted_return` β=−0.1599 (t=−2.96),
+  `leg_alpha` β=+0.1327 (t=4.02), `league_alpha` β=−0.0440 (t=−4.67),
+  `risk_adjusted_return` β=+0.0337 (t=3.95), `net_clv` β=+0.0211 (t=7.70);
+  strongest t-stat `calibration_brier_skill` +11.02. v2 medians over 2,983
+  unique wallet-months: `shrunk_roi` 7.32% vs `notional_shrunk_roi` 5.10%,
+  `pre_kickoff_roi` 15.97% vs `in_play_roi` 4.47%, `no_buy_notional_share`
+  30.23%, `mid_band_notional_share` 37.21%, `clv_coverage_ratio` 93.87%. ROI
+  board: 169 A2 / 93 A3 wallet-months (82 / 44 wallets). `scripts/test_domains.sh
+  --domain data|api|frontend|tooling --fast` and `trail check` pass.
+- **Notes:** The holdout r² and IC are negative; the fit is a descriptive
+  decomposition, not evidence that the factors predict returns. No value is
+  invented: 293 censored rows are excluded, 37,794 missing cells are imputed to
+  the training mean and counted, and timing ROIs stay `null` when no resolved
+  fill has a known kickoff. `data_version` remains
+  `sha256:a40267d9…` because only upstream parquet inputs are hashed.
+
 ## 2026-11-30  Notional-aware v2 leaderboards and a streaming factor build
 
 - **Changed:** `trader_monthly_leaderboards` moves to schema v2 with

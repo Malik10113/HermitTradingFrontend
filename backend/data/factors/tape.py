@@ -123,6 +123,10 @@ _EVENT_COLUMNS: tuple[str, ...] = (
     "markout_6h",
     "yes_settlement",
     "token_settlement",
+    # Settlement *knowledge*, not settlement *timing*: ``resolved_ts_utc`` says
+    # when the outcome became knowable, ``settlement_known`` says whether
+    # upstream published a value at all.
+    "settlement_known",
     "resolved_ts_utc",
     # Integer unix seconds mirror of ``resolved_ts_utc``.  Both are emitted so
     # ``compute`` (which reads integer ``resolved_ts``) and the ranking (which
@@ -373,7 +377,14 @@ def _join_settlement_league_resolution(
             pl.col("match_key").str.split("-").list.first(),
         ).alias("league")
     )
-    return events.join(resolution, on="condition_id", how="left")
+    events = events.join(resolution, on="condition_id", how="left")
+    # ``resolved_ts_utc`` is the first moment the outcome is *knowable*, never a
+    # claim that a value exists: 123 upstream conditions carry a non-null
+    # resolution time and a null settlement.  This flag is the only honest
+    # statement of settlement knowledge, and no value is imputed behind it.
+    return events.with_columns(
+        pl.col("yes_settlement").is_not_null().alias("settlement_known")
+    )
 
 
 def _token_derivations(events: pl.DataFrame) -> pl.DataFrame:
@@ -529,7 +540,9 @@ def extract_wallet_events(
     # -- settlement, league, resolution time -------------------------------
     settlement_map = _settlement_map(settlement, results)
     league_map = _league_map(results, markets)
-    resolution = _resolution_times(canonical, lifecycle if lifecycle.height else None)
+    resolution = _resolution_times(
+        canonical, lifecycle if lifecycle.height else None, markets
+    )
     events = _join_settlement_league_resolution(
         events,
         settlement_map=settlement_map,
@@ -730,7 +743,9 @@ def extract_wallet_events_to_parquet(
     )
     closing = _closing_prices(trade_reference, cutoffs)
     forward = _forward_reference_map(trade_reference)
-    resolution = _resolution_times(view, lifecycle if has_lifecycle else None)
+    resolution = _resolution_times(
+        view, lifecycle if has_lifecycle else None, markets
+    )
     del view, trade_reference, cutoffs
 
     chunk_columns = [
@@ -831,6 +846,7 @@ def _empty_event_schema() -> dict[str, pl.DataType]:
         "markout_6h": pl.Float64,
         "yes_settlement": pl.Float64,
         "token_settlement": pl.Float64,
+        "settlement_known": pl.Boolean,
         "resolved_ts_utc": pl.Datetime("us", "UTC"),
         "resolved_ts": pl.Int64,
         "event_date": pl.Date,
@@ -1010,14 +1026,30 @@ def _league_map(
 
 
 def _resolution_times(
-    tape: pl.DataFrame, lifecycle: pl.DataFrame | None
+    tape: pl.DataFrame,
+    lifecycle: pl.DataFrame | None,
+    markets: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """When an outcome becomes knowable.
 
-    ``max(actual_end_utc, last_trade_ts)`` when the observed end is known;
-    otherwise ``max(event_date + 1 day, last_trade_ts)``.  A market is never
-    treated as resolved before its last trade or before the match ended.
+    ``max(observed end, scheduled market end, last_trade_ts)``.  The scheduled
+    end is the markets table's ``end_date``; ``event_date + 1 day`` is only the
+    fallback when that row carries no ``end_date`` at all.  A postponed fixture
+    keeps its stale ``event_date``, so the market's own ``end_date`` is what
+    stops ``resolved_ts`` firing on the last fill before the rescheduled
+    kickoff.  A market is never treated as resolved before its last trade or
+    before the match ended.
+
+    The markets table defaults to the registered ``config.MARKETS`` so every
+    caller — the extractor and the monthly leaderboard's compact path — derives
+    the same resolution instant from the same source instead of one of them
+    silently falling back to ``event_date + 1 day``.
     """
+    if markets is None:
+        markets = _as_frame(
+            None, name="polymarket markets", default=config.MARKETS
+        )
+
     last_trade = tape.group_by("condition_id").agg(
         pl.col("timestamp").max().alias("_last_trade_ts")
     )
@@ -1038,14 +1070,39 @@ def _resolution_times(
             pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias("actual_end_utc")
         )
 
+    if (
+        markets is not None
+        and markets.height
+        and {"condition_id", "end_date"}.issubset(markets.columns)
+    ):
+        scheduled = (
+            markets.select(
+                pl.col("condition_id").cast(pl.Utf8),
+                pl.col("end_date")
+                .cast(pl.Datetime("us"))
+                .dt.replace_time_zone("UTC")
+                .alias("market_end_utc"),
+            )
+            .filter(pl.col("market_end_utc").is_not_null())
+            .unique(subset=["condition_id"], keep="first")
+        )
+        base = base.join(scheduled, on="condition_id", how="left")
+    else:
+        base = base.with_columns(
+            pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias("market_end_utc")
+        )
+
     fallback_utc = (
         pl.col("event_date").cast(pl.Datetime("us")) + pl.duration(days=1)
     ).dt.replace_time_zone("UTC")
+    scheduled_end = pl.coalesce(pl.col("market_end_utc"), fallback_utc)
+    # Every bound is a lower bound on knowability; the latest one wins.  Nulls
+    # are ignored by ``max_horizontal``, so an absent lifecycle row or an
+    # absent market row simply drops out of the maximum.
+    base_utc = pl.max_horizontal(pl.col("actual_end_utc"), scheduled_end)
 
     base = base.join(last_trade, on="condition_id", how="left").with_columns(
-        pl.coalesce(
-            pl.col("actual_end_utc"), fallback_utc
-        ).alias("_base_utc"),
+        base_utc.alias("_base_utc"),
         pl.col("_last_trade_ts"),
     )
     resolved_epoch = pl.max_horizontal(
@@ -1157,6 +1214,150 @@ def _clamped_token_flows(resolved: pl.DataFrame) -> pl.DataFrame:
             pl.col("_effective_tokens") * pl.col("token_settlement")
             - pl.col("_effective_cost")
         ).alias("_token_pnl_usd")
+    )
+
+
+def wallet_inventory_completeness(events: pl.DataFrame) -> pl.DataFrame:
+    """Per-wallet completeness of the token inventory visible on the tape.
+
+    A sell is covered only by a buy of the *same token in the same condition*
+    that printed earlier in the tape.  Polymarket conversions and off-tape
+    transfers leave no event record, so the uncovered remainder cannot be
+    attributed to a cause: it is reported, never imputed, and ``cause`` is the
+    constant ``'unknown'``.  Downstream consumers use ``naked_share`` to cap
+    how much of a wallet's flow they are willing to read as a real position.
+
+    The sequential clamp is the same one :func:`_clamped_token_flows` applies:
+    the same ``(wallet, condition, token)`` grouping, the same ordered key
+    ``(timestamp, log_index, tie-break)`` and the same reflecting barrier at
+    zero.  Only the arithmetic differs: instead of pricing the clamped
+    position, it prices the part of each sell the barrier refused.
+
+    Returns one row per wallet with ``wallet``, ``buy_tokens``,
+    ``sell_tokens``, ``naked_tokens``, ``naked_notional_usd``,
+    ``n_no_buy_pairs`` (pairs with sells and no buy anywhere),
+    ``n_both_legs_naked_pairs`` (pairs with both legs where a sell still
+    exceeded the on-tape buys), ``naked_share`` (naked sell USD / total sell
+    USD, null when the wallet has no priced sell) and ``cause``.
+    """
+    schema: dict[str, pl.DataType] = {
+        "wallet": pl.Utf8,
+        "buy_tokens": pl.Float64,
+        "sell_tokens": pl.Float64,
+        "naked_tokens": pl.Float64,
+        "naked_notional_usd": pl.Float64,
+        "n_no_buy_pairs": pl.Int64,
+        "n_both_legs_naked_pairs": pl.Int64,
+        "naked_share": pl.Float64,
+        "cause": pl.Utf8,
+    }
+    _require_columns(
+        events,
+        (
+            "wallet",
+            "condition_id",
+            "token_symbol",
+            "timestamp",
+            "log_index",
+            "signed_tokens",
+            "exec_price",
+        ),
+        "wallet events",
+    )
+    if events.height == 0:
+        return pl.DataFrame(schema=schema)
+
+    group = ["wallet", "condition_id", "token_symbol"]
+    # The clamp is only well defined on one ordering; it is the one
+    # ``_clamped_token_flows`` sorts on, so both functions clamp identically.
+    tie_break = (
+        "_event_order" if "_event_order" in events.columns else "transaction_hash"
+    )
+    ordered = events.sort(group + ["timestamp", "log_index", tie_break])
+
+    quantity = pl.col("signed_tokens").fill_null(0.0)
+    cumulative = quantity.cum_sum().over(group)
+    floor = pl.min_horizontal(cumulative.cum_min().over(group), pl.lit(0.0))
+    position = cumulative - floor
+    previous = position.shift(1).over(group).fill_null(0.0)
+    delta = position - previous
+    # A covered token is one the cumulative position moved; a buy or a covered
+    # sell leaves ``delta == quantity``.  A sell the barrier refused only pulls
+    # the position to zero, so ``delta - quantity`` is the uncovered remainder.
+    # The relative epsilon is a floating-point guard on the cumulative sums
+    # (noise ~1e-13 tokens), far below the venue's 1e-6 token precision.
+    uncovered = delta - quantity
+    naked = (
+        pl.when(uncovered > quantity.abs().clip(lower_bound=1.0) * 1e-12)
+        .then(uncovered)
+        .otherwise(0.0)
+    )
+
+    price = pl.col("exec_price")
+    fills = ordered.with_columns(
+        quantity.alias("_quantity"),
+        naked.alias("_naked_tokens"),
+    ).with_columns(
+        (pl.col("_naked_tokens") * price).alias("_naked_usd"),
+        pl.when(pl.col("_quantity") > 0)
+        .then(pl.col("_quantity"))
+        .otherwise(0.0)
+        .alias("_buy_tokens"),
+        pl.when(pl.col("_quantity") < 0)
+        .then(-pl.col("_quantity"))
+        .otherwise(0.0)
+        .alias("_sell_tokens"),
+        pl.when(pl.col("_quantity") < 0)
+        .then(-pl.col("_quantity") * price)
+        .otherwise(0.0)
+        .alias("_sell_usd"),
+    )
+
+    pairs = fills.group_by(group).agg(
+        pl.col("_buy_tokens").sum().alias("_pair_buy_tokens"),
+        pl.col("_sell_tokens").sum().alias("_pair_sell_tokens"),
+        pl.col("_naked_tokens").sum().alias("_pair_naked_tokens"),
+    )
+    pair_counts = pairs.group_by("wallet").agg(
+        (
+            (pl.col("_pair_sell_tokens") > 0)
+            & (pl.col("_pair_buy_tokens") == 0)
+        )
+        .sum()
+        .alias("n_no_buy_pairs"),
+        (
+            (pl.col("_pair_buy_tokens") > 0)
+            & (pl.col("_pair_sell_tokens") > 0)
+            & (pl.col("_pair_naked_tokens") > 0)
+        )
+        .sum()
+        .alias("n_both_legs_naked_pairs"),
+    )
+
+    totals = fills.group_by("wallet").agg(
+        pl.col("_buy_tokens").sum().alias("buy_tokens"),
+        pl.col("_sell_tokens").sum().alias("sell_tokens"),
+        pl.col("_naked_tokens").sum().alias("naked_tokens"),
+        pl.col("_naked_usd").sum().alias("naked_notional_usd"),
+        pl.col("_sell_usd").sum().alias("_sell_notional_usd"),
+    )
+    return (
+        totals.join(pair_counts, on="wallet", how="left")
+        .with_columns(
+            pl.when(pl.col("_sell_notional_usd") > 0)
+            .then(pl.col("naked_notional_usd") / pl.col("_sell_notional_usd"))
+            .otherwise(None)
+            .alias("naked_share"),
+            pl.col("n_no_buy_pairs").fill_null(0).cast(pl.Int64).alias(
+                "n_no_buy_pairs"
+            ),
+            pl.col("n_both_legs_naked_pairs").fill_null(0).cast(pl.Int64).alias(
+                "n_both_legs_naked_pairs"
+            ),
+            pl.lit("unknown").alias("cause"),
+        )
+        .select(*schema)
+        .sort("wallet")
     )
 
 
@@ -1754,4 +1955,5 @@ __all__ = [
     "extract_wallet_events_to_parquet",
     "rank_top_traders_as_of",
     "rank_top_traders_many_as_of",
+    "wallet_inventory_completeness",
 ]

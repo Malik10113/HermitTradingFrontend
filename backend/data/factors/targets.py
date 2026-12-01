@@ -38,6 +38,24 @@ Definitions, all derived from the two frames and nothing else:
     PnL and notional, so an oversized sell can never book a fabricated profit.
     Null when censored.
 
+``naked_tokens_{h}d`` / ``naked_notional_usd_{h}d``
+    The magnitude of those unmatched sells: the token quantity that found no
+    inventory and its USD value at the fill price, on the same
+    ``quantity * exec_price`` basis the matched exposure uses.  Zero when
+    nothing was naked, null when censored.  Nothing is fabricated on the buy
+    side to absorb them: Polymarket conversions are not in the tape, so a sell
+    may legitimately exceed the mints and buys that are recorded.
+
+``naked_share_{h}d``
+    ``naked_notional_usd`` over the window's total sell USD (same basis).  Null,
+    never ``0.0``, when the window has no sells at all, because "no sells" and
+    "every sell matched" are different facts.
+
+``n_fully_naked_sells_{h}d``
+    Sells whose position was zero at fill time, so the whole quantity is naked.
+    A subset of ``n_naked_sells_{h}d``, which also counts partially matched
+    sells.  Null when censored.
+
 ``forward_clv_30d``
     Notional-weighted CLV of the 30-day fills, using the ``compute.py``
     convention ``direction * (close_token_price - exec_price)`` with the closing
@@ -148,6 +166,10 @@ def build_forward_snapshot_targets(
         columns[f"censored_{horizon}d"] = []
         columns[f"n_unresolved_{horizon}d"] = []
         columns[f"n_naked_sells_{horizon}d"] = []
+        columns[f"naked_tokens_{horizon}d"] = []
+        columns[f"naked_notional_usd_{horizon}d"] = []
+        columns[f"naked_share_{horizon}d"] = []
+        columns[f"n_fully_naked_sells_{horizon}d"] = []
     if PRIMARY_HORIZON_DAYS in windows:
         columns[f"forward_clv_{PRIMARY_HORIZON_DAYS}d"] = []
         columns[f"forward_max_drawdown_{PRIMARY_HORIZON_DAYS}d"] = []
@@ -180,6 +202,18 @@ def build_forward_snapshot_targets(
             )
             columns[f"n_naked_sells_{horizon}d"].append(
                 None if window is None else window["n_naked_sells"]
+            )
+            columns[f"naked_tokens_{horizon}d"].append(
+                None if window is None else window["naked_tokens"]
+            )
+            columns[f"naked_notional_usd_{horizon}d"].append(
+                None if window is None else window["naked_notional_usd"]
+            )
+            columns[f"naked_share_{horizon}d"].append(
+                None if window is None else window["naked_share"]
+            )
+            columns[f"n_fully_naked_sells_{horizon}d"].append(
+                None if window is None else window["n_fully_naked_sells"]
             )
             if horizon != PRIMARY_HORIZON_DAYS:
                 continue
@@ -215,6 +249,14 @@ def snapshot_target_summary(targets: pl.DataFrame) -> pl.DataFrame:
     realised ROI because nothing qualified inside the window.  Censoring and
     missing trades are therefore reported apart.  Means and medians skip nulls;
     a horizon with no non-null ROI reports null, never zero.
+
+    The artifact's naked-sell magnitude is reported alongside as
+    ``naked_notional_usd`` (the horizon's total unmatched sell USD, over every
+    row that is not censored) and ``naked_share`` (the mean row-level share).
+    The frame carries no per-row sell notional, so an exact notional-weighted
+    ratio cannot be reconstructed here; the row mean is used instead of
+    inventing one.  Both are null, never ``0.0``, when no row in the horizon
+    has a sell at all.
     """
     if targets.height == 0:
         raise ValueError("snapshot_target_summary got an empty target frame")
@@ -223,8 +265,12 @@ def snapshot_target_summary(targets: pl.DataFrame) -> pl.DataFrame:
     for horizon in _summary_horizons(targets):
         roi_column = f"forward_net_roi_{horizon}d"
         censored_column = f"censored_{horizon}d"
+        naked_usd_column = f"naked_notional_usd_{horizon}d"
+        naked_share_column = f"naked_share_{horizon}d"
         usable = targets.filter(~pl.col(censored_column).fill_null(True))
         values = usable.get_column(roi_column).drop_nulls()
+        naked_usd = targets.get_column(naked_usd_column).drop_nulls()
+        naked_shares = targets.get_column(naked_share_column).drop_nulls()
         rows.append(
             {
                 "horizon_d": horizon,
@@ -233,6 +279,12 @@ def snapshot_target_summary(targets: pl.DataFrame) -> pl.DataFrame:
                 "n_null_roi": usable.get_column(roi_column).null_count(),
                 "mean_roi": float(values.mean()) if values.len() else None,
                 "median_roi": float(values.median()) if values.len() else None,
+                "naked_notional_usd": (
+                    float(naked_usd.sum()) if naked_usd.len() else None
+                ),
+                "naked_share": (
+                    float(naked_shares.mean()) if naked_shares.len() else None
+                ),
             }
         )
 
@@ -245,6 +297,8 @@ def snapshot_target_summary(targets: pl.DataFrame) -> pl.DataFrame:
             "n_null_roi": pl.Int64,
             "mean_roi": pl.Float64,
             "median_roi": pl.Float64,
+            "naked_notional_usd": pl.Float64,
+            "naked_share": pl.Float64,
         },
     ).sort("horizon_d")
 
@@ -506,6 +560,13 @@ def _with_position_ledger(fills: pl.DataFrame) -> pl.DataFrame:
         ``matched * (exec_price - average_cost)`` on sells, ``0.0`` on buys.
     ``_naked``
         Tokens a sell could not match against inventory (``0.0`` on buys).
+    ``_naked_notional`` / ``_sold_notional``
+        The unmatched tokens priced at the fill, and the fill's whole sell
+        quantity priced at the fill; both ``0.0`` on buys.  The pair gives the
+        naked share without re-deriving the position.
+    ``_fully_naked``
+        True when the position was zero at fill time, so the sell is naked in
+        full rather than in part.
     ``_exposure`` / ``_eligible``
         The fill's contribution to the window's notional base and whether it
         has one at all -- a fully naked sell has neither.
@@ -517,6 +578,9 @@ def _with_position_ledger(fills: pl.DataFrame) -> pl.DataFrame:
             pl.lit(0.0).alias("_cash"),
             pl.lit(0.0).alias("_realised"),
             pl.lit(0.0).alias("_naked"),
+            pl.lit(0.0).alias("_naked_notional"),
+            pl.lit(0.0).alias("_sold_notional"),
+            pl.lit(False).alias("_fully_naked"),
             pl.lit(0.0).alias("_exposure"),
             pl.lit(False).alias("_eligible"),
             pl.lit(False).alias("_closes"),
@@ -544,6 +608,15 @@ def _with_position_ledger(fills: pl.DataFrame) -> pl.DataFrame:
         .then((-signed - matched).clip(lower_bound=0.0))
         .otherwise(0.0)
     )
+    # The magnitude of the same unmatchable sell, in USD and as a share of the
+    # whole sell: a position of zero at fill time makes the sell fully naked.
+    naked_notional = naked * pl.col("exec_price")
+    sold_notional = (
+        pl.when(signed < 0.0)
+        .then(-signed * pl.col("exec_price"))
+        .otherwise(0.0)
+    )
+    fully_naked = (signed < 0.0) & (naked > 0.0) & (previous <= 0.0)
     cash_flow = (
         pl.when(signed < 0.0)
         .then(delta * pl.col("exec_price"))
@@ -571,6 +644,9 @@ def _with_position_ledger(fills: pl.DataFrame) -> pl.DataFrame:
         running_cash.alias("_cash"),
         realised.alias("_realised"),
         naked.alias("_naked"),
+        naked_notional.alias("_naked_notional"),
+        sold_notional.alias("_sold_notional"),
+        fully_naked.alias("_fully_naked"),
         exposure.alias("_exposure"),
         ((signed > 0.0) | closes).alias("_eligible"),
         closes.alias("_closes"),
@@ -600,15 +676,21 @@ def _window_metrics(
     """Everything one horizon needs from one wallet's fills.
 
     Returns ``pnl`` (realised, closed round trips only), ``notional`` (the
-    eligible exposure base), ``n_fills``, ``n_naked_sells``, ``n_unresolved``,
-    and, when ``diagnostics`` is set, ``clv`` and ``path`` -- the
-    ``(timestamp, pnl)`` steps the drawdown walks.
+    eligible exposure base), ``n_fills``, ``n_naked_sells`` and its magnitude
+    (``naked_tokens``, ``naked_notional_usd``, ``naked_share``,
+    ``n_fully_naked_sells``), ``n_unresolved``, and, when ``diagnostics`` is
+    set, ``clv`` and ``path`` -- the ``(timestamp, pnl)`` steps the drawdown
+    walks.
     """
     metrics: dict[str, Any] = {
         "pnl": 0.0,
         "notional": 0.0,
         "n_fills": 0,
         "n_naked_sells": 0,
+        "naked_tokens": 0.0,
+        "naked_notional_usd": 0.0,
+        "naked_share": None,
+        "n_fully_naked_sells": 0,
         "n_unresolved": 0,
         "clv": None,
         "path": [],
@@ -636,6 +718,10 @@ def _window_metrics(
         pl.col("_exposure").filter(pl.col("_eligible")).sum().alias("_notional_in"),
         pl.col("_eligible").sum().alias("_n_fills"),
         (pl.col("_naked") > 0.0).sum().alias("_n_naked"),
+        pl.col("_naked").sum().alias("_naked_tokens_in"),
+        pl.col("_naked_notional").sum().alias("_naked_usd_in"),
+        pl.col("_sold_notional").sum().alias("_sold_usd_in"),
+        pl.col("_fully_naked").sum().alias("_n_fully_naked_in"),
         pl.col("_closes").sum().alias("_n_closes"),
     )
     joined = traded.join(state, on="_token_key", how="left").with_columns(
@@ -670,6 +756,14 @@ def _window_metrics(
     metrics["notional"] = float(joined["_notional_in"].sum())
     metrics["n_fills"] = int(joined["_n_fills"].sum())
     metrics["n_naked_sells"] = int(joined["_n_naked"].sum())
+    metrics["naked_tokens"] = float(joined["_naked_tokens_in"].sum())
+    metrics["naked_notional_usd"] = float(joined["_naked_usd_in"].sum())
+    metrics["n_fully_naked_sells"] = int(joined["_n_fully_naked_in"].sum())
+    # A window with no sells has no share to report: null, never zero.
+    sold_usd = float(joined["_sold_usd_in"].sum())
+    metrics["naked_share"] = (
+        None if sold_usd <= 0.0 else metrics["naked_notional_usd"] / sold_usd
+    )
     metrics["n_unresolved"] = int(
         joined.filter(pl.col("_unresolved"))["_condition_key"].n_unique()
     )
@@ -744,6 +838,10 @@ _TARGET_DTYPES: dict[str, pl.DataType] = {
     "forward_notional_usd": pl.Float64,
     "n_forward_fills": pl.Int64,
     "n_naked_sells": pl.Int64,
+    "naked_tokens": pl.Float64,
+    "naked_notional_usd": pl.Float64,
+    "naked_share": pl.Float64,
+    "n_fully_naked_sells": pl.Int64,
     "n_unresolved": pl.Int64,
 }
 
@@ -769,6 +867,14 @@ def _target_columns(
         for prefix in ("n_unresolved", "n_naked_sells"):
             name = f"{prefix}_{horizon}d"
             ordered[name] = pl.Series(columns[name], dtype=pl.Int64)
+        for prefix in (
+            "naked_tokens",
+            "naked_notional_usd",
+            "naked_share",
+            "n_fully_naked_sells",
+        ):
+            name = f"{prefix}_{horizon}d"
+            ordered[name] = pl.Series(columns[name], dtype=_dtype_for(name))
     for name in (
         f"forward_clv_{PRIMARY_HORIZON_DAYS}d",
         f"forward_max_drawdown_{PRIMARY_HORIZON_DAYS}d",

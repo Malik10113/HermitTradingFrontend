@@ -462,6 +462,14 @@ def test_naked_sell_books_no_fabricated_profit() -> None:
     # Nothing was realised, and certainly not +1.0 on a 300 USD "sale".
     assert row["forward_net_roi_30d"] is None
     assert row["forward_max_drawdown_30d"] is None
+    # The magnitude is reported instead of hidden: 500 tokens at 0.60 are
+    # naked, the whole sell is, and no other sell dilutes the share.
+    assert row["naked_tokens_30d"] == pytest.approx(500.0)
+    assert row["naked_notional_usd_30d"] == pytest.approx(500.0 * 0.60)
+    assert row["naked_share_30d"] == pytest.approx(1.0)
+    assert row["n_fully_naked_sells_30d"] == 1
+    # A fully naked sell has no exposure, so the ROI stays null, not -0.
+    assert row["forward_notional_usd_30d"] == 0.0
 
 
 def test_oversized_sell_only_realises_the_matched_part() -> None:
@@ -499,6 +507,72 @@ def test_oversized_sell_only_realises_the_matched_part() -> None:
     assert row["n_naked_sells_30d"] == 1
     assert row["forward_notional_usd_30d"] == pytest.approx(220.0)
     assert row["forward_net_roi_30d"] == pytest.approx(20.0 / 220.0)
+    # 300 of the 500 sold tokens never existed in the ledger; the sell is
+    # partial, not fully naked, and 300 * 0.60 of 500 * 0.60 is naked.
+    assert row["naked_tokens_30d"] == pytest.approx(300.0)
+    assert row["naked_notional_usd_30d"] == pytest.approx(180.0)
+    assert row["naked_share_30d"] == pytest.approx(180.0 / 300.0)
+    assert row["n_fully_naked_sells_30d"] == 0
+
+
+def test_matched_sells_report_a_zero_share_and_zero_naked_notional() -> None:
+    panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
+    events = _events(
+        [
+            # 200 tokens bought at 0.50, then exactly 200 sold at 0.60: every
+            # token found inventory, so the share is 0.0 rather than null.
+            _fill(
+                timestamp=_after(1),
+                exec_price=0.50,
+                usd_amount=100.0,
+                token_amount=200.0,
+                token_settlement=1.0,
+                resolved_ts=_after(9),
+            ),
+            _fill(
+                timestamp=_after(2),
+                side="SELL",
+                exec_price=0.60,
+                usd_amount=120.0,
+                token_amount=200.0,
+                token_settlement=1.0,
+                resolved_ts=_after(9),
+            ),
+            _tape_tail(),
+        ]
+    )
+
+    targets = build_forward_snapshot_targets(panel, events)
+    row = targets.row(0, named=True)
+
+    assert row["n_naked_sells_30d"] == 0
+    assert row["naked_tokens_30d"] == pytest.approx(0.0)
+    assert row["naked_notional_usd_30d"] == pytest.approx(0.0)
+    assert row["naked_share_30d"] == pytest.approx(0.0)
+    assert row["n_fully_naked_sells_30d"] == 0
+
+
+def test_window_with_no_sells_reports_a_null_naked_share() -> None:
+    panel = _panel([{"wallet": "0xaaa", "as_of_ts": T0}])
+    events = _events(
+        [
+            # A buy-only window: nothing was sold, so there is no sell base to
+            # divide by and the share is null, never a zero that would read as
+            # "every sell matched".
+            _fill(timestamp=_after(3), resolved_ts=_after(40)),
+            _fill(timestamp=_after(70), resolved_ts=_after(80)),
+        ]
+    )
+
+    targets = build_forward_snapshot_targets(panel, events)
+    row = targets.row(0, named=True)
+
+    assert row["censored_30d"] is False
+    assert row["n_naked_sells_30d"] == 0
+    assert row["naked_share_30d"] is None
+    assert row["naked_tokens_30d"] == pytest.approx(0.0)
+    assert row["naked_notional_usd_30d"] == pytest.approx(0.0)
+    assert row["n_fully_naked_sells_30d"] == 0
 
 
 def test_position_opened_before_the_snapshot_realises_its_round_trip() -> None:
@@ -699,6 +773,10 @@ def test_summary_counts_nulls_and_censored_separately() -> None:
     # Only 0xaaa's +100 PnL on 100 USD notional is realised.
     assert primary["mean_roi"] == pytest.approx(1.0)
     assert primary["median_roi"] == pytest.approx(1.0)
+    # Every fill in this fixture is a buy, so the horizon has no sell base:
+    # the artifact-level share is null and the total notional is zero.
+    assert primary["naked_notional_usd"] == pytest.approx(0.0)
+    assert primary["naked_share"] is None
 
     seventy = summary.filter(pl.col("horizon_d") == 7).row(0, named=True)
     assert seventy["n_rows"] == 3

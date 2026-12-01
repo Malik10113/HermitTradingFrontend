@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import duckdb
+import numpy as np
 import polars as pl
 import pyarrow.parquet as pq
 
@@ -1117,8 +1118,14 @@ def _clamped_token_flows(resolved: pl.DataFrame) -> pl.DataFrame:
     own in the slice.
     """
     group = ["wallet", "condition_id", "token_symbol"]
+    # ``_event_order`` (present on a prepared frame) carries the cache's
+    # canonical row order, which is the transaction-hash order the raw tape
+    # would sort on; either key makes the clamp deterministic.
+    tie_break = (
+        "_event_order" if "_event_order" in resolved.columns else "transaction_hash"
+    )
     ordered = resolved.sort(
-        group + ["timestamp", "log_index", "transaction_hash"]
+        group + ["timestamp", "log_index", tie_break]
     )
     # A null or zero ``signed_tokens`` contributes no position change and no
     # cost: without the fill the cumulative sum would turn null for the rest of
@@ -1263,6 +1270,39 @@ def rank_top_traders_as_of(
         .join(clv_stats, on="wallet", how="left")
     )
 
+    return _rank_table(
+        table,
+        metric=metric,
+        top_k=top_k,
+        min_resolved_markets=min_resolved_markets,
+        min_notional_usd=min_notional_usd,
+        shrinkage_lambda=shrinkage_lambda,
+    )
+
+
+def _last_by_bucket(column: str) -> pl.Expr:
+    """The value at the greatest ``_bucket`` at or below the current cutoff."""
+    return pl.col(column).sort_by("_bucket").last()
+
+
+def _rank_table(
+    table: pl.DataFrame,
+    *,
+    metric: str,
+    top_k: int,
+    min_resolved_markets: int,
+    min_notional_usd: float,
+    shrinkage_lambda: float,
+) -> list[dict[str, Any]]:
+    """Shrink, filter and order one already-aggregated ranking table.
+
+    ``table`` carries one row per wallet with the raw aggregates the ranking
+    reads (``total_fills_count``, ``all_notional_usd``, ``maker_share``,
+    ``first_trade_ts_utc``, ``last_trade_ts_utc``, ``total_notional_usd``,
+    ``net_pnl_usd``, ``_wins``, ``resolved_markets_count``, ``_clv_weighted``,
+    ``_clv_notional`` and ``clv_trades_count``).  The single-moment ranking and
+    the many-moments pass share this tail so their output is identical.
+    """
     table = table.with_columns(
         pl.col("resolved_markets_count").cast(pl.Int64),
         pl.col("total_fills_count").cast(pl.Int64),
@@ -1379,6 +1419,325 @@ def rank_top_traders_as_of(
     return output
 
 
+def rank_top_traders_many_as_of(
+    events: pl.DataFrame,
+    moments: Iterable[str | int | float | datetime],
+    *,
+    metric: str = "shrunk_roi",
+    top_k: int = 50,
+    min_resolved_markets: int = 20,
+    min_notional_usd: float = 1000.0,
+    shrinkage_lambda: float = 30.0,
+    include_maker: bool = True,
+    include_taker: bool = True,
+    league: str | None = None,
+) -> list[list[dict[str, Any]]]:
+    """One ranking per moment, aggregated once instead of one pass per moment.
+
+    The output is exactly ``[rank_top_traders_as_of(m, events, ...) for m in
+    moments]``: every fill is bucketed by the first checkpoint at or after its
+    timestamp, per-bucket aggregates are cumulative-summed per wallet, and a
+    condition only enters a checkpoint once its ``resolved_ts`` is knowable.
+    """
+    from . import RANKING_METRICS
+
+    if metric not in RANKING_METRICS:
+        raise ValueError(
+            f"metric must be one of {RANKING_METRICS}, got {metric!r}"
+        )
+    if top_k < 0:
+        raise ValueError("top_k must be non-negative")
+    if shrinkage_lambda < 0:
+        raise ValueError("shrinkage_lambda must be non-negative")
+
+    moment_dts = [as_utc(moment) for moment in moments]
+    if not moment_dts:
+        return []
+
+    roles: list[str] = []
+    if include_maker:
+        roles.append("maker")
+    if include_taker:
+        roles.append("taker")
+    if not roles:
+        return [[] for _ in moment_dts]
+
+    epochs = sorted({int(moment.timestamp()) for moment in moment_dts})
+    epoch_array = np.asarray(epochs, dtype=np.int64)
+    position = {epoch: index for index, epoch in enumerate(epochs)}
+    last_epoch = int(epoch_array[-1])
+    tie_break = (
+        "_event_order" if "_event_order" in events.columns else "transaction_hash"
+    )
+
+    # Project only the columns each reduction reads before filtering: a filter
+    # over the full 25-column prepared frame would copy all 15.5M rows.
+    fill_columns = [
+        column
+        for column in ("wallet", "role", "league", "timestamp", "usd_amount", "clv")
+        if column in events.columns
+    ]
+    fills = events.select(fill_columns).filter(
+        (pl.col("timestamp") <= last_epoch) & pl.col("role").is_in(roles)
+    )
+    if "league" in fills.columns and league is not None:
+        fills = fills.filter(pl.col("league") == league)
+    if fills.height == 0:
+        return [[] for _ in moment_dts]
+
+    bucket = np.searchsorted(
+        epoch_array, fills.get_column("timestamp").to_numpy(), side="left"
+    )
+    fills = fills.with_columns(pl.Series("_bucket", bucket)).filter(
+        pl.col("_bucket") < len(epochs)
+    )
+
+    fill_stats = fills.group_by(["wallet", "_bucket"]).agg(
+        pl.len().alias("_fills"),
+        pl.col("usd_amount").sum().alias("_notional"),
+        (pl.col("role") == "maker").sum().alias("_maker"),
+        pl.col("timestamp").min().alias("_first_ts"),
+        pl.col("timestamp").max().alias("_last_ts"),
+    )
+    clv_stats = (
+        fills.filter(pl.col("clv").is_not_null())
+        .group_by(["wallet", "_bucket"])
+        .agg(
+            (pl.col("clv") * pl.col("usd_amount")).sum().alias("_clv_weighted"),
+            pl.col("usd_amount").sum().alias("_clv_notional"),
+            pl.len().alias("clv_trades_count"),
+        )
+    )
+    del fills
+
+    resolved_columns = [
+        column
+        for column in (
+            "wallet",
+            "role",
+            "league",
+            "condition_id",
+            "token_symbol",
+            "timestamp",
+            "log_index",
+            tie_break,
+            "signed_tokens",
+            "cost_usd",
+            "token_settlement",
+            "usd_amount",
+            "resolved_ts_utc",
+            "yes_settlement",
+        )
+        if column in events.columns
+    ]
+    resolved = events.select(resolved_columns).filter(
+        (pl.col("timestamp") <= last_epoch) & pl.col("role").is_in(roles)
+    )
+    if "league" in resolved.columns and league is not None:
+        resolved = resolved.filter(pl.col("league") == league)
+    resolved = resolved.filter(
+        pl.col("yes_settlement").is_not_null()
+        & pl.col("token_settlement").is_not_null()
+        & pl.col("resolved_ts_utc").is_not_null()
+    )
+    if resolved.height == 0:
+        return [[] for _ in moment_dts]
+
+    # ``_clamped_token_flows`` keeps only the position columns; the wider
+    # resolved frame is released as soon as its per-condition aggregates exist.
+    condition_meta = resolved.group_by(["wallet", "condition_id"]).agg(
+        pl.col("usd_amount").sum().alias("_cond_notional"),
+        pl.col("resolved_ts_utc").max().alias("_resolved_utc"),
+    )
+    resolved_slim = resolved.select(
+        [
+            column
+            for column in (
+                "wallet",
+                "condition_id",
+                "token_symbol",
+                "timestamp",
+                "log_index",
+                tie_break,
+                "signed_tokens",
+                "cost_usd",
+                "token_settlement",
+            )
+            if column in resolved.columns
+        ]
+    )
+    del resolved
+    token_flows = _clamped_token_flows(resolved_slim)
+    del resolved_slim
+    condition_pnl = token_flows.group_by(["wallet", "condition_id"]).agg(
+        pl.col("_token_pnl_usd").sum().alias("_cond_pnl")
+    )
+    conditions = condition_pnl.join(
+        condition_meta, on=["wallet", "condition_id"], how="inner"
+    )
+    condition_bucket = np.searchsorted(
+        epoch_array,
+        conditions.get_column("_resolved_utc").dt.epoch("s").to_numpy(),
+        side="left",
+    )
+    conditions = conditions.with_columns(
+        pl.Series("_bucket", condition_bucket)
+    ).filter(pl.col("_bucket") < len(epochs))
+    condition_stats = conditions.group_by(["wallet", "_bucket"]).agg(
+        pl.col("_cond_pnl").sum().alias("_pnl"),
+        (pl.col("_cond_pnl") > 0).sum().alias("_wins"),
+        pl.len().alias("_cond_n"),
+        pl.col("_cond_notional").sum().alias("_cond_notional"),
+    )
+    return _rank_many_from_buckets(
+        fill_stats,
+        clv_stats,
+        condition_stats,
+        epochs=epochs,
+        moment_dts=moment_dts,
+        metric=metric,
+        top_k=top_k,
+        min_resolved_markets=min_resolved_markets,
+        min_notional_usd=min_notional_usd,
+        shrinkage_lambda=shrinkage_lambda,
+    )
+
+
+def _rank_many_from_buckets(
+    fill_stats: pl.DataFrame,
+    clv_stats: pl.DataFrame,
+    condition_stats: pl.DataFrame,
+    *,
+    epochs: Sequence[int],
+    moment_dts: Sequence[datetime],
+    metric: str,
+    top_k: int,
+    min_resolved_markets: int,
+    min_notional_usd: float,
+    shrinkage_lambda: float,
+) -> list[list[dict[str, Any]]]:
+    """Cumulate the bucketed aggregates and rank every checkpoint.
+
+    ``fill_stats`` carries one row per ``(wallet, _bucket)`` with ``_fills``,
+    ``_notional``, ``_maker``, ``_first_ts`` and ``_last_ts``; ``clv_stats`` the
+    CLV sums per ``(wallet, _bucket)``; ``condition_stats`` the realised
+    per-condition totals per ``(wallet, _bucket)``.  Both the in-memory and the
+    parquet (DuckDB) front ends reduce to exactly these three frames, so the
+    ranking cannot drift between them.
+    """
+    position = {int(epoch): index for index, epoch in enumerate(epochs)}
+    fill_cum = fill_stats.sort(["wallet", "_bucket"]).with_columns(
+        pl.col("_fills").cum_sum().over("wallet").alias("_cum_fills"),
+        pl.col("_notional").cum_sum().over("wallet").alias("_cum_notional"),
+        pl.col("_maker").cum_sum().over("wallet").alias("_cum_maker"),
+        pl.col("_first_ts").cum_min().over("wallet").alias("_cum_first"),
+        pl.col("_last_ts").cum_max().over("wallet").alias("_cum_last"),
+    )
+    condition_cum = condition_stats.sort(["wallet", "_bucket"]).with_columns(
+        pl.col("_pnl").cum_sum().over("wallet").alias("_cum_pnl"),
+        pl.col("_wins").cast(pl.Int64).cum_sum().over("wallet").alias("_cum_wins"),
+        pl.col("_cond_n").cum_sum().over("wallet").alias("_cum_cond_n"),
+        pl.col("_cond_notional")
+        .cum_sum()
+        .over("wallet")
+        .alias("_cum_cond_notional"),
+    )
+
+    clv_cum = clv_stats.sort(["wallet", "_bucket"]).with_columns(
+        pl.col("_clv_weighted").cum_sum().over("wallet").alias("_cum_clv_weighted"),
+        pl.col("_clv_notional").cum_sum().over("wallet").alias("_cum_clv_notional"),
+        pl.col("clv_trades_count")
+        .cum_sum()
+        .over("wallet")
+        .alias("_cum_clv_count"),
+    )
+
+    outputs: list[list[dict[str, Any]]] = []
+    for index in range(len(epochs)):
+        up_to = pl.col("_bucket") <= index
+        fill_rows = fill_cum.filter(up_to).group_by("wallet").agg(
+            _last_by_bucket("_cum_fills").alias("total_fills_count"),
+            _last_by_bucket("_cum_notional").alias("all_notional_usd"),
+            _last_by_bucket("_cum_maker").alias("_maker_count"),
+            _last_by_bucket("_cum_first").alias("_first_ts"),
+            _last_by_bucket("_cum_last").alias("_last_ts"),
+        )
+        condition_rows = condition_cum.filter(up_to).group_by("wallet").agg(
+            _last_by_bucket("_cum_pnl").alias("net_pnl_usd"),
+            _last_by_bucket("_cum_wins").alias("_wins"),
+            _last_by_bucket("_cum_cond_n").alias("resolved_markets_count"),
+            _last_by_bucket("_cum_cond_notional").alias("total_notional_usd"),
+        )
+        clv_rows = clv_cum.filter(up_to).group_by("wallet").agg(
+            _last_by_bucket("_cum_clv_weighted").alias("_clv_weighted"),
+            _last_by_bucket("_cum_clv_notional").alias("_clv_notional"),
+            _last_by_bucket("_cum_clv_count").alias("clv_trades_count"),
+        )
+        table = (
+            fill_rows.join(condition_rows, on="wallet", how="inner")
+            .join(clv_rows, on="wallet", how="left")
+            .with_columns(
+                (
+                    pl.col("_maker_count").cast(pl.Float64)
+                    / pl.col("total_fills_count").cast(pl.Float64)
+                ).alias("maker_share"),
+                pl.from_epoch(pl.col("_first_ts"), time_unit="s")
+                .dt.replace_time_zone("UTC")
+                .alias("first_trade_ts_utc"),
+                pl.from_epoch(pl.col("_last_ts"), time_unit="s")
+                .dt.replace_time_zone("UTC")
+                .alias("last_trade_ts_utc"),
+            )
+        )
+        outputs.append(
+            _rank_table(
+                table,
+                metric=metric,
+                top_k=top_k,
+                min_resolved_markets=min_resolved_markets,
+                min_notional_usd=min_notional_usd,
+                shrinkage_lambda=shrinkage_lambda,
+            )
+        )
+
+    return [outputs[position[int(moment.timestamp())]] for moment in moment_dts]
+
+
+#: DuckDB budget for every parquet-side pass: two threads and a 2 GiB cap keep
+#: the process well under the naive 3.9 GiB Polars frame, and DuckDB spills any
+#: window sort to ``temp_directory`` instead of growing the process.
+DUCKDB_MEMORY_LIMIT = "2GB"
+DUCKDB_THREADS = 2
+
+
+def _bucket_case(column: str, epochs: Sequence[int]) -> str:
+    """SQL ``CASE`` for ``searchsorted(epochs, column, side="left")``.
+
+    The bucket is the number of checkpoints strictly below the value, i.e. the
+    index of the first checkpoint at or after it (``<=`` so a value equal to a
+    checkpoint belongs to that checkpoint, not the next one).  ``epochs`` are integers the
+    caller generated from its snapshot moments, so the expression carries no
+    user text.
+    """
+    whens = " ".join(
+        f"WHEN {column} <= {int(epoch)} THEN {index}"
+        for index, epoch in enumerate(epochs)
+    )
+    return f"CASE {whens} ELSE {len(epochs)} END"
+
+
+def _ranking_connection(temp_directory: Path) -> duckdb.DuckDBPyConnection:
+    """A capped DuckDB connection that can spill a 15.5M-row window sort."""
+    temp_directory.mkdir(parents=True, exist_ok=True)
+    spill = temp_directory.as_posix().replace("'", "''")
+    connection = duckdb.connect()
+    connection.execute(f"SET memory_limit='{DUCKDB_MEMORY_LIMIT}'")
+    connection.execute(f"SET threads={DUCKDB_THREADS}")
+    connection.execute(f"SET temp_directory='{spill}'")
+    connection.execute("SET TimeZone='UTC'")
+    return connection
+
+
 def _iso(value: datetime | None) -> str | None:
     if value is None:
         return None
@@ -1394,4 +1753,5 @@ __all__ = [
     "extract_wallet_events",
     "extract_wallet_events_to_parquet",
     "rank_top_traders_as_of",
+    "rank_top_traders_many_as_of",
 ]

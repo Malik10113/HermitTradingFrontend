@@ -20,6 +20,10 @@ from backend.data.factors import (
     rank_top_traders_as_of,
 )
 from backend.data.factors import tape as tape_module
+from backend.data.factors.compute import (
+    compute_trader_factors_as_of,
+    prepare_event_frame,
+)
 from backend.data.factors.tape import extract_wallet_events_to_parquet
 
 
@@ -459,3 +463,197 @@ def test_streaming_writer_writes_the_empty_contract_for_an_empty_tape(
 def test_streaming_writer_rejects_a_non_positive_chunk(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         extract_wallet_events_to_parquet(tmp_path / "events.parquet", chunk_rows=0)
+
+
+# ---------------------------------------------------------------------------
+# One-pass ranking and prepared flow context
+# ---------------------------------------------------------------------------
+
+SNAPSHOT_MOMENTS = [
+    utc("2025-02-28T00:00:00Z"),
+    utc("2025-03-01T16:00:00Z"),
+    utc("2025-03-02T00:00:00Z"),
+    utc("2025-03-09T00:00:00Z"),
+    utc("2025-03-15T00:00:00Z"),
+]
+
+
+def assert_rankings_match(
+    actual: list[dict], expected: list[dict], tolerance: float = 1e-9
+) -> None:
+    assert len(actual) == len(expected)
+    for got, want in zip(actual, expected):
+        assert set(got) == set(want)
+        for key, expected_value in want.items():
+            actual_value = got[key]
+            if isinstance(expected_value, float):
+                assert actual_value == pytest.approx(
+                    expected_value, rel=tolerance, abs=1e-12
+                ), key
+            else:
+                assert actual_value == expected_value, key
+
+
+def test_rank_top_traders_many_as_of_matches_every_single_snapshot(
+    wallet_factor_fixture,
+) -> None:
+    events = extract_wallet_events()
+    variants = [
+        {},
+        {"league": "epl"},
+        {"include_taker": False},
+        {"top_k": 0},
+        {"top_k": 2},
+        {"metric": "net_pnl_usd"},
+        {"metric": "shrunk_clv"},
+    ]
+    for kwargs in variants:
+        many = tape_module.rank_top_traders_many_as_of(
+            events,
+            SNAPSHOT_MOMENTS,
+            min_resolved_markets=1,
+            min_notional_usd=0.0,
+            **kwargs,
+        )
+        assert len(many) == len(SNAPSHOT_MOMENTS)
+        for moment, rows in zip(SNAPSHOT_MOMENTS, many):
+            single = rank_top_traders_as_of(
+                moment,
+                events,
+                min_resolved_markets=1,
+                min_notional_usd=0.0,
+                **kwargs,
+            )
+            assert_rankings_match(rows, single)
+
+
+def test_rank_table_tail_orders_shrinks_and_slices() -> None:
+    stamp = [datetime(2025, 3, 1, tzinfo=timezone.utc)] * 3
+    table = pl.DataFrame(
+        {
+            "wallet": ["0xa", "0xb", "0xc"],
+            "total_fills_count": [10, 20, 5],
+            "all_notional_usd": [100.0, 200.0, 50.0],
+            "maker_share": [0.5, 0.25, 1.0],
+            "first_trade_ts_utc": pl.Series(
+                stamp, dtype=pl.Datetime("us", "UTC")
+            ),
+            "last_trade_ts_utc": pl.Series(
+                stamp, dtype=pl.Datetime("us", "UTC")
+            ),
+            "total_notional_usd": [100.0, 200.0, 50.0],
+            "net_pnl_usd": [10.0, -5.0, 5.0],
+            "_wins": [1, 0, 1],
+            "resolved_markets_count": [2, 4, 1],
+            "_clv_weighted": [0.02, 0.01, 0.0],
+            "_clv_notional": [100.0, 200.0, 50.0],
+            "clv_trades_count": [3, 5, 1],
+        }
+    )
+    ranked = tape_module._rank_table(
+        table,
+        metric="shrunk_roi",
+        top_k=2,
+        min_resolved_markets=1,
+        min_notional_usd=0.0,
+        shrinkage_lambda=30.0,
+    )
+    assert [row["wallet"] for row in ranked] == ["0xa", "0xc"]
+    assert [row["rank"] for row in ranked] == [1, 2]
+    # Volume-weighted population mean ROI: (10 - 5 + 5) / 350.
+    prior = 10.0 / 350.0
+    assert ranked[0]["population_mean_roi"] == pytest.approx(prior)
+    assert ranked[0]["shrunk_roi"] == pytest.approx(
+        (2 / 32) * 0.1 + (30 / 32) * prior
+    )
+
+
+def test_prepare_event_frame_path_matches_the_frame(wallet_factor_fixture) -> None:
+    events = extract_wallet_events()
+    from_frame = prepare_event_frame(events)
+
+    destination = Path(wallet_factor_fixture.var) / "prepared_events.parquet"
+    extract_wallet_events_to_parquet(destination)
+    from_path = prepare_event_frame(destination)
+
+    for column in (
+        "_previous_price",
+        "_future_flow",
+        "_trailing_net_flow",
+        "_trailing_abs_flow",
+    ):
+        assert column in from_frame.columns
+    assert_frame_equal(
+        from_frame,
+        from_path,
+        check_exact=False,
+        rel_tol=1e-9,
+        abs_tol=1e-12,
+    )
+
+
+def test_compute_with_prepared_frame_matches_raw_events(
+    wallet_factor_fixture,
+) -> None:
+    events = extract_wallet_events()
+    prepared = prepare_event_frame(events)
+
+    for moment in SNAPSHOT_MOMENTS:
+        raw = compute_trader_factors_as_of(
+            moment, events, shrinkage_lambda=30.0
+        )
+        fast = compute_trader_factors_as_of(
+            moment,
+            events,
+            shrinkage_lambda=30.0,
+            prepared=prepared,
+        )
+        assert_frame_equal(
+            raw,
+            fast,
+            check_exact=False,
+            rel_tol=1e-9,
+            abs_tol=1e-12,
+        )
+
+
+def test_prepare_event_frame_subset_matches_the_whole_frame(
+    wallet_factor_fixture,
+) -> None:
+    """The chunked, panel-only read must reproduce the whole-frame context."""
+    destination = Path(wallet_factor_fixture.var) / "subset_events.parquet"
+    extract_wallet_events_to_parquet(destination)
+    events = extract_wallet_events()
+    wallets = sorted(set(events.get_column("wallet").to_list()))
+
+    keys = ["wallet", "condition_id", "token_symbol", "timestamp"]
+    context = [
+        "_event_order",
+        "_previous_price",
+        "_future_flow",
+        "_trailing_net_flow",
+        "_trailing_abs_flow",
+    ]
+    whole = prepare_event_frame(destination).select(keys + context)
+    subset = prepare_event_frame(destination, wallets=wallets).select(keys + context)
+    assert_frame_equal(
+        subset,
+        whole,
+        check_row_order=False,
+        check_exact=False,
+        rel_tol=1e-9,
+        abs_tol=1e-12,
+    )
+
+    # A narrower request keeps only those rows, with the same context values.
+    one = prepare_event_frame(destination, wallets=[wallets[0]])
+    assert set(one.get_column("wallet").unique().to_list()) == {wallets[0]}
+    expected = whole.filter(pl.col("wallet") == wallets[0])
+    assert_frame_equal(
+        one.select(keys + context),
+        expected,
+        check_row_order=False,
+        check_exact=False,
+        rel_tol=1e-9,
+        abs_tol=1e-12,
+    )

@@ -23,12 +23,18 @@ from __future__ import annotations
 import calendar
 import json
 import math
+import os
 import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+import duckdb
+import numpy as np
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
+from dataclasses import dataclass
 
 from backend import config
 from backend.data._parquet import write_metadata_file, write_table
@@ -46,7 +52,15 @@ from . import (
     HOLDOUT_END_UTC,
     RANKING_METRICS,
 )
-from .compute import _clamped_token_flows, compute_trader_factors_as_of
+from .compute import (
+    _UNCAPPED_AS_OF_TS,
+    _partition_label,
+    _clamped_token_flows,
+    _compute_trader_factors_prepared,
+    _market_table,
+    compute_trader_factors_as_of,
+    prepare_event_frame,
+)
 from .regression import (
     FACTOR_ORIENTATION,
     FactorRegressionError,
@@ -55,9 +69,13 @@ from .regression import (
 )
 from .tape import (
     _EVENT_COLUMNS,
+    _bucket_case,
+    _rank_many_from_buckets,
+    _ranking_connection,
     extract_wallet_events,
     extract_wallet_events_to_parquet,
     rank_top_traders_as_of,
+    rank_top_traders_many_as_of,
 )
 
 #: How many recent markets a trader profile lists.
@@ -99,6 +117,11 @@ _OBSERVATION_COLUMNS = (
     "phase",
     "clv",
     "markout_6h",
+    # Present only on a frame from ``prepare_event_frame``: the canonical
+    # cache's own CLV before ``_normalise_events`` fills in-play values.  The
+    # observation target keeps the cache semantics, so a null in-play CLV stays
+    # null rather than becoming a derived number.
+    "_source_clv",
 )
 
 
@@ -173,6 +196,41 @@ def _float_frame(frame: pl.DataFrame) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 
 
+def _events_meta_path(events_path: Path) -> Path:
+    """Sidecar beside the event cache: ``trader_tape_events.meta.json``."""
+    return Path(events_path).with_suffix(".meta.json")
+
+
+def _write_events_meta(
+    events_path: Path, *, data_version: str, row_count: int
+) -> Path:
+    """Atomically write the two-field cache descriptor (no mtime, no clock)."""
+    path = _events_meta_path(events_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"data_version": str(data_version), "row_count": int(row_count)}
+    fd, tmp = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f"{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True))
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _read_events_meta(events_path: Path) -> dict[str, Any] | None:
+    """The sidecar as a dict, or ``None`` when missing, empty or corrupt."""
+    path = _events_meta_path(events_path)
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def _load_events(*, write_cache: bool = True) -> pl.DataFrame:
     """Read the cached wallet events, extracting and caching them when absent.
 
@@ -191,6 +249,10 @@ def _load_events(*, write_cache: bool = True) -> pl.DataFrame:
         return events
     if write_cache:
         extract_wallet_events_to_parquet(path)
+        row_count = int(pq.ParquetFile(path).metadata.num_rows)
+        _write_events_meta(
+            path, data_version=factor_data_version(), row_count=row_count
+        )
         return pl.read_parquet(path)
     with tempfile.TemporaryDirectory(prefix=".factor-events-") as temp_dir:
         scratch = Path(temp_dir) / "events.parquet"
@@ -205,8 +267,52 @@ def _ensure_events_cache(
     settlement_path: Path | None = None,
     markets_path: Path | None = None,
 ) -> Path:
-    """Stream the wallet events into the on-disk cache and return its path."""
+    """Return the on-disk event cache, re-extracting only when it is unusable.
+
+    The cache is reusable when its footer carries the canonical event schema,
+    its row count is non-zero and a ``.meta.json`` sidecar matches both the
+    current data version and the footer row count.  A valid cache with no
+    sidecar (the historical production state) is adopted by writing the
+    sidecar from the footer; nothing re-streams the tape.
+    """
     path = Path(config.TRADER_TAPE_EVENTS_PATH)
+    resolved_version = factor_data_version()
+    row_count: int | None = None
+    if path.exists() and path.stat().st_size > 0:
+        try:
+            parquet_file = pq.ParquetFile(path)
+            row_count = int(parquet_file.metadata.num_rows)
+            usable = (
+                set(_EVENT_COLUMNS).issubset(set(parquet_file.schema_arrow.names))
+                and row_count > 0
+            )
+            parquet_file.close()
+        except (OSError, ValueError, pa.ArrowInvalid):
+            usable = False
+        if usable:
+            meta_path = _events_meta_path(path)
+            if not meta_path.exists():
+                # A valid cache with no descriptor (the historical production
+                # state) is adopted; the footer is the authority.
+                _write_events_meta(
+                    path, data_version=resolved_version, row_count=row_count
+                )
+                return path
+            meta = _read_events_meta(path)
+            sidecar_rows = None if meta is None else meta.get("row_count")
+            if (
+                meta is not None
+                and meta.get("data_version") == resolved_version
+                and isinstance(sidecar_rows, int)
+                and not isinstance(sidecar_rows, bool)
+                and sidecar_rows > 0
+                and row_count is not None
+                and sidecar_rows == row_count
+            ):
+                return path
+            # A descriptor that is present but stale or unreadable cannot prove
+            # freshness, so the cache is re-extracted below.
+
     source: Path | pl.DataFrame | None = tape_path
     if source is None and isinstance(getattr(config, "FOOTBALL_TAPE", None), pl.DataFrame):
         # An in-memory tape has no path to stream; the writer keeps the eager
@@ -219,6 +325,10 @@ def _ensure_events_cache(
         settlement_path=settlement_path,
         markets_path=markets_path,
     )
+    written_rows = int(pq.ParquetFile(path).metadata.num_rows)
+    _write_events_meta(
+        path, data_version=resolved_version, row_count=written_rows
+    )
     return path
 
 
@@ -228,7 +338,7 @@ def _read_panel_events(path: Path) -> pl.DataFrame:
 
 
 def _write_events(events: pl.DataFrame, path: Path, *, data_version: str) -> Path:
-    return write_table(
+    written = write_table(
         events.to_arrow(),
         path,
         metadata={
@@ -237,6 +347,8 @@ def _write_events(events: pl.DataFrame, path: Path, *, data_version: str) -> Pat
             "rows": events.height,
         },
     )
+    _write_events_meta(path, data_version=data_version, row_count=events.height)
+    return written
 
 
 # ---------------------------------------------------------------------------
@@ -245,8 +357,10 @@ def _write_events(events: pl.DataFrame, path: Path, *, data_version: str) -> Pat
 
 
 def _snapshot_moments(
-    events: pl.DataFrame,
+    events: pl.DataFrame | None,
     snapshots: Sequence[str | int | float | datetime] | None,
+    *,
+    events_path: Path | None = None,
 ) -> list[datetime]:
     """Point-in-time checkpoints to snapshot the factor model at.
 
@@ -254,6 +368,10 @@ def _snapshot_moments(
     evenly spaced checkpoints across its event timestamps; a long one gets
     monthly checkpoints.  The latest knowable resolution is always included, so
     the final snapshot sees every settled market.
+
+    When ``events`` is ``None`` and ``events_path`` is given, the bounds come
+    from the Parquet footer through DuckDB instead of materialising 15.5M
+    timestamps just to keep the first, last and resolved maximum.
     """
     if snapshots is not None:
         moments = sorted({as_utc(value) for value in snapshots})
@@ -261,17 +379,43 @@ def _snapshot_moments(
             raise ValueError("snapshots was empty; pass at least one checkpoint")
         return moments
 
-    # Read only the bounds: materialising 15.5M timestamps as Python ints just
-    # to keep the first and the last would cost a gigabyte for nothing.
-    bounds = (
-        events.select(
-            pl.col("timestamp").min().alias("low"),
-            pl.col("timestamp").max().alias("high"),
-        ).row(0)
-        if "timestamp" in events.columns
-        else (None, None)
-    )
-    low, high = bounds
+    if events is None:
+        if events_path is None:
+            raise ValueError("pass events or events_path to derive the checkpoints")
+        # Read only the bounds: materialising 15.5M timestamps as Python ints
+        # just to keep the first and the last would cost a gigabyte for nothing.
+        con = duckdb.connect()
+        try:
+            con.execute("SET memory_limit='2GB'")
+            con.execute("SET threads=2")
+            row = con.execute(
+                "SELECT MIN(timestamp) AS low, MAX(timestamp) AS high, "
+                "MAX(resolved_ts) AS resolved_high FROM read_parquet(?)",
+                [str(events_path)],
+            ).fetchone()
+        finally:
+            con.close()
+        low, high, resolved_high = (None if row is None else row)
+        has_resolved = "resolved_ts" in set(
+            pq.ParquetFile(events_path).schema_arrow.names
+        )
+    else:
+        bounds = (
+            events.select(
+                pl.col("timestamp").min().alias("low"),
+                pl.col("timestamp").max().alias("high"),
+            ).row(0)
+            if "timestamp" in events.columns
+            else (None, None)
+        )
+        low, high = bounds
+        resolved_high = None
+        if "resolved_ts" in events.columns:
+            resolved_column = events.get_column("resolved_ts").drop_nulls()
+            if resolved_column.len():
+                resolved_high = resolved_column.max()
+        has_resolved = True
+
     if low is None or high is None:
         raise ValueError("no wallet events; the factor model has nothing to snapshot")
     low, high = int(low), int(high)
@@ -292,10 +436,8 @@ def _snapshot_moments(
             cursor = _add_months(cursor, 1)
         moments.append(datetime.fromtimestamp(high, tz=timezone.utc))
 
-    if "resolved_ts" in events.columns:
-        resolved = events.get_column("resolved_ts").drop_nulls()
-        if resolved.len():
-            moments.append(datetime.fromtimestamp(int(resolved.max()), tz=timezone.utc))
+    if has_resolved and resolved_high is not None:
+        moments.append(datetime.fromtimestamp(int(resolved_high), tz=timezone.utc))
     return sorted({moment for moment in moments})
 
 
@@ -307,23 +449,33 @@ def _factor_rows(
     min_resolved_markets: int,
     min_notional_usd: float,
     shrinkage_lambda: float,
+    prepared: pl.DataFrame | None = None,
+    ranking: list[dict[str, Any]] | None = None,
 ) -> tuple[pl.DataFrame, list[dict[str, Any]]]:
-    """Factors for the ranked cohort at ``moment`` (all wallets if none rank)."""
-    ranking = rank_top_traders_as_of(
-        moment,
-        events,
-        metric="shrunk_roi",
-        top_k=top_k,
-        min_resolved_markets=min_resolved_markets,
-        min_notional_usd=min_notional_usd,
-        shrinkage_lambda=shrinkage_lambda,
-    )
+    """Factors for the ranked cohort at ``moment`` (all wallets if none rank).
+
+    ``ranking`` and ``prepared`` are optional fast-path inputs: the builder
+    passes the ranking it already computed and the frame whose flow context was
+    attached once, so neither the ranking nor the per-row flow context is
+    rebuilt for the snapshot.
+    """
+    if ranking is None:
+        ranking = rank_top_traders_as_of(
+            moment,
+            events,
+            metric="shrunk_roi",
+            top_k=top_k,
+            min_resolved_markets=min_resolved_markets,
+            min_notional_usd=min_notional_usd,
+            shrinkage_lambda=shrinkage_lambda,
+        )
     wallets = [row["wallet"] for row in ranking] or None
     factors = compute_trader_factors_as_of(
         moment,
-        events,
+        events if prepared is None else prepared,
         wallets=wallets,
         shrinkage_lambda=shrinkage_lambda,
+        prepared=prepared,
     )
     return factors, ranking
 
@@ -369,6 +521,48 @@ def _market_volume_as_of(volume_rows: pl.DataFrame, moment: datetime) -> dict[st
     }
 
 
+def _condition_volume_by_moment(
+    events: pl.DataFrame, moments: Sequence[datetime]
+) -> list[dict[str, float]]:
+    """Per-condition taker notional at or before each checkpoint, computed once.
+
+    Each fill is bucketed by the first checkpoint at or after its timestamp and
+    the per-``(condition, bucket)`` sums are cumulative-summed, so the result at
+    ``moments[i]`` equals :func:`_market_volume_as_of` for the same instant.
+    """
+    if not moments:
+        return []
+    volume_rows = _market_volume_rows(events)
+    if not volume_rows.height:
+        return [{} for _ in moments]
+    ordered_epochs = sorted({int(moment.timestamp()) for moment in moments})
+    epoch_array = np.asarray(ordered_epochs, dtype=np.int64)
+    position = {epoch: index for index, epoch in enumerate(ordered_epochs)}
+    bucket = np.searchsorted(
+        epoch_array, volume_rows.get_column("timestamp").to_numpy(), side="left"
+    )
+    rows = volume_rows.with_columns(pl.Series("_bucket", bucket)).filter(
+        pl.col("_bucket") < len(ordered_epochs)
+    )
+    per_condition = (
+        rows.group_by(["condition_id", "_bucket"])
+        .agg(pl.col("usd_amount").sum().alias("_usd"))
+        .sort(["condition_id", "_bucket"])
+        .with_columns(pl.col("_usd").cum_sum().over("condition_id").alias("_cum"))
+    )
+    by_bucket: dict[int, dict[str, float]] = {}
+    for index in range(len(ordered_epochs)):
+        values: dict[str, float] = {}
+        for row in per_condition.filter(pl.col("_bucket") == index).iter_rows(
+            named=True
+        ):
+            total = _finite(row["_cum"])
+            if total is not None:
+                values[str(row["condition_id"])] = float(total)
+        by_bucket[index] = values
+    return [by_bucket[position[int(moment.timestamp())]] for moment in moments]
+
+
 def _realised_net_return(row: dict[str, Any]) -> float | None:
     """Direction-signed realised return of one trade, ``None`` when unsettled."""
     settlement = _finite(row.get("token_settlement"))
@@ -389,6 +583,8 @@ def _observation_rows(
     min_notional_usd: float,
     shrinkage_lambda: float,
     factor_frames: Sequence[pl.DataFrame] | None = None,
+    condition_volume: Sequence[dict[str, float]] | None = None,
+    wallets: set[str] | None = None,
 ) -> pl.DataFrame:
     """Pair each snapshot's factors with the wallet's later market outcomes.
 
@@ -402,10 +598,15 @@ def _observation_rows(
     """
     if factor_frames is not None and len(factor_frames) != len(moments):
         raise ValueError("factor_frames must align one-to-one with moments")
-    volume_rows = _market_volume_rows(events)
+    if condition_volume is not None and len(condition_volume) != len(moments):
+        raise ValueError("condition_volume must align one-to-one with moments")
+    volume_rows = (
+        None if condition_volume is not None else _market_volume_rows(events)
+    )
     observation_columns = [
         column for column in _OBSERVATION_COLUMNS if column in events.columns
     ]
+    clv_column = "_source_clv" if "_source_clv" in observation_columns else "clv"
     frames: list[pl.DataFrame] = []
     for index, moment in enumerate(moments):
         cutoff = int(moment.timestamp())
@@ -423,12 +624,18 @@ def _observation_rows(
         if factors.height == 0:
             continue
         by_wallet = {row["wallet"]: row for row in factors.iter_rows(named=True)}
-        volume = _market_volume_as_of(volume_rows, moment)
+        if condition_volume is not None:
+            volume = condition_volume[index]
+        else:
+            volume = _market_volume_as_of(volume_rows, moment)
         # Only a ranked wallet's forward trades become observations; filtering
         # here keeps every other wallet out of the Python row loop.
+        allowed = set(by_wallet)
+        if wallets is not None:
+            allowed &= wallets
         later = events.filter(
             (pl.col("timestamp") > cutoff)
-            & pl.col("wallet").is_in(list(by_wallet))
+            & pl.col("wallet").is_in(list(allowed))
         ).select(observation_columns)
         if later.height == 0:
             continue
@@ -459,7 +666,7 @@ def _observation_rows(
                     volume.get(str(trade.get("condition_id")), 0.0)
                 ),
                 "is_in_play": 1.0 if trade.get("phase") == "in_play" else 0.0,
-                "future_clv": _finite(trade.get("clv")),
+                "future_clv": _finite(trade.get(clv_column)),
                 "future_markout_6h": _finite(trade.get("markout_6h")),
                 "future_net_return": _realised_net_return(trade),
                 "snapshot_utc": moment_iso,
@@ -469,7 +676,9 @@ def _observation_rows(
                 row[f"{fid}_z"] = frozen.get(f"{fid}_z")
             rows.append(row)
         if rows:
-            frames.append(pl.DataFrame(rows))
+            # Full inference: a column that is null for the first hundred rows
+            # must not fix the schema for the rest of the checkpoint.
+            frames.append(pl.DataFrame(rows, infer_schema_length=None))
     if not frames:
         return pl.DataFrame()
     return pl.concat(frames, how="vertical_relaxed")
@@ -664,6 +873,447 @@ def _condition_index(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Full-tape aggregates for the point-in-time build
+# ---------------------------------------------------------------------------
+
+
+class _FillSizeIndex:
+    """Per-condition fill sizes, bucketed, as prefix views per checkpoint.
+
+    ``relative_size`` compares a wallet's median fill with the median of every
+    fill on the conditions it traded.  Rows are ordered by
+    ``(condition, checkpoint)`` once, so a checkpoint is a prefix of each
+    condition's slice and no per-snapshot copy of the tape is ever built.
+    """
+
+    def __init__(
+        self,
+        condition_ids: Sequence[str],
+        sizes: np.ndarray,
+        counts: np.ndarray,
+    ):
+        self.condition_ids = list(condition_ids)
+        self._sizes = sizes
+        self._counts = counts
+        totals = counts[:, -1] if counts.size else np.zeros(0, dtype=np.int64)
+        self._starts = np.concatenate(([0], np.cumsum(totals)[:-1])).astype(np.int64)
+
+    def views(self, index: int) -> dict[str, np.ndarray]:
+        """The fills of every condition visible at checkpoint ``index``."""
+        views: dict[str, np.ndarray] = {}
+        for position, condition in enumerate(self.condition_ids):
+            visible = int(self._counts[position, index])
+            if visible:
+                start = int(self._starts[position])
+                views[condition] = self._sizes[start : start + visible]
+        return views
+
+
+@dataclass
+class _PointInTimeStats:
+    """Small DuckDB aggregates the build reads once per checkpoint."""
+
+    epochs: list[int]
+    fill_stats: pl.DataFrame
+    clv_stats: pl.DataFrame
+    condition_stats: pl.DataFrame
+    population_roi: pl.DataFrame
+    pre_clv: pl.DataFrame
+    inplay: pl.DataFrame
+    condition_volume: pl.DataFrame
+    baseline: pl.DataFrame
+    fill_sizes: _FillSizeIndex
+
+
+def _stats_temp_directory() -> Path:
+    return Path(config.FACTORS_DIR) / "cache" / "duckdb"
+
+
+def _point_in_time_stats(
+    events_path: Path,
+    moments: Sequence[datetime],
+) -> _PointInTimeStats:
+    """Every full-tape aggregate the checkpoint loop needs, computed in DuckDB.
+
+    The event cache is never materialised: fill, CLV, realised PnL, market
+    volume, baseline price and the market-median inputs are all reduced inside
+    DuckDB against ``read_parquet``, and Polars receives only summaries.
+    """
+    epochs = sorted({int(moment.timestamp()) for moment in moments})
+    if not epochs:
+        raise ValueError("moments was empty; pass at least one checkpoint")
+    path = str(events_path).replace("'", "''")
+    count = len(epochs)
+    last_epoch = epochs[-1]
+    fill_bucket = _bucket_case("timestamp", epochs)
+    res_bucket = _bucket_case("resolved_ts", epochs)
+    kick_bucket = (
+        "CASE WHEN actual_kickoff_utc IS NULL THEN -1 ELSE "
+        + _bucket_case("epoch(actual_kickoff_utc)", epochs)
+        + " END"
+    )
+    window = (
+        "(PARTITION BY wallet_code, condition_code, token_code "
+        "ORDER BY timestamp, log_index, file_row_number "
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+    )
+    connection = _ranking_connection(_stats_temp_directory())
+    connection.execute("SET preserve_insertion_order=false")
+    try:
+        # Integer codes let the three window sorts run on 8-byte keys instead
+        # of re-hashing 40-byte wallet addresses for 15.5M rows.
+        connection.execute(
+            f"CREATE TEMP TABLE wallet_dim AS SELECT wallet, "
+            f"row_number() OVER (ORDER BY wallet) AS wallet_code "
+            f"FROM (SELECT DISTINCT wallet FROM read_parquet('{path}'))"
+        )
+        connection.execute(
+            f"CREATE TEMP TABLE condition_dim AS SELECT condition_id, "
+            f"row_number() OVER (ORDER BY condition_id) AS condition_code, "
+            f"any_value(league) AS league, any_value(leg) AS leg "
+            f"FROM read_parquet('{path}') GROUP BY condition_id"
+        )
+        connection.execute(
+            f"CREATE TEMP TABLE token_dim AS SELECT token_symbol, "
+            f"row_number() OVER (ORDER BY token_symbol) AS token_code "
+            f"FROM (SELECT DISTINCT token_symbol FROM read_parquet('{path}'))"
+        )
+
+        # One clamp pass over the settled fills.  A (wallet, condition) group
+        # is either wholly settled or wholly not, so this is exactly the market
+        # table the priors are means over: the only rows it drops are the ones
+        # ``resolved`` excludes anyway.
+        connection.execute(
+            f"""
+            CREATE TEMP TABLE priced AS
+            WITH ev AS (
+              SELECT w.wallet_code, c.condition_code, t.token_code,
+                     timestamp, log_index, file_row_number,
+                     coalesce(signed_tokens, 0.0) AS quantity,
+                     coalesce(cost_usd, 0.0) AS cost_usd, token_settlement,
+                     usd_amount, exec_price, {res_bucket} AS res_bucket
+              FROM read_parquet('{path}', file_row_number = true) e
+              JOIN wallet_dim w USING (wallet)
+              JOIN condition_dim c USING (condition_id)
+              JOIN token_dim t USING (token_symbol)
+              WHERE role IN ('maker', 'taker')
+                AND token_settlement IS NOT NULL AND yes_settlement IS NOT NULL
+                AND resolved_ts IS NOT NULL
+            ), cum AS (
+              SELECT *, sum(quantity) OVER {window} AS cum
+              FROM ev
+            ), stepped AS (
+              SELECT *, cum - least(min(cum) OVER {window}, 0.0) AS position
+              FROM cum
+            )
+            SELECT wallet_code, condition_code, token_code, res_bucket,
+                   quantity, cost_usd, token_settlement, usd_amount, exec_price,
+                   position - coalesce(lag(position) OVER {window}, 0.0) AS delta
+            FROM stepped
+            """
+        )
+
+        # -- ranking aggregates (settled universe) ---------------------------
+        condition_stats = connection.sql(
+            f"""
+            WITH tokens AS (
+              SELECT wallet_code, condition_code,
+                     sum(delta * token_settlement
+                         - CASE WHEN quantity < 0
+                                THEN cost_usd * ((-delta) / abs(quantity))
+                                WHEN quantity = 0 THEN 0.0
+                                ELSE cost_usd END) AS token_pnl,
+                     sum(usd_amount) AS notional,
+                     max(res_bucket) AS res_bucket
+              FROM priced
+              GROUP BY wallet_code, condition_code, token_code
+            ), conditions AS (
+              SELECT wallet_code, condition_code, sum(token_pnl) AS condition_pnl,
+                     sum(notional) AS condition_notional,
+                     max(res_bucket) AS res_bucket
+              FROM tokens GROUP BY wallet_code, condition_code
+            )
+            SELECT w.wallet AS wallet, res_bucket AS _bucket,
+                   sum(condition_pnl) AS _pnl,
+                   sum(CASE WHEN condition_pnl > 0 THEN 1 ELSE 0 END) AS _wins,
+                   count(*) AS _cond_n,
+                   sum(condition_notional) AS _cond_notional
+            FROM conditions JOIN wallet_dim w USING (wallet_code)
+            GROUP BY w.wallet, res_bucket
+            """
+        ).pl()
+
+        # -- the population the priors are means over ------------------------
+        population_roi = connection.sql(
+            f"""
+            WITH tokens AS (
+              SELECT wallet_code, condition_code, token_code,
+                     sum(delta) AS net_tokens,
+                     sum(CASE WHEN quantity < 0
+                              THEN cost_usd * ((-delta) / abs(quantity))
+                              WHEN quantity = 0 THEN 0.0
+                              ELSE cost_usd END) AS net_cash,
+                     sum(usd_amount) AS notional,
+                     sum(exec_price * usd_amount) AS price_usd,
+                     max(token_settlement) AS settlement,
+                     max(res_bucket) AS res_bucket
+              FROM priced GROUP BY wallet_code, condition_code, token_code
+            ), market AS (
+              SELECT wallet_code, condition_code,
+                     sum(net_tokens * settlement - net_cash) AS pnl,
+                     sum(notional) AS notional,
+                     sum(price_usd) AS price_usd,
+                     max(res_bucket) AS res_bucket
+              FROM tokens GROUP BY wallet_code, condition_code
+            )
+            SELECT market.res_bucket AS _bucket,
+                   coalesce(c.league, '') AS league, coalesce(c.leg, '') AS leg,
+                   CASE WHEN price_usd / greatest(notional, 1e-9) < 0.25
+                        THEN 'longshot'
+                        WHEN price_usd / greatest(notional, 1e-9) <= 0.65 THEN 'mid'
+                        ELSE 'favourite' END AS price_bucket,
+                   count(*) AS _n,
+                   sum(pnl / greatest(notional, 1e-9)) AS _roi_sum
+            FROM market JOIN condition_dim c USING (condition_code)
+            WHERE market.res_bucket < {count}
+            GROUP BY market.res_bucket, c.league, c.leg, price_bucket
+            """
+        ).pl()
+
+        fill_stats = connection.sql(
+            f"""
+            SELECT wallet, {fill_bucket} AS _bucket,
+                   count(*) AS _fills, sum(usd_amount) AS _notional,
+                   sum(CASE WHEN role = 'maker' THEN 1 ELSE 0 END) AS _maker,
+                   min(timestamp) AS _first_ts, max(timestamp) AS _last_ts
+            FROM read_parquet('{path}')
+            WHERE timestamp <= {last_epoch} AND role IN ('maker', 'taker')
+            GROUP BY wallet, _bucket
+            """
+        ).pl()
+        clv_stats = connection.sql(
+            f"""
+            SELECT wallet, {fill_bucket} AS _bucket,
+                   sum(clv * usd_amount) AS _clv_weighted,
+                   sum(usd_amount) AS _clv_notional,
+                   count(*) AS clv_trades_count
+            FROM read_parquet('{path}')
+            WHERE timestamp <= {last_epoch} AND clv IS NOT NULL
+              AND role IN ('maker', 'taker')
+            GROUP BY wallet, _bucket
+            """
+        ).pl()
+
+        pre_clv = connection.sql(
+            f"""
+            SELECT {fill_bucket} AS _bucket, {kick_bucket} AS _kickoff_bucket,
+                   sum(clv * usd_amount) AS _clv_usd, sum(usd_amount) AS _usd
+            FROM read_parquet('{path}')
+            WHERE phase = 'pre_match' AND clv IS NOT NULL
+              AND isfinite(clv) AND usd_amount > 0 AND timestamp <= {last_epoch}
+            GROUP BY _bucket, _kickoff_bucket
+            """
+        ).pl()
+        inplay = connection.sql(
+            f"""
+            SELECT {fill_bucket} AS _bucket,
+                   sum(CASE WHEN isfinite(markout_1h) THEN markout_1h * usd_amount END)
+                     AS _m1_usd,
+                   sum(CASE WHEN isfinite(markout_1h) THEN usd_amount END) AS _m1_w,
+                   sum(CASE WHEN isfinite(markout_1h) THEN 1 ELSE 0 END) AS _m1_n,
+                   sum(CASE WHEN isfinite(markout_6h) THEN markout_6h * usd_amount END)
+                     AS _m6_usd,
+                   sum(CASE WHEN isfinite(markout_6h) THEN usd_amount END) AS _m6_w
+            FROM read_parquet('{path}')
+            WHERE phase IS NOT NULL AND phase <> 'pre_match' AND usd_amount > 0
+              AND timestamp <= {last_epoch}
+            GROUP BY _bucket
+            """
+        ).pl()
+        condition_volume = connection.sql(
+            f"""
+            SELECT condition_id, {fill_bucket} AS _bucket, sum(usd_amount) AS _usd
+            FROM read_parquet('{path}')
+            WHERE role = 'taker' AND timestamp <= {last_epoch}
+            GROUP BY condition_id, _bucket
+            """
+        ).pl()
+        baseline = connection.sql(
+            f"""
+            SELECT condition_id, token_symbol, {fill_bucket} AS _bucket,
+                   sum(exec_price * usd_amount) AS _price_usd,
+                   sum(usd_amount) AS _usd,
+                   max(close_token_price) AS _close
+            FROM read_parquet('{path}')
+            WHERE exec_price IS NOT NULL AND timestamp <= {last_epoch}
+            GROUP BY condition_id, token_symbol, _bucket
+            """
+        ).pl()
+        condition_ids = (
+            connection.sql("SELECT condition_id FROM condition_dim ORDER BY condition_code")
+            .pl()
+            .get_column("condition_id")
+            .to_list()
+        )
+        narrow = connection.sql(
+            f"""
+            SELECT (c.condition_code - 1)::INT AS condition_code, timestamp,
+                   usd_amount
+            FROM read_parquet('{path}') e
+            JOIN condition_dim c USING (condition_id)
+            """
+        ).pl()
+    finally:
+        connection.close()
+
+    # The fill-size index needs the values themselves.  Rows are ordered by
+    # ``(condition, checkpoint)`` with one int64 key sort, so memory stays at
+    # one float64 column plus the index rather than a second 15.5M-row table.
+    buckets = np.searchsorted(
+        np.asarray(epochs, dtype=np.int64),
+        narrow.get_column("timestamp").to_numpy(),
+        side="left",
+    )
+    keys = (
+        narrow.get_column("condition_code").to_numpy().astype(np.int64) * len(epochs)
+        + buckets
+    )
+    del buckets
+    order = np.argsort(keys, kind="stable")
+    sorted_keys = keys[order]
+    sizes = narrow.get_column("usd_amount").to_numpy()[order]
+    del narrow, keys, order
+    counts = np.cumsum(
+        np.bincount(sorted_keys, minlength=len(condition_ids) * len(epochs)).reshape(
+            len(condition_ids), len(epochs)
+        ),
+        axis=1,
+    )
+    del sorted_keys
+    return _PointInTimeStats(
+        epochs=epochs,
+        fill_stats=fill_stats,
+        clv_stats=clv_stats,
+        condition_stats=condition_stats,
+        population_roi=population_roi,
+        pre_clv=pre_clv,
+        inplay=inplay,
+        condition_volume=condition_volume,
+        baseline=baseline,
+        fill_sizes=_FillSizeIndex(condition_ids, sizes, counts),
+    )
+
+
+def _mean_roi_bucket(frame: pl.DataFrame) -> float | None:
+    """``mean(roi)`` over the rows a grouped ``(count, sum)`` frame represents."""
+    if frame.height == 0:
+        return None
+    count = int(frame.get_column("_n").sum())
+    if count <= 0:
+        return None
+    return float(frame.get_column("_roi_sum").sum()) / count
+
+
+def _point_in_time_context(
+    stats: _PointInTimeStats, index: int
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """The population context at checkpoint ``index`` plus the fill-size views.
+
+    Every value is the same aggregate the whole-frame path computes, only built
+    from the cumulative summaries instead of a 15.5M-row slice: the cohort
+    means, the gated pre-match CLV, the in-play markout, the per-condition
+    volume, the baseline token price and the per-condition fill sizes.
+    """
+    roi_rows = stats.population_roi.filter(pl.col("_bucket") <= index)
+    context: dict[str, Any] = {
+        "roi": _mean_roi_bucket(roi_rows),
+        "league": {},
+        "leg": {},
+        "bucket": {},
+    }
+    for column, key in (("league", "league"), ("leg", "leg"), ("price_bucket", "bucket")):
+        for label, part in roi_rows.partition_by(column, as_dict=True).items():
+            name = _partition_label(label)
+            if name is None:
+                continue
+            context[key][str(name)] = _mean_roi_bucket(part)
+
+    pre = stats.pre_clv.filter(
+        (pl.col("_bucket") <= index)
+        & ((pl.col("_kickoff_bucket") < 0) | (pl.col("_kickoff_bucket") <= index))
+    )
+    pre_usd = float(pre.get_column("_usd").sum()) if pre.height else 0.0
+    context["pre_clv"] = (
+        float(pre.get_column("_clv_usd").sum()) / pre_usd if pre_usd > 0.0 else None
+    )
+
+    live = stats.inplay.filter(pl.col("_bucket") <= index)
+    one_hour = int(live.get_column("_m1_n").sum()) if live.height else 0
+    if one_hour:
+        numerator = float(live.get_column("_m1_usd").sum())
+        weight = float(live.get_column("_m1_w").sum())
+    else:
+        numerator = float(live.get_column("_m6_usd").sum()) if live.height else 0.0
+        weight = float(live.get_column("_m6_w").sum()) if live.height else 0.0
+    context["inplay_markout"] = numerator / weight if weight > 0.0 else None
+
+    volume = (
+        stats.condition_volume.filter(pl.col("_bucket") <= index)
+        .group_by("condition_id")
+        .agg(pl.col("_usd").sum().alias("_usd"))
+    )
+    context["condition_usd"] = {
+        str(row["condition_id"]): float(row["_usd"])
+        for row in volume.iter_rows(named=True)
+        if _finite(row["_usd"]) is not None
+    }
+
+    baseline = (
+        stats.baseline.filter(pl.col("_bucket") <= index)
+        .group_by(["condition_id", "token_symbol"])
+        .agg(
+            pl.col("_price_usd").sum().alias("_price_usd"),
+            pl.col("_usd").sum().alias("_usd"),
+            pl.col("_close").max().alias("_close"),
+        )
+    )
+    prices: dict[tuple[str, str], float] = {}
+    for row in baseline.iter_rows(named=True):
+        close = row["_close"]
+        if _finite(close):
+            prices[(row["condition_id"], row["token_symbol"])] = float(close)
+            continue
+        total = float(row["_usd"] or 0.0)
+        if total > 0.0 and _finite(row["_price_usd"]):
+            prices[(row["condition_id"], row["token_symbol"])] = (
+                float(row["_price_usd"]) / max(total, 1e-9)
+            )
+    context["baseline_price"] = prices
+    return context, stats.fill_sizes.views(index)
+
+
+def _condition_volume_by_moment_from_stats(stats: _PointInTimeStats) -> list[dict[str, float]]:
+    """Per-condition taker notional at or before every checkpoint."""
+    frame = stats.condition_volume.sort(["condition_id", "_bucket"]).with_columns(
+        pl.col("_usd").cum_sum().over("condition_id").alias("_cum")
+    )
+    moments: list[dict[str, float]] = []
+    for index in range(len(stats.epochs)):
+        rows = frame.filter(pl.col("_bucket") <= index)
+        totals = rows.group_by("condition_id").agg(
+            pl.col("_cum").max().alias("_cum")
+        )
+        moments.append(
+            {
+                str(row["condition_id"]): float(row["_cum"])
+                for row in totals.iter_rows(named=True)
+                if _finite(row["_cum"]) is not None
+            }
+        )
+    return moments
+
+
 def build_factor_artifacts(
     *,
     tape_path: Path | None = None,
@@ -688,27 +1338,65 @@ def build_factor_artifacts(
         settlement_path=settlement_path,
         markets_path=markets_path,
     )
-    events = _read_panel_events(events_path)
-    if events.height == 0:
+
+    # The checkpoints come from the Parquet footer, before the event frame
+    # exists: a 15.5M-row table is never materialised just to read its bounds.
+    moments = _snapshot_moments(None, snapshots, events_path=events_path)
+
+    # Every full-tape aggregate the checkpoints read, from DuckDB: no 15.5M-row
+    # Polars frame is ever built.
+    stats = _point_in_time_stats(events_path, moments)
+
+    # All checkpoints are ranked in one bucketed pass over those aggregates.
+    rankings = _rank_many_from_buckets(
+        stats.fill_stats,
+        stats.clv_stats,
+        stats.condition_stats,
+        epochs=stats.epochs,
+        moment_dts=moments,
+        metric="shrunk_roi",
+        top_k=top_k,
+        min_resolved_markets=min_resolved_markets,
+        min_notional_usd=min_notional_usd,
+        shrinkage_lambda=shrinkage_lambda,
+    )
+    if not any(rankings):
+        raise ValueError(
+            "the football tape produced no wallet events; register the dataset "
+            "before building factor artifacts (see docs/DATA_REGISTER.md)"
+        )
+
+    # Only the wallets that were ever ranked need a prepared event frame: the
+    # forward observations and the factor block both read those wallets alone.
+    panel_wallets = {
+        row["wallet"] for ranking in rankings for row in ranking
+    }
+    prepared = prepare_event_frame(events_path, wallets=panel_wallets)
+    if prepared.height == 0:
         raise ValueError(
             "the football tape produced no wallet events; register the dataset "
             "before building factor artifacts (see docs/DATA_REGISTER.md)"
         )
 
     data_version = factor_data_version()
-
-    moments = _snapshot_moments(events, snapshots)
+    market_all = _market_table(prepared, _UNCAPPED_AS_OF_TS)
+    condition_volume = _condition_volume_by_moment_from_stats(stats)
 
     snapshot_rows: list[dict[str, Any]] = []
     factor_frames: list[pl.DataFrame] = []
-    for moment in moments:
-        factors, ranking = _factor_rows(
-            events,
+    cohort_wallets: set[str] = set()
+    for index, moment in enumerate(moments):
+        ranking = rankings[index]
+        cohort_wallets.update(row["wallet"] for row in ranking)
+        context, fill_sizes = _point_in_time_context(stats, index)
+        factors = _compute_trader_factors_prepared(
             moment,
-            top_k=top_k,
-            min_resolved_markets=min_resolved_markets,
-            min_notional_usd=min_notional_usd,
+            prepared,
+            wallets=[row["wallet"] for row in ranking] or None,
             shrinkage_lambda=shrinkage_lambda,
+            market_all=market_all,
+            context=context,
+            condition_fill_sizes=fill_sizes,
         )
         factor_frames.append(factors)
         ranked = {row["wallet"]: row for row in ranking}
@@ -752,13 +1440,15 @@ def build_factor_artifacts(
     )
 
     observations = _observation_rows(
-        events,
+        prepared,
         moments,
         top_k=top_k,
         min_resolved_markets=min_resolved_markets,
         min_notional_usd=min_notional_usd,
         shrinkage_lambda=shrinkage_lambda,
         factor_frames=factor_frames,
+        condition_volume=condition_volume,
+        wallets=cohort_wallets or None,
     )
     fit = _fit_panel(
         observations, target=target, l2_alpha=l2_alpha, l1_ratio=l1_ratio

@@ -12,12 +12,17 @@ strictly point-in-time:
 * **forward returns** — what the wallets actually earned in the calendar
   month(s) *after* each month end, per cohort, using only fills placed after
   the cutoff whose outcome became knowable inside the forward window.
-
 Conventions are inherited, never re-derived:
 
-* the closing price, settlement, resolution time, CLV and the clamped
-  per-market PnL come from :mod:`backend.data.factors.leaderboards` and
+* the closing price, settlement, resolution time, CLV and the per-market PnL
+  come from :mod:`backend.data.factors.leaderboards` and
   :mod:`backend.data.factors.tape`, imported here directly;
+* the position accounting mirrors the clamped ledger of
+  :func:`backend.data.factors.targets._with_position_ledger`, step for step, so
+  the forward frame and the fixed-horizon targets can never disagree: a sell
+  only reduces tokens already held, an unmatched sell books no profit and no
+  notional, and a position still open at the window end is marked at
+  settlement;
 * the cohort predicates come from
   :func:`backend.data.factors.classify_sharp_cohorts`, the shrinkage from
   :func:`backend.data.factors.compute_notional_shrunk_roi`;
@@ -28,11 +33,13 @@ A missing value is reported as null, never as zero: an empty forward window
 yields a null ROI and a null CLV, and a wallet without a shrunk CLV can never
 be classified A2/A3.
 
-Both frames carry provenance — the resolved ``settlement_path`` and
-``lifecycle_path`` they were built from plus the ``data_version`` of those
-sources — so a panel and a forward frame built from different inputs can never
-be silently joined.  ``forward_returns`` refuses a panel whose provenance
-disagrees with the sources it is about to read.
+Both frames carry provenance — the resolved ``tape_path``, ``settlement_path``,
+``lifecycle_path`` and ``results_path`` they were built from plus the
+``data_version`` of exactly those files — so a panel and a forward frame built
+from different inputs can never be silently joined.  ``forward_returns``
+refuses a panel whose provenance disagrees with the sources it is about to
+read, including when the two frames name the same paths but the content behind
+them changed (the ``data_version`` comparison).
 """
 
 from __future__ import annotations
@@ -63,9 +70,11 @@ from .leaderboards import (
     _cache_timestamp_bounds,
     _compact_events,
     _event_cache_path,
+    _month_end,
     _month_index,
     month_ends_between,
 )
+
 
 BUILDER_VERSION = "walk_forward_cohorts_v1"
 
@@ -90,10 +99,14 @@ RANDOM_SEED: int = 20261201
 RANDOM_COHORT_FRACTION: float = 0.2
 
 #: Provenance recorded on every panel and forward row: the resolved sources the
-#: numbers were derived from and the content version of those sources.
+#: numbers were derived from and the content version of those sources.  The
+#: tape is named because both frames read it — a panel from tape A and a
+#: forward frame from tape B must be refused, not joined.
 PROVENANCE_COLUMNS: tuple[str, ...] = (
+    "tape_path",
     "settlement_path",
     "lifecycle_path",
+    "results_path",
     "data_version",
 )
 
@@ -131,6 +144,7 @@ FORWARD_COLUMNS: tuple[str, ...] = (
     "cohort",
     "forward_window_end",
     "forward_fills",
+    "forward_naked_sells",
     "forward_notional_usd",
     "forward_pnl_usd",
     "forward_roi",
@@ -169,6 +183,7 @@ _FORWARD_SCHEMA: dict[str, pl.DataType] = {
     "cohort": pl.Utf8,
     "forward_window_end": pl.Datetime("us", "UTC"),
     "forward_fills": pl.Int64,
+    "forward_naked_sells": pl.Int64,
     "forward_notional_usd": pl.Float64,
     "forward_pnl_usd": pl.Float64,
     "forward_roi": pl.Float64,
@@ -196,8 +211,11 @@ def _empty_forward_aggregates() -> pl.DataFrame:
             "wallet": pl.Utf8,
             "month_index": pl.Int32,
             "forward_fills": pl.Int64,
+            "forward_naked_sells": pl.Int64,
             "forward_notional_usd": pl.Float64,
             "forward_pnl_usd": pl.Float64,
+            "forward_realised_usd": pl.Float64,
+            "forward_mark_usd": pl.Float64,
             "forward_clv_weighted": pl.Float64,
             "forward_clv_notional": pl.Float64,
         }
@@ -230,18 +248,27 @@ def _provenance(
     tape_path: Path | str | pl.DataFrame | None,
     settlement_path: Path | str | pl.DataFrame | None,
     lifecycle_path: Path | str | pl.DataFrame | None,
+    results_path: Path | str | pl.DataFrame | None = None,
 ) -> dict[str, str | None]:
     """Resolved source paths plus the content version of those sources.
 
     ``data_version`` is the shared :func:`backend.data.versions.compute_version`
-    fingerprint over the resolved paths — the same function
-    :func:`backend.data.versions.factor_data_version` hashes with, applied to
-    the paths this call actually reads instead of the ``config`` defaults, so a
+    fingerprint over exactly the files this module reads: the tape, the
+    lifecycle artifact, the settlement artifact and the Polymarket results
+    table (``config.MARKETS_RESULTS``, the same dataset
+    :func:`backend.data.versions.factor_data_version` hashes and
+    ``_settlement_map`` reads).  It is computed over the paths the call actually
+    resolves — the caller's overrides, not the ``config`` defaults — so a
     custom-source panel is never labelled with the default data version.
+
+    The results default is read off ``config`` at call time rather than captured
+    at import, so a caller (or a test) that overrides the default is hashed as
+    read instead of as imported.
     """
     tape = _resolved_path(tape_path, config.FOOTBALL_TAPE)
     lifecycle = _resolved_path(lifecycle_path, config.LIFECYCLE_PATH)
     settlement = _resolved_path(settlement_path, config.SETTLEMENT_PATH)
+    results = _resolved_path(results_path, config.POLYMARKET_MARKETS)
     datasets: list[tuple[Path, str | None]] = []
     if tape is not None:
         datasets.append((tape, "timestamp"))
@@ -249,9 +276,13 @@ def _provenance(
         datasets.append((lifecycle, None))
     if settlement is not None:
         datasets.append((settlement, None))
+    if results is not None:
+        datasets.append((results, None))
     return {
+        "tape_path": str(tape) if tape is not None else None,
         "settlement_path": str(settlement) if settlement is not None else None,
         "lifecycle_path": str(lifecycle) if lifecycle is not None else None,
+        "results_path": str(results) if results is not None else None,
         "data_version": compute_version(datasets, BUILDER_VERSION),
     }
 
@@ -281,8 +312,16 @@ def _check_panel_provenance(
     A panel without the provenance columns (or with only nulls, i.e. built
     entirely from in-memory frames) cannot prove agreement and is accepted;
     a panel that names a source must name the one ``forward_returns`` reads.
+    After the paths agree, the ``data_version`` must agree too: the same path
+    holding changed content is still a different dataset.
     """
-    for column in ("settlement_path", "lifecycle_path"):
+    path_columns = (
+        "tape_path",
+        "settlement_path",
+        "lifecycle_path",
+        "results_path",
+    )
+    for column in path_columns:
         if column not in panel.columns:
             continue
         observed = {
@@ -298,6 +337,22 @@ def _check_panel_provenance(
                     f"forward_returns resolved {expected!r}: refusing to mix "
                     "sources in one forward frame"
                 )
+    if "data_version" not in panel.columns:
+        return
+    expected_version = provenance.get("data_version")
+    observed_versions = {
+        str(value)
+        for value in panel.get_column("data_version").to_list()
+        if value is not None
+    }
+    for value in sorted(observed_versions):
+        if value != expected_version:
+            raise ValueError(
+                f"panel was built from data_version={value!r} but "
+                f"forward_returns resolved {expected_version!r}: the same "
+                "paths now hold different content; refusing to mix them in "
+                "one forward frame"
+            )
 
 
 def _month_index_expr(column: str) -> pl.Expr:
@@ -725,8 +780,9 @@ def _load_events(
         settlement_path=settlement_path,
         results_path=None,
     )
-    columns = (
+    base = (
         "wallet",
+        "condition_id",
         "timestamp",
         "usd_amount",
         "clv",
@@ -736,13 +792,392 @@ def _load_events(
         "resolved_ts",
     )
     if cache is not None:
-        return pl.read_parquet(cache, columns=list(columns))
-    events, _, _ = _compact_events(
-        tape_path=tape_path,
-        lifecycle_path=lifecycle_path,
-        settlement_path=settlement_path,
+        available = set(pl.scan_parquet(cache).collect_schema().names())
+        # The canonical cache carries the full tape contract (``token_symbol``);
+        # the compact frame the leaderboards build carries ``is_yes``.  Accept
+        # whichever names the token, and refuse a source that names neither.
+        if "token_symbol" in available:
+            token_column = "token_symbol"
+        elif "is_yes" in available:
+            token_column = "is_yes"
+        else:  # pragma: no cover - defensive
+            raise ValueError(
+                f"{cache} names no token column: expected 'token_symbol' or "
+                "'is_yes' (see docs/DATA_REGISTER.md)"
+            )
+        frame = pl.read_parquet(cache, columns=[*base, token_column])
+    else:
+        events, _, _ = _compact_events(
+            tape_path=tape_path,
+            lifecycle_path=lifecycle_path,
+            settlement_path=settlement_path,
+        )
+        token_column = "is_yes"
+        frame = events.select(*[pl.col(column) for column in base], pl.col(token_column))
+    if token_column == "is_yes":
+        frame = frame.with_columns(
+            pl.when(pl.col("is_yes").cast(pl.Boolean))
+            .then(pl.lit("YES"))
+            .otherwise(pl.lit("NO"))
+            .alias("token_symbol")
+        ).drop("is_yes")
+    return frame.select(*[pl.col(column) for column in base], pl.col("token_symbol"))
+
+
+#: The forward ledger is replayed one hash bucket of tokens at a time.  A
+#: position is per ``(wallet, token)``, so bucketing by token keeps every
+#: position whole and lets the next bucket reuse the memory of the previous one
+#: instead of materialising a 15.5 M-row sort of the full tape at once (that
+#: sort alone peaked at 5.5 GiB, over the run's budget).
+FORWARD_LEDGER_BUCKETS: int = 8
+
+
+def _prepared_forward(events: pl.DataFrame) -> pl.DataFrame:
+    """The ledger's input contract, plus the bucket each fill belongs to.
+
+    ``_token_key`` and ``_wallet_key`` are integer codes, not strings: they are
+    only ever group/sort keys, and a string key makes Polars' grouped window
+    functions two orders of magnitude slower (92 s per bucket against 0.6 s).
+    The codes are collision-free because they come from one categorical
+    dictionary per column, and ``wallet`` keeps the name so the caller can map
+    the codes back.
+    """
+    return events.select(
+        pl.col("wallet"),
+        pl.col("wallet")
+        .cast(pl.Categorical)
+        .to_physical()
+        .cast(pl.UInt32)
+        .alias("_wallet_key"),
+        pl.col("timestamp").cast(pl.Int64),
+        pl.col("resolved_ts"),
+        pl.col("clv"),
+        pl.col("exec_price").cast(pl.Float64),
+        pl.col("signed_tokens").cast(pl.Float64),
+        pl.col("token_settlement").cast(pl.Float64),
+        pl.col("usd_amount").cast(pl.Float64).abs().alias("notional"),
+        pl.concat_str(
+            [
+                pl.col("condition_id").cast(pl.Utf8),
+                pl.lit("|"),
+                pl.col("token_symbol").cast(pl.Utf8),
+            ]
+        )
+        .cast(pl.Categorical)
+        .to_physical()
+        .cast(pl.UInt32)
+        .alias("_token_key"),
+        pl.when(pl.col("signed_tokens") > 0.0)
+        .then(1.0)
+        .when(pl.col("signed_tokens") < 0.0)
+        .then(-1.0)
+        .otherwise(0.0)
+        .alias("_dir"),
+        pl.col("signed_tokens").cast(pl.Float64).abs().alias("_tokens"),
+    ).with_columns(
+        (pl.col("_token_key") % FORWARD_LEDGER_BUCKETS).alias("_bucket")
     )
-    return events.select([pl.col(column) for column in columns])
+
+
+def _forward_ledger(bucket: pl.DataFrame) -> pl.DataFrame:
+    """Replay every ``(wallet, token)`` position inside one token bucket.
+
+    The arithmetic is exactly :func:`backend.data.factors.targets._with_position_ledger`
+    — the same reflecting barrier at zero, the same average-cost basis, the same
+    ``_realised`` / ``_naked`` / ``_exposure`` columns — replicated here instead
+    of imported because that helper evaluates its whole column set in one fused
+    ``with_columns``: each output re-derives every grouped window, which cost
+    234 s per 1.9 M-row bucket (29 s per grouped op against 0.4 s for a
+    materialised one).  Binding each step to the frame keeps the identical
+    numbers in ~5 s.  Keep the formulas in lock-step with ``targets``.
+
+    Only the input contract is adapted: the walk-forward events already carry
+    ``signed_tokens`` (signed by role direction) so the direction and token
+    count come from it rather than from ``side``.
+
+    The ledger is replayed over *every* fill, including markets that have not
+    resolved yet: inventory is a fact about the wallet, and dropping unresolved
+    fills would let a later sell look naked against a position it really held.
+    Which fills may enter a forward window is decided afterwards (a fill needs a
+    known outcome to be scored).
+
+    The bucket arrives with ``wallet`` already replaced by its integer code; the
+    caller maps the code back to the name.
+    """
+    group = ["wallet", "_token_key"]
+    ledger = bucket.with_row_index("_seq").sort(
+        group + ["timestamp", "_seq"], maintain_order=False
+    )
+    ledger = ledger.with_columns(
+        pl.when(pl.col("_dir") > 0.0)
+        .then(pl.col("_tokens"))
+        .otherwise(-pl.col("_tokens"))
+        .alias("_signed")
+    )
+    ledger = ledger.with_columns(
+        pl.col("_signed").cum_sum().over(group).alias("_quantity")
+    )
+    ledger = ledger.with_columns(
+        (
+            pl.col("_quantity")
+            - pl.min_horizontal(
+                pl.col("_quantity").cum_min().over(group), pl.lit(0.0)
+            )
+        ).alias("_position")
+    )
+    ledger = ledger.with_columns(
+        pl.col("_position").shift(1).over(group).fill_null(0.0).alias("_previous")
+    )
+    ledger = ledger.with_columns(
+        (pl.col("_position") - pl.col("_previous")).alias("_delta")
+    )
+    # A sell can only reduce held tokens: ``_matched`` is the reduction that
+    # actually happened, ``_naked`` the part of the order that found no
+    # inventory and is therefore ignored.
+    ledger = ledger.with_columns(
+        pl.when(pl.col("_signed") < 0.0)
+        .then(-pl.col("_delta"))
+        .otherwise(0.0)
+        .alias("_matched"),
+        pl.when(pl.col("_signed") < 0.0)
+        .then((pl.col("_tokens") + pl.col("_delta")).clip(0.0))
+        .otherwise(0.0)
+        .alias("_naked"),
+        pl.when(pl.col("_signed") < 0.0)
+        .then(pl.col("_delta") * pl.col("exec_price"))
+        .otherwise(pl.col("_tokens") * pl.col("exec_price"))
+        .alias("_cash_flow"),
+    )
+    ledger = ledger.with_columns(
+        pl.col("_cash_flow").cum_sum().over(group).alias("_cash")
+    )
+    ledger = ledger.with_columns(
+        pl.col("_cash").shift(1).over(group).fill_null(0.0).alias("_cash_before")
+    )
+    ledger = ledger.with_columns(
+        pl.when(pl.col("_previous") > 0.0)
+        .then(pl.col("_cash_before") / pl.col("_previous"))
+        .otherwise(None)
+        .alias("_average_cost")
+    )
+    return ledger.with_columns(
+        pl.when(pl.col("_signed") < 0.0)
+        .then(
+            (-pl.col("_delta"))
+            * (pl.col("exec_price") - pl.col("_average_cost"))
+        )
+        .otherwise(0.0)
+        .fill_null(0.0)
+        .alias("_realised"),
+        pl.when(pl.col("_signed") < 0.0)
+        .then(-pl.col("_delta") * pl.col("exec_price"))
+        .otherwise(pl.col("notional"))
+        .alias("_exposure"),
+        (
+            (pl.col("_signed") > 0.0)
+            | ((pl.col("_signed") < 0.0) & (-pl.col("_delta") > 0.0))
+        ).alias("_eligible"),
+    )
+
+
+def _exact_window_marks(
+    ledger: pl.DataFrame, *, month_index: int, horizon_months: int
+) -> pl.DataFrame:
+    """Settlement marks for one month end, per wallet, from the position state
+    at that window's end.
+
+    Only pairs with a fill *after* their own resolution timestamp use this path
+    (see :func:`_bucket_aggregates`); for every other pair the final state is
+    the state at the window end and the vectorised path is exact.
+    """
+    snapshot = int(_month_end(month_index).timestamp())
+    window_end = int(_month_end(month_index + horizon_months).timestamp())
+    traded = (
+        ledger.filter(
+            (pl.col("timestamp") > snapshot)
+            & (pl.col("timestamp") <= window_end)
+            & pl.col("_eligible")
+        )
+        .select("wallet", "_token_key")
+        .unique()
+    )
+    if traded.height == 0:
+        return _EMPTY_MARK
+    history = (
+        ledger.filter(pl.col("timestamp") <= window_end)
+        .join(traded, on=["wallet", "_token_key"], how="semi")
+        .sort(["wallet", "_token_key", "timestamp"])
+    )
+    state = history.group_by(["wallet", "_token_key"]).agg(
+        pl.col("_position").last().alias("_pos_end"),
+        pl.col("_cash").last().alias("_cash_end"),
+        pl.col("token_settlement").max().alias("_settlement"),
+        pl.col("resolved_ts").max().alias("_resolved_ts"),
+    )
+    settled = state.filter(
+        (pl.col("_pos_end") > 0.0)
+        & pl.col("_settlement").is_not_null()
+        & pl.col("_resolved_ts").is_not_null()
+        & (pl.col("_resolved_ts") > snapshot)
+        & (pl.col("_resolved_ts") <= window_end)
+    )
+    if settled.height == 0:
+        return _EMPTY_MARK
+    return (
+        settled.group_by("wallet")
+        .agg(
+            (
+                pl.col("_pos_end") * pl.col("_settlement") - pl.col("_cash_end")
+            ).sum().alias("forward_mark_usd")
+        )
+        .with_columns(pl.lit(month_index, dtype=pl.Int32).alias("month_index"))
+    )
+
+
+_EMPTY_MARK: pl.DataFrame = pl.DataFrame(
+    schema={
+        "wallet": pl.Utf8,
+        "forward_mark_usd": pl.Float64,
+        "month_index": pl.Int32,
+    }
+)
+
+
+def _bucket_aggregates(
+    bucket: pl.DataFrame, *, horizon_months: int, months: range
+) -> tuple[pl.DataFrame, list[pl.DataFrame]]:
+    """One bucket's fill-level aggregates and its settlement marks.
+
+    A token resolves once, so for a pair whose fills all precede its own
+    resolution timestamp the position at the window end of any window that
+    contains that resolution *is* the pair's final position: the mark is
+    ``final_position * settlement - final_cash_basis`` and needs no per-month
+    pass.  The visit is vectorised over ``(wallet, token, month_index)``; only
+    the pairs with a fill after their resolution timestamp (a venue print that
+    post-dates settlement) fall back to the exact per-window state.
+    """
+    ledger = _forward_ledger(bucket)
+    del bucket
+    window_fills = ledger.filter(
+        pl.col("resolved_ts").is_not_null()
+        & pl.col("token_settlement").is_not_null()
+        & pl.col("exec_price").is_not_null()
+    )
+    if window_fills.height == 0:
+        return _empty_forward_aggregates(), []
+    fills = window_fills.with_columns(
+        _month_index_expr("timestamp").alias("fill_month")
+    )
+    fill_part = (
+        fills.with_columns(
+            pl.int_ranges(
+                pl.col("fill_month") - horizon_months,
+                pl.col("fill_month"),
+            ).alias("month_index")
+        )
+        .explode("month_index")
+        .drop_nulls("month_index")
+        .with_columns(pl.col("month_index").cast(pl.Int32))
+        .group_by(["wallet", "month_index"])
+        .agg(
+            pl.col("_eligible").sum().cast(pl.Int64).alias("forward_fills"),
+            (pl.col("_naked") > 0.0)
+            .sum()
+            .cast(pl.Int64)
+            .alias("forward_naked_sells"),
+            pl.when(pl.col("_eligible"))
+            .then(pl.col("_exposure"))
+            .otherwise(0.0)
+            .sum()
+            .alias("forward_notional_usd"),
+            pl.col("_realised").sum().alias("forward_realised_usd"),
+            pl.when(pl.col("_eligible") & pl.col("clv").is_not_null())
+            .then(pl.col("clv") * pl.col("_exposure"))
+            .otherwise(0.0)
+            .sum()
+            .alias("forward_clv_weighted"),
+            pl.when(pl.col("_eligible") & pl.col("clv").is_not_null())
+            .then(pl.col("_exposure"))
+            .otherwise(0.0)
+            .sum()
+            .alias("forward_clv_notional"),
+        )
+    )
+    del fills
+
+    late = (
+        ledger.filter(pl.col("timestamp") > pl.col("resolved_ts"))
+        .select("wallet", "_token_key")
+        .unique()
+    )
+    fast = ledger.join(late, on=["wallet", "_token_key"], how="anti")
+    final = fast.group_by(["wallet", "_token_key"]).agg(
+        pl.col("_position").last().alias("_pos_end"),
+        pl.col("_cash").last().alias("_cash_end"),
+        pl.col("token_settlement").max().alias("_settlement"),
+        pl.col("resolved_ts").max().alias("_resolved_ts"),
+    )
+    traded_months = (
+        fast.filter(pl.col("_eligible"))
+        .with_columns(_month_index_expr("timestamp").alias("fill_month"))
+        .with_columns(
+            pl.int_ranges(
+                pl.col("fill_month") - horizon_months,
+                pl.col("fill_month"),
+            ).alias("month_index")
+        )
+        .explode("month_index")
+        .drop_nulls("month_index")
+        .select("wallet", "_token_key", "month_index")
+        .unique()
+    )
+    marks: list[pl.DataFrame] = []
+    marked = (
+        traded_months.join(final, on=["wallet", "_token_key"], how="inner")
+        .with_columns(
+            _month_end_from_index(pl.col("month_index"))
+            .dt.epoch("s")
+            .cast(pl.Int64)
+            .alias("_snapshot"),
+            _month_end_from_index(pl.col("month_index") + horizon_months)
+            .dt.epoch("s")
+            .cast(pl.Int64)
+            .alias("_window_end"),
+        )
+        .filter(
+            (pl.col("_pos_end") > 0.0)
+            & pl.col("_settlement").is_not_null()
+            & pl.col("_resolved_ts").is_not_null()
+            & (pl.col("_resolved_ts") > pl.col("_snapshot"))
+            & (pl.col("_resolved_ts") <= pl.col("_window_end"))
+        )
+        .with_columns(
+            (
+                pl.col("_pos_end") * pl.col("_settlement") - pl.col("_cash_end")
+            ).alias("forward_mark_usd")
+        )
+        .group_by(["wallet", pl.col("month_index").cast(pl.Int32)])
+        .agg(pl.col("forward_mark_usd").sum())
+    )
+    if marked.height:
+        marks.append(
+            marked.with_columns(pl.col("month_index").cast(pl.Int32))
+        )
+    if late.height:
+        # A fill printed after its market settled: the final state is not the
+        # state at the window end, so those pairs replay the exact windows.
+        late_ledger = ledger.join(late, on=["wallet", "_token_key"], how="semi")
+        marks.extend(
+            frame
+            for frame in (
+                _exact_window_marks(
+                    late_ledger, month_index=index, horizon_months=horizon_months
+                )
+                for index in months
+            )
+            if frame.height
+        )
+    return fill_part, marks
 
 
 def _forward_aggregates(
@@ -750,11 +1185,18 @@ def _forward_aggregates(
 ) -> pl.DataFrame:
     """Per ``(wallet, month_index)`` realised forward PnL, notional and CLV.
 
-    A fill enters month end ``m`` only when it was placed after ``m`` and its
-    outcome became knowable inside the forward window
-    ``(month_end(m), month_end(m + horizon_months)]``.  In month-index terms
-    that is ``m`` in ``[resolved_month - h, fill_month - 1]``: never a fill
-    from before the cutoff, never a resolution from after the window.
+    A fill enters month end ``m`` only when it was placed after ``m`` —
+    ``m`` in ``[fill_month - horizon_months, fill_month - 1]`` in month-index
+    terms — and only when its outcome is known.  PnL is the clamped ledger's
+    realised amount (a sell only books ``matched * (exec_price - average cost)``
+    against tokens actually held) plus the settlement mark of positions still
+    open at the window end.  An unmatched sell is excluded from PnL and notional
+    and counted in ``forward_naked_sells``; a month with no eligible exposure
+    and no mark keeps a null notional and a null PnL, never a fabricated zero.
+
+    The ledger runs one :data:`FORWARD_LEDGER_BUCKETS` bucket of tokens at a
+    time; the per-bucket outputs are additive, so the buckets are summed back
+    into one frame per ``(wallet, month_index)``.
     """
     resolved = events.filter(
         pl.col("resolved_ts").is_not_null()
@@ -764,50 +1206,103 @@ def _forward_aggregates(
     )
     if resolved.height == 0:
         return _empty_forward_aggregates()
-    fills = resolved.with_columns(
-        # Per-fill realised PnL exactly as ``leaderboards.fill_months`` scores a
-        # resolved fill: (settlement - price) * signed tokens.
-        (
-            (pl.col("token_settlement") - pl.col("exec_price"))
-            * pl.col("signed_tokens")
-        ).alias("pnl_usd"),
-        _month_index_expr("timestamp").alias("fill_month"),
-        _month_index_expr("resolved_ts").alias("resolved_month"),
-    ).select(
-        pl.col("wallet"),
-        pl.col("usd_amount"),
-        pl.col("pnl_usd"),
-        pl.col("clv"),
-        pl.col("fill_month"),
-        pl.col("resolved_month"),
-    )
-    exploded = (
-        fills.with_columns(
-            pl.int_ranges(
-                pl.col("resolved_month") - horizon_months,
-                pl.col("fill_month"),
-            ).alias("month_index")
+    months = resolved.select(
+        (_month_index_expr("timestamp").min() - horizon_months).alias("lo"),
+        (_month_index_expr("resolved_ts").max() - 1).alias("hi"),
+    ).row(0)
+    month_range = range(int(months[0]), int(months[1]) + 1)
+
+    prepared = _prepared_forward(events)
+    wallet_names = prepared.select(
+        pl.col("_wallet_key").alias("wallet"),
+        pl.col("wallet").alias("wallet_name"),
+    ).unique()
+    fill_frames: list[pl.DataFrame] = []
+    mark_frames: list[pl.DataFrame] = []
+    for index in range(FORWARD_LEDGER_BUCKETS):
+        bucket = prepared.filter(pl.col("_bucket") == index)
+        if bucket.height == 0:
+            continue
+        # The ledger groups by ``["wallet", "_token_key"]``; hand it the codes
+        # so the grouped window functions stay vectorised.
+        bucket = bucket.drop("wallet", "_bucket").rename(
+            {"_wallet_key": "wallet"}
         )
-        .explode("month_index")
-        .drop_nulls("month_index")
-        .with_columns(pl.col("month_index").cast(pl.Int32))
+        fill_part, marks = _bucket_aggregates(
+            bucket, horizon_months=horizon_months, months=month_range
+        )
+        if fill_part.height:
+            fill_frames.append(fill_part)
+        mark_frames.extend(marks)
+    del prepared
+
+    empty_fill = _empty_forward_aggregates()
+    fill_combined = (
+        pl.concat(fill_frames).group_by(["wallet", "month_index"]).agg(
+            pl.col("forward_fills").sum(),
+            pl.col("forward_naked_sells").sum(),
+            pl.col("forward_notional_usd").sum(),
+            pl.col("forward_realised_usd").sum(),
+            pl.col("forward_clv_weighted").sum(),
+            pl.col("forward_clv_notional").sum(),
+        )
+        if fill_frames
+        else empty_fill
     )
-    if exploded.height == 0:
-        return _empty_forward_aggregates()
-    return exploded.group_by(["wallet", "month_index"]).agg(
-        pl.len().cast(pl.Int64).alias("forward_fills"),
-        pl.col("usd_amount").sum().alias("forward_notional_usd"),
-        pl.col("pnl_usd").sum().alias("forward_pnl_usd"),
-        pl.when(pl.col("clv").is_not_null())
-        .then(pl.col("clv") * pl.col("usd_amount"))
-        .otherwise(0.0)
-        .sum()
-        .alias("forward_clv_weighted"),
-        pl.when(pl.col("clv").is_not_null())
-        .then(pl.col("usd_amount"))
-        .otherwise(0.0)
-        .sum()
-        .alias("forward_clv_notional"),
+    mark_part = (
+        pl.concat(mark_frames)
+        .group_by(["wallet", "month_index"])
+        .agg(pl.col("forward_mark_usd").sum())
+        if mark_frames
+        else pl.DataFrame(
+            schema={
+                "wallet": pl.Utf8,
+                "month_index": pl.Int32,
+                "forward_mark_usd": pl.Float64,
+            }
+        )
+    )
+    del fill_frames, mark_frames
+
+    combined = fill_combined.join(
+        mark_part, on=["wallet", "month_index"], how="full", coalesce=True
+    ).with_columns(
+        pl.col("forward_fills").fill_null(0),
+        pl.col("forward_naked_sells").fill_null(0),
+        pl.col("forward_notional_usd").fill_null(0.0),
+        pl.col("forward_realised_usd").fill_null(0.0),
+        pl.col("forward_mark_usd").fill_null(0.0),
+        pl.col("forward_clv_weighted").fill_null(0.0),
+        pl.col("forward_clv_notional").fill_null(0.0),
+    )
+    # A month that only produced an unmatched sell has no exposure to report:
+    # its notional and PnL stay null so it reads as "no evidence", never as a
+    # zero, while the naked-sell count is kept for the data-quality report.
+    combined = combined.with_columns(
+        pl.when(pl.col("forward_notional_usd") > 0.0)
+        .then(pl.col("forward_notional_usd"))
+        .otherwise(None)
+        .alias("forward_notional_usd"),
+        pl.when(pl.col("forward_notional_usd") > 0.0)
+        .then(pl.col("forward_realised_usd") + pl.col("forward_mark_usd"))
+        .otherwise(None)
+        .alias("forward_pnl_usd"),
+    ).filter(
+        pl.col("forward_notional_usd").is_not_null()
+        | (pl.col("forward_naked_sells") > 0)
+    )
+    # ``wallet`` still holds the integer code the ledger grouped on; put the
+    # address back before the caller ever sees the frame.
+    combined = combined.join(wallet_names, on="wallet", how="left")
+    return combined.select(
+        pl.col("wallet_name").alias("wallet"),
+        pl.col("month_index").cast(pl.Int32),
+        pl.col("forward_fills").cast(pl.Int64),
+        pl.col("forward_naked_sells").cast(pl.Int64),
+        pl.col("forward_notional_usd").cast(pl.Float64),
+        pl.col("forward_pnl_usd").cast(pl.Float64),
+        pl.col("forward_clv_weighted").cast(pl.Float64),
+        pl.col("forward_clv_notional").cast(pl.Float64),
     )
 
 
@@ -824,14 +1319,22 @@ def forward_returns(
     One row per ``(wallet, month_end, cohort)`` for the cohorts the wallet is
     in that month.  The forward window is the next ``horizon_months`` calendar
     months after the month end; a fill counts only when it was placed after the
-    cutoff and resolved inside the window.  A member whose window holds no such
+    cutoff and its outcome is known.  A member whose window holds no such
     fill keeps ``forward_fills`` = 0 and null ROI/CLV — never a fabricated 0.
 
-    ``settlement_path`` and ``lifecycle_path`` are the sources the settlement
-    and resolution time come from; they default to the configured datasets, so
-    a custom-source panel must name the same custom sources here.  When the
-    panel records provenance that disagrees with these resolved paths the call
-    raises instead of mixing two sources into one forward frame.
+    PnL is clamped: a sell only realises against tokens the wallet actually
+    held (the ledger mirrors ``targets._with_position_ledger``), an unmatched
+    sell is excluded from PnL and notional and counted in
+    ``forward_naked_sells``, and a position still open at the window end is
+    marked at settlement.
+
+    ``tape_path``, ``settlement_path`` and ``lifecycle_path`` are the sources
+    the fills, settlement and resolution time come from; they default to the
+    configured datasets, so a custom-source panel must name the same custom
+    sources here.  When the panel records provenance that disagrees with these
+    resolved sources — including a ``data_version`` that no longer matches the
+    content behind the same paths — the call raises instead of mixing two
+    sources into one forward frame.
     """
     if horizon_months < 1:
         raise ValueError("horizon_months must be at least 1")
@@ -886,6 +1389,7 @@ def forward_returns(
         .otherwise(None)
         .alias("forward_clv"),
         pl.col("forward_fills").fill_null(0).cast(pl.Int64),
+        pl.col("forward_naked_sells").fill_null(0).cast(pl.Int64),
         *[pl.lit(None, dtype=pl.Utf8).alias(name) for name in PROVENANCE_COLUMNS],
     )
     frame = (

@@ -35,6 +35,10 @@ FEB_FILL_TS = datetime(2025, 2, 10, 10, 0, tzinfo=timezone.utc)
 JAN_EVENT_DATE = date(2025, 1, 10)
 FEB_EVENT_DATE = date(2025, 2, 10)
 
+#: The month end whose one-month forward window contains the January fills.
+DEC_MONTH_INDEX = 2024 * 12 + 12 - 1
+DEC_MONTH_END = datetime(2024, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+
 TAPE_SCHEMA = {
     "condition_id": pl.Utf8,
     "timestamp": pl.Int64,
@@ -67,10 +71,12 @@ def _fill(
     taker: str,
     maker: str,
     event_date: date,
+    direction: str = "BUY",
 ) -> dict:
-    """One tape row: ``taker`` buys ``token``, ``maker`` is the counterparty."""
+    """One tape row: ``taker`` trades ``token``, ``maker`` is the counterparty."""
     token_price = price_yes if token == "YES" else 1.0 - price_yes
     assert token_price > 0.0
+    assert direction in ("BUY", "SELL")
     token_sign = 1 if token == "YES" else -1
     return {
         "condition_id": condition_id,
@@ -85,10 +91,10 @@ def _fill(
         "side_yes": token_sign,
         "maker": maker,
         "taker": taker,
-        "maker_direction": "SELL",
-        "taker_direction": "BUY",
+        "maker_direction": "SELL" if direction == "BUY" else "BUY",
+        "taker_direction": direction,
         "nonusdc_side": token,
-        "signed_usd": round(usd_amount, 6),
+        "signed_usd": round(usd_amount, 6) if direction == "BUY" else round(-usd_amount, 6),
         "event_date": event_date,
     }
 
@@ -556,12 +562,18 @@ def test_panel_and_forward_record_the_sources_they_read(forward_fixture: dict) -
 
     settlement = str(forward_fixture["settlement"])
     lifecycle = str(config.LIFECYCLE_PATH)
+    results = str(config.POLYMARKET_MARKETS)
     version = panel.get_column("data_version").unique().to_list()
     assert len(version) == 1 and version[0].startswith("sha256:")
 
     for frame in (panel, forward):
         assert frame.get_column("settlement_path").unique().to_list() == [settlement]
         assert frame.get_column("lifecycle_path").unique().to_list() == [lifecycle]
+        # The results table is read by the settlement map and must be hashed
+        # and recorded, not left implicit.
+        assert frame.get_column("results_path").unique().to_list() == [results]
+        # An in-memory tape names no path: there is nothing to fingerprint.
+        assert frame.get_column("tape_path").unique().to_list() == [None]
         assert frame.get_column("data_version").unique().to_list() == version
 
     # The explicit fixture is recorded, never the configured default: this is
@@ -602,3 +614,174 @@ def test_forward_returns_refuses_a_panel_from_different_sources(
     assert same.get_column("data_version").unique().to_list() == (
         panel.get_column("data_version").unique().to_list()
     )
+
+
+def test_a_different_tape_source_is_refused(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """Finding 3: the panel names its tape, so two tapes can never be joined."""
+    tape_a = tmp_path / "tape_a.parquet"
+    forward_fixture["tape"].write_parquet(tape_a)
+    panel = build_wallet_month_panel(
+        tape_path=tape_a, settlement_path=forward_fixture["settlement"]
+    )
+    assert panel.get_column("tape_path").unique().to_list() == [str(tape_a)]
+
+    tape_b = tmp_path / "tape_b.parquet"
+    forward_fixture["tape"].filter(pl.col("condition_id") != "c20").write_parquet(
+        tape_b
+    )
+    with pytest.raises(ValueError) as error:
+        forward_returns(panel, tape_b, settlement_path=forward_fixture["settlement"])
+    message = str(error.value)
+    assert "tape_path" in message
+    assert str(tape_a) in message
+    assert str(tape_b) in message
+
+
+def test_forward_returns_refuses_content_drift_at_the_same_path(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """Finding 4: same path, changed content is still a different dataset."""
+    tape = tmp_path / "tape_drift.parquet"
+    forward_fixture["tape"].write_parquet(tape)
+    panel = build_wallet_month_panel(
+        tape_path=tape, settlement_path=forward_fixture["settlement"]
+    )
+    # Rewrite the same file with one row fewer: every path is unchanged, the
+    # content version is not.
+    forward_fixture["tape"].head(forward_fixture["tape"].height - 2).write_parquet(
+        tape
+    )
+    with pytest.raises(ValueError) as error:
+        forward_returns(panel, tape, settlement_path=forward_fixture["settlement"])
+    message = str(error.value)
+    assert "data_version" in message
+    assert "refusing" in message
+
+
+# ---------------------------------------------------------------------------
+# Position clamp: an unmatched sell books no fabricated profit
+# ---------------------------------------------------------------------------
+
+
+def _single_month_panel(wallet: str) -> pl.DataFrame:
+    """One member row at the 2024-12 month end, every cohort flag set.
+
+    Hand-built on purpose: the clamp tests only need a member to attach the
+    forward numbers to, not the eligibility floors of the full panel.
+    """
+    return pl.DataFrame(
+        {
+            "wallet": [wallet],
+            "month_index": pl.Series([DEC_MONTH_INDEX], dtype=pl.Int32),
+            "month_end": [DEC_MONTH_END],
+            **{name: [True] for name in COHORT_NAMES},
+        }
+    )
+
+
+def _naked_settlement(path: Path) -> Path:
+    pl.DataFrame(
+        [
+            {
+                "condition_id": "c01",
+                "yes_settlement": 0.0,
+                "no_settlement": 1.0,
+                "settled_ts_utc": datetime(2025, 1, 25, 0, 0, tzinfo=timezone.utc),
+                "source": "synthetic_walkforward_fixture",
+            }
+        ]
+    ).write_parquet(path)
+    return path
+
+
+def test_naked_sell_books_no_fabricated_profit(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """The reviewer's case: 500 YES sold at 0.60 that were never held.
+
+    The naive formula books ``(0.0 - 0.60) * -500 = +300`` on a sale of tokens
+    the wallet never owned.  The clamped ledger books nothing, counts the naked
+    sell, and leaves the month with a null ROI.
+    """
+    settlement_path = _naked_settlement(tmp_path / "settlement_naked.parquet")
+    tape = pl.DataFrame(
+        [
+            _fill(
+                condition_id="c01",
+                moment=JAN_FILL_TS,
+                log_index=0,
+                price_yes=0.60,
+                usd_amount=300.0,
+                token="YES",
+                taker="W",
+                maker="0xmm",
+                event_date=JAN_EVENT_DATE,
+                direction="SELL",
+            )
+        ],
+        schema=TAPE_SCHEMA,
+    )
+
+    forward = forward_returns(
+        _single_month_panel("W"), tape, settlement_path=settlement_path
+    )
+    row = forward.filter(pl.col("cohort") == "active_10k").row(0, named=True)
+
+    assert row["forward_naked_sells"] == 1
+    assert row["forward_fills"] == 0
+    assert row["forward_notional_usd"] is None
+    assert row["forward_pnl_usd"] is None
+    assert row["forward_roi"] is None
+
+
+def test_oversized_sell_only_realises_the_matched_part(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """A sell larger than the position realises only what it could match."""
+    settlement_path = _naked_settlement(tmp_path / "settlement_partial.parquet")
+    tape = pl.DataFrame(
+        [
+            # Buy 100 tokens at 0.40 (40 USD), then sell 500 at 0.60 (300 USD).
+            _fill(
+                condition_id="c01",
+                moment=JAN_FILL_TS,
+                log_index=0,
+                price_yes=0.40,
+                usd_amount=40.0,
+                token="YES",
+                taker="W",
+                maker="0xmm-a",
+                event_date=JAN_EVENT_DATE,
+            ),
+            _fill(
+                condition_id="c01",
+                moment=datetime(2025, 1, 20, 10, 0, tzinfo=timezone.utc),
+                log_index=1,
+                price_yes=0.60,
+                usd_amount=300.0,
+                token="YES",
+                taker="W",
+                maker="0xmm-b",
+                event_date=JAN_EVENT_DATE,
+                direction="SELL",
+            ),
+        ],
+        schema=TAPE_SCHEMA,
+    )
+
+    forward = forward_returns(
+        _single_month_panel("W"), tape, settlement_path=settlement_path
+    )
+    row = forward.filter(pl.col("cohort") == "active_10k").row(0, named=True)
+
+    # 400 of the 500 sold tokens found no inventory and are ignored.
+    assert row["forward_naked_sells"] == 1
+    # The buy and the matched part of the sell are the exposure base.
+    assert row["forward_fills"] == 2
+    assert row["forward_notional_usd"] == pytest.approx(40.0 + 100 * 0.60)
+    # Realised: 100 * (0.60 - 0.40) = 20 USD, no open position left to mark.
+    assert row["forward_pnl_usd"] == pytest.approx(20.0)
+    assert row["forward_roi"] == pytest.approx(20.0 / 100.0)
+

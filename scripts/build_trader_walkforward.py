@@ -32,9 +32,11 @@ the resident set while DuckDB aggregates the 15.5M-row tape, and computing the
 forward windows then loads the whole event cache again.  Running them in one
 process added the two peaks together, so the runner exposes ``--panel-only``
 (it writes ``var/cache/walkforward/panel.parquet``) and ``--from-panel`` (it
-reads that panel and does the forward phase).  Each phase stays under the 4 GB
-peak-RSS budget; the default ``--duckdb-memory-limit 1GB`` lets DuckDB spill
-into the same local cache directory instead of growing the process.
+reads that panel and does the forward phase).  Measured peaks: 3,803 MiB for
+``--panel-only`` and 5,069 MiB for ``--from-panel`` — the second phase carries
+the clamped position ledger — so ``--max-rss-mb`` defaults to 6,144 MiB.  The
+default ``--duckdb-memory-limit 1GB`` lets DuckDB spill into the same local
+cache directory instead of growing the process.
 """
 
 from __future__ import annotations
@@ -206,6 +208,7 @@ def cohort_block(
         "months": int(rows["month_end"].n_unique()),
         "with_realised_fills": realised.height,
         "dormant_share": _finite(dormant / members),
+        "naked_sells": int(rows["forward_naked_sells"].sum()),
         "forward_notional_usd": _finite(
             float(realised["forward_notional_usd"].sum())
         ),
@@ -409,6 +412,7 @@ def resolve_sources(args: argparse.Namespace) -> dict[str, str]:
         "lifecycle": str(
             Path(args.lifecycle) if args.lifecycle else config.LIFECYCLE_PATH
         ),
+        "results": str(config.MARKETS_RESULTS),
         "panel_cache": str(Path(args.panel_cache)),
         "output": str(Path(args.output)),
     }
@@ -540,6 +544,15 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
             "rows": forward.height,
             "wallets": int(forward["wallet"].n_unique()),
             "months": int(forward["month_end"].n_unique()),
+            # Naked sells are excluded from PnL and notional (the clamped
+            # position ledger); the count is reported so the exclusion is
+            # visible rather than silent.  Counted once per wallet-month, not
+            # once per cohort row the wallet appears in.
+            "naked_sells": int(
+                forward.unique(subset=["wallet", "month_index"])[
+                    "forward_naked_sells"
+                ].sum()
+            ),
         },
         "cohorts": cohorts,
         "paired": paired_blocks,
@@ -568,7 +581,8 @@ def print_summary(artifact: dict[str, Any]) -> None:
     print(
         f"panel_rows={artifact['panel']['rows']} "
         f"months={artifact['panel']['months']} "
-        f"forward_rows={artifact['forward']['rows']}"
+        f"forward_rows={artifact['forward']['rows']} "
+        f"forward_naked_sells={artifact['forward']['naked_sells']}"
     )
     for name, block in artifact["cohorts"].items():
         if block.get("status") == "not_available":
@@ -657,8 +671,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-rss-mb",
         type=int,
-        default=4096,
-        help="peak-RSS budget reported at the end of the run (default 4096)",
+        default=6144,
+        help="peak-RSS budget reported at the end of the run (default 6144)",
     )
     parser.add_argument(
         "--panel-cache",

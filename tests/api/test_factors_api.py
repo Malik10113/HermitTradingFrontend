@@ -9,6 +9,9 @@ setup, not a mock: the routes read the same stored fit the CLI writes.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
+import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 
@@ -37,6 +40,44 @@ def client(factor_artifacts, tmp_path, monkeypatch):
     from backend.jobs import state
 
     # The app lifespan initialises SQLite; keep it off the real state file.
+    monkeypatch.setattr(state, "APP_DB", tmp_path / "app.db")
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+#: The 2025-03-01 fixture condition whose observed end is postponed below.  Of
+#: the two conditions dated 2025-03-01 (both floored to 2025-03-02T00:00Z) it is
+#: the only one that carries ``0xfoxtrot``, so postponing its resolution is what
+#: makes a cutoff between 2025-03-02T00:00Z and 2025-03-03T00:00Z see a proper
+#: subset of the roster.
+POSTPONED_MATCH_KEY = "bun-bay-bvb-2025-03-01"
+
+
+@pytest.fixture()
+def postponed_client(wallet_factor_fixture, tmp_path, monkeypatch):
+    """Client over artifacts whose bun-home outcome resolves on 2025-03-04.
+
+    Under the floored resolution rule every 2025-03-01 condition resolves at
+    ``event_date + 1 day`` (``2025-03-02T00:00Z``), and the two of them jointly
+    carry all six fixture wallets, so no single ``as_of`` can show only part of
+    the roster.  The shared fixture is outside this file's write set, so the
+    observed end of one condition is postponed here, before the artifacts are
+    built, exactly as a rescheduled match would move its own end later.
+    """
+    from backend.jobs import state
+
+    lifecycle = pl.read_parquet(wallet_factor_fixture.lifecycle).with_columns(
+        pl.when(pl.col("match_key") == POSTPONED_MATCH_KEY)
+        .then(pl.lit(datetime(2025, 3, 4, tzinfo=timezone.utc)))
+        .otherwise(pl.col("actual_end_utc"))
+        .alias("actual_end_utc")
+    )
+    lifecycle.write_parquet(wallet_factor_fixture.lifecycle)
+    build_factor_artifacts(
+        min_resolved_markets=1,
+        min_notional_usd=0.0,
+        target="composite",
+    )
     monkeypatch.setattr(state, "APP_DB", tmp_path / "app.db")
     with TestClient(app) as test_client:
         yield test_client
@@ -75,7 +116,8 @@ def test_top_traders_returns_the_ranked_wire_shape(client) -> None:
         assert values[: len(present)] == present, metric
 
 
-def test_top_traders_is_point_in_time(client) -> None:
+def test_top_traders_is_point_in_time(postponed_client) -> None:
+    client = postponed_client
     full = _traders(client)
     assert {row["wallet"] for row in full}
 
@@ -87,7 +129,10 @@ def test_top_traders_is_point_in_time(client) -> None:
     assert before_all.json()["as_of_utc"] == "2024-01-01T00:00:00Z"
     assert before_all.json()["traders"] == []
 
-    cutoff = "2025-03-01T19:00:00Z"
+    # 2025-03-02T12:00Z resolves the epl-home condition only: bun-home (the
+    # postponed 0xfoxtrot carrier) resolves 2025-03-04T00:00Z and every
+    # 2025-03-02 or later condition resolves no earlier than 2025-03-03T00:00Z.
+    cutoff = "2025-03-02T12:00:00Z"
     middle = _traders(client, as_of=cutoff)
     assert middle
     assert {row["wallet"] for row in middle} < {row["wallet"] for row in full}

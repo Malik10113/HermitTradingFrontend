@@ -70,3 +70,24 @@ Ledger and reports: `/tmp/opencode/parallel/1201-1105/`.
 
 **Recommendation:** start any follow-up objective (P0-a data reconciliation or the
 simulator) in a fresh orchestration session; this one carries three waves of context.
+
+## Note for the next run (process, not code)
+
+The run took ~4 h 47 m; ~50% was one atom (the walk-forward clamp repair plus its re-run)
+and 47% of atoms were review fixes. The defects were accounting conventions, not coding:
+each module re-derived what a fill means. Before the next research run:
+
+1. Add one **tests-only contract atom per workstream, in wave 0**: a hand-derived golden
+   ledger fixture (naked sell, pre-window entry, cross-month resolution, unresolved market,
+   window past data end, band edges 0.30/0.35/0.65), property invariants ("no trade
+   sequence may book PnL on tokens never held"), cross-module parity
+   (walkforward == targets == oracle), and a 200k-row memory contract. Freeze it like
+   `scripts/test_domains.sh`; executors may not edit it.
+2. Order atoms by **convention uncertainty, not file**: the clamped position ledger is one
+   shared module merged first.
+3. Probe heavy runs on a **60 s sample** and record RSS/time before the full pass.
+4. Per pick, gate with the atom's own test file; full `--domain data` once per wave;
+   `--all` once before push.
+5. Set `UV_PROJECT_ENVIRONMENT=/tmp/opencode/venv-<run>` in every brief (no per-worktree
+   `.venv`, ~760 MB each); start the next heavy atom as soon as one lands.
+6. One research workstream per session where possible.

@@ -36,13 +36,21 @@ Run parameters (frozen in the artifact):
   exactly the full tape's. The artifact records
   `censoring_horizon_matches_full_tape: true`.
 - Cold run: 415.2 s wall, 2,959 MB peak RSS (returns 380.8 s, targets 24.2 s). A replay
-  with the cached returns panel: 45.9 s, 2,046 MB.
+  with the cached returns panel: 45.9 s, 2,046 MB — that replay is the run behind this
+  artifact (`timings_s.total_s` 45.87, `peak_rss_mb` 2,046).
 
 Accounting conventions carried over from the merged modules and not re-derived here:
 wallet-month notional and PnL are booked together in the month the outcome becomes
-knowable (`returns.wallet_month_returns`); forward ROI counts only closed round trips
-inside the window (`targets.build_forward_snapshot_targets`); censored windows are null,
-never zero.
+knowable (`returns.wallet_month_returns`); censored windows are null, never zero.
+Forward ROI (`targets.build_forward_snapshot_targets`) is **not** the PnL of closed round
+trips alone. Its numerator is the realised PnL of sells clamped to held inventory (a sell
+never opens a short) **plus** the settlement mark of any position still held when its
+market resolves inside the window; its denominator is the notional of **every eligible
+forward fill** — buys and the matched part of sells — **including buys whose outcome is
+still unresolved at the window end**. An unresolved outcome therefore stays in the
+exposure base and dilutes the ROI instead of being dropped, and the unmatched part of a
+sell contributes to neither side: it is excluded and counted separately
+(`n_naked_sells`, §7).
 
 **No mean-variance optimisation is performed, by design.** The spec forbids it at this
 stage: the covariance matrix cannot be estimated from 12–20 monthly observations. The
@@ -172,7 +180,7 @@ but produced no realised outcome (not censoring, and never zero-filled).
 | forward max drawdown, mean / median (n = 400) | 0.2388 / 0.1429 |
 | forward notional (30 d), total | 45,662,470.21 |
 | forward eligible fills (30 d), total | 143,486 |
-| naked sells (30 d), count / share of fills | 30,084 / 21.0 % |
+| naked sells (30 d), fills carrying any naked quantity | 30,084 of 143,486 eligible fills — different populations, see §7 |
 | conditions traded in-window but unresolved, total (rows affected) | 861 (147 rows, 12.8 % of usable) |
 | usable rows whose window traded nothing eligible (zero notional) | 747 (64.9 %) |
 
@@ -186,7 +194,7 @@ least one non-null 30-day ROI.
 - 1,251 rows, but only **400** non-null 30-day ROI observations.
 - They come from **229 wallets**; the median wallet contributes **1** row, the maximum
   14; only **34 wallets** carry 3 or more.
-- 747 of the 1,151 usable rows (64.9 %) traded nothing that closed inside the window.
+- 747 of the 1,151 usable rows (64.9 %) traded nothing eligible inside the window.
 
 A 400-row, 229-cluster panel cannot support an 18-factor per-row regression: the
 clustered effective n is closer to 229 than to 400, and the outcome is measured on only
@@ -283,7 +291,7 @@ Checks run against the tape and the target panel:
 
 | check | result | corrupts a stored factor? |
 |---|---|---|
-| conditions with `resolved_ts` but no settlement | **123 of 5,781 (2.13 %)**, 0.06 % of rows, 0.015 % of notional | yes, mildly — the `resolved_ts <= as_of` gate admits them and PnL stays null; the fit excludes 293 such observations |
+| conditions with `resolved_ts` but no settlement | **123 of 5,781 (2.13 %)**, 9,396 rows (0.06 %), $324,851 (0.015 % of notional) | yes, mildly — the `resolved_ts <= as_of` gate admits them and PnL stays null; the fit excludes 293 such observations |
 | settlement values off {0, 1} | 0 | no |
 | rows with `resolved_ts < timestamp` | 0 | no |
 | null `resolved_ts` | 0 | no |
@@ -291,7 +299,7 @@ Checks run against the tape and the target panel:
 | phase distribution | pre_match 7,960,598; in_play 6,738,012; post_match 538,684; unknown 290,336 | — |
 | fills with `usd_amount = 0` | 21,132 (0.136 %) | yes, mildly — zero-weight fills dilute notional-weighted means |
 | tape rows per role | maker 7,763,815 (67,492 wallets) / taker 7,763,815 (246,589 wallets), each side $1,115,404,589 | not corruption, but the tape's `usd_amount` sums both counterparties: **do not total it as market volume** |
-| sells unmatched against inventory (30 d windows) | 30,084 naked sells = **21.0 %** of 143,486 eligible fills; 68.6 % of (wallet, token) pairs have sells > buys (2,483,285 of 3,622,175) although aggregate bought = sold tokens (2,124,611,607) | **yes — the largest issue**: the position clamp drops unmatched sells, so per-wallet PnL is understated for wallets that acquire tokens through conversions rather than a recorded BUY |
+| sells unmatched against inventory (30 d windows) | 30,084 fills carry **some** naked quantity (fully-naked sells included), beside 143,486 eligible forward fills — different populations, not a share; see the escalation below. Pair-level: 68.6 % of (wallet, token) pairs have sells > buys (2,483,285 of 3,622,175) although aggregate bought = sold tokens (2,124,611,607) | **yes — the largest issue**: the position clamp drops unmatched sells, so per-wallet PnL is understated for wallets that acquire tokens through conversions rather than a recorded BUY |
 | usable 30-day rows that traded nothing eligible | 747 of 1,151 (64.9 %) | no, but it is why effective n is 400 |
 | 30-day censoring | 100 rows (8.0 %); 60-day 150 rows (12.0 %) | no — explicit and null |
 | in-window conditions unresolved | 861 across 147 rows (12.8 % of usable) | no — reported separately, never zero-filled |
@@ -299,11 +307,19 @@ Checks run against the tape and the target panel:
 
 Two findings deserve escalation:
 
-1. **21 % naked sells.** At monthly frequency a wallet's sold tokens can exceed the
-   tokens the tape records it buying, because a market position can be created by a
-   conversion the tape books on another token. The clamp is the right conservative
-   default (no naked short is ever priced), but it means the factor store's per-market
-   PnL is biased low for affected wallets, and the bias is not small.
+1. **30,084 forward fills carry unmatched sell quantity.** The three counts, each with the
+   population it belongs to, so no ratio is read as a share of one thing:
+   30,084 fills carry *some* naked quantity (a sell that found less inventory than it
+   sold, or none at all); the eligible forward-fill base beside it is 143,486 window fills
+   (buys and the matched part of sells); and a fully-naked sell contributes no eligible
+   notional, so it is in the numerator and not in that base. Both totals are window-fill
+   counts summed over overlapping snapshots, not distinct fills. The target builder
+   exports no fully-naked subtotal and no naked-notional total, so both are "not
+   available" — do not compute a percentage across the two counts. At monthly frequency a
+   wallet's sold tokens can exceed the tokens the tape records it buying, because a market
+   position can be created by a conversion the tape books on another token. The clamp is
+   the right conservative default (no naked short is ever priced), but it means the factor
+   store's per-market PnL is biased low for affected wallets, and the bias is not small.
 2. **123 resolved-but-unsettled conditions.** `resolved_ts` exists without
    `token_settlement`, so the point-in-time gate admits a market whose outcome is
    missing. The regression already right-censors them; any new factor must do the same
@@ -323,8 +339,8 @@ Kill criteria tested against the run:
 
 Open questions for the next workstream:
 
-1. Why do 21 % of forward sells find no inventory, and which wallets/leagues does it
-   concentrate in? The fix is either to book conversions explicitly or to cap the
+1. Why do 30,084 forward fills carry unmatched sell quantity, and which wallets/leagues
+   does it concentrate in? The fix is either to book conversions explicitly or to cap the
    affected wallets' factors.
 2. Are the 123 resolved-but-unsettled conditions a settlement-mapping gap or genuinely
    unresolved markets? Resolve before any factor consumes `resolved_ts` alone.
@@ -337,18 +353,29 @@ Open questions for the next workstream:
 ## 9. Reproduce
 
 ```bash
-# cold (≈ 415 s, 2.96 GB peak)
-uv run python scripts/build_trader_research_ws3.py
+# inputs default to <HTF_VAR>/factors; the canonical read-only tree is selected here
+export HTF_VAR=/root/HermitTradingFrontend/var
+export WS3_OUT=var/factors/trader_research_ws3.json
 
-# replay from the cached returns panel (≈ 72 s)
-uv run python scripts/build_trader_research_ws3.py --returns-cache var/factors/cache/ws3_returns.parquet
+# cold (≈ 415 s, 2.96 GB peak)
+uv run python scripts/build_trader_research_ws3.py --out "$WS3_OUT"
+
+# replay from the cached returns panel (≈ 46 s)
+uv run python scripts/build_trader_research_ws3.py --out "$WS3_OUT" \
+    --returns-cache var/factors/cache/ws3_returns.parquet
 
 # rebuild the returns panel from the tape
-uv run python scripts/build_trader_research_ws3.py --fresh
+uv run python scripts/build_trader_research_ws3.py --out "$WS3_OUT" --fresh
 ```
 
+`--factors-dir` overrides `HTF_VAR`/`config.FACTORS_DIR` for every input at once. The
+returns cache is keyed on the tape's (size, mtime_ns), the bucket count and
+`RETURNS_BUILDER_VERSION`, so a panel written by different return semantics is never
+reused.
+
 Artifact: `var/factors/trader_research_ws3.json` (data version, input paths, every
-table above, the correlation matrix and the factor-family mapping). Inputs are opened
-read-only from `/root/HermitTradingFrontend/var/factors/`; nothing is written there.
-"Not available" is used wherever the run produced no value — no number in this document
-is interpolated or estimated.
+table above, the correlation matrix and the factor-family mapping). The four inputs are
+opened read-only from `<HTF_VAR>/factors`; the only files this script writes are `--out`
+and, on a cache miss, the returns cache under `--returns-cache`. "Not available" is used
+wherever the run produced no value — no number in this document is interpolated or
+estimated.

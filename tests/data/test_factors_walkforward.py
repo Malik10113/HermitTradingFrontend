@@ -242,7 +242,6 @@ def forward_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
     var = tmp_path / "var"
     monkeypatch.setattr(config, "VAR_DIR", var)
     monkeypatch.setattr(config, "LIFECYCLE_PATH", tmp_path / "absent_lifecycle.parquet")
-    monkeypatch.setattr(config, "SETTLEMENT_PATH", settlement_path)
     monkeypatch.setattr(
         config, "POLYMARKET_MARKETS", tmp_path / "absent_results.parquet"
     )
@@ -253,6 +252,16 @@ def forward_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
 def _panel(fixture: dict) -> pl.DataFrame:
     return build_wallet_month_panel(
         tape_path=fixture["tape"], settlement_path=fixture["settlement"]
+    )
+
+
+def _forward(fixture: dict, panel: pl.DataFrame, **kwargs) -> pl.DataFrame:
+    """Forward numbers from the panel's own sources, named explicitly."""
+    return forward_returns(
+        panel,
+        fixture["tape"],
+        settlement_path=fixture["settlement"],
+        **kwargs,
     )
 
 
@@ -349,7 +358,7 @@ def test_panel_is_point_in_time_at_the_second_month_end(forward_fixture: dict) -
 
 def test_forward_roi_uses_only_fills_after_the_month_end(forward_fixture: dict) -> None:
     panel = _panel(forward_fixture)
-    forward = forward_returns(panel, forward_fixture["tape"])
+    forward = _forward(forward_fixture, panel)
 
     row = forward.filter(
         (pl.col("wallet") == "W1")
@@ -372,7 +381,7 @@ def test_forward_roi_uses_only_fills_after_the_month_end(forward_fixture: dict) 
 
 def test_empty_forward_window_stays_null(forward_fixture: dict) -> None:
     panel = _panel(forward_fixture)
-    forward = forward_returns(panel, forward_fixture["tape"])
+    forward = _forward(forward_fixture, panel)
 
     last_month = panel["month_index"].max()
     rows = forward.filter(
@@ -396,7 +405,7 @@ def test_forward_frame_is_one_row_per_wallet_month_and_cohort(
     forward_fixture: dict,
 ) -> None:
     panel = _panel(forward_fixture)
-    forward = forward_returns(panel, forward_fixture["tape"])
+    forward = _forward(forward_fixture, panel)
 
     keys = forward.select("wallet", "month_index", "cohort")
     assert keys.height == keys.unique().height
@@ -420,7 +429,7 @@ def test_forward_frame_is_one_row_per_wallet_month_and_cohort(
 
 def test_a_two_month_horizon_widens_the_window(forward_fixture: dict) -> None:
     panel = _panel(forward_fixture)
-    forward = forward_returns(panel, forward_fixture["tape"], horizon_months=2)
+    forward = _forward(forward_fixture, panel, horizon_months=2)
     entry = forward.filter(
         (pl.col("wallet") == "W1")
         & (pl.col("month_index") == panel["month_index"].min())
@@ -446,7 +455,9 @@ def test_no_eligible_wallet_keeps_the_frozen_schemas(forward_fixture: dict) -> N
     assert panel.height == 0
     assert panel.columns == list(PANEL_COLUMNS)
 
-    forward = forward_returns(panel, thin_tape)
+    forward = forward_returns(
+        panel, thin_tape, settlement_path=forward_fixture["settlement"]
+    )
     assert forward.height == 0
     assert forward.columns == list(FORWARD_COLUMNS)
 
@@ -484,8 +495,8 @@ def test_random_and_exclusion_ablations_are_deterministic(
     assert len(sampled) == 1  # 20% of four, at least one
     assert RANDOM_SEED == 20261201
 
-    forward_a = forward_returns(first, forward_fixture["tape"])
-    forward_b = forward_returns(second, forward_fixture["tape"])
+    forward_a = _forward(forward_fixture, first)
+    forward_b = _forward(forward_fixture, second)
     assert_frame_equal(forward_a, forward_b)
 
     dropped = exclude_top_wallets(forward_a, n=1)
@@ -502,7 +513,7 @@ def test_random_and_exclusion_ablations_are_deterministic(
 
 def test_exclusion_ignores_null_forward_pnl(forward_fixture: dict) -> None:
     panel = _panel(forward_fixture)
-    forward = forward_returns(panel, forward_fixture["tape"])
+    forward = _forward(forward_fixture, panel)
     # Dropping the only wallet with a real number must leave the nulls alone.
     dropped = exclude_top_wallets(forward, n=1)
     remaining = forward.filter(pl.col("wallet") != "W1")
@@ -515,13 +526,79 @@ def test_exclusion_ignores_null_forward_pnl(forward_fixture: dict) -> None:
 def test_horizon_and_input_validation(forward_fixture: dict) -> None:
     panel = _panel(forward_fixture)
     with pytest.raises(ValueError):
-        forward_returns(panel, forward_fixture["tape"], horizon_months=0)
+        _forward(forward_fixture, panel, horizon_months=0)
     with pytest.raises(ValueError):
-        forward_returns(panel.drop("active_10k"), forward_fixture["tape"])
+        _forward(forward_fixture, panel.drop("active_10k"))
     with pytest.raises(ValueError):
-        exclude_top_wallets(forward_returns(panel, forward_fixture["tape"]), by="nope")
+        exclude_top_wallets(_forward(forward_fixture, panel), by="nope")
     with pytest.raises(ValueError):
         exclude_top_wallets(
-            forward_returns(panel, forward_fixture["tape"]), n=-1
+            _forward(forward_fixture, panel), n=-1
         )
     assert _month_row_or_none(panel, "W1", "2024-12") is None
+
+
+# ---------------------------------------------------------------------------
+# Provenance: a panel and its forward frame name the same sources
+# ---------------------------------------------------------------------------
+
+
+def _other_settlement(fixture: dict, tmp_path: Path) -> Path:
+    """A second settlement table at a different path, one row per condition."""
+    other = tmp_path / "settlement_other.parquet"
+    pl.read_parquet(fixture["settlement"]).write_parquet(other)
+    return other
+
+
+def test_panel_and_forward_record_the_sources_they_read(forward_fixture: dict) -> None:
+    panel = _panel(forward_fixture)
+    forward = _forward(forward_fixture, panel)
+
+    settlement = str(forward_fixture["settlement"])
+    lifecycle = str(config.LIFECYCLE_PATH)
+    version = panel.get_column("data_version").unique().to_list()
+    assert len(version) == 1 and version[0].startswith("sha256:")
+
+    for frame in (panel, forward):
+        assert frame.get_column("settlement_path").unique().to_list() == [settlement]
+        assert frame.get_column("lifecycle_path").unique().to_list() == [lifecycle]
+        assert frame.get_column("data_version").unique().to_list() == version
+
+    # The explicit fixture is recorded, never the configured default: this is
+    # the regression the monkeypatched SETTLEMENT_PATH used to hide.
+    assert settlement != str(config.SETTLEMENT_PATH)
+
+
+def test_a_different_settlement_source_yields_a_different_data_version(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    baseline = _panel(forward_fixture)
+    other = _other_settlement(forward_fixture, tmp_path)
+    shifted = build_wallet_month_panel(
+        tape_path=forward_fixture["tape"], settlement_path=other
+    )
+    assert shifted.height == baseline.height
+    assert (
+        shifted.get_column("data_version")[0]
+        != baseline.get_column("data_version")[0]
+    )
+    assert shifted.get_column("settlement_path")[0] == str(other)
+
+
+def test_forward_returns_refuses_a_panel_from_different_sources(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    other = _other_settlement(forward_fixture, tmp_path)
+    panel = _panel(forward_fixture)
+    with pytest.raises(ValueError) as error:
+        forward_returns(panel, forward_fixture["tape"], settlement_path=other)
+    message = str(error.value)
+    assert str(forward_fixture["settlement"]) in message
+    assert str(other) in message
+    assert "settlement_path" in message
+
+    # The same source passes and keeps the panel's version.
+    same = _forward(forward_fixture, panel)
+    assert same.get_column("data_version").unique().to_list() == (
+        panel.get_column("data_version").unique().to_list()
+    )

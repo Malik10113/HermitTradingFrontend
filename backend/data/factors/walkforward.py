@@ -27,6 +27,12 @@ Conventions are inherited, never re-derived:
 A missing value is reported as null, never as zero: an empty forward window
 yields a null ROI and a null CLV, and a wallet without a shrunk CLV can never
 be classified A2/A3.
+
+Both frames carry provenance — the resolved ``settlement_path`` and
+``lifecycle_path`` they were built from plus the ``data_version`` of those
+sources — so a panel and a forward frame built from different inputs can never
+be silently joined.  ``forward_returns`` refuses a panel whose provenance
+disagrees with the sources it is about to read.
 """
 
 from __future__ import annotations
@@ -40,6 +46,7 @@ from typing import Any, Sequence
 import polars as pl
 
 from backend import config
+from backend.data.versions import compute_version
 
 from . import (
     ACTIVE_WINDOW_DAYS,
@@ -82,6 +89,14 @@ RANDOM_SEED: int = 20261201
 #: fixed here so two builds cannot disagree.
 RANDOM_COHORT_FRACTION: float = 0.2
 
+#: Provenance recorded on every panel and forward row: the resolved sources the
+#: numbers were derived from and the content version of those sources.
+PROVENANCE_COLUMNS: tuple[str, ...] = (
+    "settlement_path",
+    "lifecycle_path",
+    "data_version",
+)
+
 #: Fixed column order of the panel, also used for the empty frame so a caller
 #: never has to branch on "no eligible wallet in this window".
 PANEL_COLUMNS: tuple[str, ...] = (
@@ -104,6 +119,7 @@ PANEL_COLUMNS: tuple[str, ...] = (
     "notional_shrunk_roi",
     "population_mean_roi",
     "population_mean_clv",
+    *PROVENANCE_COLUMNS,
     *COHORT_NAMES,
 )
 
@@ -119,6 +135,7 @@ FORWARD_COLUMNS: tuple[str, ...] = (
     "forward_pnl_usd",
     "forward_roi",
     "forward_clv",
+    *PROVENANCE_COLUMNS,
 )
 
 _PANEL_SCHEMA: dict[str, pl.DataType] = {
@@ -141,6 +158,7 @@ _PANEL_SCHEMA: dict[str, pl.DataType] = {
     "notional_shrunk_roi": pl.Float64,
     "population_mean_roi": pl.Float64,
     "population_mean_clv": pl.Float64,
+    **{name: pl.Utf8 for name in PROVENANCE_COLUMNS},
     **{name: pl.Boolean for name in COHORT_NAMES},
 }
 
@@ -155,6 +173,7 @@ _FORWARD_SCHEMA: dict[str, pl.DataType] = {
     "forward_pnl_usd": pl.Float64,
     "forward_roi": pl.Float64,
     "forward_clv": pl.Float64,
+    **{name: pl.Utf8 for name in PROVENANCE_COLUMNS},
 }
 
 
@@ -191,6 +210,94 @@ def _finite(value: Any) -> float | None:
         return None
     number = float(value)
     return number if math.isfinite(number) else None
+
+
+def _resolved_path(
+    value: Path | str | pl.DataFrame | None, default: Path
+) -> Path | None:
+    """The path a source actually resolves to, or ``None`` for a frame.
+
+    An in-memory frame has no path: the caller handed over the rows themselves,
+    so there is nothing to name and nothing to version.
+    """
+    if isinstance(value, pl.DataFrame):
+        return None
+    return Path(value) if value is not None else Path(default)
+
+
+def _provenance(
+    *,
+    tape_path: Path | str | pl.DataFrame | None,
+    settlement_path: Path | str | pl.DataFrame | None,
+    lifecycle_path: Path | str | pl.DataFrame | None,
+) -> dict[str, str | None]:
+    """Resolved source paths plus the content version of those sources.
+
+    ``data_version`` is the shared :func:`backend.data.versions.compute_version`
+    fingerprint over the resolved paths — the same function
+    :func:`backend.data.versions.factor_data_version` hashes with, applied to
+    the paths this call actually reads instead of the ``config`` defaults, so a
+    custom-source panel is never labelled with the default data version.
+    """
+    tape = _resolved_path(tape_path, config.FOOTBALL_TAPE)
+    lifecycle = _resolved_path(lifecycle_path, config.LIFECYCLE_PATH)
+    settlement = _resolved_path(settlement_path, config.SETTLEMENT_PATH)
+    datasets: list[tuple[Path, str | None]] = []
+    if tape is not None:
+        datasets.append((tape, "timestamp"))
+    if lifecycle is not None:
+        datasets.append((lifecycle, None))
+    if settlement is not None:
+        datasets.append((settlement, None))
+    return {
+        "settlement_path": str(settlement) if settlement is not None else None,
+        "lifecycle_path": str(lifecycle) if lifecycle is not None else None,
+        "data_version": compute_version(datasets, BUILDER_VERSION),
+    }
+
+
+def _provenance_exprs(
+    provenance: dict[str, str | None],
+) -> list[pl.Expr]:
+    """One null-typed literal per provenance column, for the row builders."""
+    return [
+        pl.lit(provenance.get(name), dtype=pl.Utf8).alias(name)
+        for name in PROVENANCE_COLUMNS
+    ]
+
+
+def _stamp_provenance(
+    frame: pl.DataFrame, provenance: dict[str, str | None]
+) -> pl.DataFrame:
+    """Attach (or overwrite) the provenance columns on an output frame."""
+    return frame.with_columns(_provenance_exprs(provenance))
+
+
+def _check_panel_provenance(
+    panel: pl.DataFrame, provenance: dict[str, str | None]
+) -> None:
+    """Refuse to compute forward numbers from a panel built on other sources.
+
+    A panel without the provenance columns (or with only nulls, i.e. built
+    entirely from in-memory frames) cannot prove agreement and is accepted;
+    a panel that names a source must name the one ``forward_returns`` reads.
+    """
+    for column in ("settlement_path", "lifecycle_path"):
+        if column not in panel.columns:
+            continue
+        observed = {
+            str(value)
+            for value in panel.get_column(column).to_list()
+            if value is not None
+        }
+        expected = provenance.get(column)
+        for value in sorted(observed):
+            if value != expected:
+                raise ValueError(
+                    f"panel was built from {column}={value!r} but "
+                    f"forward_returns resolved {expected!r}: refusing to mix "
+                    "sources in one forward frame"
+                )
 
 
 def _month_index_expr(column: str) -> pl.Expr:
@@ -524,6 +631,10 @@ def _panel_from_aggregates(
                 pl.col("notional_shrunk_roi"),
                 pl.col("population_mean_roi"),
                 pl.col("population_mean_clv"),
+                *[
+                    pl.lit(None, dtype=pl.Utf8).alias(name)
+                    for name in PROVENANCE_COLUMNS
+                ],
                 *[pl.col(name) for name in COHORT_NAMES],
             ).cast(_PANEL_SCHEMA)
         )
@@ -556,6 +667,11 @@ def build_wallet_month_panel(
     if DEFAULT_MIN_RESOLVED_MARKETS < 0 or DEFAULT_MIN_NOTIONAL_USD < 0:
         raise ValueError("eligibility floors must be non-negative")
 
+    provenance = _provenance(
+        tape_path=tape_path,
+        settlement_path=settlement_path,
+        lifecycle_path=lifecycle_path,
+    )
     cache = _event_cache_path(
         tape_path=tape_path,
         lifecycle_path=lifecycle_path,
@@ -574,13 +690,14 @@ def build_wallet_month_panel(
             settlement_path=settlement_path,
         )
         conditions, fills = _aggregate(events, cache_dir=cache_dir)
-    return _panel_from_aggregates(
+    panel = _panel_from_aggregates(
         conditions,
         fills,
         first_ts=first_ts,
         last_ts=last_ts,
         shrinkage_lambda=DEFAULT_SHRINKAGE_LAMBDA,
     )
+    return _stamp_provenance(panel, provenance)
 
 
 # ---------------------------------------------------------------------------
@@ -588,18 +705,24 @@ def build_wallet_month_panel(
 # ---------------------------------------------------------------------------
 
 
-def _load_events(tape_path: Path | str | pl.DataFrame | None) -> pl.DataFrame:
+def _load_events(
+    tape_path: Path | str | pl.DataFrame | None,
+    *,
+    settlement_path: Path | str | pl.DataFrame | None = None,
+    lifecycle_path: Path | str | pl.DataFrame | None = None,
+) -> pl.DataFrame:
     """Per-fill events with settlement, resolution time and CLV.
 
-    The canonical wallet-event cache is used when it is provably current for
-    the default inputs; otherwise the same Polars extraction the monthly
-    leaderboards use runs on the caller's inputs.  Only the columns the
+    The canonical wallet-event cache is used only when it is provably current
+    for the sources this call reads; a custom tape, settlement or lifecycle
+    input therefore disables the cache and the same Polars extraction the
+    monthly leaderboards use runs on the caller's inputs.  Only the columns the
     forward window needs are kept.
     """
     cache = _event_cache_path(
         tape_path=tape_path,
-        lifecycle_path=None,
-        settlement_path=None,
+        lifecycle_path=lifecycle_path,
+        settlement_path=settlement_path,
         results_path=None,
     )
     columns = (
@@ -614,7 +737,11 @@ def _load_events(tape_path: Path | str | pl.DataFrame | None) -> pl.DataFrame:
     )
     if cache is not None:
         return pl.read_parquet(cache, columns=list(columns))
-    events, _, _ = _compact_events(tape_path=tape_path)
+    events, _, _ = _compact_events(
+        tape_path=tape_path,
+        lifecycle_path=lifecycle_path,
+        settlement_path=settlement_path,
+    )
     return events.select([pl.col(column) for column in columns])
 
 
@@ -689,6 +816,8 @@ def forward_returns(
     tape_path: Path | str | pl.DataFrame | None = None,
     *,
     horizon_months: int = 1,
+    settlement_path: Path | str | pl.DataFrame | None = None,
+    lifecycle_path: Path | str | pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Realised forward PnL, ROI and CLV for every cohort member per month end.
 
@@ -697,6 +826,12 @@ def forward_returns(
     months after the month end; a fill counts only when it was placed after the
     cutoff and resolved inside the window.  A member whose window holds no such
     fill keeps ``forward_fills`` = 0 and null ROI/CLV — never a fabricated 0.
+
+    ``settlement_path`` and ``lifecycle_path`` are the sources the settlement
+    and resolution time come from; they default to the configured datasets, so
+    a custom-source panel must name the same custom sources here.  When the
+    panel records provenance that disagrees with these resolved paths the call
+    raises instead of mixing two sources into one forward frame.
     """
     if horizon_months < 1:
         raise ValueError("horizon_months must be at least 1")
@@ -704,11 +839,22 @@ def forward_returns(
     missing = sorted(required.difference(panel.columns))
     if missing:
         raise ValueError(f"panel is missing required columns: {missing}")
+    provenance = _provenance(
+        tape_path=tape_path,
+        settlement_path=settlement_path,
+        lifecycle_path=lifecycle_path,
+    )
+    _check_panel_provenance(panel, provenance)
     if panel.height == 0:
-        return _empty_forward()
+        return _stamp_provenance(_empty_forward(), provenance)
 
     aggregates = _forward_aggregates(
-        _load_events(tape_path), horizon_months=horizon_months
+        _load_events(
+            tape_path,
+            settlement_path=settlement_path,
+            lifecycle_path=lifecycle_path,
+        ),
+        horizon_months=horizon_months,
     )
     members = (
         panel.select(
@@ -740,12 +886,14 @@ def forward_returns(
         .otherwise(None)
         .alias("forward_clv"),
         pl.col("forward_fills").fill_null(0).cast(pl.Int64),
+        *[pl.lit(None, dtype=pl.Utf8).alias(name) for name in PROVENANCE_COLUMNS],
     )
-    return (
+    frame = (
         joined.select(*[pl.col(column) for column in FORWARD_COLUMNS])
         .cast(_FORWARD_SCHEMA)
         .sort(["wallet", "month_index", "cohort"])
     )
+    return _stamp_provenance(frame, provenance)
 
 
 # ---------------------------------------------------------------------------
@@ -800,6 +948,7 @@ __all__ = [
     "COHORT_NAMES",
     "FORWARD_COLUMNS",
     "PANEL_COLUMNS",
+    "PROVENANCE_COLUMNS",
     "RANDOM_COHORT_FRACTION",
     "RANDOM_SEED",
     "build_wallet_month_panel",

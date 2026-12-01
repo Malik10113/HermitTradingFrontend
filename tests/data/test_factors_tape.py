@@ -735,19 +735,28 @@ def test_postponed_fixture_resolves_no_earlier_than_its_market_end_date(
 
 
 def test_market_end_date_is_the_resolution_basis(wallet_factor_fixture) -> None:
-    """Without a postponement the markets ``end_date`` already bounds the clock."""
-    events = extract_wallet_events()
-    row = events.filter(pl.col("condition_id") == "cond-epl-home").row(0, named=True)
-    # Kickoff 15:00 + 115' observed end is 16:55; the market's own end_date is
-    # 17:00, so resolution never precedes the market's scheduled end.
-    assert row["resolved_ts_utc"] == utc("2025-03-01T17:00:00Z")
-    assert row["resolved_ts_utc"] >= row["actual_end_utc"]
+    """A market ``end_date`` later than every other bound is the resolution basis."""
+    ds = wallet_factor_fixture
+    condition = "cond-epl-home"
+    # Kickoff 15:00 + 115' observed end is 16:55 and ``event_date + 1 day`` is
+    # 2025-03-02T00:00, so a market end later than both still bounds the clock.
+    late_end = datetime(2025, 3, 2, 3, 0, tzinfo=timezone.utc)
+    markets = pl.read_parquet(ds.markets).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(late_end))
+        .otherwise(pl.col("end_date"))
+        .alias("end_date")
+    )
+    events = extract_wallet_events(markets_path=markets)
+    row = events.filter(pl.col("condition_id") == condition).row(0, named=True)
+    assert row["resolved_ts_utc"] == late_end
+    assert row["resolved_ts_utc"] > utc("2025-03-02T00:00:00Z")
 
 
 def test_earlier_market_end_date_never_pulls_resolution_forward(
     wallet_factor_fixture,
 ) -> None:
-    """``end_date`` is a lower bound, never a preference over the observed end.
+    """``end_date`` is a lower bound, never a preference over the day-after floor.
 
     198 upstream conditions carry no lifecycle row and their ``end_date`` sits
     *before* the resolution basis the earlier rule used, so treating
@@ -764,11 +773,13 @@ def test_earlier_market_end_date_never_pulls_resolution_forward(
         .alias("end_date")
     )
 
-    # Observed end present: kickoff 15:00 + 115' = 16:55 wins over 12:00.
+    # Observed end 16:55 is itself earlier than the day-after floor
+    # (2025-03-02T00:00), so the floor wins; the earlier 12:00 ``end_date``
+    # still cannot pull the instant forward.
     events = extract_wallet_events(markets_path=markets)
     row = events.filter(pl.col("condition_id") == condition).row(0, named=True)
-    observed_end = utc("2025-03-01T16:55:00Z")
-    assert row["resolved_ts_utc"] == observed_end
+    assert row["resolved_ts_utc"] == utc("2025-03-02T00:00:00Z")
+    assert row["resolved_ts_utc"] > utc("2025-03-01T16:55:00Z")
     assert row["resolved_ts_utc"] > early_end
 
     # No lifecycle row for that match: the fallback (2025-03-02T00:00) wins,
@@ -781,6 +792,122 @@ def test_earlier_market_end_date_never_pulls_resolution_forward(
     assert row["actual_end_utc"] is None
     assert row["resolved_ts_utc"] == utc("2025-03-02T00:00:00Z")
     assert row["resolved_ts_utc"] > early_end
+
+
+def test_missing_market_end_date_never_resolves_before_the_day_after(
+    wallet_factor_fixture,
+) -> None:
+    """A coarse lifecycle end cannot resolve a market before the day-after floor.
+
+    The observed end (16:55) sits *before* ``event_date + 1 day``; when the
+    market row carries no ``end_date`` the earlier rule resolved at the observed
+    end.  The floor applies over both terms, so the instant is the day after the
+    event date even though that is later than anything the lifecycle observed.
+    """
+    ds = wallet_factor_fixture
+    condition = "cond-epl-home"
+    markets = pl.read_parquet(ds.markets).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(None, dtype=pl.Datetime("us", "UTC")))
+        .otherwise(pl.col("end_date"))
+        .alias("end_date")
+    )
+
+    events = extract_wallet_events(markets_path=markets)
+    row = events.filter(pl.col("condition_id") == condition).row(0, named=True)
+
+    assert row["actual_end_utc"] == utc("2025-03-01T16:55:00Z")
+    assert row["actual_end_utc"] < utc("2025-03-02T00:00:00Z")
+    assert row["resolved_ts_utc"] == utc("2025-03-02T00:00:00Z")
+
+
+def test_null_observed_end_still_resolves_at_the_day_after(
+    wallet_factor_fixture,
+) -> None:
+    """With no observed end and no market end the day-after floor is the basis."""
+    ds = wallet_factor_fixture
+    condition = "cond-epl-home"
+    key = "epl-ars-che-2025-03-01"
+    lifecycle = pl.read_parquet(ds.lifecycle).with_columns(
+        pl.when(pl.col("match_key") == key)
+        .then(pl.lit(None, dtype=pl.Datetime("us", "UTC")))
+        .otherwise(pl.col("actual_end_utc"))
+        .alias("actual_end_utc")
+    )
+    markets = pl.read_parquet(ds.markets).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(None, dtype=pl.Datetime("us", "UTC")))
+        .otherwise(pl.col("end_date"))
+        .alias("end_date")
+    )
+
+    events = extract_wallet_events(lifecycle_path=lifecycle, markets_path=markets)
+    row = events.filter(pl.col("condition_id") == condition).row(0, named=True)
+
+    assert row["actual_end_utc"] is None
+    assert row["resolved_ts_utc"] == utc("2025-03-02T00:00:00Z")
+
+
+def test_no_end_term_resolves_at_the_last_trade(wallet_factor_fixture) -> None:
+    """When every end term is null the last fill still bounds the instant."""
+    ds = wallet_factor_fixture
+    condition = "cond-epl-home"
+    key = "epl-ars-che-2025-03-01"
+    lifecycle = pl.read_parquet(ds.lifecycle).with_columns(
+        pl.when(pl.col("match_key") == key)
+        .then(pl.lit(None, dtype=pl.Datetime("us", "UTC")))
+        .otherwise(pl.col("actual_end_utc"))
+        .alias("actual_end_utc")
+    )
+    markets = pl.read_parquet(ds.markets).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(None, dtype=pl.Datetime("us", "UTC")))
+        .otherwise(pl.col("end_date"))
+        .alias("end_date")
+    )
+    tape = pl.read_parquet(ds.tape).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(None, dtype=pl.Date))
+        .otherwise(pl.col("event_date"))
+        .alias("event_date")
+    )
+
+    events = extract_wallet_events(
+        tape_path=tape, lifecycle_path=lifecycle, markets_path=markets
+    )
+    row = events.filter(pl.col("condition_id") == condition).row(0, named=True)
+
+    assert row["event_date"] is None
+    assert row["resolved_ts_utc"] == utc("2025-03-01T16:15:00Z")
+    assert row["resolved_ts_utc"] > utc("2025-03-01T15:00:00Z")
+
+
+def test_rescheduled_market_end_date_later_than_the_floor_is_the_basis(
+    wallet_factor_fixture,
+) -> None:
+    """A postponed fixture resolves at its ``end_date``, after the day-after floor."""
+    ds = wallet_factor_fixture
+    condition = "cond-epl-draw"
+    rescheduled_end = datetime(2026, 10, 22, 19, 0, tzinfo=timezone.utc)
+    floor = utc("2026-09-08T00:00:00Z")
+    markets = pl.read_parquet(ds.markets).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(rescheduled_end))
+        .otherwise(pl.col("end_date"))
+        .alias("end_date")
+    )
+    tape = pl.read_parquet(ds.tape).with_columns(
+        pl.when(pl.col("condition_id") == condition)
+        .then(pl.lit(datetime(2026, 9, 7).date()))
+        .otherwise(pl.col("event_date"))
+        .alias("event_date")
+    )
+
+    events = extract_wallet_events(tape_path=tape, markets_path=markets)
+    row = events.filter(pl.col("condition_id") == condition).row(0, named=True)
+
+    assert row["resolved_ts_utc"] == rescheduled_end
+    assert row["resolved_ts_utc"] > floor
 
 
 def test_half_published_settlement_is_not_known(wallet_factor_fixture) -> None:

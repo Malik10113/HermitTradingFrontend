@@ -363,7 +363,184 @@ def _oriented(value: float, fid: str) -> float:
     return value * FACTOR_ORIENTATION[fid]
 
 
-def _fit_standardizer(rows: Sequence[Mapping[str, Any]], spec: _Spec) -> _Standardizer:
+class _Rows:
+    """Columnar view of the panel.
+
+    The regression must never materialise one Python mapping per observation:
+    a 1.5M-row panel costs several gigabytes as a list of dicts.  Every
+    accessor reads a Polars column once, caches the NumPy array on the root
+    view, and slices that array for a subset.  A subset therefore costs an
+    index vector, not a copy of the panel.
+    """
+
+    __slots__ = ("_frame", "_positions", "_root", "_cache")
+
+    def __init__(
+        self,
+        frame: pl.DataFrame,
+        positions: np.ndarray | None = None,
+        *,
+        _root: _Rows | None = None,
+        _cache: dict[Any, np.ndarray] | None = None,
+    ) -> None:
+        self._frame = frame
+        self._positions = positions
+        if _root is None:
+            self._root = self
+            self._cache = {} if _cache is None else _cache
+        else:
+            self._root = _root
+            self._cache = _cache if _cache is not None else {}
+
+    @property
+    def frame(self) -> pl.DataFrame:
+        return self._frame
+
+    @property
+    def positions(self) -> np.ndarray | None:
+        return self._positions
+
+    def __len__(self) -> int:
+        if self._positions is None:
+            return self._frame.height
+        return int(self._positions.size)
+
+    @property
+    def height(self) -> int:
+        return len(self)
+
+    def column_names(self) -> list[str]:
+        return self._frame.columns
+
+    def _cached(self, key: Any, build: Any) -> np.ndarray:
+        cached = self._cache.get(key)
+        if cached is None:
+            cached = build()
+            self._cache[key] = cached
+        return cached
+
+    def take(self, positions: Sequence[int] | np.ndarray) -> _Rows:
+        wanted = np.asarray(positions, dtype=np.int64)
+        base = wanted if self._positions is None else self._positions[wanted]
+        return _Rows(self._frame, base, _root=self._root, _cache=self._cache)
+
+    def slice(self, start: int, stop: int | None = None) -> _Rows:
+        if self._positions is None:
+            base = np.arange(start, self._frame.height if stop is None else stop, dtype=np.int64)
+        else:
+            base = self._positions[start:stop]
+        return _Rows(self._frame, base, _root=self._root, _cache=self._cache)
+
+    def with_column(self, name: str, values: np.ndarray) -> _Rows:
+        """Return a new frame carrying ``values`` under ``name`` at this view."""
+
+        ordered = values if self._positions is None else values
+        frame = self._frame.hstack(
+            [pl.Series(name, ordered, dtype=pl.Float64)], in_place=False
+        )
+        view = _Rows(frame, _root=self._root, _cache=self._cache)
+        return view if self._positions is None else view.take(self._positions)
+
+    def cell(self, index: int, name: str) -> Any:
+        position = index if self._positions is None else int(self._positions[index])
+        return self._frame[name][position]
+
+    def first_cell(self, name: str) -> Any:
+        return self.cell(0, name)
+
+    def last_cell(self, name: str) -> Any:
+        return self.cell(len(self) - 1, name)
+
+    def numeric(self, name: str) -> np.ndarray:
+        """The column as ``float64`` with ``NaN`` wherever a value is absent."""
+
+        def build() -> np.ndarray:
+            series = self._frame[name]
+            if series.dtype == pl.Null:
+                return np.full(self._frame.height, np.nan, dtype=float)
+            if series.dtype == pl.Boolean:
+                series = series.cast(pl.Float64)
+            else:
+                series = series.cast(pl.Float64, strict=False)
+            return series.to_numpy().astype(float, copy=False)
+
+        values = self._cached(("numeric", name, id(self._frame)), build)
+        return values if self._positions is None else values[self._positions]
+
+    def one_hot(self, name: str, level: str) -> np.ndarray:
+        """``1.0`` where ``str(value) == level``; nulls are never a level."""
+
+        def build() -> np.ndarray:
+            raw = self._frame[name].to_list()
+            return np.fromiter(
+                (
+                    1.0 if value is not None and str(value) == level else 0.0
+                    for value in raw
+                ),
+                dtype=float,
+                count=len(raw),
+            )
+
+        values = self._cached(("one_hot", name, level, id(self._frame)), build)
+        return values if self._positions is None else values[self._positions]
+
+    def labels(self, name: str) -> list[str]:
+        """The column as display strings, mapping falsy/null values to ``""``."""
+
+        raw = self._frame[name].to_list()
+        values = ["" if not value else str(value) for value in raw]
+        return values if self._positions is None else [values[int(i)] for i in self._positions]
+
+
+def _as_rows(data: Any) -> _Rows:
+    if isinstance(data, _Rows):
+        return data
+    return _Rows(_as_frame(data, what="panel"))
+
+
+def _timestamp_keys(frame: pl.DataFrame, column: str) -> np.ndarray:
+    """Comparable, order-preserving keys for a timestamp column.
+
+    Numeric columns use the same unit rule as :func:`_to_utc` (epoch seconds,
+    or nanoseconds above ``1e11``); datetime columns use exact epoch
+    microseconds; anything else is parsed row by row exactly as ``_to_utc``.
+    """
+
+    series = frame[column]
+    dtype = series.dtype
+    if isinstance(dtype, pl.Datetime):
+        return series.dt.epoch("us").to_numpy().astype(np.int64)
+    if dtype in (
+        pl.Int8,
+        pl.Int16,
+        pl.Int32,
+        pl.Int64,
+        pl.UInt8,
+        pl.UInt16,
+        pl.UInt32,
+        pl.UInt64,
+        pl.Float32,
+        pl.Float64,
+    ):
+        values = series.cast(pl.Float64).to_numpy().astype(float)
+        return np.where(np.abs(values) > 1e11, values / 1e9, values)
+    return np.asarray(
+        [_to_utc(value, column=column).timestamp() for value in series.to_list()],
+        dtype=float,
+    )
+
+
+def _timestamp_bound(value: Any, keys: np.ndarray, *, column: str) -> float:
+    """Convert a boundary datetime into the unit ``_timestamp_keys`` produced."""
+
+    if keys.dtype == np.int64:
+        parsed = _to_utc(value, column=column)
+        return float(int(round(parsed.timestamp() * 1_000_000)))
+    return _to_utc(value, column=column).timestamp()
+
+
+def _fit_standardizer(rows: Any, spec: _Spec) -> _Standardizer:
+    view = _as_rows(rows)
     mean: dict[str, float] = {}
     std: dict[str, float] = {}
 
@@ -373,11 +550,9 @@ def _fit_standardizer(rows: Sequence[Mapping[str, Any]], spec: _Spec) -> _Standa
             mean[fid] = 0.0
             std[fid] = 1.0
             continue
-        values = np.asarray(
-            [v for v in (_finite(row.get(column)) for row in rows) if v is not None],
-            dtype=float,
-        )
-        oriented = np.asarray([_oriented(float(v), fid) for v in values], dtype=float)
+        raw = view.numeric(column)
+        values = raw[np.isfinite(raw)]
+        oriented = values * FACTOR_ORIENTATION[fid]
         mean[fid] = float(oriented.mean()) if oriented.size else 0.0
         deviation = float(oriented.std(ddof=0)) if oriented.size else 0.0
         std[fid] = deviation if deviation > 1e-12 else 1.0
@@ -387,10 +562,8 @@ def _fit_standardizer(rows: Sequence[Mapping[str, Any]], spec: _Spec) -> _Standa
             mean[name] = 0.0
             std[name] = 1.0
             continue
-        values = np.asarray(
-            [v for v in (_finite(row.get(column)) for row in rows) if v is not None],
-            dtype=float,
-        )
+        values = view.numeric(column)
+        values = values[np.isfinite(values)]
         mean[name] = float(values.mean()) if values.size else 0.0
         deviation = float(values.std(ddof=0)) if values.size else 0.0
         std[name] = deviation if deviation > 1e-12 else 1.0
@@ -403,85 +576,101 @@ class _Design:
     X: np.ndarray
     y: np.ndarray
     w: np.ndarray
-    wallet: list[str]
+    wallet: Any
     imputed_cells: int
 
 
+class _Labels:
+    """Wallet labels materialised only when a clustered covariance asks."""
+
+    __slots__ = ("_rows", "_column", "_values")
+
+    def __init__(self, rows: _Rows, column: str) -> None:
+        self._rows = rows
+        self._column = column
+        self._values: list[str] | None = None
+
+    def _load(self) -> list[str]:
+        if self._values is None:
+            self._values = self._rows.labels(self._column)
+        return self._values
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def __iter__(self):
+        return iter(self._load())
+
+    def __getitem__(self, index: int) -> str:
+        return self._load()[index]
+
+
 def _design(
-    rows: Sequence[Mapping[str, Any]],
+    rows: Any,
     spec: _Spec,
     standardizer: _Standardizer,
     *,
     target_key: str,
     weight_column: str | None,
 ) -> _Design:
+    view = _as_rows(rows)
     names = spec.feature_names
-    matrix = np.zeros((len(rows), len(names)), dtype=float)
+    matrix = np.zeros((len(view), len(names)), dtype=float)
     matrix[:, 0] = 1.0
 
     imputed = 0
     column_index = 1
     for fid in CORE_18_FACTORS:
         source = spec.factor_columns[fid]
-        for row_index, row in enumerate(rows):
-            raw = _finite(row.get(source))
-            if raw is None:
-                imputed += 1
-                matrix[row_index, column_index] = 0.0
-                continue
-            if not spec.factor_pre_oriented[fid]:
-                raw = _oriented(raw, fid)
-            matrix[row_index, column_index] = (raw - standardizer.mean[fid]) / standardizer.std[fid]
+        raw = view.numeric(source)
+        missing = ~np.isfinite(raw)
+        imputed += int(np.count_nonzero(missing))
+        if spec.factor_pre_oriented[fid]:
+            oriented = np.where(missing, 0.0, raw)
+        else:
+            oriented = np.where(missing, 0.0, raw * FACTOR_ORIENTATION[fid])
+        # A missing cell is imputed to 0.0 itself, not to the standardized
+        # training mean; only present values are rescaled.
+        matrix[:, column_index] = np.where(
+            missing, 0.0, (oriented - standardizer.mean[fid]) / standardizer.std[fid]
+        )
         column_index += 1
 
     for name in spec.control_columns:
         source = spec.control_columns[name]
-        for row_index, row in enumerate(rows):
-            raw = _finite(row.get(source))
-            if raw is None:
-                imputed += 1
-                matrix[row_index, column_index] = 0.0
-            elif name in BINARY_CONTROLS:
-                matrix[row_index, column_index] = 1.0 if raw else 0.0
-            else:
-                matrix[row_index, column_index] = (
-                    raw - standardizer.mean[name]
-                ) / standardizer.std[name]
+        raw = view.numeric(source)
+        missing = ~np.isfinite(raw)
+        imputed += int(np.count_nonzero(missing))
+        filled = np.where(missing, 0.0, raw)
+        if name in BINARY_CONTROLS:
+            values = (filled != 0.0).astype(float)
+        else:
+            values = (filled - standardizer.mean[name]) / standardizer.std[name]
+        matrix[:, column_index] = np.where(missing, 0.0, values)
         column_index += 1
 
     if spec.league_column is not None and spec.league_reference is not None:
         for level in spec.league_levels:
             if level == spec.league_reference:
                 continue
-            for row_index, row in enumerate(rows):
-                value = row.get(spec.league_column)
-                matrix[row_index, column_index] = (
-                    1.0 if value is not None and str(value) == level else 0.0
-                )
+            matrix[:, column_index] = view.one_hot(spec.league_column, level)
             column_index += 1
 
     if spec.leg_column is not None and spec.leg_reference is not None:
         for level in spec.leg_levels:
             if level == spec.leg_reference:
                 continue
-            for row_index, row in enumerate(rows):
-                value = row.get(spec.leg_column)
-                matrix[row_index, column_index] = (
-                    1.0 if value is not None and str(value) == level else 0.0
-                )
+            matrix[:, column_index] = view.one_hot(spec.leg_column, level)
             column_index += 1
 
-    y = np.asarray([float(row[target_key]) for row in rows], dtype=float)
+    y = view.numeric(target_key)
     if weight_column is None:
-        weights = np.ones(len(rows), dtype=float)
+        weights = np.ones(len(view), dtype=float)
     else:
-        weights_list: list[float] = []
-        for row in rows:
-            value = row.get(weight_column)
-            # An explicit 0.0 must stay 0.0 (and then fail the positivity
-            # check); only a missing weight defaults to 1.0.
-            weights_list.append(1.0 if value is None else float(value))
-        weights = np.asarray(weights_list, dtype=float)
+        raw_weights = view.numeric(weight_column)
+        # An explicit 0.0 must stay 0.0 (and then fail the positivity check);
+        # only a missing weight defaults to 1.0.
+        weights = np.where(np.isnan(raw_weights), 1.0, raw_weights)
         if np.any(weights <= 0.0) or not np.all(np.isfinite(weights)):
             raise FactorRegressionError(
                 f"{weight_column} must be strictly positive and finite on every fitted row"
@@ -491,7 +680,7 @@ def _design(
         X=matrix,
         y=y,
         w=weights,
-        wallet=[str(row.get("__wallet__", "")) for row in rows],
+        wallet=_Labels(view, "__wallet__"),
         imputed_cells=imputed,
     )
 
@@ -573,8 +762,14 @@ def _estimate(
         )
 
     root_w = np.sqrt(design.w)
-    Xs = design.X * root_w[:, None]
-    ys = design.y * root_w
+    if np.all(design.w == 1.0):
+        # Unit weights: scaling by 1.0 is exact, so the design is its own
+        # weighted copy and a 300 MB duplicate is skipped.
+        Xs = design.X
+        ys = design.y
+    else:
+        Xs = design.X * root_w[:, None]
+        ys = design.y * root_w
 
     penalty_hessian = _penalty_diagonal(spec, l2_alpha)
     penalty_l1 = np.zeros_like(penalty_hessian)
@@ -745,6 +940,76 @@ def _composite_components(
     return used
 
 
+def _resolved_target_vector(
+    frame: pl.DataFrame, name: str, blocked: frozenset[str]
+) -> np.ndarray:
+    """The forward target of one component as ``float64`` with ``NaN`` gaps.
+
+    Vectorised twin of :func:`_resolved_target`: the first candidate column
+    that is present and finite wins, exactly as the per-row helper decides.
+    """
+
+    view = _Rows(frame)
+    values = np.full(frame.height, np.nan, dtype=float)
+    for candidate in _target_candidates(name):
+        if candidate in blocked or candidate not in frame.columns:
+            continue
+        column = view.numeric(candidate)
+        take = np.isfinite(column) & ~np.isfinite(values)
+        values[take] = column[take]
+    return values
+
+
+def _target_vector(
+    frame: pl.DataFrame, target: str, blocked: frozenset[str]
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Composite or single forward target per row, plus its component vectors."""
+
+    names = list(COMPOSITE_TARGET_WEIGHTS) if target == "composite" else [target]
+    resolved = {name: _resolved_target_vector(frame, name, blocked) for name in names}
+    if target != "composite":
+        return resolved[target], resolved
+
+    total = np.zeros(frame.height, dtype=float)
+    accumulated = np.zeros(frame.height, dtype=float)
+    total_compensation = np.zeros(frame.height, dtype=float)
+    accumulated_compensation = np.zeros(frame.height, dtype=float)
+    for name, weight in COMPOSITE_TARGET_WEIGHTS.items():
+        values = resolved[name]
+        present = np.isfinite(values)
+        contribution = np.where(present, values * weight, 0.0)
+        share = np.where(present, weight, 0.0)
+        # ``builtin sum`` now applies Neumaier compensation to floats; the
+        # per-row helper used that, so the vector form reproduces it term by
+        # term instead of drifting in the last bit.
+        step = accumulated + contribution
+        accumulated_compensation += np.where(
+            np.abs(accumulated) >= np.abs(contribution),
+            (accumulated - step) + contribution,
+            (contribution - step) + accumulated,
+        )
+        accumulated = step
+        step = total + share
+        total_compensation += np.where(
+            np.abs(total) >= np.abs(share),
+            (total - step) + share,
+            (share - step) + total,
+        )
+        total = step
+    accumulated = accumulated + accumulated_compensation
+    total = total + total_compensation
+    out = np.full(frame.height, np.nan, dtype=float)
+    usable = total > 0.0
+    out[usable] = accumulated[usable] / total[usable]
+    return out, resolved
+
+
+def _wallet_expr(column: str) -> pl.Expr:
+    """``__wallet__`` as the display label the per-row path used (null -> "")."""
+
+    return pl.col(column).cast(pl.Utf8).fill_null("").alias("__wallet__")
+
+
 # ---------------------------------------------------------------------------
 # public API: fit
 # ---------------------------------------------------------------------------
@@ -854,42 +1119,57 @@ def fit_factor_regression(
             f"holdout_end_ts {_iso(holdout_end)} is before train_end_ts {_iso(train_end)}"
         )
 
-    rows: list[dict[str, Any]] = []
-    right_censored = 0
-    missing_target = 0
     blocked = frozenset(spec.factor_columns.values())
-    for raw in frame.iter_rows(named=True):
-        ts = _to_utc(raw.get(timestamp_column), column=timestamp_column)
-        if ts > holdout_end:
-            right_censored += 1
-            continue
-        if settlement is not None and _finite(raw.get(settlement)) is None:
-            right_censored += 1
-            continue
-        value = _target_value(raw, target, blocked)
-        if value is None:
-            missing_target += 1
-            continue
-        row = dict(raw)
-        row["__wallet__"] = str(raw.get(wallet_column) or "")
-        row["__market__"] = str(raw.get(market_column) or "") if market_column else ""
-        row["__ts__"] = ts
-        row["__target__"] = value
-        rows.append(row)
+    keys = _timestamp_keys(frame, timestamp_column)
+    holdout_end_key = _timestamp_bound(holdout_end, keys, column="holdout_end_ts")
+    holdout_start_key = _timestamp_bound(holdout_start, keys, column="holdout_start_ts")
+    train_end_key = _timestamp_bound(train_end, keys, column="train_end_ts")
 
-    if not rows:
+    target_values, resolved = _target_vector(frame, target, blocked)
+    censored = keys > holdout_end_key
+    if settlement is not None:
+        settlement_values = _Rows(frame).numeric(settlement)
+        censored = censored | ~np.isfinite(settlement_values)
+    usable = np.isfinite(target_values)
+    right_censored = int(np.count_nonzero(censored))
+    missing_target = int(np.count_nonzero(~censored & ~usable))
+    keep = np.flatnonzero(~censored & usable)
+    if keep.size == 0:
         raise FactorRegressionError(
             "no row survived censoring and target construction; check resolved_ts, "
             "token_settlement and the target columns"
         )
 
-    rows.sort(key=lambda item: item["__ts__"])
-    train_rows = [row for row in rows if row["__ts__"] <= train_end]
-    holdout_rows = [
-        row
-        for row in rows
-        if holdout_start <= row["__ts__"] <= holdout_end and row["__ts__"] > train_end
-    ]
+    # The retained rows are sorted by ``resolved_ts`` with a *stable* sort, so
+    # ties keep the panel order the caller produced; the walk-forward folds cut
+    # on positions, so the tie order is part of the result.
+    keep_keys = keys[keep]
+    order = np.argsort(keep_keys, kind="stable")
+    positions = keep[order]
+    sorted_keys = keep_keys[order]
+    kept = frame.gather(pl.Series("__row__", positions, dtype=pl.UInt32))
+    kept = kept.with_columns(
+        [
+            _wallet_expr(wallet_column),
+            (
+                pl.col(market_column).cast(pl.Utf8).fill_null("").alias("__market__")
+                if market_column is not None
+                else pl.lit("").alias("__market__")
+            ),
+            pl.Series("__target__", target_values[positions], dtype=pl.Float64),
+        ]
+    )
+    panel = _Rows(kept)
+    rows_height = len(panel)
+
+    def _edge(index: int) -> datetime:
+        return _to_utc(panel.cell(index, timestamp_column), column=timestamp_column)
+
+    train_stop = int(np.searchsorted(sorted_keys, train_end_key, side="right"))
+    holdout_start_pos = int(np.searchsorted(sorted_keys, holdout_start_key, side="left"))
+    holdout_stop_pos = int(np.searchsorted(sorted_keys, holdout_end_key, side="right"))
+    train_rows = panel.slice(0, train_stop)
+    holdout_rows = panel.slice(max(holdout_start_pos, train_stop), holdout_stop_pos)
     split_mode = "calendar_walk_forward"
     split_note = (
         "train: resolved_ts <= train_end; holdout: holdout_start <= resolved_ts <= holdout_end"
@@ -897,15 +1177,16 @@ def fit_factor_regression(
     if len(train_rows) < min_train_obs or len(holdout_rows) < 2:
         split_mode = "chronological_fallback"
         cut = (
-            min(max(1, int(round(len(rows) * 0.7))), len(rows) - 1)
-            if len(rows) > 1
-            else len(rows)
+            min(max(1, int(round(rows_height * 0.7))), rows_height - 1)
+            if rows_height > 1
+            else rows_height
         )
-        train_rows = rows[:cut]
-        holdout_rows = rows[cut:]
-        train_end = train_rows[-1]["__ts__"]
-        holdout_start = holdout_rows[0]["__ts__"] if holdout_rows else train_end
-        holdout_end = holdout_rows[-1]["__ts__"] if holdout_rows else train_end
+        train_rows = panel.slice(0, cut)
+        holdout_rows = panel.slice(cut)
+        if len(train_rows):
+            train_end = _edge(len(train_rows) - 1)
+        holdout_start = _edge(cut) if len(holdout_rows) else train_end
+        holdout_end = _edge(rows_height - 1) if len(holdout_rows) else train_end
         split_note = (
             "no usable calendar split; rows ordered by resolved_ts and cut 70/30 chronologically"
         )
@@ -932,11 +1213,11 @@ def fit_factor_regression(
     train_metrics = _metrics(
         fit.design.y,
         train_prediction,
-        [row["__wallet__"] for row in train_rows],
-        [row["__market__"] for row in train_rows],
+        train_rows.labels("__wallet__"),
+        train_rows.labels("__market__"),
     )
 
-    if holdout_rows:
+    if len(holdout_rows):
         holdout_prediction = _predict(
             holdout_rows,
             spec,
@@ -946,10 +1227,10 @@ def fit_factor_regression(
             weight_column=weight_column,
         )
         holdout_metrics = _metrics(
-            np.asarray([row["__target__"] for row in holdout_rows], dtype=float),
+            holdout_rows.numeric("__target__"),
             holdout_prediction,
-            [row["__wallet__"] for row in holdout_rows],
-            [row["__market__"] for row in holdout_rows],
+            holdout_rows.labels("__wallet__"),
+            holdout_rows.labels("__market__"),
         )
     else:
         holdout_metrics = _metrics(
@@ -960,9 +1241,11 @@ def fit_factor_regression(
     if n_folds > 0 and len(train_rows) >= min_train_obs + n_folds:
         boundaries = np.linspace(0, len(train_rows), n_folds + 2, dtype=int)
         for fold_index in range(1, n_folds + 1):
-            fold_train = train_rows[: boundaries[fold_index]]
-            fold_test = train_rows[boundaries[fold_index] : boundaries[fold_index + 1]]
-            if len(fold_train) < min_train_obs or not fold_test:
+            fold_train = train_rows.slice(0, int(boundaries[fold_index]))
+            fold_test = train_rows.slice(
+                int(boundaries[fold_index]), int(boundaries[fold_index + 1])
+            )
+            if len(fold_train) < min_train_obs or not len(fold_test):
                 continue
             fold_standardizer = _fit_standardizer(fold_train, spec)
             try:
@@ -987,19 +1270,19 @@ def fit_factor_regression(
                 weight_column=weight_column,
             )
             fold_metric = _metrics(
-                np.asarray([row["__target__"] for row in fold_test], dtype=float),
+                fold_test.numeric("__target__"),
                 prediction,
-                [row["__wallet__"] for row in fold_test],
-                [row["__market__"] for row in fold_test],
+                fold_test.labels("__wallet__"),
+                fold_test.labels("__market__"),
             )
             folds.append(
                 {
                     "fold": fold_index,
                     "train_n": len(fold_train),
                     "test_n": len(fold_test),
-                    "train_start_ts": _iso(fold_train[0]["__ts__"]),
-                    "test_start_ts": _iso(fold_test[0]["__ts__"]),
-                    "test_end_ts": _iso(fold_test[-1]["__ts__"]),
+                    "train_start_ts": _iso(_to_utc(fold_train.first_cell(timestamp_column), column=timestamp_column)),
+                    "test_start_ts": _iso(_to_utc(fold_test.first_cell(timestamp_column), column=timestamp_column)),
+                    "test_end_ts": _iso(_to_utc(fold_test.last_cell(timestamp_column), column=timestamp_column)),
                     **fold_metric,
                 }
             )
@@ -1132,23 +1415,29 @@ def fit_factor_regression(
         "l1_ratio": float(l1_ratio),
         "target": target,
         "target_components": (
-            _composite_components(rows, blocked) if target == "composite" else [target]
+            [
+                name
+                for name in COMPOSITE_TARGET_WEIGHTS
+                if np.isfinite(resolved[name]).any()
+            ]
+            if target == "composite"
+            else [target]
         ),
         "split_mode": split_mode,
         "split_note": split_note,
-        "train_start_ts": _iso(train_rows[0]["__ts__"]),
+        "train_start_ts": _iso(_edge(0)),
         "train_end_ts": _iso(train_end),
         "holdout_start_ts": _iso(holdout_start),
         "holdout_end_ts": _iso(holdout_end),
         "train_window": {
-            "start_utc": _iso(train_rows[0]["__ts__"]),
+            "start_utc": _iso(_edge(0)),
             "end_utc": _iso(train_end),
         },
         "holdout_window": {
             "start_utc": _iso(holdout_start),
             "end_utc": _iso(holdout_end),
         },
-        "n_obs": len(rows),
+        "n_obs": rows_height,
         "n_train_obs": len(train_rows),
         "n_holdout_obs": len(holdout_rows),
         "right_censored_excluded_count": right_censored,

@@ -26,7 +26,8 @@ from __future__ import annotations
 import inspect
 import math
 from datetime import date, datetime, timezone
-from typing import Any, Sequence
+from pathlib import Path
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 import polars as pl
@@ -40,6 +41,19 @@ PRICE_BUCKETS: tuple[str, ...] = ("longshot", "mid", "favourite")
 # Forward markout windows, in seconds, keyed by factor id.
 MARKOUT_HORIZONS: dict[str, int] = {"markout_1h": 3_600, "markout_6h": 21_600}
 LEAD_LAG_HORIZON_S = 3_600
+
+#: Event columns neither the ranking nor the factor/observation build reads.
+#: Projecting them away keeps the single prepared frame smaller; none of the
+#: values is consumed downstream, so no number can change.
+_PREPARE_OMITTED_COLUMNS = frozenset(
+    {
+        "event_date",
+        "close_price_yes",
+        "price_yes_1h",
+        "price_yes_6h",
+        "actual_end_utc",
+    }
+)
 
 _STRING_COLUMNS = (
     "wallet",
@@ -214,6 +228,8 @@ def _epoch_seconds(df: pl.DataFrame, column: str) -> pl.DataFrame:
     if column not in df.columns:
         return df.with_columns(pl.lit(None, dtype=pl.Int64).alias(column))
     dtype = df.schema[column]
+    if dtype == pl.Int64:
+        return df
     expr = pl.col(column)
     if dtype == pl.Utf8:
         expr = expr.str.to_datetime(time_unit="us", strict=False).dt.epoch("s")
@@ -354,34 +370,54 @@ def _normalise_events(events: pl.DataFrame) -> pl.DataFrame:
     df = _epoch_seconds(df, "resolved_ts")
     df = _epoch_seconds(df, "actual_kickoff_utc")
 
-    df = df.with_columns(
-        [
-            pl.col(column).cast(pl.Utf8).alias(column) for column in _STRING_COLUMNS
-        ]
-        + [
-            pl.col(column).cast(pl.Float64, strict=False).alias(column)
-            for column in _FLOAT_COLUMNS
-        ]
-        + [
-            pl.col("timestamp").cast(pl.Int64, strict=False).alias("timestamp"),
-            pl.col("resolved_ts").cast(pl.Int64, strict=False).alias("resolved_ts"),
-            pl.col("actual_kickoff_utc").cast(pl.Int64, strict=False).alias("actual_kickoff_utc"),
-        ]
-    )
+    # Dictionary-encoded id columns stay dictionary-encoded: inflating them to
+    # 15.5M separate strings would double the frame for no computational gain.
+    preserve_categorical = {
+        "wallet",
+        "condition_id",
+        "match_key",
+        "league",
+        "leg",
+        "role",
+        "phase",
+    }
+    string_casts = [
+        pl.col(column).cast(pl.Utf8).alias(column)
+        for column in _STRING_COLUMNS
+        if df.schema.get(column) != pl.Utf8
+        and not (
+            df.schema.get(column) == pl.Categorical
+            and column in preserve_categorical
+        )
+    ]
+    float_casts = [
+        pl.col(column).cast(pl.Float64, strict=False).alias(column)
+        for column in _FLOAT_COLUMNS
+        if df.schema.get(column) != pl.Float64
+    ]
+    int_casts = [
+        pl.col(column).cast(pl.Int64, strict=False).alias(column)
+        for column in ("timestamp", "resolved_ts", "actual_kickoff_utc")
+        if df.schema.get(column) != pl.Int64
+    ]
+    if string_casts or float_casts or int_casts:
+        df = df.with_columns(string_casts + float_casts + int_casts)
 
-    df = df.with_columns(
-        [
-            pl.coalesce(
-                pl.col("token_symbol").str.to_uppercase(),
-                pl.lit("YES"),
-            ).alias("token_symbol"),
-            pl.coalesce(
-                pl.col("side").str.to_uppercase(),
-                pl.lit("BUY"),
-            ).alias("side"),
-        ]
-    )
-    df = df.with_columns(
+    upper_expressions = [
+        pl.col("token_symbol").str.to_uppercase().alias("token_symbol"),
+        pl.col("side").str.to_uppercase().alias("side"),
+    ]
+    if df["token_symbol"].null_count():
+        upper_expressions[0] = pl.coalesce(
+            pl.col("token_symbol").str.to_uppercase(), pl.lit("YES")
+        ).alias("token_symbol")
+    if df["side"].null_count():
+        upper_expressions[1] = pl.coalesce(
+            pl.col("side").str.to_uppercase(), pl.lit("BUY")
+        ).alias("side")
+    df = df.with_columns(upper_expressions)
+
+    derive_exec = (
         pl.coalesce(
             pl.col("exec_price"),
             pl.when(pl.col("token_symbol") == "YES")
@@ -389,62 +425,100 @@ def _normalise_events(events: pl.DataFrame) -> pl.DataFrame:
             .otherwise(1.0 - pl.col("price_yes")),
         )
         .clip(0.0, 1.0)
-        .alias("exec_price"),
-        pl.when(pl.col("side") == "SELL").then(-1.0).otherwise(1.0).alias("_dir"),
+        .alias("exec_price")
     )
-    df = df.with_columns(
-        pl.coalesce(
-            pl.col("token_amount"),
-            pl.col("usd_amount") / pl.col("exec_price"),
-        ).alias("token_amount"),
-        pl.coalesce(
-            pl.col("time_to_kickoff_s"),
-            (pl.col("actual_kickoff_utc") - pl.col("timestamp")).cast(pl.Float64),
-        ).alias("time_to_kickoff_s"),
+    exec_expressions = [
+        pl.when(pl.col("side") == "SELL").then(-1.0).otherwise(1.0).alias("_dir")
+    ]
+    if df["exec_price"].null_count():
+        exec_expressions.append(derive_exec)
+    df = df.with_columns(exec_expressions)
+
+    derived_columns = []
+    if df["token_amount"].null_count():
+        derived_columns.append(
+            pl.coalesce(
+                pl.col("token_amount"),
+                pl.col("usd_amount") / pl.col("exec_price"),
+            ).alias("token_amount")
+        )
+    if df["time_to_kickoff_s"].null_count():
+        derived_columns.append(
+            pl.coalesce(
+                pl.col("time_to_kickoff_s"),
+                (pl.col("actual_kickoff_utc") - pl.col("timestamp")).cast(pl.Float64),
+            ).alias("time_to_kickoff_s")
+        )
+    if derived_columns:
+        df = df.with_columns(derived_columns)
+
+    final_columns = []
+    if df["signed_tokens"].null_count():
+        final_columns.append(
+            pl.coalesce(
+                pl.col("signed_tokens"),
+                pl.col("token_amount") * pl.col("_dir"),
+            ).alias("signed_tokens")
+        )
+    if df["cost_usd"].null_count():
+        final_columns.append(
+            pl.coalesce(
+                pl.col("cost_usd"),
+                pl.col("usd_amount") * pl.col("_dir"),
+            ).alias("cost_usd")
+        )
+    final_columns.append(
+        (pl.col("usd_amount") * pl.col("_dir")).alias("_signed_usd")
     )
-    df = df.with_columns(
-        pl.coalesce(
-            pl.col("signed_tokens"),
-            pl.col("token_amount") * pl.col("_dir"),
-        ).alias("signed_tokens"),
-        pl.coalesce(
-            pl.col("cost_usd"),
-            pl.col("usd_amount") * pl.col("_dir"),
-        ).alias("cost_usd"),
-        (pl.col("usd_amount") * pl.col("_dir")).alias("_signed_usd"),
-        pl.coalesce(
-            pl.col("phase"),
-            pl.when(pl.col("time_to_kickoff_s") > 0.0)
-            .then(pl.lit("pre_match"))
-            .otherwise(
-                pl.when(pl.col("time_to_kickoff_s").is_not_null())
-                .then(pl.lit("in_play"))
-                .otherwise(pl.lit("unknown"))
-            ),
-        ).alias("phase"),
-    )
+    if df["phase"].null_count():
+        final_columns.append(
+            pl.coalesce(
+                pl.col("phase"),
+                pl.when(pl.col("time_to_kickoff_s") > 0.0)
+                .then(pl.lit("pre_match"))
+                .otherwise(
+                    pl.when(pl.col("time_to_kickoff_s").is_not_null())
+                    .then(pl.lit("in_play"))
+                    .otherwise(pl.lit("unknown"))
+                ),
+            ).alias("phase")
+        )
+    df = df.with_columns(final_columns)
 
     # Pre-kickoff closing price from the last observed pre-match trade, and CLV
-    # from it, only when the caller did not supply them.
-    price_grid = (
-        df.filter(
-            pl.col("actual_kickoff_utc").is_not_null()
-            & pl.col("exec_price").is_not_null()
-            & (pl.col("timestamp") < pl.col("actual_kickoff_utc"))
+    # from it, only when the caller did not supply them.  A frame that already
+    # carries a closing price (the canonical cache and every tape extraction)
+    # skips the group-by and left join entirely: the supplied per-(condition,
+    # token) value is exactly the one that grid would derive, so the coalesce
+    # below would be a no-op.  Skipping it keeps the 15.5M-row preparation from
+    # sorting and joining a full copy of the table for no change in any value.
+    if df["close_token_price"].null_count() == df.height:
+        price_grid = (
+            df.filter(
+                pl.col("actual_kickoff_utc").is_not_null()
+                & pl.col("exec_price").is_not_null()
+                & (pl.col("timestamp") < pl.col("actual_kickoff_utc"))
+            )
+            .sort(["condition_id", "token_symbol", "timestamp"])
+            .group_by(["condition_id", "token_symbol"])
+            .agg(pl.col("exec_price").last().alias("_derived_close"))
         )
-        .sort(["condition_id", "token_symbol", "timestamp"])
-        .group_by(["condition_id", "token_symbol"])
-        .agg(pl.col("exec_price").last().alias("_derived_close"))
-    )
-    if price_grid.height:
-        df = df.join(price_grid, on=["condition_id", "token_symbol"], how="left")
-    else:
-        df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias("_derived_close"))
-    df = df.with_columns(
-        pl.coalesce(pl.col("close_token_price"), pl.col("_derived_close")).alias(
-            "close_token_price"
+        if price_grid.height:
+            df = df.join(
+                price_grid,
+                on=["condition_id", "token_symbol"],
+                how="left",
+                maintain_order="left",
+            )
+        else:
+            df = df.with_columns(
+                pl.lit(None, dtype=pl.Float64).alias("_derived_close")
+            )
+        df = df.with_columns(
+            pl.coalesce(pl.col("close_token_price"), pl.col("_derived_close")).alias(
+                "close_token_price"
+            )
         )
-    )
     df = df.with_columns(
         pl.coalesce(
             pl.col("clv"),
@@ -487,7 +561,10 @@ def _normalise_events(events: pl.DataFrame) -> pl.DataFrame:
                     )
                 )
 
-    return df.drop_nulls(["wallet", "condition_id", "timestamp", "usd_amount"])
+    key_columns = ("wallet", "condition_id", "timestamp", "usd_amount")
+    if any(df[column].null_count() for column in key_columns):
+        df = df.drop_nulls(list(key_columns))
+    return df
 
 
 # ---------------------------------------------------------------------------
@@ -719,6 +796,8 @@ def _wallet_factors(
     weights_df: pl.DataFrame,
     lam: float,
     as_of_ts: int,
+    *,
+    condition_fill_sizes: dict[str, np.ndarray] | None = None,
 ) -> dict[str, Any]:
     factors: dict[str, Any] = {factor: None for factor in CORE_18_FACTORS}
     row: dict[str, Any] = {
@@ -1013,11 +1092,22 @@ def _wallet_factors(
     if wallet_df.height:
         wallet_median = float(np.median([float(value) for value in usd]))
         conditions = set(condition_ids)
-        market_fills = weights_df.filter(
-            pl.col("condition_id").is_in(list(conditions))
-        )["usd_amount"].to_list()
-        if market_fills:
-            market_median = float(np.median([float(value) for value in market_fills]))
+        if condition_fill_sizes is not None:
+            # Condition fill sizes were materialised once per snapshot; gather
+            # this wallet's conditions from that map instead of rescanning the
+            # full frame for every wallet in the cohort.
+            parts = [
+                condition_fill_sizes[condition]
+                for condition in sorted(conditions)
+                if condition in condition_fill_sizes
+            ]
+            market_fills = np.concatenate(parts) if parts else np.empty(0)
+        else:
+            market_fills = weights_df.filter(
+                pl.col("condition_id").is_in(list(conditions))
+            )["usd_amount"].to_numpy()
+        if market_fills.size:
+            market_median = float(np.median(market_fills))
             if market_median >= 0.0 and wallet_median >= 0.0:
                 factors["relative_size"] = math.log1p(wallet_median) - math.log1p(
                     market_median
@@ -1073,6 +1163,205 @@ def _resolve_events(events: pl.DataFrame | None, as_of_ts: int) -> pl.DataFrame:
     return extract_wallet_events()
 
 
+#: Rows a chunk of the subset preparation may hold.  One chunk of the narrow
+#: flow frame is a few hundred MiB; temporaries inside the range sums scale with
+#: it instead of with the 15.5M-row tape.
+_SUBSET_CHUNK_ROWS = 2_000_000
+
+
+def _prepare_event_subset(
+    events: pl.DataFrame | Path | str, wallets: Iterable[str]
+) -> pl.DataFrame:
+    """The prepared frame restricted to ``wallets``, flow context intact."""
+    wallet_list = sorted({str(wallet) for wallet in wallets})
+    if not wallet_list:
+        return prepare_event_frame(events).head(0)
+
+    from .tape import _EVENT_COLUMNS
+
+    columns = [
+        column
+        for column in _EVENT_COLUMNS
+        if column not in _PREPARE_OMITTED_COLUMNS | {"transaction_hash"}
+    ]
+    if isinstance(events, pl.DataFrame):
+        # The frame is already the caller's memory: prepare it whole (so the
+        # flow context is exact) and keep the requested rows.
+        prepared = prepare_event_frame(events)
+        return prepared.filter(pl.col("wallet").is_in(wallet_list))
+
+    import duckdb
+
+    connection = duckdb.connect()
+    try:
+        connection.execute("SET memory_limit='2GB'")
+        connection.execute("SET threads=2")
+        connection.execute("SET TimeZone='UTC'")
+        path = str(events).replace("'", "''")
+        connection.execute("CREATE TEMP TABLE panel(wallet VARCHAR)")
+        connection.executemany(
+            "INSERT INTO panel VALUES (?)", [[wallet] for wallet in wallet_list]
+        )
+        # Injective integer codes: the window passes then sort 8-byte keys
+        # instead of re-hashing 40-byte wallet and 66-byte condition ids.
+        connection.execute(
+            f"CREATE TEMP TABLE wallet_dim AS SELECT wallet, "
+            f"row_number() OVER (ORDER BY wallet) AS wallet_code "
+            f"FROM (SELECT DISTINCT wallet FROM read_parquet('{path}'))"
+        )
+        connection.execute(
+            f"CREATE TEMP TABLE condition_dim AS SELECT condition_id, "
+            f"row_number() OVER (ORDER BY condition_id) AS condition_code "
+            f"FROM (SELECT DISTINCT condition_id FROM read_parquet('{path}'))"
+        )
+        connection.execute(
+            f"CREATE TEMP TABLE token_dim AS SELECT token_symbol, "
+            f"row_number() OVER (ORDER BY token_symbol) AS token_code "
+            f"FROM (SELECT DISTINCT token_symbol FROM read_parquet('{path}'))"
+        )
+        panel_codes = set(
+            int(code)
+            for code in connection.sql(
+                "SELECT (w.wallet_code - 1) AS wallet_code FROM wallet_dim w SEMI JOIN panel p "
+                "ON w.wallet = p.wallet"
+            )
+            .pl()
+            .get_column("wallet_code")
+            .to_list()
+        )
+
+        # The wide rows exist for the ranked wallets only.
+        selected = ", ".join(f'e."{column}"' for column in columns)
+        wide = connection.sql(
+            f"""
+            SELECT {selected}, e.file_row_number AS _event_order
+            FROM read_parquet('{path}', file_row_number = true) e
+            SEMI JOIN panel p ON e.wallet = p.wallet
+            """
+        ).pl()
+
+        # One pass materialises the flow inputs with their integer codes; the
+        # chunk loop below then reads slices of that table instead of paying
+        # three string joins per chunk over 15.5M rows.
+        connection.execute(
+            f"""
+            CREATE TEMP TABLE staged AS
+            SELECT (c.condition_code - 1)::INT AS condition_code,
+                   (t.token_code - 1)::INT AS token_code,
+                   (w.wallet_code - 1)::INT AS wallet_code,
+                   e.timestamp,
+                   CASE WHEN upper(e.side) = 'SELL'
+                        THEN -e.usd_amount ELSE e.usd_amount END AS signed,
+                   e.exec_price, e.file_row_number AS _event_order
+            FROM read_parquet('{path}', file_row_number = true) e
+            JOIN wallet_dim w ON e.wallet = w.wallet
+            JOIN token_dim t ON e.token_symbol = t.token_symbol
+            JOIN condition_dim c ON e.condition_id = c.condition_id
+            """
+        )
+
+        counts = connection.sql(
+            f"SELECT condition_id, count(*) AS _n FROM read_parquet('{path}') "
+            f"GROUP BY condition_id ORDER BY condition_id"
+        ).pl()
+        sizes = counts.get_column("_n").to_numpy()
+        del counts
+        condition_count = len(sizes)
+        chunks = max(1, int(np.ceil(float(sizes.sum()) / _SUBSET_CHUNK_ROWS)))
+        # Balance the chunks on row counts so no single one dominates memory.
+        # ``condition_code`` is ``row_number() OVER (ORDER BY condition_id) - 1``,
+        # so a contiguous code range is a contiguous block of ordered ids.
+        boundaries = np.searchsorted(
+            np.cumsum(sizes),
+            np.linspace(0, int(sizes.sum()), chunks + 1)[1:],
+            side="left",
+        )
+        groups: list[list[int]] = []
+        start = 0
+        for boundary in boundaries:
+            stop = min(int(boundary) + 1, condition_count)
+            groups.append(list(range(start, stop)))
+            start = stop
+        if start < condition_count:
+            groups.append(list(range(start, condition_count)))
+
+        flows: list[pl.DataFrame] = []
+        for group in groups:
+            if not group:
+                continue
+            connection.execute(
+                "CREATE OR REPLACE TEMP TABLE chunk(condition_code INT)"
+            )
+            connection.executemany(
+                "INSERT INTO chunk VALUES (?)", [[code] for code in group]
+            )
+            narrow = connection.sql(
+                f"""
+                SELECT s.condition_code, s.token_code, s.wallet_code,
+                       s.timestamp, s.signed, s.exec_price, s._event_order
+                FROM staged s SEMI JOIN chunk k ON s.condition_code = k.condition_code
+                """
+            ).pl()
+            if narrow.height == 0:
+                continue
+            # Canonical order: the file row number is the tie-break the clamp
+            # and the previous price use.
+            narrow = narrow.sort("_event_order")
+            timestamps = narrow.get_column("timestamp")
+            origin = int(timestamps.min())
+            span = int(timestamps.max()) - origin + LEAD_LAG_HORIZON_S + 1
+            codes = (
+                narrow.get_column("condition_code").to_numpy(),
+                narrow.get_column("token_code").to_numpy(),
+                narrow.get_column("wallet_code").to_numpy(),
+            )
+            chunk_flows = _attach_prepared_flows(
+                narrow,
+                span=span,
+                origin=origin,
+                codes=codes,
+                signed=narrow.get_column("signed").to_numpy(),
+            )
+            chunk_flows = _attach_previous_price(
+                chunk_flows,
+                condition_code=codes[0],
+                token_code=codes[1],
+            )
+            panel_rows = chunk_flows.filter(
+                pl.col("wallet_code").is_in(list(panel_codes))
+            ).select(
+                "_event_order",
+                "_previous_price",
+                "_future_flow",
+                "_trailing_net_flow",
+                "_trailing_abs_flow",
+            )
+            flows.append(panel_rows)
+            del narrow, chunk_flows, panel_rows
+    finally:
+        connection.close()
+
+    wide = wide.with_columns(pl.col("clv").alias("_source_clv"))
+    normalised = _normalise_events(wide)
+    del wide
+    if not flows:
+        return normalised
+    context = pl.concat(flows, how="vertical_relaxed")
+    del flows
+    prepared = normalised.join(context, on="_event_order", how="left")
+    del normalised, context
+    # Canonical order, exactly like the whole-frame path: the row order of the
+    # cache decides every downstream iteration order.
+    prepared = prepared.sort("_event_order")
+    return prepared.with_columns(
+        [
+            pl.col(column).cast(pl.Categorical)
+            for column in _PREPARED_CATEGORICAL_COLUMNS
+            if column in prepared.columns
+        ]
+    )
+
+
 def compute_trader_factors_as_of(
     as_of: str | int | float | datetime,
     events: pl.DataFrame | None = None,
@@ -1106,22 +1395,53 @@ def compute_trader_factors_as_of(
         One row per wallet with the summary columns, the 18 raw factors, their
         cohort z-scores and ``factor_completeness``.
     """
-    as_of_ts = _to_as_of_ts(as_of)
+def _validate_lambda(shrinkage_lambda: float) -> float:
     lam = float(shrinkage_lambda)
     if not math.isfinite(lam) or lam < 0.0:
         raise ValueError("shrinkage_lambda must be a finite, non-negative number")
+    return lam
 
-    raw_events = _resolve_events(events, as_of_ts)
-    normalised = _normalise_events(raw_events)
 
-    if normalised.height:
-        normalised = normalised.filter(pl.col("timestamp") <= as_of_ts)
-    normalised = normalised.sort(["wallet", "condition_id", "timestamp"])
+#: Placeholder as-of used to build the uncapped clamped market table once.  A
+#: condition's ``resolved_ts`` is at or after every one of its fills, so the
+#: values of a condition that is resolved by a later checkpoint are final.
+_UNCAPPED_AS_OF_TS = 2**62
 
-    normalised = _attach_flow_context(normalised)
 
-    market = _market_table(normalised, as_of_ts)
-    context = _population_context(normalised, market, as_of_ts)
+def _condition_fill_size_map(frame: pl.DataFrame) -> dict[str, np.ndarray]:
+    """One ``usd_amount`` array per ``condition_id`` for ``relative_size``.
+
+    Every fill of the condition enters the list, so the median is the median of
+    the pooled fills (not a median of medians), exactly as the old per-wallet
+    full-frame filter produced.
+    """
+    if frame.height == 0:
+        return {}
+    parts = frame.select("condition_id", "usd_amount").sort("condition_id")
+    return {
+        str(_partition_label(key)): part.get_column("usd_amount").to_numpy()
+        for key, part in parts.partition_by("condition_id", as_dict=True).items()
+    }
+
+
+def _factors_from_normalised(
+    normalised: pl.DataFrame,
+    market: pl.DataFrame,
+    as_of_ts: int,
+    wallets: Sequence[str] | None,
+    lam: float,
+    *,
+    context: dict[str, Any] | None = None,
+    condition_fill_sizes: dict[str, np.ndarray] | None = None,
+) -> pl.DataFrame:
+    """The per-wallet factor block for an already-normalised, flow-attached frame.
+
+    ``context`` and ``condition_fill_sizes`` may be supplied by a caller that
+    computed them over the whole population: the factor block then reads the
+    same priors while only the ranked wallets' rows are in memory.
+    """
+    if context is None:
+        context = _population_context(normalised, market, as_of_ts)
 
     requested = (
         list(dict.fromkeys(str(wallet) for wallet in wallets))
@@ -1158,6 +1478,11 @@ def compute_trader_factors_as_of(
         if market.height
         else {}
     )
+    # ``relative_size`` needs the pooled fill sizes of each wallet's
+    # conditions.  Computing the map once keeps that lookup off the 15.5M-row
+    # frame for every wallet.
+    if condition_fill_sizes is None:
+        condition_fill_sizes = _condition_fill_size_map(normalised)
 
     rows: list[dict[str, Any]] = []
     for wallet in computation_cohort:
@@ -1168,7 +1493,13 @@ def compute_trader_factors_as_of(
         if wallet_market is None:
             wallet_market = market.head(0)
         row = _wallet_factors(
-            wallet_df, wallet_market, context, normalised, lam, as_of_ts
+            wallet_df,
+            wallet_market,
+            context,
+            normalised,
+            lam,
+            as_of_ts,
+            condition_fill_sizes=condition_fill_sizes,
         )
         row["wallet"] = wallet
         rows.append(row)
@@ -1204,4 +1535,419 @@ def compute_trader_factors_as_of(
     return pl.DataFrame(ordered, schema=_SCHEMA)
 
 
-__all__ = ["compute_trader_factors_as_of"]
+def _window_plan(
+    groups: np.ndarray, timestamps: np.ndarray, span: int, origin: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sort rows into contiguous groups and build search keys for range sums.
+
+    ``groups`` is a non-negative integer per row and ``timestamps`` is in unix
+    seconds.  Grouping offsets (``group * span``) make the concatenated key
+    monotonic, so a bounded range sum for every row is one pair of
+    ``searchsorted`` calls plus a prefix-sum subtraction: O(N log N) for the
+    whole table instead of a partition-by-partition Python loop.
+    """
+    order = np.lexsort((timestamps, groups))
+    keys = groups[order] * span + (timestamps[order] - origin)
+    return order, keys
+
+
+def _window_sum(
+    values: np.ndarray,
+    order: np.ndarray,
+    keys: np.ndarray,
+    lo: int,
+    hi: int,
+) -> np.ndarray:
+    """Sum ``values`` where ``timestamp - row_timestamp`` lies in ``[lo, hi]``."""
+    low = np.searchsorted(keys, keys + lo, side="left")
+    high = np.searchsorted(keys, keys + hi, side="right")
+    cumulative = np.concatenate(([0.0], np.cumsum(values[order], dtype=np.float64)))
+    aggregated = cumulative[high] - cumulative[low]
+    result = np.empty(values.shape[0], dtype=np.float64)
+    result[order] = aggregated
+    return result
+
+
+def _attach_prepared_flows(
+    frame: pl.DataFrame,
+    *,
+    span: int,
+    origin: int,
+    codes: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    signed: np.ndarray | None = None,
+) -> pl.DataFrame:
+    """Attach the four flow-context columns to a frame in one vectorised pass.
+
+    ``codes`` (``condition``, ``token``, ``wallet`` integer codes) and
+    ``signed`` may be supplied by a caller that already holds them in that form;
+    they only have to be injective, never dictionary-encoded strings.  Supplying
+    them lets a chunked reader skip casting 15.5M strings to categories.
+    """
+    timestamps = frame.get_column("timestamp").to_numpy()
+    if signed is None:
+        usd = frame.get_column("usd_amount").to_numpy().astype(np.float64, copy=False)
+        is_sell = (
+            frame.get_column("side")
+            .str.to_uppercase()
+            .eq("SELL")
+            .fill_null(False)
+            .to_numpy()
+        )
+        signed = np.where(is_sell, -usd, usd)
+    signed = np.asarray(signed, dtype=np.float64)
+    absolute = np.abs(signed)
+
+    if codes is None:
+        condition_code = (
+            frame.get_column("condition_id")
+            .cast(pl.Categorical)
+            .to_physical()
+            .to_numpy()
+            .astype(np.int64)
+        )
+        token_code = (
+            frame.get_column("token_symbol")
+            .cast(pl.Categorical)
+            .to_physical()
+            .to_numpy()
+            .astype(np.int64)
+        )
+        wallet_code = (
+            frame.get_column("wallet")
+            .cast(pl.Categorical)
+            .to_physical()
+            .to_numpy()
+            .astype(np.int64)
+        )
+    else:
+        condition_code, token_code, wallet_code = (
+            np.asarray(code, dtype=np.int64) for code in codes
+        )
+    n_tokens = int(token_code.max()) + 1 if token_code.size else 1
+    n_wallets = int(wallet_code.max()) + 1 if wallet_code.size else 1
+    total_groups = condition_code * n_tokens + token_code
+    own_groups = total_groups * n_wallets + wallet_code
+
+    order, keys = _window_plan(total_groups, timestamps, span, origin)
+    total_future = _window_sum(signed, order, keys, 0, LEAD_LAG_HORIZON_S)
+    total_trailing = _window_sum(signed, order, keys, -LEAD_LAG_HORIZON_S, 0)
+    total_abs = _window_sum(absolute, order, keys, -LEAD_LAG_HORIZON_S, 0)
+    del order, keys
+
+    order, keys = _window_plan(own_groups, timestamps, span, origin)
+    own_future = _window_sum(signed, order, keys, 0, LEAD_LAG_HORIZON_S)
+    own_trailing = _window_sum(signed, order, keys, -LEAD_LAG_HORIZON_S, 0)
+    own_abs = _window_sum(absolute, order, keys, -LEAD_LAG_HORIZON_S, 0)
+
+    return frame.with_columns(
+        pl.Series("_future_flow", total_future - own_future),
+        pl.Series("_trailing_net_flow", total_trailing - own_trailing),
+        pl.Series("_trailing_abs_flow", total_abs - own_abs),
+    )
+
+
+#: String columns worth dictionary-encoding on the prepared frame.  The long
+#: ids dominate the 15.5M-row footprint; the low-cardinality labels ride along
+#: because they are cheap to map and save one offset array each.
+_PREPARED_CATEGORICAL_COLUMNS = (
+    "wallet",
+    "condition_id",
+    "match_key",
+    "league",
+    "leg",
+    "token_symbol",
+    "role",
+    "side",
+    "phase",
+)
+
+
+def _attach_previous_price(
+    frame: pl.DataFrame,
+    *,
+    condition_code: np.ndarray | None = None,
+    token_code: np.ndarray | None = None,
+) -> pl.DataFrame:
+    """Attach the last printed price at the previous timestamp of each token.
+
+    The frame is in canonical order, so a stable lexsort by
+    ``(condition, token, timestamp)`` keeps each stamp's rows in canonical
+    order; the last row of a stamp is therefore the last print at that instant.
+    ``condition_code``/``token_code`` may be supplied by a caller that already
+    holds injective integer codes.
+    """
+    if not frame.height:
+        return frame.with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("_previous_price")
+        )
+    timestamps = frame.get_column("timestamp").to_numpy()
+    prices = frame.get_column("exec_price").to_numpy().astype(np.float64, copy=False)
+    if condition_code is None:
+        condition_code = (
+            frame.get_column("condition_id")
+            .cast(pl.Categorical)
+            .to_physical()
+            .to_numpy()
+            .astype(np.int64)
+        )
+    if token_code is None:
+        token_code = (
+            frame.get_column("token_symbol")
+            .cast(pl.Categorical)
+            .to_physical()
+            .to_numpy()
+            .astype(np.int64)
+        )
+    n_tokens = int(token_code.max()) + 1 if token_code.size else 1
+    groups = condition_code * n_tokens + token_code
+
+    order = np.lexsort((timestamps, token_code, condition_code))
+    sorted_groups = groups[order]
+    sorted_timestamps = timestamps[order]
+    new_stamp = np.empty(order.shape[0], dtype=bool)
+    new_stamp[0] = True
+    new_stamp[1:] = (sorted_groups[1:] != sorted_groups[:-1]) | (
+        sorted_timestamps[1:] != sorted_timestamps[:-1]
+    )
+    boundaries = np.flatnonzero(new_stamp)
+    stamp_index = np.cumsum(new_stamp) - 1
+    stamp_last = np.append(boundaries[1:] - 1, order.shape[0] - 1)
+    stamp_price = prices[order][stamp_last]
+    stamp_group = sorted_groups[boundaries]
+
+    previous = np.full(stamp_price.shape[0], np.nan, dtype=np.float64)
+    previous[1:] = stamp_price[:-1]
+    if previous.shape[0] > 1:
+        previous[1:][stamp_group[1:] != stamp_group[:-1]] = np.nan
+
+    combined = previous[stamp_index]
+    result = np.empty(order.shape[0], dtype=np.float64)
+    result[order] = combined
+    return frame.with_columns(pl.Series("_previous_price", result))
+
+
+def prepare_event_frame(
+    events: pl.DataFrame | Path | str,
+    *,
+    wallets: Iterable[str] | None = None,
+) -> pl.DataFrame:
+    """Normalise the event contract and attach the flow context in one pass.
+
+    The four per-event context columns are computed over the whole frame with
+    vectorised grouped range sums instead of a Python loop per row and per
+    wallet partition:
+
+    * ``_previous_price`` -- last printed price at the previous timestamp;
+    * ``_future_flow`` -- total signed flow in ``[t, t + 1h]`` minus the
+      wallet's own flow;
+    * ``_trailing_net_flow`` / ``_trailing_abs_flow`` -- the same window
+      looking backwards from ``t``.
+
+    A caller may pass the event frame or the canonical Parquet cache; the
+    returned frame is normalised (``_normalise_events``), in canonical order
+    and still carries every event column the ranking and factor build read.
+
+    ``wallets`` restricts the *returned* rows.  The flow context is still
+    computed over every event of each condition (a wallet's crowd flow is not
+    its own), so the values are identical to the unrestricted frame; only the
+    rows the caller keeps change.  With a Path source the read is chunked by
+    condition through DuckDB, so peak memory is one chunk rather than the whole
+    15.5M-row table.
+    """
+    if wallets is not None:
+        return _prepare_event_subset(events, wallets)
+
+    from .tape import _EVENT_COLUMNS
+
+    columns = [
+        column
+        for column in _EVENT_COLUMNS
+        if column not in _PREPARE_OMITTED_COLUMNS | {"transaction_hash"}
+    ]
+    if isinstance(events, pl.DataFrame):
+        frame = events
+        missing = [column for column in columns if column not in frame.columns]
+        if missing:
+            frame = frame.with_columns(
+                [pl.lit(None).alias(column) for column in missing]
+            )
+        frame = frame.select(columns)
+    elif isinstance(events, (str, Path)):
+        frame = (
+            pl.scan_parquet(events)
+            .select(columns)
+            .with_columns(
+                pl.col(column).cast(pl.Categorical)
+                for column in (
+                    "wallet",
+                    "condition_id",
+                    "match_key",
+                    "league",
+                    "leg",
+                )
+                if column in columns
+            )
+            .collect(engine="streaming")
+        )
+    else:  # pragma: no cover - the contract only names a frame or a path
+        raise TypeError("prepare_event_frame expects a polars DataFrame or a path")
+
+    # The tape writes the cache in canonical order, so the frame keeps that
+    # order instead of paying for a second 15.5M-row string sort.  The two id
+    # columns that dominate memory are dictionary-encoded up front.
+    frame = frame.with_columns(
+        pl.col(column).cast(pl.Categorical)
+        for column in ("wallet", "condition_id", "match_key", "league", "leg")
+        if column in frame.columns
+    )
+    # Canonical position replaces ``transaction_hash`` as the final ordering
+    # tie-break: the tape writes the cache in canonical order, so the row index
+    # carries exactly the transaction-hash order the ranking clamp relied on.
+    frame = frame.with_columns(
+        pl.Series(
+            "_event_order",
+            np.arange(frame.height, dtype=np.int64),
+        )
+    )
+    # Keep the cache's own CLV for the observation target; ``_normalise_events``
+    # fills in-play CLV for the factor block but that derived value must not
+    # become a forward target.
+    frame = frame.with_columns(pl.col("clv").alias("_source_clv"))
+    normalised = _normalise_events(frame)
+
+    timestamps = normalised.get_column("timestamp")
+    if not normalised.height:
+        return normalised.with_columns(
+            pl.lit(None, dtype=pl.Float64).alias(column)
+            for column in (
+                "_previous_price",
+                "_future_flow",
+                "_trailing_net_flow",
+                "_trailing_abs_flow",
+            )
+        )
+
+    origin = int(timestamps.min())
+    span = int(timestamps.max()) - origin + LEAD_LAG_HORIZON_S + 1
+    prepared = _attach_prepared_flows(normalised, span=span, origin=origin)
+
+    prepared = _attach_previous_price(prepared)
+
+    # Dictionary-encode the remaining labels; every downstream consumer
+    # compares values, so the storage form cannot change a computed number.
+    prepared = prepared.with_columns(
+        [
+            pl.col(column).cast(pl.Categorical)
+            for column in _PREPARED_CATEGORICAL_COLUMNS
+            if column in prepared.columns
+        ]
+    )
+    return prepared
+
+
+def compute_trader_factors_as_of(
+    as_of: str | int | float | datetime,
+    events: pl.DataFrame | None = None,
+    *,
+    wallets: Sequence[str] | None = None,
+    shrinkage_lambda: float = DEFAULT_SHRINKAGE_LAMBDA,
+    prepared: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """Compute all 18 core factors for each wallet as of ``as_of``.
+
+    Parameters
+    ----------
+    as_of:
+        Observation time.  Nothing with ``timestamp > as_of`` is read; a
+        forward markout only counts once its full window has elapsed and a
+        settlement-dependent factor only sees markets resolved by then.
+    events:
+        Shared event table (see the module docstring).  When ``None`` the
+        table is extracted lazily from :mod:`backend.data.factors.tape`.
+    wallets:
+        Restrict the computation and output rows to these wallets.  Requested
+        wallets with no events still get a row whose raw factors are ``null``.
+        The ``*_z`` columns are standardised over this requested cohort; when
+        ``wallets`` is ``None`` the cohort is every active wallet in ``events``
+        at ``as_of``.
+    shrinkage_lambda:
+        Empirical-Bayes pseudo-count.
+    prepared:
+        A frame returned by :func:`prepare_event_frame` for the same event
+        table.  It already carries the flow context, so this snapshot does not
+        rebuild it.  The result is identical to the no-argument path.
+
+    Returns
+    -------
+    polars.DataFrame
+        One row per wallet with the summary columns, the 18 raw factors, their
+        cohort z-scores and ``factor_completeness``.
+    """
+    as_of_ts = _to_as_of_ts(as_of)
+    lam = _validate_lambda(shrinkage_lambda)
+
+    if prepared is not None:
+        normalised = prepared
+        if normalised.height:
+            normalised = normalised.filter(pl.col("timestamp") <= as_of_ts)
+        normalised = normalised.sort(["wallet", "condition_id", "timestamp"])
+    else:
+        raw_events = _resolve_events(events, as_of_ts)
+        normalised = _normalise_events(raw_events)
+
+        if normalised.height:
+            normalised = normalised.filter(pl.col("timestamp") <= as_of_ts)
+        normalised = normalised.sort(["wallet", "condition_id", "timestamp"])
+
+        normalised = _attach_flow_context(normalised)
+
+    market = _market_table(normalised, as_of_ts)
+    return _factors_from_normalised(normalised, market, as_of_ts, wallets, lam)
+
+
+def _compute_trader_factors_prepared(
+    as_of: str | int | float | datetime,
+    prepared: pl.DataFrame,
+    *,
+    wallets: Sequence[str] | None = None,
+    shrinkage_lambda: float = DEFAULT_SHRINKAGE_LAMBDA,
+    market_all: pl.DataFrame | None = None,
+    context: dict[str, Any] | None = None,
+    condition_fill_sizes: dict[str, np.ndarray] | None = None,
+) -> pl.DataFrame:
+    """Build-path variant that never re-clamps the full frame per snapshot.
+
+    When ``market_all`` is the clamped market table over the whole prepared
+    frame (``_market_table(prepared, _UNCAPPED_AS_OF_TS)``), a checkpoint only
+    re-marks ``resolved`` from ``resolved_ts <= as_of_ts``.  A condition is
+    resolved by a moment only after all of its fills, so the uncapped values
+    are final at that moment.
+    """
+    as_of_ts = _to_as_of_ts(as_of)
+    lam = _validate_lambda(shrinkage_lambda)
+
+    normalised = prepared
+    if normalised.height:
+        normalised = normalised.filter(pl.col("timestamp") <= as_of_ts)
+    normalised = normalised.sort(["wallet", "condition_id", "timestamp"])
+
+    if market_all is None:
+        market = _market_table(normalised, as_of_ts)
+    else:
+        market = market_all.with_columns(
+            (pl.col("resolved") & (pl.col("resolved_ts") <= as_of_ts))
+            .fill_null(False)
+            .alias("resolved")
+        )
+    return _factors_from_normalised(
+        normalised,
+        market,
+        as_of_ts,
+        wallets,
+        lam,
+        context=context,
+        condition_fill_sizes=condition_fill_sizes,
+    )
+
+
+__all__ = ["compute_trader_factors_as_of", "prepare_event_frame"]

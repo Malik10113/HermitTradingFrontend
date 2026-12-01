@@ -17,10 +17,12 @@ import runpy
 from pathlib import Path
 
 import polars as pl
+import pyarrow.parquet as pq
 import pytest
 from polars.testing import assert_frame_equal
 
 from backend import config
+from backend.data.versions import factor_data_version
 from backend.data.factors import (
     CORE_18_FACTORS,
     FACTOR_DEFINITIONS,
@@ -387,3 +389,324 @@ def test_an_explicit_zero_weight_is_rejected_not_replaced_by_one() -> None:
     fit_factor_regression(
         _weight_panel(1.0), target="clv", weight_column="obs_weight", n_folds=0
     )
+
+
+# ---------------------------------------------------------------------------
+# Event-cache sidecar and the one-pass builder
+# ---------------------------------------------------------------------------
+
+
+def _counting_extractor(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    calls: list[int] = []
+    real = store_module.extract_wallet_events_to_parquet
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store_module, "extract_wallet_events_to_parquet", counting)
+    return calls
+
+
+def _forbid_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a reusable event cache must not re-extract the tape")
+
+    monkeypatch.setattr(store_module, "extract_wallet_events_to_parquet", forbidden)
+
+
+def test_ensure_events_cache_adopts_a_valid_cache_without_a_sidecar(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    assert store_module._ensure_events_cache() == cache
+    meta_path = store_module._events_meta_path(cache)
+    assert meta_path == cache.with_name("trader_tape_events.meta.json")
+    meta_path.unlink()
+
+    _forbid_extraction(monkeypatch)
+    assert store_module._ensure_events_cache() == cache
+
+    payload = json.loads(meta_path.read_text())
+    assert payload == {
+        "data_version": factor_data_version(),
+        "row_count": pq.ParquetFile(cache).metadata.num_rows,
+    }
+    assert payload["row_count"] == 42
+
+
+def test_ensure_events_cache_hits_the_sidecar_without_extracting(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    store_module._ensure_events_cache()
+    _forbid_extraction(monkeypatch)
+    assert store_module._ensure_events_cache() == cache
+    assert (cache.parent / "trader_tape_events.meta.json").exists()
+
+
+def test_ensure_events_cache_re_extracts_a_stale_sidecar(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    store_module._ensure_events_cache()
+    meta_path = store_module._events_meta_path(cache)
+    meta_path.write_text(
+        json.dumps({"data_version": "sha256:stale", "row_count": 42})
+    )
+    calls = _counting_extractor(monkeypatch)
+    assert store_module._ensure_events_cache() == cache
+    assert calls
+    payload = json.loads(meta_path.read_text())
+    assert payload["data_version"] == factor_data_version()
+    assert payload["row_count"] == 42
+
+
+def test_ensure_events_cache_re_extracts_a_corrupt_sidecar(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    store_module._ensure_events_cache()
+    store_module._events_meta_path(cache).write_text("{not valid json")
+    calls = _counting_extractor(monkeypatch)
+    assert store_module._ensure_events_cache() == cache
+    assert calls
+
+
+def test_ensure_events_cache_re_extracts_a_corrupt_cache_footer(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    store_module._ensure_events_cache()
+    cache.write_bytes(b"this is not a parquet file")
+    calls = _counting_extractor(monkeypatch)
+    assert store_module._ensure_events_cache() == cache
+    assert calls
+    assert pl.read_parquet(cache).height == 42
+
+
+def test_snapshot_moments_from_the_parquet_footer_match_the_frame(
+    wallet_factor_fixture,
+) -> None:
+    _build()
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    events = pl.read_parquet(cache)
+    assert store_module._snapshot_moments(
+        None, None, events_path=cache
+    ) == store_module._snapshot_moments(events, None)
+
+
+def _slow_build_reference() -> tuple[pl.DataFrame, pl.DataFrame, dict, list]:
+    """The pre-optimisation path: one rank and one factor pass per snapshot."""
+    events = store_module._read_panel_events(Path(config.TRADER_TAPE_EVENTS_PATH))
+    moments = store_module._snapshot_moments(events, None)
+    params = {
+        "top_k": 50,
+        "min_resolved_markets": 1,
+        "min_notional_usd": 0.0,
+        "shrinkage_lambda": 30.0,
+    }
+    snapshot_rows: list[dict] = []
+    factor_frames: list[pl.DataFrame] = []
+    for moment in moments:
+        factors, ranking = store_module._factor_rows(events, moment, **params)
+        factor_frames.append(factors)
+        ranked = {row["wallet"]: row for row in ranking}
+        moment_iso = store_module._iso(moment)
+        for factor_row in factors.iter_rows(named=True):
+            row = dict(factor_row)
+            row.update(
+                {
+                    "snapshot_utc": moment_iso,
+                    "rank": ranked.get(row["wallet"], {}).get("rank"),
+                    "metric": ranked.get(row["wallet"], {}).get(
+                        "metric", "shrunk_roi"
+                    ),
+                    "metric_value": ranked.get(row["wallet"], {}).get(
+                        "metric_value"
+                    ),
+                }
+            )
+            snapshot_rows.append(row)
+    panel = store_module._float_frame(pl.DataFrame(snapshot_rows)).sort(
+        ["snapshot_utc", "wallet"]
+    )
+    observations = store_module._observation_rows(
+        events, moments, factor_frames=factor_frames, **params
+    )
+    fit = store_module._fit_panel(
+        observations, target="composite", l2_alpha=10.0, l1_ratio=0.0
+    )
+    return panel, observations, fit, moments
+
+
+def _assert_payload_parity(actual, expected, path: str = "") -> None:
+    if isinstance(expected, dict):
+        assert isinstance(actual, dict), path
+        assert set(actual) == set(expected), path
+        for key in expected:
+            _assert_payload_parity(actual[key], expected[key], f"{path}.{key}")
+    elif isinstance(expected, list):
+        assert isinstance(actual, list) and len(actual) == len(expected), path
+        for index, item in enumerate(expected):
+            _assert_payload_parity(actual[index], item, f"{path}[{index}]")
+    elif isinstance(expected, bool) or expected is None or isinstance(expected, str):
+        assert actual == expected, path
+    elif isinstance(expected, (int, float)):
+        assert actual == pytest.approx(expected, rel=1e-9, abs=1e-12), path
+    else:
+        assert actual == expected, path
+
+
+def test_build_factor_artifacts_matches_the_slow_reference(
+    wallet_factor_fixture,
+) -> None:
+    result = _build()
+    panel = pl.read_parquet(result["panel_path"])
+    slow_panel, slow_observations, slow_fit, moments = _slow_build_reference()
+
+    assert result["snapshot_count"] == len(moments)
+    assert result["observation_count"] == slow_observations.height
+    assert result["trader_count"] == slow_panel.get_column("wallet").n_unique()
+    assert_frame_equal(
+        panel,
+        slow_panel,
+        check_exact=False,
+        rel_tol=1e-9,
+        abs_tol=1e-12,
+    )
+    payload = json.loads(Path(result["model_fit_path"]).read_text())
+    expected = store_module._jsonable(
+        {"data_version": result["data_version"], **slow_fit}
+    )
+    _assert_payload_parity(payload, expected)
+
+
+def test_observation_rows_with_precomputed_condition_volume_matches(
+    wallet_factor_fixture,
+) -> None:
+    _build()
+    cache = Path(config.TRADER_TAPE_EVENTS_PATH)
+    events = store_module._read_panel_events(cache)
+    prepared = store_module.prepare_event_frame(cache)
+    moments = store_module._snapshot_moments(events, None)
+    params = {
+        "top_k": 50,
+        "min_resolved_markets": 1,
+        "min_notional_usd": 0.0,
+        "shrinkage_lambda": 30.0,
+    }
+    factor_frames = [
+        store_module._factor_rows(events, moment, **params)[0]
+        for moment in moments
+    ]
+    legacy = store_module._observation_rows(
+        events, moments, factor_frames=factor_frames, **params
+    )
+    volume = store_module._condition_volume_by_moment(prepared, moments)
+    fast = store_module._observation_rows(
+        prepared,
+        moments,
+        factor_frames=factor_frames,
+        condition_volume=volume,
+        **params,
+    )
+    assert legacy.height == fast.height
+    assert_frame_equal(
+        legacy,
+        fast,
+        check_exact=False,
+        rel_tol=1e-9,
+        abs_tol=1e-12,
+    )
+
+
+def test_point_in_time_stats_reproduce_the_frame_ranking(
+    wallet_factor_fixture,
+) -> None:
+    """The DuckDB aggregates must rank exactly like the in-memory pass."""
+    cache = store_module._ensure_events_cache()
+    events = store_module._read_panel_events(cache)
+    moments = store_module._snapshot_moments(events, None)
+    stats = store_module._point_in_time_stats(cache, moments)
+
+    expected = store_module.rank_top_traders_many_as_of(
+        events,
+        moments,
+        min_resolved_markets=1,
+        min_notional_usd=0.0,
+    )
+    actual = store_module._rank_many_from_buckets(
+        stats.fill_stats,
+        stats.clv_stats,
+        stats.condition_stats,
+        epochs=stats.epochs,
+        moment_dts=moments,
+        metric="shrunk_roi",
+        top_k=50,
+        min_resolved_markets=1,
+        min_notional_usd=0.0,
+        shrinkage_lambda=30.0,
+    )
+    assert len(actual) == len(expected)
+    for got, want in zip(actual, expected):
+        assert [row["wallet"] for row in got] == [row["wallet"] for row in want]
+        for row, expected_row in zip(got, want):
+            for key, value in expected_row.items():
+                if isinstance(value, float):
+                    assert row[key] == pytest.approx(value, rel=1e-9, abs=1e-12)
+                else:
+                    assert row[key] == value
+
+
+def test_point_in_time_context_matches_the_whole_frame_context(
+    wallet_factor_fixture,
+) -> None:
+    """Every prior and the fill-size views equal the whole-frame computation."""
+    from backend.data.factors.compute import (
+        _condition_fill_size_map,
+        _market_table,
+        _population_context,
+        prepare_event_frame,
+    )
+
+    cache = store_module._ensure_events_cache()
+    events = store_module._read_panel_events(cache)
+    moments = store_module._snapshot_moments(events, None)
+    prepared = prepare_event_frame(cache)
+    stats = store_module._point_in_time_stats(cache, moments)
+
+    for index, moment in enumerate(moments):
+        cutoff = int(moment.timestamp())
+        window = prepared.filter(pl.col("timestamp") <= cutoff)
+        expected = _population_context(
+            window, _market_table(window, cutoff), cutoff
+        )
+        actual, sizes = store_module._point_in_time_context(stats, index)
+        for key in ("roi", "pre_clv", "inplay_markout"):
+            if expected[key] is None:
+                assert actual[key] is None, key
+            else:
+                assert actual[key] == pytest.approx(
+                    expected[key], rel=1e-9, abs=1e-12
+                ), key
+        for key in ("league", "leg", "bucket"):
+            assert set(actual[key]) == set(expected[key])
+            for label, value in expected[key].items():
+                assert actual[key][label] == pytest.approx(
+                    value, rel=1e-9, abs=1e-12
+                )
+        assert set(actual["condition_usd"]) == set(expected["condition_usd"])
+        for condition, value in expected["condition_usd"].items():
+            assert actual["condition_usd"][condition] == pytest.approx(
+                value, rel=1e-9, abs=1e-12
+            )
+        assert set(actual["baseline_price"]) == set(expected["baseline_price"])
+        for key, value in expected["baseline_price"].items():
+            assert actual["baseline_price"][key] == pytest.approx(
+                value, rel=1e-9, abs=1e-12
+            )
+        expected_sizes = _condition_fill_size_map(window)
+        assert set(sizes) == set(expected_sizes)
+        for condition, values in expected_sizes.items():
+            assert sizes[condition].tolist() == values.tolist()

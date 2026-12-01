@@ -164,6 +164,103 @@ def test_query_rebuilds_a_stale_artifact(wallet_factor_fixture) -> None:
     assert rebuilt["data_version"] == result["data_version"]
 
 
+def test_a_stored_v2_artifact_is_rebuilt_by_the_version_gate(
+    wallet_factor_fixture,
+) -> None:
+    """The pre-bump artifact must never be served as current."""
+    _build()
+    path = Path(config.TRADER_MONTHLY_LEADERBOARDS_PATH)
+    payload = json.loads(path.read_text())
+    payload["schema_version"] = 2
+    path.write_text(json.dumps(payload))
+
+    result = query_top_traders_monthly()
+    assert result["source"] == "rebuilt"
+    assert result["schema_version"] == 3
+    assert json.loads(path.read_text())["schema_version"] == 3
+
+
+def test_the_markets_fingerprint_is_recorded_and_stable(
+    wallet_factor_fixture,
+) -> None:
+    payload = _build()
+    markets = Path(config.MARKETS)
+    stat = markets.stat()
+    assert payload["markets_path"] == leaderboards_module._markets_inputs()[
+        "markets_path"
+    ]
+    assert payload["markets_fingerprint"] == [
+        payload["markets_path"],
+        stat.st_size,
+        stat.st_mtime_ns,
+        pq.ParquetFile(markets).metadata.num_rows,
+    ]
+
+    # An unchanged markets file must not churn the fingerprint, so the second
+    # read is served from disk rather than rebuilt.
+    again = _build()
+    assert again["markets_fingerprint"] == payload["markets_fingerprint"]
+    assert query_top_traders_monthly()["source"] == "stored"
+
+
+def test_a_changed_markets_input_rebuilds_the_artifact(
+    wallet_factor_fixture,
+) -> None:
+    payload = _build()
+    assert query_top_traders_monthly()["source"] == "stored"
+
+    markets = Path(config.MARKETS)
+    pl.read_parquet(markets).write_parquet(markets)
+
+    assert (
+        leaderboards_module._markets_inputs()["markets_fingerprint"]
+        != payload["markets_fingerprint"]
+    )
+    result = query_top_traders_monthly()
+    assert result["source"] == "rebuilt"
+    stored = json.loads(Path(config.TRADER_MONTHLY_LEADERBOARDS_PATH).read_text())
+    assert (
+        stored["markets_fingerprint"]
+        == leaderboards_module._markets_inputs()["markets_fingerprint"]
+    )
+
+
+def test_the_explicit_markets_path_is_honoured_and_projected(
+    wallet_factor_fixture, monkeypatch, tmp_path
+) -> None:
+    """Only ``condition_id``/``end_date`` are read, and from the named file."""
+    expected = _build()
+    cache = _materialise_event_cache()
+    assert cache.exists()
+
+    projected = tmp_path / "markets_projection.parquet"
+    pl.read_parquet(wallet_factor_fixture.markets).select(
+        "condition_id", "end_date"
+    ).write_parquet(projected)
+
+    calls = _spy_compact_events(monkeypatch)
+    # A named markets file is not the cache's markets file, so the cache path
+    # must stand down rather than reuse rows derived from the other table.
+    assert (
+        leaderboards_module._event_cache_path(
+            tape_path=None,
+            lifecycle_path=None,
+            settlement_path=None,
+            results_path=None,
+            markets_path=projected,
+        )
+        is None
+    )
+    payload = _build(markets_path=projected)
+    assert calls
+    assert payload["months"] == expected["months"]
+    assert payload["markets_path"] != expected["markets_path"]
+    assert payload["markets_fingerprint"][:2] == [
+        payload["markets_path"],
+        projected.stat().st_size,
+    ]
+
+
 def test_month_ends_cover_every_month_of_the_tape() -> None:
     from backend.data.factors.leaderboards import month_ends_between
 
@@ -228,11 +325,11 @@ def _synthetic_row() -> dict:
 
 def test_builder_and_query_report_the_v2_schema(wallet_factor_fixture) -> None:
     payload = _build()
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == leaderboards_module.ARTIFACT_SCHEMA_VERSION == 3
     assert payload["builder"] == "trader_monthly_leaderboards_v2"
 
     result = query_top_traders_monthly()
-    assert result["schema_version"] == 2
+    assert result["schema_version"] == 3
     assert result["builder"] == "trader_monthly_leaderboards_v2"
     assert result["active_only"] is False
     assert result["cohort"] == "all"

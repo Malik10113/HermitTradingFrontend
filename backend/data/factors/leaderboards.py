@@ -40,7 +40,7 @@ import pyarrow.parquet as pq
 
 from backend import config
 from backend.data._parquet import read_metadata, write_metadata_file
-from backend.data.versions import factor_data_version
+from backend.data.versions import factor_data_version, fingerprint
 
 from . import (
     ACTIVE_WINDOW_DAYS,
@@ -69,7 +69,11 @@ from .tape import (
 )
 
 BUILDER_VERSION = "trader_monthly_leaderboards_v2"
-ARTIFACT_SCHEMA_VERSION = 2
+ARTIFACT_SCHEMA_VERSION = 3
+#: The only markets columns ``_resolution_times`` reads.  The registered table
+#: is 4.05 M rows wide, so the parquet read projects these two instead of
+#: materialising the full width.
+MARKETS_RESOLUTION_COLUMNS: tuple[str, ...] = ("condition_id", "end_date")
 #: DuckDB is allowed to spill to disk rather than grow the process to the OOM
 #: point on the full 7.7M-fill tape.
 DUCKDB_MEMORY_LIMIT = "4GB"
@@ -122,6 +126,76 @@ def _iso(moment: datetime | None) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Markets input (explicit, projected, fingerprinted)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_markets_path(markets_path: Path | str | None) -> Path:
+    """The markets table a call reads: the caller's override or the default.
+
+    The default is read off ``config`` at call time, so a caller that rebinds
+    ``config.MARKETS`` is hashed and read as the file it names.
+    """
+    return Path(markets_path) if markets_path is not None else Path(config.MARKETS)
+
+
+def _markets_frame(
+    markets_path: Path | str | pl.DataFrame | None,
+) -> pl.DataFrame:
+    """Only the markets columns the resolution step actually needs.
+
+    ``_resolution_times`` reads ``condition_id`` and ``end_date`` and nothing
+    else, so a path is read with those columns projected instead of
+    materialising the full 4.05 M-row width, and a frame is cut down to
+    whichever of them it carries.  A missing file or column is an explicit
+    absence (an empty frame) — never a fallback to a different source.
+    """
+    if isinstance(markets_path, pl.DataFrame):
+        columns = [
+            column
+            for column in MARKETS_RESOLUTION_COLUMNS
+            if column in markets_path.columns
+        ]
+        return markets_path.select(columns) if columns else pl.DataFrame()
+    path = _resolve_markets_path(markets_path)
+    if not path.exists():
+        return pl.DataFrame()
+    available = pq.ParquetFile(path).schema_arrow.names
+    columns = [column for column in MARKETS_RESOLUTION_COLUMNS if column in available]
+    if not columns:
+        return pl.DataFrame()
+    return pl.read_parquet(path, columns=columns)
+
+
+def _markets_inputs(
+    markets_path: Path | str | pl.DataFrame | None = None,
+) -> dict[str, Any]:
+    """Path plus content fingerprint of the markets table, for the artifact.
+
+    ``factor_data_version`` hashes the tape, the results table and the
+    lifecycle but not the markets table, although ``resolved_ts`` is derived
+    from its ``end_date``.  Recording the same ``(path, size, mtime_ns, rows)``
+    fingerprint the rest of the data layer uses lets the read path notice a
+    changed markets file and rebuild, instead of serving rankings computed on
+    the previous one.  An unchanged file keeps an identical fingerprint.
+    """
+    if isinstance(markets_path, pl.DataFrame):
+        return {"markets_path": None, "markets_fingerprint": None}
+    path = _resolve_markets_path(markets_path)
+    if not path.exists():
+        return {"markets_path": None, "markets_fingerprint": None}
+    stat = fingerprint(path)
+    try:
+        rows: int | None = int(pq.ParquetFile(path).metadata.num_rows)
+    except Exception:  # noqa: BLE001 - a malformed footer must not decide validity
+        rows = None
+    return {
+        "markets_path": stat.path,
+        "markets_fingerprint": [stat.path, stat.size, stat.mtime_ns, rows],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Compact event extraction
 # ---------------------------------------------------------------------------
 
@@ -132,6 +206,7 @@ def _compact_events(
     lifecycle_path: Path | None = None,
     settlement_path: Path | None = None,
     results_path: Path | None = None,
+    markets_path: Path | pl.DataFrame | None = None,
     include_maker: bool = True,
     include_taker: bool = True,
 ) -> tuple[pl.DataFrame, int, int]:
@@ -141,6 +216,12 @@ def _compact_events(
     (closing token price, settlement, resolution time, CLV) but deliberately
     omits the factor-only markout columns.  The returned frame is small enough
     to hand to DuckDB without materialising the full 33-column contract.
+
+    ``markets_path`` is the markets table ``resolved_ts`` is derived from.  It
+    defaults to ``config.MARKETS`` (read at call time) and is read with only
+    :data:`MARKETS_RESOLUTION_COLUMNS` projected, so the input is explicit and
+    the full-width table is never materialised; the same path is fingerprinted
+    into the artifact by :func:`_markets_inputs`.
     """
     if not include_maker and not include_taker:
         raise ValueError("include_maker and include_taker cannot both be false")
@@ -244,7 +325,9 @@ def _compact_events(
     )
     settlement_map = _settlement_map(settlement, results)
     resolution = _resolution_times(
-        canonical, lifecycle if lifecycle.height else None
+        canonical,
+        lifecycle if lifecycle.height else None,
+        _markets_frame(markets_path),
     )
 
     # Free the full tape before the role explosion; `canonical` keeps only the
@@ -395,17 +478,25 @@ def _event_cache_path(
     lifecycle_path: Path | pl.DataFrame | None,
     settlement_path: Path | pl.DataFrame | None,
     results_path: Path | pl.DataFrame | None,
+    markets_path: Path | pl.DataFrame | None = None,
 ) -> Path | None:
     """The canonical wallet-event cache, but only when it is provably current.
 
-    The cache bakes in the default tape/lifecycle/settlement/results joins, so
-    any custom input (or an in-memory tape) falls back to ``_compact_events``.
-    A missing, empty, malformed, wrong-schema or versionless cache is never an
-    error: the caller keeps the Polars path, which computes the same numbers.
+    The cache bakes in the default tape/lifecycle/settlement/results/markets
+    joins, so any custom input (or an in-memory tape/markets frame) falls back
+    to ``_compact_events``.  A missing, empty, malformed, wrong-schema or
+    versionless cache is never an error: the caller keeps the Polars path,
+    which computes the same numbers.
     """
     if isinstance(tape_path, pl.DataFrame):
         return None
     if tape_path is not None and Path(tape_path) != Path(config.FOOTBALL_TAPE):
+        return None
+    if isinstance(markets_path, pl.DataFrame):
+        return None
+    if markets_path is not None:
+        # The cache's ``resolved_ts`` was derived from the default markets
+        # table; a caller naming another one must not inherit those rows.
         return None
     if any(
         path is not None
@@ -698,6 +789,7 @@ def _rank_payload(
     min_resolved_markets: int,
     min_notional_usd: float,
     shrinkage_lambda: float,
+    inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     window_start = datetime.fromtimestamp(int(first_ts), tz=timezone.utc)
     window_end = datetime.fromtimestamp(int(last_ts), tz=timezone.utc)
@@ -766,6 +858,7 @@ def _rank_payload(
             min_resolved_markets=min_resolved_markets,
             min_notional_usd=min_notional_usd,
             shrinkage_lambda=shrinkage_lambda,
+            inputs=inputs,
         )
 
     month_frame = pl.DataFrame(
@@ -986,6 +1079,7 @@ def _rank_payload(
         "min_notional_usd": min_notional_usd,
         "shrinkage_lambda": shrinkage_lambda,
         "metrics": list(RANKING_METRICS),
+        **(inputs if inputs is not None else _markets_inputs()),
         "months": periods,
     }
 
@@ -1096,6 +1190,7 @@ def _empty_payload(
     min_resolved_markets: int,
     min_notional_usd: float,
     shrinkage_lambda: float,
+    inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "schema_version": ARTIFACT_SCHEMA_VERSION,
@@ -1108,6 +1203,7 @@ def _empty_payload(
         "min_notional_usd": min_notional_usd,
         "shrinkage_lambda": shrinkage_lambda,
         "metrics": list(RANKING_METRICS),
+        **(inputs if inputs is not None else _markets_inputs()),
         "months": [
             {
                 "month": moment.strftime("%Y-%m"),
@@ -1133,6 +1229,7 @@ def build_monthly_leaderboards(
     lifecycle_path: Path | None = None,
     settlement_path: Path | None = None,
     results_path: Path | None = None,
+    markets_path: Path | pl.DataFrame | None = None,
     top_k: int = DEFAULT_TOP_K,
     min_resolved_markets: int = DEFAULT_MIN_RESOLVED_MARKETS,
     min_notional_usd: float = DEFAULT_MIN_NOTIONAL_USD,
@@ -1142,6 +1239,11 @@ def build_monthly_leaderboards(
     write: bool = True,
 ) -> dict[str, Any]:
     """Build the monthly top-50 artifact under ``var/factors``.
+
+    ``markets_path`` is the markets table the resolution instants come from;
+    it defaults to ``config.MARKETS`` (resolved at call time) and is recorded
+    with its content fingerprint on the artifact, because that input is not
+    part of ``factor_data_version``.
 
     ``write=False`` is used by the read path when the artifact is absent or its
     ``data_version`` is stale; the computed payload is still returned.
@@ -1158,11 +1260,13 @@ def build_monthly_leaderboards(
         raise ValueError("include_maker and include_taker cannot both be false")
 
     cache_dir = Path(config.VAR_DIR) / "cache" / "monthly_leaderboards"
+    inputs = _markets_inputs(markets_path)
     cache = _event_cache_path(
         tape_path=tape_path,
         lifecycle_path=lifecycle_path,
         settlement_path=settlement_path,
         results_path=results_path,
+        markets_path=markets_path,
     )
     bounds = _cache_timestamp_bounds(cache) if cache is not None else None
     if bounds is not None:
@@ -1179,6 +1283,7 @@ def build_monthly_leaderboards(
             lifecycle_path=lifecycle_path,
             settlement_path=settlement_path,
             results_path=results_path,
+            markets_path=markets_path,
             include_maker=include_maker,
             include_taker=include_taker,
         )
@@ -1197,6 +1302,7 @@ def build_monthly_leaderboards(
         min_resolved_markets=min_resolved_markets,
         min_notional_usd=min_notional_usd,
         shrinkage_lambda=shrinkage_lambda,
+        inputs=inputs,
     )
     if write:
         write_metadata_file(
@@ -1243,12 +1349,18 @@ def query_top_traders_monthly(
 
     artifact = _load_artifact()
     current_version = factor_data_version()
+    current_inputs = _markets_inputs()
     source = "stored"
     changed = False
     if (
         artifact is None
         or artifact.get("data_version") != current_version
         or artifact.get("schema_version") != ARTIFACT_SCHEMA_VERSION
+        # ``resolved_ts`` is derived from the markets table, which
+        # ``factor_data_version`` does not hash; the recorded fingerprint is
+        # what tells a current artifact from one built on another file.
+        or artifact.get("markets_path") != current_inputs["markets_path"]
+        or artifact.get("markets_fingerprint") != current_inputs["markets_fingerprint"]
     ):
         changed = True
     else:

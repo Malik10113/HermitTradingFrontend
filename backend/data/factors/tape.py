@@ -1061,9 +1061,10 @@ def _resolution_times(
 ) -> pl.DataFrame:
     """When an outcome becomes knowable.
 
-    ``max(coalesce(observed end, event_date + 1 day), market end, last trade)``.
+    ``max(observed end, event_date + 1 day, market end, last trade)``.
     Every term is a *lower* bound and the latest one wins: ``event_date + 1 day``
-    is the bound when no observed end exists, and the markets table's
+    floors the instant even when an observed end exists (a null-aware greatest
+    ignores it only when it is null), and the markets table's
     ``end_date`` can only ever move the instant later, never replace the
     observed end.  A postponed fixture keeps its stale ``event_date``, so its
     later ``end_date`` is what stops ``resolved_ts`` firing on the last fill
@@ -1127,10 +1128,12 @@ def _resolution_times(
     fallback_utc = (
         pl.col("event_date").cast(pl.Datetime("us")) + pl.duration(days=1)
     ).dt.replace_time_zone("UTC")
-    # The observed end when the lifecycle row exists, otherwise the day after
-    # the scheduled event date.  ``end_date`` is joined as a lower bound only:
-    # ``max_horizontal`` keeps it from ever pulling the instant forward.
-    known_end = pl.coalesce(pl.col("actual_end_utc"), fallback_utc)
+    # Every end term is a floor on knowability, never a spare: the day after
+    # the scheduled event date keeps bounding the instant when an observed end
+    # exists earlier than it, so a lifecycle row can never pull resolution
+    # forward of the pre-wave rule.  ``max_horizontal`` is a null-aware
+    # greatest: nulls drop out, both null yields null.
+    known_end = pl.max_horizontal(pl.col("actual_end_utc"), fallback_utc)
     # Every bound is a lower bound on knowability; the latest one wins.  Nulls
     # are ignored by ``max_horizontal``, so an absent market row simply drops
     # out of the maximum.

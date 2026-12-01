@@ -145,6 +145,10 @@ FORWARD_COLUMNS: tuple[str, ...] = (
     "forward_window_end",
     "forward_fills",
     "forward_naked_sells",
+    "forward_n_fully_naked_sells",
+    "forward_naked_tokens",
+    "forward_naked_notional_usd",
+    "forward_naked_share",
     "forward_notional_usd",
     "forward_pnl_usd",
     "forward_roi",
@@ -184,6 +188,10 @@ _FORWARD_SCHEMA: dict[str, pl.DataType] = {
     "forward_window_end": pl.Datetime("us", "UTC"),
     "forward_fills": pl.Int64,
     "forward_naked_sells": pl.Int64,
+    "forward_n_fully_naked_sells": pl.Int64,
+    "forward_naked_tokens": pl.Float64,
+    "forward_naked_notional_usd": pl.Float64,
+    "forward_naked_share": pl.Float64,
     "forward_notional_usd": pl.Float64,
     "forward_pnl_usd": pl.Float64,
     "forward_roi": pl.Float64,
@@ -205,6 +213,26 @@ def _empty_forward() -> pl.DataFrame:
     return pl.DataFrame(schema=_FORWARD_SCHEMA)
 
 
+def _empty_forward_fill_part() -> pl.DataFrame:
+    """One bucket's empty fill aggregate, including the internal denominator.
+
+    ``_sell_notional_usd`` is the total sell flow of the bucket; it never leaves
+    :func:`_forward_aggregates`, where it becomes ``forward_naked_share``.
+    """
+    return pl.DataFrame(
+        schema={
+            "wallet": pl.Utf8,
+            "month_index": pl.Int32,
+            "forward_fills": pl.Int64,
+            "forward_naked_sells": pl.Int64,
+            "forward_n_fully_naked_sells": pl.Int64,
+            "forward_naked_tokens": pl.Float64,
+            "forward_naked_notional_usd": pl.Float64,
+            "_sell_notional_usd": pl.Float64,
+        }
+    )
+
+
 def _empty_forward_aggregates() -> pl.DataFrame:
     return pl.DataFrame(
         schema={
@@ -212,6 +240,10 @@ def _empty_forward_aggregates() -> pl.DataFrame:
             "month_index": pl.Int32,
             "forward_fills": pl.Int64,
             "forward_naked_sells": pl.Int64,
+            "forward_n_fully_naked_sells": pl.Int64,
+            "forward_naked_tokens": pl.Float64,
+            "forward_naked_notional_usd": pl.Float64,
+            "forward_naked_share": pl.Float64,
             "forward_notional_usd": pl.Float64,
             "forward_pnl_usd": pl.Float64,
             "forward_realised_usd": pl.Float64,
@@ -891,6 +923,12 @@ def _forward_ledger(bucket: pl.DataFrame) -> pl.DataFrame:
     materialised one).  Binding each step to the frame keeps the identical
     numbers in ~5 s.  Keep the formulas in lock-step with ``targets``.
 
+    Besides the PnL columns it carries the naked-sell telemetry: ``_naked``
+    (tokens a sell could not match), ``_naked_notional`` (those tokens at
+    ``exec_price``), ``_sell_notional`` (the sell's whole flow at that price)
+    and ``_fully_naked`` (the position was already empty, so the whole sell was
+    naked).  None of them feeds PnL, notional or cash.
+
     Only the input contract is adapted: the walk-forward events already carry
     ``signed_tokens`` (signed by role direction) so the direction and token
     count come from it rather than from ``side``.
@@ -973,6 +1011,22 @@ def _forward_ledger(bucket: pl.DataFrame) -> pl.DataFrame:
         .then(-pl.col("_delta") * pl.col("exec_price"))
         .otherwise(pl.col("notional"))
         .alias("_exposure"),
+        # Naked-sell magnitude telemetry: the tokens of a sell that found no
+        # inventory (``_naked``) priced at the fill's own ``exec_price``, the
+        # sell's full flow at that price (matched + naked), and whether the
+        # position was already empty when the sell printed, so its whole
+        # quantity was naked.  Nothing here feeds PnL or notional.
+        pl.when(pl.col("_signed") < 0.0)
+        .then(pl.col("_naked") * pl.col("exec_price"))
+        .otherwise(0.0)
+        .alias("_naked_notional"),
+        pl.when(pl.col("_signed") < 0.0)
+        .then(pl.col("_tokens") * pl.col("exec_price"))
+        .otherwise(0.0)
+        .alias("_sell_notional"),
+        (
+            (pl.col("_signed") < 0.0) & (pl.col("_previous") <= 0.0)
+        ).alias("_fully_naked"),
         (
             (pl.col("_signed") > 0.0)
             | ((pl.col("_signed") < 0.0) & (-pl.col("_delta") > 0.0))
@@ -1064,7 +1118,7 @@ def _bucket_aggregates(
         & pl.col("exec_price").is_not_null()
     )
     if window_fills.height == 0:
-        return _empty_forward_aggregates(), []
+        return _empty_forward_fill_part(), []
     fills = window_fills.with_columns(
         _month_index_expr("timestamp").alias("fill_month")
     )
@@ -1085,6 +1139,13 @@ def _bucket_aggregates(
             .sum()
             .cast(pl.Int64)
             .alias("forward_naked_sells"),
+            (pl.col("_fully_naked"))
+            .sum()
+            .cast(pl.Int64)
+            .alias("forward_n_fully_naked_sells"),
+            pl.col("_naked").sum().alias("forward_naked_tokens"),
+            pl.col("_naked_notional").sum().alias("forward_naked_notional_usd"),
+            pl.col("_sell_notional").sum().alias("_sell_notional_usd"),
             pl.when(pl.col("_eligible"))
             .then(pl.col("_exposure"))
             .otherwise(0.0)
@@ -1194,6 +1255,14 @@ def _forward_aggregates(
     and counted in ``forward_naked_sells``; a month with no eligible exposure
     and no mark keeps a null notional and a null PnL, never a fabricated zero.
 
+    The naked-sell path also reports magnitude, never a fabricated buy: a
+    naked sell contributes ``forward_naked_tokens`` (the tokens that found no
+    inventory) and ``forward_naked_notional_usd`` (those tokens at the fill's
+    own ``exec_price``), ``forward_n_fully_naked_sells`` counts the sells whose
+    position was empty at fill time, and ``forward_naked_share`` is the naked
+    notional over the bucket's total sell notional.  A month without sell flow
+    reports all three magnitudes as null, never 0.0.
+
     The ledger runs one :data:`FORWARD_LEDGER_BUCKETS` bucket of tokens at a
     time; the per-bucket outputs are additive, so the buckets are summed back
     into one frame per ``(wallet, month_index)``.
@@ -1236,11 +1305,15 @@ def _forward_aggregates(
         mark_frames.extend(marks)
     del prepared
 
-    empty_fill = _empty_forward_aggregates()
+    empty_fill = _empty_forward_fill_part()
     fill_combined = (
         pl.concat(fill_frames).group_by(["wallet", "month_index"]).agg(
             pl.col("forward_fills").sum(),
             pl.col("forward_naked_sells").sum(),
+            pl.col("forward_n_fully_naked_sells").sum(),
+            pl.col("forward_naked_tokens").sum(),
+            pl.col("forward_naked_notional_usd").sum(),
+            pl.col("_sell_notional_usd").sum(),
             pl.col("forward_notional_usd").sum(),
             pl.col("forward_realised_usd").sum(),
             pl.col("forward_clv_weighted").sum(),
@@ -1269,6 +1342,10 @@ def _forward_aggregates(
     ).with_columns(
         pl.col("forward_fills").fill_null(0),
         pl.col("forward_naked_sells").fill_null(0),
+        pl.col("forward_n_fully_naked_sells").fill_null(0),
+        pl.col("forward_naked_tokens").fill_null(0.0),
+        pl.col("forward_naked_notional_usd").fill_null(0.0),
+        pl.col("_sell_notional_usd").fill_null(0.0),
         pl.col("forward_notional_usd").fill_null(0.0),
         pl.col("forward_realised_usd").fill_null(0.0),
         pl.col("forward_mark_usd").fill_null(0.0),
@@ -1278,7 +1355,24 @@ def _forward_aggregates(
     # A month that only produced an unmatched sell has no exposure to report:
     # its notional and PnL stay null so it reads as "no evidence", never as a
     # zero, while the naked-sell count is kept for the data-quality report.
+    # The naked magnitude and its share of the bucket's sell flow follow the
+    # same rule: a month with no sell flow at all reports null, never 0.0.
     combined = combined.with_columns(
+        pl.when(pl.col("_sell_notional_usd") > 0.0)
+        .then(pl.col("forward_naked_tokens"))
+        .otherwise(None)
+        .alias("forward_naked_tokens"),
+        pl.when(pl.col("_sell_notional_usd") > 0.0)
+        .then(pl.col("forward_naked_notional_usd"))
+        .otherwise(None)
+        .alias("forward_naked_notional_usd"),
+        pl.when(pl.col("_sell_notional_usd") > 0.0)
+        .then(
+            pl.col("forward_naked_notional_usd")
+            / pl.col("_sell_notional_usd")
+        )
+        .otherwise(None)
+        .alias("forward_naked_share"),
         pl.when(pl.col("forward_notional_usd") > 0.0)
         .then(pl.col("forward_notional_usd"))
         .otherwise(None)
@@ -1299,6 +1393,10 @@ def _forward_aggregates(
         pl.col("month_index").cast(pl.Int32),
         pl.col("forward_fills").cast(pl.Int64),
         pl.col("forward_naked_sells").cast(pl.Int64),
+        pl.col("forward_n_fully_naked_sells").cast(pl.Int64),
+        pl.col("forward_naked_tokens").cast(pl.Float64),
+        pl.col("forward_naked_notional_usd").cast(pl.Float64),
+        pl.col("forward_naked_share").cast(pl.Float64),
         pl.col("forward_notional_usd").cast(pl.Float64),
         pl.col("forward_pnl_usd").cast(pl.Float64),
         pl.col("forward_clv_weighted").cast(pl.Float64),
@@ -1325,7 +1423,9 @@ def forward_returns(
     PnL is clamped: a sell only realises against tokens the wallet actually
     held (the ledger mirrors ``targets._with_position_ledger``), an unmatched
     sell is excluded from PnL and notional and counted in
-    ``forward_naked_sells``, and a position still open at the window end is
+    ``forward_naked_sells``, with its magnitude in ``forward_naked_tokens`` /
+    ``forward_naked_notional_usd`` and its share of the window's sell flow in
+    ``forward_naked_share``, and a position still open at the window end is
     marked at settlement.
 
     ``tape_path``, ``settlement_path`` and ``lifecycle_path`` are the sources

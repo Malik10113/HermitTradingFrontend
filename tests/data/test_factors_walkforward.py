@@ -1,0 +1,527 @@
+"""Walk-forward cohort panel and forward returns on a synthetic fill tape.
+
+Every price, timestamp, settlement and notional below is written out
+explicitly; nothing is random, nothing reaches the network, the sibling
+repository or a real ``var/``.  The fixture is deliberately small in shape but
+complete in semantics: four traders over two month ends, one of them with no
+observable CLV (only post-cutoff fills) and one with a losing forward month.
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import polars as pl
+import pytest
+from polars.testing import assert_frame_equal
+
+from backend import config
+from backend.data.factors import build_monthly_leaderboards
+from backend.data.factors.walkforward import (
+    COHORT_NAMES,
+    FORWARD_COLUMNS,
+    PANEL_COLUMNS,
+    RANDOM_SEED,
+    build_wallet_month_panel,
+    exclude_top_wallets,
+    forward_returns,
+)
+
+JAN_FILL_TS = datetime(2025, 1, 10, 10, 0, tzinfo=timezone.utc)
+JAN_ANCHOR_TS = datetime(2025, 1, 10, 12, 0, tzinfo=timezone.utc)
+JAN_POST_CUTOFF_TS = datetime(2025, 1, 11, 6, 0, tzinfo=timezone.utc)
+FEB_FILL_TS = datetime(2025, 2, 10, 10, 0, tzinfo=timezone.utc)
+JAN_EVENT_DATE = date(2025, 1, 10)
+FEB_EVENT_DATE = date(2025, 2, 10)
+
+TAPE_SCHEMA = {
+    "condition_id": pl.Utf8,
+    "timestamp": pl.Int64,
+    "log_index": pl.Int64,
+    "transaction_hash": pl.Utf8,
+    "price_yes": pl.Float64,
+    "usd_amount": pl.Float64,
+    "token_amount": pl.Float64,
+    "match_key": pl.Utf8,
+    "leg": pl.Utf8,
+    "side_yes": pl.Int8,
+    "maker": pl.Utf8,
+    "taker": pl.Utf8,
+    "maker_direction": pl.Utf8,
+    "taker_direction": pl.Utf8,
+    "nonusdc_side": pl.Utf8,
+    "signed_usd": pl.Float64,
+    "event_date": pl.Date,
+}
+
+
+def _fill(
+    *,
+    condition_id: str,
+    moment: datetime,
+    log_index: int,
+    price_yes: float,
+    usd_amount: float,
+    token: str,
+    taker: str,
+    maker: str,
+    event_date: date,
+) -> dict:
+    """One tape row: ``taker`` buys ``token``, ``maker`` is the counterparty."""
+    token_price = price_yes if token == "YES" else 1.0 - price_yes
+    assert token_price > 0.0
+    token_sign = 1 if token == "YES" else -1
+    return {
+        "condition_id": condition_id,
+        "timestamp": int(moment.timestamp()),
+        "log_index": log_index,
+        "transaction_hash": f"tx-{condition_id}-{log_index}",
+        "price_yes": price_yes,
+        "usd_amount": usd_amount,
+        "token_amount": round(usd_amount / token_price, 6),
+        "match_key": f"match-{condition_id}",
+        "leg": "home",
+        "side_yes": token_sign,
+        "maker": maker,
+        "taker": taker,
+        "maker_direction": "SELL",
+        "taker_direction": "BUY",
+        "nonusdc_side": token,
+        "signed_usd": round(usd_amount, 6),
+        "event_date": event_date,
+    }
+
+
+def _tape_rows() -> tuple[list[dict], list[dict]]:
+    """Four traders, two month ends, plus single-condition counterparties.
+
+    ``W1`` wins everywhere in January and loses everything in February;
+    ``W2`` mirrors it (loses in January); ``W3`` breaks even; ``W4`` only ever
+    trades after the closing-price cutoff, so no CLV can be observed for it.
+    Every counterparty is a unique name seen in exactly one condition, so none
+    of them can reach the eligibility floors.
+    """
+    rows: list[dict] = []
+    settlements: list[dict] = []
+
+    for index in range(1, 21):
+        condition = f"c{index:02d}"
+        # The first ten markets settle YES, the last ten settle NO.
+        yes_settlement = 1.0 if index <= 10 else 0.0
+        settlements.append(
+            {
+                "condition_id": condition,
+                "yes_settlement": yes_settlement,
+                "no_settlement": 1.0 - yes_settlement,
+                "settled_ts_utc": datetime(2025, 1, 11, 0, 0, tzinfo=timezone.utc),
+                "source": "synthetic_walkforward_fixture",
+            }
+        )
+        winning_token = "YES" if yes_settlement else "NO"
+        losing_token = "NO" if yes_settlement else "YES"
+        # W1 takes the winning side of every January market, W2 the losing one.
+        rows.append(
+            _fill(
+                condition_id=condition,
+                moment=JAN_FILL_TS,
+                log_index=0,
+                price_yes=0.5,
+                usd_amount=600.0,
+                token=winning_token,
+                taker="W1",
+                maker=f"0xmm-{index}-w1",
+                event_date=JAN_EVENT_DATE,
+            )
+        )
+        rows.append(
+            _fill(
+                condition_id=condition,
+                moment=JAN_FILL_TS,
+                log_index=1,
+                price_yes=0.5,
+                usd_amount=600.0,
+                token=losing_token,
+                taker="W2",
+                maker=f"0xmm-{index}-w2",
+                event_date=JAN_EVENT_DATE,
+            )
+        )
+        # W3 wins the first ten and loses the last ten: realised ROI of zero.
+        rows.append(
+            _fill(
+                condition_id=condition,
+                moment=JAN_FILL_TS,
+                log_index=2,
+                price_yes=0.5,
+                usd_amount=600.0,
+                token="YES",
+                taker="W3",
+                maker=f"0xmm-{index}-w3",
+                event_date=JAN_EVENT_DATE,
+            )
+        )
+        # The last pre-cutoff print pins the closing price: 0.60 when YES wins,
+        # 0.40 when NO wins.  W1's CLV is therefore +0.10 on every January fill.
+        rows.append(
+            _fill(
+                condition_id=condition,
+                moment=JAN_ANCHOR_TS,
+                log_index=3,
+                price_yes=0.60 if yes_settlement else 0.40,
+                usd_amount=1.0,
+                token="YES",
+                taker=f"0xanchor-{index}",
+                maker=f"0xanchor-maker-{index}",
+                event_date=JAN_EVENT_DATE,
+            )
+        )
+
+    # W4: alone in its own twenty markets, trading only after the cutoff
+    # (event_date + 24h), so no closing price and therefore no CLV exists.
+    for index in range(21, 41):
+        condition = f"c{index:02d}"
+        settlements.append(
+            {
+                "condition_id": condition,
+                "yes_settlement": 1.0,
+                "no_settlement": 0.0,
+                "settled_ts_utc": datetime(2025, 1, 11, 7, 0, tzinfo=timezone.utc),
+                "source": "synthetic_walkforward_fixture",
+            }
+        )
+        rows.append(
+            _fill(
+                condition_id=condition,
+                moment=JAN_POST_CUTOFF_TS,
+                log_index=0,
+                price_yes=0.5,
+                usd_amount=600.0,
+                token="YES",
+                taker="W4",
+                maker=f"0xmm-{index}-w4",
+                event_date=JAN_EVENT_DATE,
+            )
+        )
+
+    # February: W1 keeps buying YES at 0.50 in twenty fresh losing markets.
+    for index in range(41, 61):
+        condition = f"c{index:02d}"
+        settlements.append(
+            {
+                "condition_id": condition,
+                "yes_settlement": 0.0,
+                "no_settlement": 1.0,
+                "settled_ts_utc": datetime(2025, 2, 11, 0, 0, tzinfo=timezone.utc),
+                "source": "synthetic_walkforward_fixture",
+            }
+        )
+        rows.append(
+            _fill(
+                condition_id=condition,
+                moment=FEB_FILL_TS,
+                log_index=0,
+                price_yes=0.5,
+                usd_amount=600.0,
+                token="YES",
+                taker="W1",
+                maker=f"0xmm-{index}-feb",
+                event_date=FEB_EVENT_DATE,
+            )
+        )
+    return rows, settlements
+
+
+@pytest.fixture()
+def forward_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+    rows, settlements = _tape_rows()
+    tape = pl.DataFrame(rows, schema=TAPE_SCHEMA)
+    settlement_path = tmp_path / "settlement.parquet"
+    pl.DataFrame(settlements).write_parquet(settlement_path)
+
+    var = tmp_path / "var"
+    monkeypatch.setattr(config, "VAR_DIR", var)
+    monkeypatch.setattr(config, "LIFECYCLE_PATH", tmp_path / "absent_lifecycle.parquet")
+    monkeypatch.setattr(config, "SETTLEMENT_PATH", settlement_path)
+    monkeypatch.setattr(
+        config, "POLYMARKET_MARKETS", tmp_path / "absent_results.parquet"
+    )
+    monkeypatch.setattr(config, "FOOTBALL_TAPE", tmp_path / "absent_tape.parquet")
+    return {"tape": tape, "settlement": settlement_path, "var": var, "tmp": tmp_path}
+
+
+def _panel(fixture: dict) -> pl.DataFrame:
+    return build_wallet_month_panel(
+        tape_path=fixture["tape"], settlement_path=fixture["settlement"]
+    )
+
+
+def _month_row(panel: pl.DataFrame, wallet: str, month: str) -> dict:
+    rows = panel.filter(
+        (pl.col("wallet") == wallet) & (pl.col("month") == month)
+    ).to_dicts()
+    assert len(rows) == 1, (wallet, month, len(rows))
+    return rows[0]
+
+
+def _month_row_or_none(panel: pl.DataFrame, wallet: str, month: str) -> dict | None:
+    rows = panel.filter(
+        (pl.col("wallet") == wallet) & (pl.col("month") == month)
+    ).to_dicts()
+    return rows[0] if rows else None
+
+
+# ---------------------------------------------------------------------------
+# Panel
+# ---------------------------------------------------------------------------
+
+
+def test_full_panel_keeps_a_cohort_member_the_top_k_slice_drops(
+    forward_fixture: dict,
+) -> None:
+    panel = _panel(forward_fixture)
+    assert panel.height == 8  # four wallets at two month ends
+    assert panel.columns[-len(COHORT_NAMES) :] == list(COHORT_NAMES)
+
+    w1 = _month_row(panel, "W1", "2025-01")
+    assert w1["resolved_markets_count"] == 20
+    assert w1["cum_notional_usd"] == pytest.approx(12_000.0)
+    assert w1["active_within_31d"] is True
+    assert w1["shrunk_roi"] == pytest.approx(0.55)
+    assert w1["shrunk_clv"] == pytest.approx(0.04)
+    assert w1["a2_scalable_sharp"] is True
+    assert w1["a3_whale_sharp"] is False
+    assert w1["roi_only"] is True
+    assert w1["clv_only"] is True
+
+    # W3 breaks even: it is active with $12k behind it, so it is a cohort
+    # member the panel must carry even though it never reaches the top two.
+    w3 = _month_row(panel, "W3", "2025-01")
+    assert w3["active_10k"] is True
+    assert w3["shrunk_roi"] == pytest.approx(0.15)
+
+    payload = build_monthly_leaderboards(
+        tape_path=forward_fixture["tape"],
+        settlement_path=forward_fixture["settlement"],
+        top_k=2,
+        write=False,
+    )
+    january = next(
+        month for month in payload["months"] if month["month"] == "2025-01"
+    )
+    board = [row["wallet"] for row in january["leaderboards"]["shrunk_roi"]]
+    assert board == ["W1", "W4"]
+    assert "W3" not in board
+    assert w3["active_10k"] is True
+
+    # And the same wallet's panel row agrees with the leaderboard exactly.
+    board_w1 = next(
+        row for row in january["leaderboards"]["shrunk_roi"] if row["wallet"] == "W1"
+    )
+    assert board_w1["shrunk_roi"] == pytest.approx(w1["shrunk_roi"])
+    assert board_w1["shrunk_clv"] == pytest.approx(w1["shrunk_clv"])
+    assert board_w1["total_notional_usd"] == pytest.approx(w1["cum_notional_usd"])
+    assert board_w1["is_a2_scalable_sharp"] is True
+    assert board_w1["active_within_31d"] is True
+
+
+def test_panel_is_point_in_time_at_the_second_month_end(forward_fixture: dict) -> None:
+    panel = _panel(forward_fixture)
+    february = _month_row(panel, "W1", "2025-02")
+    # The February losses are cumulative, not a reset.
+    assert february["resolved_markets_count"] == 40
+    assert february["cum_notional_usd"] == pytest.approx(24_000.0)
+    assert february["cum_pnl_usd"] == pytest.approx(0.0)
+    assert february["raw_roi"] == pytest.approx(0.0)
+    assert february["active_within_31d"] is True
+
+    # W2 last traded on 10 January: more than a month before 28 February.
+    w2 = _month_row(panel, "W2", "2025-02")
+    assert w2["active_within_31d"] is False
+    assert w2["active_10k"] is False
+    assert w2["a2_scalable_sharp"] is False
+
+
+# ---------------------------------------------------------------------------
+# Forward returns
+# ---------------------------------------------------------------------------
+
+
+def test_forward_roi_uses_only_fills_after_the_month_end(forward_fixture: dict) -> None:
+    panel = _panel(forward_fixture)
+    forward = forward_returns(panel, forward_fixture["tape"])
+
+    row = forward.filter(
+        (pl.col("wallet") == "W1")
+        & (pl.col("month_index") == panel["month_index"].min())
+        & (pl.col("cohort") == "a2_scalable_sharp")
+    ).to_dicts()
+    assert len(row) == 1
+    entry = row[0]
+    # Twenty February fills of $600 each, every one a total loss.  The twenty
+    # January fills settle before the cutoff and must not enter the window.
+    assert entry["forward_fills"] == 20
+    assert entry["forward_notional_usd"] == pytest.approx(12_000.0)
+    assert entry["forward_pnl_usd"] == pytest.approx(-12_000.0)
+    assert entry["forward_roi"] == pytest.approx(-1.0)
+    assert entry["forward_clv"] == pytest.approx(0.0)
+    assert entry["forward_window_end"] == datetime(
+        2025, 2, 28, 23, 59, 59, 999999, tzinfo=timezone.utc
+    )
+
+
+def test_empty_forward_window_stays_null(forward_fixture: dict) -> None:
+    panel = _panel(forward_fixture)
+    forward = forward_returns(panel, forward_fixture["tape"])
+
+    last_month = panel["month_index"].max()
+    rows = forward.filter(
+        (pl.col("wallet") == "W1")
+        & (pl.col("month_index") == last_month)
+        & (pl.col("cohort") == "active_10k")
+    ).to_dicts()
+    assert len(rows) == 1
+    entry = rows[0]
+    assert entry["forward_fills"] == 0
+    assert entry["forward_notional_usd"] is None
+    assert entry["forward_pnl_usd"] is None
+    assert entry["forward_roi"] is None
+    assert entry["forward_clv"] is None
+    assert entry["forward_window_end"] == datetime(
+        2025, 3, 31, 23, 59, 59, 999999, tzinfo=timezone.utc
+    )
+
+
+def test_forward_frame_is_one_row_per_wallet_month_and_cohort(
+    forward_fixture: dict,
+) -> None:
+    panel = _panel(forward_fixture)
+    forward = forward_returns(panel, forward_fixture["tape"])
+
+    keys = forward.select("wallet", "month_index", "cohort")
+    assert keys.height == keys.unique().height
+    assert set(forward["cohort"].unique().to_list()).issubset(set(COHORT_NAMES))
+
+    # Cohort membership is exactly the panel's flags for the same month.
+    january = panel.filter(pl.col("month_index") == panel["month_index"].min())
+    expected = {
+        (row["wallet"], name)
+        for row in january.to_dicts()
+        for name in COHORT_NAMES
+        if row[name]
+    }
+    observed = {
+        (row["wallet"], row["cohort"])
+        for row in forward.filter(pl.col("month_index") == panel["month_index"].min())
+        .to_dicts()
+    }
+    assert observed == expected
+
+
+def test_a_two_month_horizon_widens_the_window(forward_fixture: dict) -> None:
+    panel = _panel(forward_fixture)
+    forward = forward_returns(panel, forward_fixture["tape"], horizon_months=2)
+    entry = forward.filter(
+        (pl.col("wallet") == "W1")
+        & (pl.col("month_index") == panel["month_index"].min())
+        & (pl.col("cohort") == "a2_scalable_sharp")
+    ).to_dicts()
+    assert len(entry) == 1
+    assert entry[0]["forward_fills"] == 20
+    assert entry[0]["forward_roi"] == pytest.approx(-1.0)
+    assert entry[0]["forward_window_end"] == datetime(
+        2025, 3, 31, 23, 59, 59, 999999, tzinfo=timezone.utc
+    )
+    keys = forward.select("wallet", "month_index", "cohort")
+    assert keys.height == keys.unique().height
+
+
+def test_no_eligible_wallet_keeps_the_frozen_schemas(forward_fixture: dict) -> None:
+    thin_tape = forward_fixture["tape"].filter(
+        pl.col("condition_id").is_in(["c01", "c02", "c03"])
+    )
+    panel = build_wallet_month_panel(
+        tape_path=thin_tape, settlement_path=forward_fixture["settlement"]
+    )
+    assert panel.height == 0
+    assert panel.columns == list(PANEL_COLUMNS)
+
+    forward = forward_returns(panel, thin_tape)
+    assert forward.height == 0
+    assert forward.columns == list(FORWARD_COLUMNS)
+
+
+def test_a_wallet_without_observable_clv_is_never_sharp(forward_fixture: dict) -> None:
+    panel = _panel(forward_fixture)
+    w4 = _month_row(panel, "W4", "2025-01")
+    assert w4["raw_clv"] is None
+    assert w4["shrunk_clv"] is None
+    assert w4["a2_scalable_sharp"] is False
+    assert w4["a3_whale_sharp"] is False
+    assert w4["clv_only"] is False
+    # Positive ROI and enough notional still make it an ordinary active cohort
+    # member — the missing CLV vetoes the sharp rules only.
+    assert w4["roi_only"] is True
+    assert w4["active_10k"] is True
+
+
+# ---------------------------------------------------------------------------
+# Determinism and ablation
+# ---------------------------------------------------------------------------
+
+
+def test_random_and_exclusion_ablations_are_deterministic(
+    forward_fixture: dict,
+) -> None:
+    first = _panel(forward_fixture)
+    second = _panel(forward_fixture)
+    assert_frame_equal(first, second)
+
+    january = first.filter(pl.col("month_index") == first["month_index"].min())
+    sampled = january.filter(pl.col("random_active"))["wallet"].to_list()
+    pool = january.filter(pl.col("active_10k"))["wallet"].to_list()
+    assert set(sampled).issubset(set(pool))
+    assert len(sampled) == 1  # 20% of four, at least one
+    assert RANDOM_SEED == 20261201
+
+    forward_a = forward_returns(first, forward_fixture["tape"])
+    forward_b = forward_returns(second, forward_fixture["tape"])
+    assert_frame_equal(forward_a, forward_b)
+
+    dropped = exclude_top_wallets(forward_a, n=1)
+    dropped_again = exclude_top_wallets(forward_b, n=1)
+    assert_frame_equal(dropped, dropped_again)
+    # W1 is the only member with a non-null forward PnL, and it is a loss of
+    # -$12,000: the ranking is by value, never by magnitude.
+    assert "W1" not in dropped["wallet"].unique().to_list()
+    assert forward_a.filter(pl.col("wallet") == "W1").height > 0
+
+    # n = 0 is a no-op and the frame is unchanged.
+    assert_frame_equal(exclude_top_wallets(forward_a), forward_a)
+
+
+def test_exclusion_ignores_null_forward_pnl(forward_fixture: dict) -> None:
+    panel = _panel(forward_fixture)
+    forward = forward_returns(panel, forward_fixture["tape"])
+    # Dropping the only wallet with a real number must leave the nulls alone.
+    dropped = exclude_top_wallets(forward, n=1)
+    remaining = forward.filter(pl.col("wallet") != "W1")
+    assert_frame_equal(dropped, remaining)
+    # Every surviving row is still a member that has not scored anything yet.
+    assert dropped["forward_pnl_usd"].null_count() == dropped.height
+    assert dropped.height < forward.height
+
+
+def test_horizon_and_input_validation(forward_fixture: dict) -> None:
+    panel = _panel(forward_fixture)
+    with pytest.raises(ValueError):
+        forward_returns(panel, forward_fixture["tape"], horizon_months=0)
+    with pytest.raises(ValueError):
+        forward_returns(panel.drop("active_10k"), forward_fixture["tape"])
+    with pytest.raises(ValueError):
+        exclude_top_wallets(forward_returns(panel, forward_fixture["tape"]), by="nope")
+    with pytest.raises(ValueError):
+        exclude_top_wallets(
+            forward_returns(panel, forward_fixture["tape"]), n=-1
+        )
+    assert _month_row_or_none(panel, "W1", "2024-12") is None

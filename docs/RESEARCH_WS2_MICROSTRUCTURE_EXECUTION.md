@@ -3,7 +3,12 @@
 Status: research report (evidence + specification). Not a trading recommendation.
 Every number below is computed from the tape by
 `scripts/build_trader_microstructure.py` and stored, with its data version, in
-`var/factors/trader_microstructure.json` (worktree-local artifact, not committed).
+`var/factors/trader_microstructure.json` (worktree-local artifact, not committed;
+the builder writes it atomically and puts no wall clock, elapsed time or RSS in
+it, so two runs over the same tape produce a byte-identical file — those go to
+stdout). Cells that collapse several stored cells — the `all` rows, the phase
+rows, any cell summed over tokens or phases — are sums or ratios of the stored
+cells they name, never an independent estimate.
 Where the data cannot support a figure the entry says **not available**.
 
 ## 1. Scope, source and provenance
@@ -17,13 +22,13 @@ Where the data cannot support a figure the entry says **not available**.
 | Time coverage | 2024-10-08T15:52:23Z … 2026-10-04T23:59:28Z |
 | Phases (fills) | `pre_match` 3,980,299 · `in_play` 3,369,006 · `post_match` 269,342 · `unknown` 145,168 |
 | Settlement reference present | 7,759,117 of 7,763,815 fills (99.94 %) |
-| L2 book cache | `/root/FundedBetBacktesting/data/cache/orderbooks_compact` (read-only, see §6) |
+| L2 book cache | `/root/FundedBetBacktesting/data/cache/orderbooks_compact` (read-only, see §7) |
 
 The tape's phase vocabulary is `pre_match | in_play | post_match | unknown`
 (`backend/data/factors/tape.py:PHASES`); `unknown` means no lifecycle row, never
 an inferred phase.
 
-Reproduce (≈90 s wall, 2.3 GB peak RSS on this host):
+Reproduce (≈76 s wall, 2.3 GB peak RSS on this host):
 
 ```bash
 uv run python scripts/build_trader_microstructure.py \
@@ -41,6 +46,11 @@ statistic below is an exact aggregate over all 15.5 M rows.
   500 k-row batch, then merged by summing group numerators/denominators and
   recomputing ratios. Merging sums is exact because every module returns
   per-group sums; no mean is averaged.
+* **Band reconciliation** is read off the same two exec_price-banded ROI frames
+  the regime tables use (`band_key: exec_price`), so its `in_band` notional *is*
+  that band's ROI denominator. The `price_yes`-banded reconciliation the module
+  returns is kept as `price_band_reconciliation_price_yes` and is **not** used
+  for the band decision (§6).
 * **Pass B** (one scan): the tape is partitioned into 11 frames of *whole*
   conditions (1.41 M rows mean) so `compute_markouts`
   (`markouts.py:258`) computes forward prints inside one bounded frame; the
@@ -85,9 +95,17 @@ the same trade from the other side; it is reported separately because the
 | maker | >0.95 | 222.9 M | −0.02 M | **−0.01 %** | 517,731 |
 | maker | all | 1,115.2 M | +4.87 M | +0.44 % | 7,763,815 |
 
-The mid band carries 47.3 % of all notional and is the only *large* band with a
+The mid band carries 47.2 % of all notional and is the only *large* band with a
 material maker edge; the long-shot band `(0.05,0.30)` is the largest loser for
 the maker (−13.1 % on $66.1 M) and the largest winner for the taker.
+
+*Coverage of the `Fills` column:* notional, PnL and ROI cover only **resolved,
+side-known** fills — 7,759,117 of the 7,763,815 fills (99.94 %); 4,698 fills
+(0.06 %) have no `token_settlement` and are excluded from the money columns, and
+`n_unknown_side` is 0 in every cell (no fill lacks a side). The `Fills` column
+counts *every* fill in the cell, so it is 4,698 larger than the population the
+notional and ROI are computed over, in total. Both counters are stored per cell
+(`n_resolved`, `n_unresolved`, `n_unknown_side`) in `regime_roi`.
 
 ### 3.2 By phase
 
@@ -97,6 +115,12 @@ the maker (−13.1 % on $66.1 M) and the largest winner for the taker.
 | maker | in_play | 299.7 M | −0.19 M | **−0.06 %** | 3,369,006 |
 | maker | post_match | 136.4 M | +0.71 M | +0.52 % | 269,342 |
 | maker | unknown | 13.0 M | +0.14 M | +1.04 % | 145,168 |
+
+The same coverage note as §3.1 applies: `Fills` counts every fill, the money
+columns cover the resolved, side-known subset. The 4,698 unresolved fills split
+2,589 `pre_match` and 2,109 `unknown`, with none in `in_play` or `post_match`;
+per band they are 2,553 in the mid band and 994 / 921 / 153 / 77 in
+`(0.05,0.30)`, `(0.65,0.95]`, `>0.95` and `≤0.05`.
 
 ### 3.3 The mid band is phase- and token-dependent
 
@@ -170,8 +194,8 @@ buy volume): mean `I = −0.370`; **45.31 % of buckets are pure NO-buy (I = −1
 and **19.08 % are pure YES-buy (I = +1)**. Quantiles are therefore degenerate at
 the bottom: q25 = −1.000, q50 = −0.959, q75 = +0.499. The quartile split below
 uses those empirical thresholds; **q3 is wide** (from ≈−0.96 to +0.50) and
-contains 4.7 M of the 7.8 M maker fills — read q1/q2/q4 as the informative
-tails, not as equal-mass bins.
+contains 5,213,633 of the 7,763,815 maker fills (67.2 %: 2,978,106 NO +
+2,235,527 YES) — read q1/q2/q4 as the informative tails, not as equal-mass bins.
 
 Maker fills matched to the **previous** bucket's imbalance (`lag_buckets=1`).
 `lagI` is the mean lagged imbalance of the cell; `e60`, `e1h`, `e_settle` are
@@ -195,9 +219,12 @@ mean signed edges.
 were true, ordering maker fills by the *preceding* flow would leave the
 settlement edge flat. It does not:
 
-* NO maker settlement edge falls monotonically as flow turns YES-heavy:
-  +1.45 pp (q2) → +1.77 pp (q3) → **−0.01 pp** (q4).
-* YES maker settlement edge rises with YES-heavy flow: −1.70 pp (q2) →
+* NO maker settlement edge peaks in the middle of the flow distribution and
+  collapses when flow turns YES-heavy: +0.85 pp (q1) → +1.45 pp (q2) → +1.77 pp
+  (q3) → **−0.01 pp** (q4). It is not monotone in the quantile; the sign flip at
+  q4 is the point.
+* YES maker settlement edge is negative everywhere flow is NO-heavy and turns
+  positive only in the YES-heavy tail: −0.95 pp (q1) → −1.70 pp (q2) →
   −0.54 pp (q3) → **+0.49 pp** (q4).
 * The NO−YES spread by quartile is 3.15 pp (q2), 2.31 pp (q3), −0.50 pp (q4) —
   it changes sign exactly where the flow changes sign.
@@ -219,33 +246,54 @@ experiment, not something this artifact can answer.
 
 ## 6. Q4 — Band reconciliation: 0.30–0.65 vs 0.35–0.65
 
-`reconcile_price_bands` over taker fills, banded on the market's YES
-probability, edges inclusive (`imbalance.py:257-338`).
+Both definitions are banded on **one key: each fill's own traded-token
+`exec_price`** — the `_price_band` predicate of `markouts.py:303-323`, which is
+what `roi_by_regime` and every markout table in §3–§4 use. A NO fill is banded
+on the price its trader actually paid, never on the market's YES probability:
+for a NO token `price_yes = 1 − exec_price`, so a `price_yes` partition moves
+the same fill to a different band. The reconciliation is read off the same two
+exec_price-banded ROI frames as §3 (artifact key `price_band_reconciliation`,
+`band_key: exec_price`), so the `in_band` notional below *is* that band's ROI
+denominator — one population, one key, no re-banding.
 
-| Definition | Slice | Notional (USD) | Share of notional | Fills |
+| Definition | Slice | Notional (USD) | Share | Fills |
 |---|---|---:|---:|---:|
-| 0.30–0.65 | in band | 527.6 M | **47.30 %** | 3,318,208 |
-| 0.30–0.65 | out of band | 587.8 M | 52.70 % | 4,445,607 |
-| 0.35–0.65 | in band | 482.1 M | **43.23 %** | 2,859,144 |
-| 0.35–0.65 | out of band | 633.3 M | 56.77 % | 4,904,671 |
+| 0.30–0.65 `[0.30, 0.65]` | in band | 526.9 M | **47.24 %** | 3,281,223 |
+| 0.30–0.65 | out of band | 588.4 M | 52.76 % | 4,482,592 |
+| 0.35–0.65 `(0.35, 0.65]` | in band | 470.7 M | **42.20 %** | 2,774,110 |
+| 0.35–0.65 | out of band | 644.6 M | 57.80 % | 4,989,705 |
 
-The 0.30→0.35 strip is worth **$45.5 M of notional and 459,064 fills** (the
-difference of the two in-band rows). It is not neutral for returns. Re-running
-the regime ROI on the narrower band (artifact key `regime_roi_alt_band`) gives
-maker ROI **+2.01 %** on $470.7 M versus **+3.28 %** on $526.9 M for the frozen
-0.30–0.65 band; in play the narrow band gives +0.39 % versus +0.77 %, pre-match
-+2.34 % versus +3.65 %.
+The strip between the two in-band rows is **$56.2 M and 507,113 taker fills**
+(10.7 % of the base band's notional). It is a population in its own right — base
+band minus narrow band on the same key, not an inferred remainder — and its
+maker ROI (artifact `core_band_strip`) is higher than either band it is built
+from:
 
-Two disclosures for that comparison: the alternative partition is
-`(0.35, 0.65]` (open on the low side), so 86,709 fills worth $10.29 M at exactly
-`price_yes = 0.35` fall outside it while the reconciliation counts them inside;
-and the alternative figures come from a second `roi_by_regime` call with the same
-bands/phases/token split, recorded in the artifact, not from a resampled subset.
+| Scope | 0.30–0.65 maker ROI | 0.35–0.65 maker ROI | Strip `[0.30,0.35]` notional | Strip PnL | Strip maker ROI | Strip fills |
+|---|---:|---:|---:|---:|---:|---:|
+| all phases | +3.28 % | +2.01 % | 56.2 M | +7.84 M | **+13.95 %** | 507,113 |
+| pre_match | +3.65 % | +2.34 % | 46.4 M | +6.81 M | **+14.69 %** | 305,083 |
+| in_play | +1.28 % | +0.39 % | 9.3 M | +0.80 M | **+8.59 %** | 192,640 |
 
-**Conclusion for the P0 band decision**: the wider 0.30–0.65 band keeps $45.5 M
-(8.6 % of the mid-band notional) that roughly doubles the in-play maker return
-and adds 1.3 pp pre-match. Choosing 0.35–0.65 would discard the more profitable
-lower half of the core band rather than trimming noise.
+Boundary counts on that key: **47,127** taker fills ($2.59 M) print at exactly
+`exec_price = 0.30` and **85,034** ($11.41 M) at exactly `0.35` — 132,161 fills
+and $14.0 M that every boundary convention has to place explicitly. The base
+band is closed at both ends; the alternative is open on its low edge. So the
+0.30 prints are inside the base band and outside the alternative, and the 0.35
+prints are inside the base band and dropped from the alternative by the open
+edge. (The `price_yes`-keyed reconciliation the module returns — kept as
+`price_band_reconciliation_price_yes` for audit only — reports 86,709 fills and
+$10.29 M at `price_yes = 0.35`. That is a different fill set, which is exactly
+why it cannot be compared against an `exec_price`-banded ROI.)
+
+**Conclusion for the P0 band decision**: 0.35–0.65 keeps 89.3 % of the base
+band's notional, but it gives up 45.3 % of the base band's maker PnL and 72.7 %
+of its in-play maker PnL. The strip `[0.30,0.35]` earns +13.95 % all phases,
++14.69 % pre-match and +8.59 % in play, so the wider band does not merely scale
+an edge: it adds the most profitable price slice of the core band. Choosing
+0.35–0.65 would discard that slice, not trim noise. Limit of the claim: these
+are gross, settlement-held returns; the maker side is not reachable by crossing
+the spread (§8.4).
 
 ## 7. Q5 — L2 book coverage and what it can support
 
@@ -310,8 +358,17 @@ gaps found while reading it: `resolve_profile` is called without
 `venue_fee_bps` (`backend/engine/runner.py:144`), so the fee resolves to the
 `0.0` default (`execution.py:142`) unless a run sets `fee_bps` explicitly —
 Polymarket's fee is therefore **assumed zero, nowhere justified**; and the book
-walk prices impact as `(VWAP − mid) / mid` but records no partial fills beyond
-the depth cap, so an order larger than the visible book is silently clipped.
+walk prices impact as `(VWAP − mid) / mid` and *does* record partial fills
+(`last_filled_quantity` / `last_unfilled_quantity`, `execution.py:644-660`), so
+an order larger than the visible book fills only to the visible depth and the
+remainder is recorded as unfilled rather than silently clipped. What it still
+cannot do is the maker half of the problem: it holds no queue position and has
+no quote or cancel data, so it cannot say whether a resting order at that level
+would have been ahead of or behind the prints that consumed it, and the
+unfilled remainder is never rested or retried — a partial fill is an end state,
+not a working order. The two quantities are also recorded on the model but not
+surfaced in `diagnostics()` (`execution.py:536-546`), so a run cannot yet report
+its own fill ratio.
 
 ### 8.2 What a realistic maker/queue model must include
 
@@ -326,8 +383,11 @@ the depth cap, so an order larger than the visible book is silently clipped.
    fill rate moves the result by more than the whole edge.
 3. **Fill probability and partial fills** — a resting bid at the best bid is
    filled only when a seller crosses it; the model must decide, per print,
-   how much of the print was available to us given queue position, and record
-   partial fills. Required output: filled quantity per order, not a boolean.
+   how much of the print was available to us given queue position. Required
+   output: filled quantity per order, not a boolean. The shipped taker model
+   already records the quantity from visible depth (`last_filled_quantity`);
+   the maker model must additionally attribute it to specific prints through
+   queue position.
 4. **Cancel / replace** — maker strategies must be able to reprice. The tape has
    **no quote or cancel events**; cancel/replace therefore has to be driven by
    the strategy's own decision clock, with the cost of stale quotes expressed
@@ -401,9 +461,12 @@ effect. Neither is available here — that is the open question, not a settled
 result.
 
 **H4 — "the 0.35–0.65 band is a safe narrowing of 0.30–0.65".**
-*Falsified for returns, neutral for volume.* It keeps 91.4 % of the notional
-($482.1 M of $527.6 M) but cuts the maker ROI from +3.28 % to +2.01 % and the
-in-play ROI from +0.77 % to +0.39 % (§6). The cut strip is the profitable part.
+*Falsified for returns, neutral for volume.* On the same `exec_price` key it
+keeps 89.3 % of the notional ($470.7 M of $526.9 M) but gives up 45.3 % of the
+maker PnL and cuts the maker ROI from +3.28 % to +2.01 %, the pre-match ROI from
++3.65 % to +2.34 % and the in-play ROI from +1.28 % to +0.39 % (§6). The cut
+strip `[0.30,0.35]` is itself the most profitable slice (+13.95 % maker ROI on
+$56.2 M), so the narrowed band discards the profitable part rather than noise.
 
 **H5 — "book data is sufficient for a maker simulator".**
 *Falsified for pre-2026 and coarse even where present.* Half the conditions and

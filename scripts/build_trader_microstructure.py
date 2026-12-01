@@ -12,7 +12,9 @@ full trader tape and writes one JSON artifact under ``var/factors/``:
   60 s is worse than the fill;
 * order-flow imbalance — the full ``flow_imbalance`` series (1 h buckets) and
   maker-fill outcomes by the previous bucket's imbalance quartile;
-* band reconciliation — 0.30–0.65 vs 0.35–0.65 notional and fill shares;
+* band reconciliation — 0.30–0.65 vs 0.35–0.65 notional, fill and ROI shares,
+  both definitions banded on the *same* key (the fill's own ``exec_price``), plus
+  the 0.30→0.35 strip as its own population;
 * book coverage — L2 snapshot months, condition overlap with the tape and gaps.
 
 Memory policy: the tape is never materialised whole.  Two streaming passes read
@@ -23,13 +25,17 @@ Aggregates are merged across batches, so every group statistic is exact over
 all rows — no sampling anywhere.
 
 The tape is opened read-only.  Only ``var/factors/trader_microstructure.json``
-under this checkout is written.
+under this checkout is written, atomically (temp file + ``os.replace``).  The
+file is a pure function of (tape, args, code): no wall clock, no elapsed time
+and no RSS enters it — those go to stdout — so two runs over the same tape
+produce a byte-identical artifact.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -55,6 +61,7 @@ from backend.data.microstructure.markouts import (  # noqa: E402
     MARKOUT_WINDOWS_S,
     PRICE_BAND_EDGES,
     SETTLEMENT_LABEL,
+    _band_labels,
     _price_band,
     compute_markouts,
     roi_by_regime,
@@ -68,6 +75,22 @@ PARTITION_ROWS = 1_500_000
 #: Alternative core-band edges for the 0.35–0.65 ROI comparison.  The band
 #: partition is open on its low side, so this band is ``(0.35, 0.65]``.
 ALT_BAND_EDGES: tuple[float, ...] = (0.05, 0.35, 0.65, 0.95)
+
+#: The one key both sides of the core-band comparison are banded on: each fill's
+#: own traded-token ``exec_price``.  ``roi_by_regime`` bands on it, every markout
+#: table bands on it, and it is the only key on which a NO fill lands at the
+#: price the trader actually paid (``price_yes`` puts a NO fill at ``1 - p``).
+BAND_KEY = "exec_price"
+
+#: Mid-band labels the two band partitions produce for that key.  Index 2 is the
+#: core band in both ``[≤e0, e1, e2, e3]`` partitions.
+BASE_MID_BAND_LABEL: str = _band_labels(PRICE_BAND_EDGES)[2]
+ALT_MID_BAND_LABEL: str = _band_labels(ALT_BAND_EDGES)[2]
+
+#: Fill prices that sit exactly on a core-band edge, counted for both
+#: definitions: 0.30 is inside the base band and outside the alternative one,
+#: 0.35 is inside the base band and open-edge-excluded from the alternative.
+BAND_BOUNDARY_PRICES: tuple[float, ...] = (0.30, 0.35)
 
 #: Columns the ROI / imbalance / band pass needs from the tape.
 _PASS_A_COLUMNS = [
@@ -232,6 +255,206 @@ def _merge_imbalance(frames: list[pl.DataFrame]) -> pl.DataFrame:
     )
 
 
+# ---------------------------------------------------------------------------
+# Core-band reconciliation and the 0.30→0.35 strip, all on one key
+# ---------------------------------------------------------------------------
+
+#: Role the notional reconciliation counts.  Only the taker row of each fill
+#: enters it, so every fill is counted once (maker and taker mirror each other).
+_REPORT_ROLE = "taker"
+
+
+def _sum_roi(
+    frame: pl.DataFrame,
+    *,
+    label: str | None = None,
+    phase: str | None = None,
+    role: str = _REPORT_ROLE,
+) -> dict[str, Any]:
+    """Sums one slice of a merged ROI frame: a :func:`roi_by_regime` output.
+
+    ``label``/``phase``/``role`` are the slice keys; ``None`` means "every
+    value".  ``pnl_usd`` is ``None`` — not ``0`` — when the slice holds no
+    priced fill, matching the module's own convention.
+    """
+    part = frame.filter(pl.col("role") == role)
+    if label is not None:
+        part = part.filter(pl.col("price_band") == label)
+    if phase is not None:
+        part = part.filter(pl.col("phase") == phase)
+    priced = part["pnl_usd"].drop_nulls()
+    return {
+        "notional_usd": float(part["notional_usd"].sum() or 0.0),
+        "pnl_usd": float(priced.sum()) if priced.len() else None,
+        "n_fills": int(part["n_fills"].sum()),
+        "n_resolved": int(part["n_resolved"].sum()),
+        "n_unknown_side": int(part["n_unknown_side"].sum()),
+    }
+
+
+def _share(part: int | float, whole: int | float) -> float | None:
+    return float(part) / float(whole) if whole else None
+
+
+def _roi(pnl: float | None, notional: float) -> float | None:
+    return pnl / notional if (pnl is not None and notional > 0.0) else None
+
+
+def band_reconciliation(
+    roi: pl.DataFrame, alt_roi: pl.DataFrame
+) -> list[dict[str, Any]]:
+    """Core-band notional share for both definitions, banded on ``BAND_KEY``.
+
+    Both definitions are read off the *same* two exec_price-banded ROI frames
+    the regime tables use, so the ``in_band`` notional here **is** the ROI
+    denominator for that band.  No second population, no second key: the
+    earlier ``price_yes`` reconciliation banded NO fills at ``1 - exec_price``
+    and therefore counted a different set of fills at every boundary.
+    """
+    definitions = (
+        (
+            "0.30-0.65",
+            float(PRICE_BAND_EDGES[1]),
+            float(PRICE_BAND_EDGES[2]),
+            True,
+            True,
+            BASE_MID_BAND_LABEL,
+            roi,
+        ),
+        (
+            "0.35-0.65",
+            float(ALT_BAND_EDGES[1]),
+            float(ALT_BAND_EDGES[2]),
+            False,
+            True,
+            ALT_MID_BAND_LABEL,
+            alt_roi,
+        ),
+    )
+    rows: list[dict[str, Any]] = []
+    for name, low, high, low_inside, high_inside, label, frame in definitions:
+        inside = _sum_roi(frame, label=label)
+        total = _sum_roi(frame)
+        outside = {
+            "notional_usd": total["notional_usd"] - inside["notional_usd"],
+            "pnl_usd": (
+                None
+                if total["pnl_usd"] is None and inside["pnl_usd"] is None
+                else (total["pnl_usd"] or 0.0) - (inside["pnl_usd"] or 0.0)
+            ),
+            "n_fills": total["n_fills"] - inside["n_fills"],
+            "n_resolved": total["n_resolved"] - inside["n_resolved"],
+            "n_unknown_side": total["n_unknown_side"] - inside["n_unknown_side"],
+        }
+        for band, part, part_notional in (
+            ("in_band", inside, inside["notional_usd"]),
+            ("out_of_band", outside, outside["notional_usd"]),
+        ):
+            rows.append(
+                {
+                    "band_key": BAND_KEY,
+                    "band_definition": name,
+                    "band_low": low,
+                    "band_high": high,
+                    "low_inclusive": low_inside,
+                    "high_inclusive": high_inside,
+                    "price_band": band,
+                    "notional_usd": round(part_notional, 2),
+                    "notional_share": _share(part_notional, total["notional_usd"]),
+                    "pnl_usd": part.get("pnl_usd"),
+                    "roi": _roi(part.get("pnl_usd"), part_notional),
+                    "n_fills": part["n_fills"],
+                    "n_resolved": part["n_resolved"],
+                    "n_unknown_side": part["n_unknown_side"],
+                }
+            )
+    return rows
+
+
+def core_band_strip(roi: pl.DataFrame, alt_roi: pl.DataFrame) -> dict[str, Any]:
+    """The 0.30→0.35 strip as its own population, on ``BAND_KEY``.
+
+    The base mid band ``[0.30, 0.65]`` is a strict superset of the alternative
+    ``(0.35, 0.65]`` on the same key, so the strip is exactly the difference of
+    the two band sums: its notional, its PnL and its fills, not an inferred
+    remainder.  Reported per scope so the in-play claim is checkable.
+    """
+    scopes = (("all", None), ("pre_match", "pre_match"), ("in_play", "in_play"))
+    rows: list[dict[str, Any]] = []
+    for scope, phase in scopes:
+        for role in ("maker", "taker"):
+            base = _sum_roi(roi, label=BASE_MID_BAND_LABEL, phase=phase, role=role)
+            alt = _sum_roi(alt_roi, label=ALT_MID_BAND_LABEL, phase=phase, role=role)
+            strip_notional = base["notional_usd"] - alt["notional_usd"]
+            strip_pnl = (
+                None
+                if base["pnl_usd"] is None and alt["pnl_usd"] is None
+                else (base["pnl_usd"] or 0.0) - (alt["pnl_usd"] or 0.0)
+            )
+            rows.append(
+                {
+                    "scope": scope,
+                    "role": role,
+                    "base_band": BASE_MID_BAND_LABEL,
+                    "alt_band": ALT_MID_BAND_LABEL,
+                    "base_notional_usd": round(base["notional_usd"], 2),
+                    "base_pnl_usd": base["pnl_usd"],
+                    "base_roi": _roi(base["pnl_usd"], base["notional_usd"]),
+                    "base_fills": base["n_fills"],
+                    "alt_notional_usd": round(alt["notional_usd"], 2),
+                    "alt_pnl_usd": alt["pnl_usd"],
+                    "alt_roi": _roi(alt["pnl_usd"], alt["notional_usd"]),
+                    "alt_fills": alt["n_fills"],
+                    "strip_notional_usd": round(strip_notional, 2),
+                    "strip_pnl_usd": strip_pnl,
+                    "strip_roi": _roi(strip_pnl, strip_notional),
+                    "strip_fills": base["n_fills"] - alt["n_fills"],
+                }
+            )
+    return {
+        "band_key": BAND_KEY,
+        "base_band": BASE_MID_BAND_LABEL,
+        "alt_band": ALT_MID_BAND_LABEL,
+        "rows": rows,
+    }
+
+
+def boundary_counts(batch: pl.DataFrame) -> dict[str, dict[str, float]]:
+    """Taker fills printed exactly on a core-band edge, per banding key.
+
+    ``exec_price`` is the comparison key and the authoritative count; the
+    ``price_yes`` entries are carried alongside so the two definitions can be
+    audited against each other (they differ for every NO fill).
+    """
+    takers = batch.filter(pl.col("role").cast(pl.Utf8) == "taker")
+    out: dict[str, dict[str, float]] = {}
+    for key in ("exec_price", "price_yes"):
+        if key not in takers.columns:
+            continue
+        for edge in BAND_BOUNDARY_PRICES:
+            hit = takers.filter(pl.col(key).cast(pl.Float64) == edge)
+            out[f"{key}@{edge:.2f}"] = {
+                "fills": int(hit.height),
+                "notional_usd": float(
+                    hit["cost_usd"].cast(pl.Float64).abs().sum() or 0.0
+                ),
+            }
+    return out
+
+
+def _merge_boundary(
+    left: dict[str, dict[str, float]], right: dict[str, dict[str, float]]
+) -> dict[str, dict[str, float]]:
+    merged = {key: dict(value) for key, value in left.items()}
+    for key, value in right.items():
+        target = merged.setdefault(key, {"fills": 0, "notional_usd": 0.0})
+        target["fills"] = int(target["fills"]) + int(value["fills"])
+        target["notional_usd"] = float(target["notional_usd"]) + float(
+            value["notional_usd"]
+        )
+    return merged
+
+
 def pass_a(
     tape: Path,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame, dict[str, Any]]:
@@ -242,6 +465,7 @@ def pass_a(
     imbalance_frames: list[pl.DataFrame] = []
     boundary_fills = 0
     boundary_notional = 0.0
+    boundary: dict[str, dict[str, float]] = {}
     rows = 0
     for batch in iter_event_batches(tape, columns=columns):
         rows += batch.height
@@ -251,6 +475,7 @@ def pass_a(
         )
         band_frames.append(reconcile_price_bands(batch))
         imbalance_frames.append(flow_imbalance(batch, bucket_s=DEFAULT_BUCKET_S))
+        boundary = _merge_boundary(boundary, boundary_counts(batch))
         # Fills sitting exactly on the alternative band's lower edge, which the
         # band partition (open on the low side) leaves out of the alt mid band.
         edge = batch.filter(
@@ -270,8 +495,16 @@ def pass_a(
         "regime_groups": roi.height,
         "band_groups": bands.height,
         "imbalance_buckets": imbalance.height,
-        "alt_band_lower_edge_fills": boundary_fills,
-        "alt_band_lower_edge_notional_usd": round(boundary_notional, 2),
+        "band_key": BAND_KEY,
+        "band_boundary_fills": {
+            key: {
+                "fills": int(value["fills"]),
+                "notional_usd": round(value["notional_usd"], 2),
+            }
+            for key, value in sorted(boundary.items())
+        },
+        "legacy_price_yes_alt_lower_edge_fills": boundary_fills,
+        "legacy_price_yes_alt_lower_edge_notional_usd": round(boundary_notional, 2),
     }
     return roi, alt_roi, bands, imbalance, stats
 
@@ -679,11 +912,14 @@ def _book_coverage_api_check(index: Path, per_stratum: int = 2) -> dict[str, Any
             )
     finally:
         books_module._row_for = original
+    log(
+        f"book_coverage() API check: {len(results)} instruments"
+        f" in {time.monotonic() - started:.2f}s"
+    )
     return {
         "available": True,
         "sampled": len(results),
         "has_coverage": sum(1 for row in results if row["has_coverage"]),
-        "elapsed_s": round(time.monotonic() - started, 2),
         "results": results,
     }
 
@@ -727,7 +963,6 @@ def main(argv: list[str] | None = None) -> int:
 
     payload: dict[str, Any] = {
         "builder_version": BUILDER_VERSION,
-        "generated_at_utc": iso(int(time.time())),
         "data_version": meta.get("data_version"),
         "paths": {
             "tape": str(tape),
@@ -742,6 +977,8 @@ def main(argv: list[str] | None = None) -> int:
         "imbalance_bucket_s": DEFAULT_BUCKET_S,
         "partition_rows": args.partition_rows,
     }
+    # No wall clock and no process measurement enters the artifact: the same
+    # tape, config and code must produce a byte-identical file.
     log(f"tape={tape} rows={payload['tape_rows']:,} data_version={payload['data_version']}")
 
     roi, alt_roi, bands, imbalance, pass_a_stats = pass_a(tape)
@@ -749,10 +986,14 @@ def main(argv: list[str] | None = None) -> int:
     payload["regime_roi"] = _jsonable(roi)
     payload["regime_roi_alt_band"] = {
         "band_edges": list(ALT_BAND_EDGES),
-        "band_label": "(0.35,0.65]",
+        "band_label": ALT_MID_BAND_LABEL,
         "rows": _jsonable(alt_roi),
     }
-    payload["price_band_reconciliation"] = _jsonable(bands)
+    # Secondary, and deliberately not the band decision's basis: this module
+    # bands on the market's YES probability, so a NO fill lands at 1 - p.
+    payload["price_band_reconciliation_price_yes"] = _jsonable(bands)
+    payload["price_band_reconciliation"] = band_reconciliation(roi, alt_roi)
+    payload["core_band_strip"] = core_band_strip(roi, alt_roi)
 
     quantiles = imbalance_quantiles(imbalance, q=(0.25, 0.5, 0.75))
     if len(quantiles) < 3:
@@ -782,9 +1023,16 @@ def main(argv: list[str] | None = None) -> int:
         else {"skipped": True}
     )
 
-    payload["measurements"] = {"peak_rss_mb": rss_mb(), "elapsed_s": round(time.monotonic() - _STARTED, 1)}
-    args.out.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n")
-    log(f"wrote {args.out} ({args.out.stat().st_size / 1e6:.2f} MB) peak_rss={rss_mb():.0f} MB")
+    # Wall clock and process measurements stay in the log, never in the file.
+    log(
+        f"measurements: peak_rss_mb={rss_mb():.0f}"
+        f" elapsed_s={time.monotonic() - _STARTED:.1f}"
+    )
+    serialised = json.dumps(payload, indent=2, sort_keys=False) + "\n"
+    tmp = args.out.with_name(f".{args.out.name}.tmp")
+    tmp.write_text(serialised)
+    os.replace(tmp, args.out)
+    log(f"wrote {args.out} ({args.out.stat().st_size / 1e6:.2f} MB)")
     return 0
 
 

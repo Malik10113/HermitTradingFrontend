@@ -9,6 +9,9 @@ schemes, not about this module reproducing itself.
 
 from __future__ import annotations
 
+import json
+import math
+
 import numpy as np
 import polars as pl
 import pytest
@@ -209,6 +212,90 @@ def test_paired_month_uplift_rejects_non_boolean_flags() -> None:
 
     with pytest.raises(WalkforwardStatsError, match="must be a boolean column"):
         paired_month_uplift(panel, "month", "cohort_a", "cohort_b", "ret", min_months=1)
+
+
+def _uniform_paired_fixture(diff: float, *, months: int = 3) -> pl.DataFrame:
+    """``months`` paired months whose difference is exactly ``diff`` every time."""
+
+    month: list[str] = []
+    cohort_a: list[bool] = []
+    cohort_b: list[bool] = []
+    ret: list[float] = []
+    for index in range(months):
+        label = f"2026-{index + 1:02d}"
+        month += [label, label]
+        cohort_a += [True, False]
+        cohort_b += [False, True]
+        ret += [0.02 + diff, 0.02]
+    return pl.DataFrame(
+        {
+            "month": month,
+            "cohort_a": cohort_a,
+            "cohort_b": cohort_b,
+            "ret": ret,
+        }
+    )
+
+
+@pytest.mark.parametrize("diff", [0.01, -0.03])
+def test_paired_month_uplift_zero_spread_has_no_t_statistic(diff: float) -> None:
+    panel = _uniform_paired_fixture(diff)
+
+    result = paired_month_uplift(panel, "month", "cohort_a", "cohort_b", "ret", min_months=2)
+
+    # Zero spread -> no finite standard error, so no finite t.  Not 0, not inf.
+    assert result["t_stat"] is None
+    assert result["mean_diff_pp"] == pytest.approx(100.0 * diff, rel=1e-9)
+    assert result["n_months"] == 3.0
+    assert result["positive_month_rate"] == (1.0 if diff > 0.0 else 0.0)
+
+
+def test_paired_month_uplift_all_zero_differences() -> None:
+    panel = _uniform_paired_fixture(0.0)
+
+    result = paired_month_uplift(panel, "month", "cohort_a", "cohort_b", "ret", min_months=2)
+
+    assert result["mean_diff_pp"] == 0.0
+    assert result["t_stat"] is None
+    assert result["positive_month_rate"] == 0.0
+
+
+@pytest.mark.parametrize("diff", [0.01, 0.0, -0.03])
+def test_paired_month_uplift_result_is_json_safe(diff: float) -> None:
+    """Regression pin: no result may carry an ``Infinity``/``NaN`` literal."""
+
+    panel = _uniform_paired_fixture(diff)
+
+    result = paired_month_uplift(panel, "month", "cohort_a", "cohort_b", "ret", min_months=2)
+
+    encoded = json.dumps(result, allow_nan=False)
+    assert "Infinity" not in encoded
+    assert "NaN" not in encoded
+    assert json.loads(encoded)["t_stat"] is None
+
+
+def test_every_statistic_is_finite_or_null() -> None:
+    """Module-wide guarantee: the results never leak a non-finite float."""
+
+    results = [
+        clustered_bootstrap_ci(_correlated_panel(), "value", "cluster", n_boot=50, seed=3),
+        paired_month_uplift(
+            _uniform_paired_fixture(0.01), "month", "cohort_a", "cohort_b", "ret", min_months=2
+        ),
+        paired_month_uplift(
+            _uniform_paired_fixture(0.0), "month", "cohort_a", "cohort_b", "ret", min_months=2
+        ),
+        concentration_stats(
+            pl.DataFrame({"wallet": ["w1", "w2", "w3"], "pnl": [100.0, 0.0, 0.0]}),
+            "wallet",
+            "pnl",
+        ),
+    ]
+
+    for result in results:
+        for name, value in result.items():
+            assert value is None or math.isfinite(value), name
+        json.dumps(result, allow_nan=False)
 
 
 # ---------------------------------------------------------------------------

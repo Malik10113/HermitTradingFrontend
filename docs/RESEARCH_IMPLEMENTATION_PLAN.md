@@ -54,7 +54,17 @@ Additional falsifications the runs produced that the spec did not anticipate:
 3. **Phase `unknown` coverage** (1.87 % of rows, 81 tape matches without lifecycle):
    keep the explicit-unknown contract; never impute a phase.
 
-### P0-b — Statistical validation (WS1 follow-ups)
+### P0-d — Development loop and storage (build **before** P0-b)
+
+0d. **Build the dev-loop and storage spec first:** `docs/DEV_LOOP_SPEC.md`. Iteration on
+    factor work is limited by a 2m00s data+api test loop, per-test artifact rebuilds, and
+    all-or-nothing builder stages — not by build time. Rung 1 (zstd writer, session-scoped
+    fixtures, pytest-xdist, a working `--changed`) and rung 2 (sample profile, persisted
+    observations, golden contract test, `dev_check.sh`) land before P0-b so the
+    pre-registered test can be iterated on cheaply. Storage: zstd + pruned cache columns
+    take `var/factors` from 837 MB to ~310 MB with unchanged semantics.
+
+### P0-b — Statistical validation (WS1 follow-ups; gated on P0-d)
 
 4. **Pre-register the next test before running it.** The current A3 p = 0.0151 does not
    survive a 6-way correction and the thresholds were developed in-sample on the same

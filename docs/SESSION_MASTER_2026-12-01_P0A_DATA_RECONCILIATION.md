@@ -69,6 +69,8 @@ All non-orchestration work ran on `opencode-go/deepseek-v4.1-flash#high`.
 
 ## Unresolved / next actions
 
+- **P0-d first:** build `docs/DEV_LOOP_SPEC.md` (dev-loop + storage) before P0-b, so the
+  pre-registered walk-forward can be iterated on cheaply.
 - P0-b (pre-registered walk-forward) and P0-c (maker/queue simulator) remain the next
   plan items, in a fresh session.
 - Wire the new naked-sell telemetry into an artifact/UI consumer (opt-in decision), and

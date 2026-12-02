@@ -64,6 +64,9 @@ VERDICT_KEYS = {
     "window_mode",
     "trading_months",
     "excluded_months",
+    "partial_window_months",
+    "power_se",
+    "power_alpha",
     "holdout_month_ends",
     "evaluated_month_ends",
     "missing_forward_month_ends",
@@ -509,6 +512,26 @@ def test_verdict_reports_the_gap_aware_window_and_power(script) -> None:
 
     text = json.dumps(verdict, allow_nan=False)
     assert json.loads(text) == verdict
+
+
+def test_verdict_flags_a_window_that_outruns_the_tape(script) -> None:
+    document = _gap_spec_document()
+    months = list(GAP_MONTHS)
+    frame = _forward_frame(
+        {
+            "a2_scalable_sharp": [0.10 + 0.02 * (index % 3) for index in range(len(months))],
+            "active_10k": [0.05] * len(months),
+        },
+        months,
+    )
+    coverage = datetime(2026, 10, 5, 12, 0, tzinfo=timezone.utc)
+    verdict = script.verdict_block(document, frame, coverage_end=coverage)
+
+    # 2026-08's contiguous two-month window ends 2026-10-31, after the last
+    # fill; the 2026-05 gap-aware window ends 2026-09-30 and is complete.
+    assert verdict["partial_window_months"] == ["2026-08"]
+    assert verdict["power_se"] == "newey_west"
+    assert verdict["power_alpha"] == pytest.approx(0.025)
 
 
 def test_verdict_keeps_the_contiguous_default_when_unregistered(script) -> None:

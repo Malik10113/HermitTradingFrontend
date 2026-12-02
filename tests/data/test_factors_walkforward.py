@@ -633,6 +633,23 @@ def test_random_and_exclusion_ablations_are_deterministic(
     assert_frame_equal(exclude_top_wallets(forward_a), forward_a)
 
 
+def test_contiguous_forward_matches_the_frozen_base_fixture(
+    forward_fixture: dict,
+) -> None:
+    """The contiguous path stays byte-identical to the pre-gap-aware build."""
+    panel = _panel(forward_fixture)
+    forward = _forward(forward_fixture, panel)
+    expected = pl.read_parquet(
+        Path(__file__).parent / "fixtures" / "walkforward_contiguous_v1.parquet"
+    )
+    drop = [
+        column
+        for column in forward.columns
+        if column.endswith("_path") or column == "data_version"
+    ]
+    assert_frame_equal(forward.drop(drop), expected.drop(drop), check_exact=True)
+
+
 def test_exclusion_ignores_null_forward_pnl(forward_fixture: dict) -> None:
     panel = _panel(forward_fixture)
     forward = _forward(forward_fixture, panel)
@@ -1929,6 +1946,49 @@ def test_next_trading_is_deterministic(forward_fixture: dict) -> None:
         forward_returns(panel, tape, settlement_path=settlement_path, **kwargs),
         forward_returns(panel, tape, settlement_path=settlement_path, **kwargs),
     )
+
+
+AUGUST_DECISION_INDEX = 2026 * 12 + 8 - 1
+
+
+def test_next_trading_selects_the_cohort_at_the_decision_month(
+    forward_fixture: dict,
+) -> None:
+    """A gap-aware window must not read the cohort flag at an outcome month.
+
+    The member is in every cohort at 2026-08 but in none at 2026-05.  If the
+    window selected members at the outcome month, the 2026-05 decision would
+    wrongly acquire a row; selecting at the decision month leaves it absent.
+    """
+    tape, settlements = _gap_tape()
+    settlement_path = forward_fixture["tmp"] / "gap_leakage_settlement.parquet"
+    settlements.write_parquet(settlement_path)
+    panel = pl.DataFrame(
+        {
+            "wallet": ["G1", "G1"],
+            "month_index": [GAP_DECISION_INDEX, AUGUST_DECISION_INDEX],
+            "month_end": [GAP_DECISION_MONTH_END, AUGUST_MONTH_END],
+            **{name: [False, True] for name in COHORT_NAMES},
+        }
+    )
+    frame = forward_returns(
+        panel,
+        tape,
+        settlement_path=settlement_path,
+        horizon_months=2,
+        window_mode="next_trading",
+        outcome_months={GAP_DECISION_LABEL: ["2026-08", "2026-09"]},
+    )
+    may = frame.filter(
+        (pl.col("month_end") == GAP_DECISION_MONTH_END)
+        & (pl.col("cohort") == "active_10k")
+    )
+    assert may.is_empty()
+    august = frame.filter(
+        (pl.col("month_end") == AUGUST_MONTH_END)
+        & (pl.col("cohort") == "active_10k")
+    )
+    assert august.height == 1
 
 
 def test_next_trading_rejects_bad_arguments(forward_fixture: dict) -> None:

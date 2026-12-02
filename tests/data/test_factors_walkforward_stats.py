@@ -827,6 +827,25 @@ def test_paired_power_and_mde_match_the_hand_computed_values(
     assert at_mde == pytest.approx(0.80, abs=0.01)
 
 
+def test_paired_power_with_a_hac_se_is_lower_than_the_iid_approximation() -> None:
+    # A trending series has positive lag-1 autocorrelation, so the HAC standard
+    # error is wider than the iid one and the honest power is lower.
+    differences = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+    n = len(differences)
+    mean = math.fsum(differences) / n
+    variance = math.fsum((value - mean) ** 2 for value in differences) / (n - 1)
+    sd = math.sqrt(variance)
+    test = newey_west_paired_t(differences, lag=1)
+    assert test["se"] > sd / math.sqrt(n)
+
+    iid_power = paired_power(mean, sd, n, alpha=0.025)
+    hac_power = paired_power(mean, 0.0, n, alpha=0.025, se=test["se"])
+    assert hac_power < iid_power
+    assert paired_mde_pp(
+        mean, 0.0, n, alpha=0.025, se=test["se"]
+    ) > paired_mde_pp(mean, sd, n, alpha=0.025)
+
+
 def test_paired_power_rises_with_the_effect_and_the_sample() -> None:
     powers = [
         paired_power(mean, 1.0, 17, alpha=0.025)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import gzip
+import hashlib
 import json
 import shutil
 from dataclasses import dataclass, replace
@@ -972,6 +973,18 @@ def _canonical_params(params: dict) -> str:
 #: under the requesting test's ``var/`` instead of rebuilding them.
 _WALLET_BUILDS: dict[str, dict] = {}
 
+#: Immutable copy of every memoised build's artifacts, one directory per key.
+#:
+#: A build writes into whichever ``var/`` was current, and that caller may
+#: rewrite or delete those files afterwards (several tests deliberately corrupt
+#: the artifact to exercise the stale/schema gates).  Recording the caller's
+#: paths as the memo source made the *first* caller on a worker the one whose
+#: mutated file every later test received; serially the first caller happened to
+#: be a test that left its artifact alone, which hid the defect.  Snapshotting
+#: each build into the session store keeps the memo's bytes out of reach of the
+#: test that produced them.
+_MEMO_STORE: Path | None = None
+
 
 def _build_key(name: str, params: dict) -> str:
     from backend.data.versions import factor_data_version
@@ -1015,6 +1028,29 @@ def _materialise(entry: dict) -> dict | None:
     return payload
 
 
+def _stash(name: str, key: str, sources: dict[str, Path]) -> dict[str, Path]:
+    """Snapshot a build's outputs into the session's memo store.
+
+    Returns the ``attr -> stored path`` map the memo should serve from.  Without
+    a store (a ``reuse_or_build`` call outside the session fixture) the caller's
+    paths are returned unchanged, preserving the original behaviour.
+    """
+    if _MEMO_STORE is None or not sources:
+        return sources
+    target = _MEMO_STORE / f"{name}-{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+    target.mkdir(parents=True, exist_ok=True)
+    stored: dict[str, Path] = {}
+    for attr, source in sources.items():
+        destination = target / Path(source).name
+        shutil.copy2(source, destination)
+        stored[attr] = destination
+        if attr == "TRADER_TAPE_EVENTS_PATH":
+            meta = _events_meta_path(source)
+            if meta.exists():
+                shutil.copy2(meta, _events_meta_path(destination))
+    return stored
+
+
 def reuse_or_build(name: str, builder, params: dict, files: tuple[str, ...]) -> dict:
     """Run ``builder`` once per (parameters, data version) and reuse its output.
 
@@ -1023,6 +1059,11 @@ def reuse_or_build(name: str, builder, params: dict, files: tuple[str, ...]) -> 
     the caller's ``var/`` and return the stored payload.  A different data
     version (a test that rewrote an input) or a vanished artifact source misses
     the memo and rebuilds, so the version gate keeps its meaning.
+
+    The stored copy is the snapshot taken right after the build, never the
+    builder's own ``var/`` file, so a test that corrupts its artifact (a stale
+    ``data_version``, a bumped-down ``schema_version``) cannot change what the
+    next memo hit receives.
     """
     key = _build_key(name, params)
     entry = _WALLET_BUILDS.get(key)
@@ -1031,13 +1072,15 @@ def reuse_or_build(name: str, builder, params: dict, files: tuple[str, ...]) -> 
         if payload is not None:
             return payload
     payload = builder(**params)
-    entry = {
-        "payload": copy.deepcopy(payload),
-        "files": {}
+    written = (
+        {}
         if params.get("write") is False
-        else {attr: Path(getattr(config, attr)) for attr in files},
+        else {attr: Path(getattr(config, attr)) for attr in files}
+    )
+    _WALLET_BUILDS[key] = {
+        "payload": copy.deepcopy(payload),
+        "files": _stash(name, key, written),
     }
-    _WALLET_BUILDS[key] = entry
     return payload
 
 
@@ -1068,8 +1111,13 @@ def wallet_factor_artifacts(tmp_path_factory) -> WalletFactorArtifacts:
     """
     from backend.data.factors import build_factor_artifacts, build_monthly_leaderboards
 
+    global _MEMO_STORE
+
     base = tmp_path_factory.mktemp("wallet_session")
     dataset = _write_wallet_factor_dataset(base / "wallet_data", base / "wallet_var")
+    store = base / "wallet_memo"
+    store.mkdir(parents=True, exist_ok=True)
+    _MEMO_STORE = store
     with pytest.MonkeyPatch.context() as patch:
         _patch_wallet_config(patch, dataset)
         factor = reuse_or_build(

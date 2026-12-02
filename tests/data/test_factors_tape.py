@@ -29,6 +29,7 @@ from backend.data.factors.tape import (
     extract_wallet_events_to_parquet,
     wallet_inventory_completeness,
 )
+from tests.data.conftest import tx_hash
 
 
 def utc(text: str) -> datetime:
@@ -78,7 +79,7 @@ def test_fill_explodes_into_opposite_maker_and_taker_events(wallet_factor_fixtur
     assert per_fill.get_column("roles").unique().to_list() == [2]
 
     # First fill: alpha takes YES at 0.55 for 4000 USD, bravo makes it.
-    first = "tx-epl-ars-che-2025-03-01-0"
+    first = tx_hash("epl-ars-che-2025-03-01", 0)
     taker = event_for(events, transaction_hash=first, role="taker")
     maker = event_for(events, transaction_hash=first, role="maker")
     assert taker["wallet"] == "0xalpha"
@@ -401,6 +402,8 @@ def test_streaming_writer_matches_the_eager_extraction(
     assert physical.schema["tx_fingerprint"] == pl.UInt64
     assert physical.schema["log_index"] == pl.Int32
     assert physical.schema["wallet"] == pl.Utf8
+    # Valid fixture hashes: the sort key is real, not a column of nulls.
+    assert physical.get_column("tx_fingerprint").null_count() == 0
     # Chunks of 7 fills force three batches over the 21-fill fixture; the
     # external sort still reproduces the eager row order exactly, and the
     # normalising read restores the logical contract on top of it.
@@ -500,6 +503,38 @@ def test_written_cache_carries_exactly_the_pruned_contract(
     )
 
 
+def test_normalise_event_frame_keeps_a_prepared_frame_encoded(
+    wallet_factor_fixture,
+) -> None:
+    """The normaliser derives ``timestamp_utc`` and changes nothing else.
+
+    A prepared frame is already Categorical-encoded; casting it back to the
+    contract's Utf8 would double its string memory for every library caller.
+    """
+    prepared = prepare_event_frame(extract_wallet_events())
+    encoded = [
+        column
+        for column in ("wallet", "condition_id", "match_key", "league", "leg")
+        if column in prepared.columns
+    ]
+    for column in encoded:
+        assert prepared.schema[column] == pl.Categorical, column
+    before = prepared.schema
+
+    normalised = tape_module.normalise_event_frame(prepared)
+
+    for column in encoded:
+        assert normalised.schema[column] == pl.Categorical, column
+    for column in prepared.columns:
+        assert normalised.schema[column] == before[column], column
+    # The derived column is the only one added, and no value moves.
+    assert set(normalised.columns) - set(prepared.columns) == {"timestamp_utc"}
+    assert set(prepared.columns) <= set(normalised.columns)
+    assert_frame_equal(
+        normalised.select(prepared.columns), prepared, check_row_order=True
+    )
+
+
 def test_eager_small_tape_write_dictionary_encodes_the_wallet() -> None:
     """``wallet`` is dictionary-encoded on disk by the pyarrow writer."""
     import pyarrow.parquet as pq
@@ -547,6 +582,78 @@ def test_fingerprint_sort_reproduces_the_transaction_hash_sort() -> None:
     assert_frame_equal(
         by_fingerprint.drop("tx_fingerprint"), by_hash
     )
+
+
+def test_fixture_hashes_fingerprint_and_order_like_the_tape(
+    wallet_factor_fixture,
+) -> None:
+    """The fixture must exercise the sort key, not tie on null fingerprints.
+
+    A placeholder hash parses to a null ``tx_fingerprint`` (``strict=False``),
+    which makes every sort-key comparison tie and lets a broken ordering pass.
+    """
+    events = extract_wallet_events()
+    hashes = events.get_column("transaction_hash")
+    assert hashes.null_count() == 0
+    for value in hashes.unique().to_list():
+        assert isinstance(value, str)
+        assert len(value) == 66, value
+        assert value.startswith("0x"), value
+        assert value[2:] == value[2:].lower(), value
+        assert set(value[2:]) <= set("0123456789abcdef"), value
+
+    fingerprinted = events.with_columns(tape_module._fingerprint_expr())
+    assert fingerprinted.get_column("tx_fingerprint").null_count() == 0
+
+    # Sorting by the fingerprint is the same row order as sorting by the hash.
+    sort_columns = list(tape_module._EVENT_SORT_COLUMNS)
+    by_fingerprint = fingerprinted.sort(sort_columns).drop("tx_fingerprint")
+    by_hash = fingerprinted.sort(
+        [
+            "transaction_hash" if column == "tx_fingerprint" else column
+            for column in sort_columns
+        ]
+    ).drop("tx_fingerprint")
+    assert_frame_equal(by_fingerprint, by_hash)
+
+
+def test_streamed_cache_pins_the_wallet_encoding_and_column_types(
+    wallet_factor_fixture, tmp_path: Path
+) -> None:
+    """The production path is DuckDB ``COPY``: pin what it actually writes."""
+    import pyarrow.parquet as pq
+
+    destination = tmp_path / "events.parquet"
+    extract_wallet_events_to_parquet(destination)
+
+    parquet = pq.ParquetFile(destination)
+    metadata = parquet.metadata
+    assert metadata.num_row_groups >= 1
+    names = [
+        metadata.schema.column(index).name
+        for index in range(metadata.num_columns)
+    ]
+    # The pruned contract, not the logical one.
+    assert "wallet" in names
+    assert "tx_fingerprint" in names
+    assert "timestamp_utc" not in names
+    assert "transaction_hash" not in names
+
+    wallet_index = names.index("wallet")
+    wallet_encodings = {
+        encoding
+        for group in range(metadata.num_row_groups)
+        for encoding in metadata.row_group(group).column(wallet_index).encodings
+    }
+    assert any("DICTIONARY" in encoding for encoding in wallet_encodings), (
+        wallet_encodings
+    )
+
+    def physical_type(column: str) -> str:
+        return metadata.schema.column(names.index(column)).physical_type
+
+    assert physical_type("log_index") == "INT32"
+    assert physical_type("tx_fingerprint") == "INT64"
 
 
 def test_streaming_writer_writes_the_empty_contract_for_an_empty_tape(

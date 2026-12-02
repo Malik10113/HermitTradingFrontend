@@ -316,16 +316,44 @@ def _resolved(path: Path | str) -> Path:
         return target.absolute()
 
 
+#: The canonical artifacts, relative to the canonical ``var/``.
+_CANONICAL_ARTIFACT_RELPATHS: tuple[str, ...] = (
+    "factors/trader_tape_events.parquet",
+    "factors/trader_tape_events.meta.json",
+    "factors/trader_factor_panel.parquet",
+    "factors/trader_model_fit.json",
+)
+
+#: The canonical observations-plan cache directory, relative to that ``var/``.
+_CANONICAL_CACHE_RELPATH = "cache/factors"
+
+
+def _canonical_write_targets() -> tuple[set[Path], Path]:
+    """The canonical artifact files and the canonical factors cache directory.
+
+    Both sides are resolved so a symlinked checkout still matches.  The
+    canonical tree is the whole of ``var/``, not one nested directory: a dev
+    tree may live *under* it (``HTF_VAR=var/dev``) without being it.
+    """
+    canonical = _resolved(canonical_var_dir())
+    files = {
+        _resolved(canonical / relative) for relative in _CANONICAL_ARTIFACT_RELPATHS
+    }
+    return files, _resolved(canonical / _CANONICAL_CACHE_RELPATH)
+
+
 def is_canonical_write_target(path: Path | str) -> bool:
-    """Whether the *resolved* ``path`` lands inside the canonical repo ``var/``.
+    """Whether the *resolved* ``path`` is a canonical artifact of the repo ``var/``.
 
     The check is on the file the build writes, not on ``VAR_DIR``: every
     generated path is a module constant frozen at import, so redirecting one of
-    them is not redirecting the others.
+    them is not redirecting the others.  A path merely *under* the canonical
+    ``var/`` is not canonical -- a redirected dev tree nested there
+    (``HTF_VAR=var/dev``) writes its own copies of the same names.
     """
+    files, cache_dir = _canonical_write_targets()
     target = _resolved(path)
-    canonical = _resolved(canonical_var_dir())
-    return target == canonical or canonical in target.parents
+    return target in files or target == cache_dir or cache_dir in target.parents
 
 
 def is_sampling_requested(

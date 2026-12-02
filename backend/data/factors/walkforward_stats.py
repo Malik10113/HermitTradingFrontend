@@ -1028,7 +1028,7 @@ def student_t_quantile(p: float, df: int) -> float:
 
 
 def _paired_power_terms(
-    mean: Any, sd: Any, n: Any, alpha: Any
+    mean: Any, sd: Any, n: Any, alpha: Any, *, se: Any = None
 ) -> tuple[float, float, float] | None:
     """``(mean, se, t_crit)`` for a paired power/MDE statement, or ``None``.
 
@@ -1056,16 +1056,21 @@ def _paired_power_terms(
         return number if math.isfinite(number) else None
 
     mean_value = finite_number(mean, "mean")
-    sd_value = finite_number(sd, "sd")
-    if mean_value is None or sd_value is None:
+    if mean_value is None or n_value < 2:
         return None
-    if n_value < 2 or sd_value <= 0.0:
-        return None
-    se = sd_value / math.sqrt(n_value)
-    if not math.isfinite(se) or se <= 0.0:
+    if se is not None:
+        se_value = finite_number(se, "se")
+        if se_value is None or se_value <= 0.0:
+            return None
+    else:
+        sd_value = finite_number(sd, "sd")
+        if sd_value is None or sd_value <= 0.0:
+            return None
+        se_value = sd_value / math.sqrt(n_value)
+    if not math.isfinite(se_value) or se_value <= 0.0:
         return None
     t_crit = student_t_quantile(1.0 - alpha_value / 2.0, n_value - 1)
-    return mean_value, se, t_crit
+    return mean_value, se_value, t_crit
 
 
 def _normal_cdf(value: float) -> float:
@@ -1074,7 +1079,14 @@ def _normal_cdf(value: float) -> float:
     return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
 
 
-def paired_power(mean: float, sd: float, n: int, *, alpha: float) -> float | None:
+def paired_power(
+    mean: float,
+    sd: float,
+    n: int,
+    *,
+    alpha: float,
+    se: float | None = None,
+) -> float | None:
     """Power of the two-sided paired t-test at the registered per-test alpha.
 
     The walk-forward verdict tests one paired month difference per shared month
@@ -1111,16 +1123,23 @@ def paired_power(mean: float, sd: float, n: int, *, alpha: float) -> float | Non
         ``alpha`` outside ``(0, 1)``.
     """
 
-    terms = _paired_power_terms(mean, sd, n, alpha)
+    terms = _paired_power_terms(mean, sd, n, alpha, se=se)
     if terms is None:
         return None
-    mean_value, se, t_crit = terms
-    lam = abs(mean_value) / se
+    mean_value, se_value, t_crit = terms
+    lam = abs(mean_value) / se_value
     power = _normal_cdf(lam - t_crit) + _normal_cdf(-lam - t_crit)
     return _finite(power)
 
 
-def paired_mde_pp(mean: float, sd: float, n: int, *, alpha: float) -> float | None:
+def paired_mde_pp(
+    mean: float,
+    sd: float,
+    n: int,
+    *,
+    alpha: float,
+    se: float | None = None,
+) -> float | None:
     """Smallest paired difference (percentage points) power 0.80 could detect.
 
     ``mde = 100 * (t_{1 - alpha/2, n-1} + t_{0.80, n-1}) * sd / sqrt(n)``: the
@@ -1142,9 +1161,9 @@ def paired_mde_pp(mean: float, sd: float, n: int, *, alpha: float) -> float | No
         rules as :func:`paired_power`.
     """
 
-    terms = _paired_power_terms(mean, sd, n, alpha)
+    terms = _paired_power_terms(mean, sd, n, alpha, se=se)
     if terms is None:
         return None
-    _, se, t_crit = terms
+    _, se_value, t_crit = terms
     t_power = student_t_quantile(0.80, int(n) - 1)
-    return _finite(100.0 * (t_crit + t_power) * se)
+    return _finite(100.0 * (t_crit + t_power) * se_value)

@@ -54,12 +54,14 @@ cache directory instead of growing the process.
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import math
 import os
 import resource
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -651,22 +653,33 @@ def _paired_differences(
 
 
 def _power_fields(
-    differences: Sequence[float], *, alpha: float
+    differences: Sequence[float],
+    *,
+    alpha: float,
+    se: float | None = None,
 ) -> dict[str, float | None]:
     """Power and minimum detectable effect of one paired month sample.
 
     ``alpha`` is the *per-test* threshold (the registered family alpha divided
     by the registered family size, i.e. the first Holm step), and the
-    differences are the ROI-fraction month differences the verdict tests.  The
-    MDE comes back in percentage points.  A sample that cannot support the
-    statement — fewer than two months, zero spread — reports ``None`` for both,
-    never a placeholder number.
+    differences are the ROI-fraction month differences the verdict tests.  When
+    ``se`` is given it is the same Newey-West HAC standard error of the mean
+    that the verdict's t-statistic uses; the power and MDE then describe the
+    registered test rather than an iid approximation of it.  The MDE comes back
+    in percentage points.  A sample that cannot support the statement — fewer
+    than two months, zero spread — reports ``None`` for both, never a
+    placeholder number.
     """
 
     count = len(differences)
     if count < 2:
         return {"power": None, "mde_pp": None}
     mean = math.fsum(differences) / count
+    if se is not None:
+        return {
+            "power": _finite(paired_power(mean, 0.0, count, alpha=alpha, se=se)),
+            "mde_pp": _finite(paired_mde_pp(mean, 0.0, count, alpha=alpha, se=se)),
+        }
     variance = math.fsum((value - mean) ** 2 for value in differences) / (count - 1)
     sd = math.sqrt(variance) if variance > 0.0 else 0.0
     return {
@@ -675,10 +688,78 @@ def _power_fields(
     }
 
 
+def _month_end_datetime(label: str) -> datetime:
+    year, month = (int(part) for part in label.split("-"))
+    last = calendar.monthrange(year, month)[1]
+    return datetime(year, month, last, 23, 59, 59, 999999, tzinfo=timezone.utc)
+
+
+def _shift_month(label: str, count: int) -> str:
+    year, month = (int(part) for part in label.split("-"))
+    index = year * 12 + month - 1 + count
+    return f"{index // 12:04d}-{index % 12 + 1:02d}"
+
+
+def partial_window_months(
+    spec: dict, coverage_end: datetime | None
+) -> list[str]:
+    """Registered decision months whose forward window outruns the tape.
+
+    A month is partial when the last month of its outcome window ends after the
+    last observed fill.  The window itself is never shortened and no month is
+    dropped: the label is reported so a reader knows the last month mixes a few
+    days of the next month into its ROI.
+    """
+
+    if coverage_end is None:
+        return []
+    if coverage_end.tzinfo is None:
+        coverage_end = coverage_end.replace(tzinfo=timezone.utc)
+    evaluation = spec.get("evaluation") or {}
+    mode = str(evaluation.get("window_mode", "contiguous"))
+    outcome_map = evaluation.get("outcome_months") or {}
+    horizons = {
+        int(hypothesis["horizon_months"])
+        for hypothesis in hypotheses_for_family(
+            spec, spec["multiplicity"]["family"]
+        )
+    }
+    horizon = horizons.pop() if len(horizons) == 1 else None
+    partial: list[str] = []
+    for label in holdout_month_ends(spec):
+        if mode == "next_trading" and label in outcome_map:
+            end_label = str(outcome_map[label][-1])
+        elif horizon is not None:
+            end_label = _shift_month(label, horizon)
+        else:
+            continue
+        if _month_end_datetime(end_label) > coverage_end:
+            partial.append(label)
+    return partial
+
+
+def _coverage_end_utc(tape_path: str | Path) -> datetime | None:
+    """Last fill timestamp in the tape, in UTC; ``None`` when unreadable."""
+
+    try:
+        value = (
+            pl.scan_parquet(tape_path)
+            .select(pl.col("timestamp").max())
+            .collect()
+            .item()
+        )
+    except Exception:
+        return None
+    if value is None:
+        return None
+    return datetime.fromtimestamp(int(value), tz=timezone.utc)
+
+
 def verdict_block(
     spec: dict,
     forward: pl.DataFrame,
     missing_forward_month_ends: Sequence[str] = (),
+    coverage_end: datetime | None = None,
 ) -> dict:
     """The registered inference over an already holdout-filtered frame.
 
@@ -710,7 +791,9 @@ def verdict_block(
     An evaluable hypothesis also carries ``power`` (the two-sided paired t-test
     power at the first Holm threshold, ``alpha / family_size``) and ``mde_pp``
     (the smallest paired difference, in percentage points, that sample would
-    have detected with 80% power).  They are ``None`` when the sample cannot
+    have detected with 80% power).  Both use the same Newey-West HAC standard
+    error as the t-statistic, so they describe the registered test rather than
+    an iid approximation of it.  They are ``None`` when the sample cannot
     support the statement, and they describe the *test*, never a return: an
     underpowered null is an absence of evidence, not evidence of absence.
 
@@ -808,7 +891,11 @@ def verdict_block(
                             entry["t_stat"] = t_stat
                             entry["p_raw"] = p_raw
                             entry.update(
-                                _power_fields(differences, alpha=per_test_alpha)
+                                _power_fields(
+                                    differences,
+                                    alpha=per_test_alpha,
+                                    se=_finite(test["se"]),
+                                )
                             )
         if entry["p_raw"] is None:
             # Not evaluable still occupies its slot in the registered family:
@@ -845,6 +932,9 @@ def verdict_block(
         "window_mode": window_mode,
         "trading_months": trading_months,
         "excluded_months": excluded_months,
+        "partial_window_months": partial_window_months(spec, coverage_end),
+        "power_se": "newey_west",
+        "power_alpha": per_test_alpha,
         "holdout_month_ends": registered,
         "evaluated_month_ends": evaluated,
         "missing_forward_month_ends": missing,
@@ -1091,6 +1181,7 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
                 spec,
                 holdout_frame(forward, observed),
                 missing_forward_month_ends=missing,
+                coverage_end=_coverage_end_utc(sources["tape"]),
             )
         except ValueError as exc:
             # The guard above keeps a non-suffix registration out; a frame that

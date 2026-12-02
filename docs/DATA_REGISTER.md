@@ -6,25 +6,25 @@ This file is generated from [`docs/data_register.json`](data_register.json). Do 
 
 `data/` is gitignored, so a clone contains no datasets. Every path below must be restored from its source or rebuilt from the recorded command. `verify` reports `MISSING` when a path is absent and `SIZE_DRIFT` when the measured size differs from the registered size by more than 10%.
 
-Registered: **14 datasets** (9 raw, 5 derived), **10.8 GB** on disk at registration.
+Registered: **14 datasets** (9 raw, 5 derived), **10.4 GB** on disk at registration.
 
 ## Datasets
 
 | Name | Kind | Path | Size | Source | Retrieved | License |
 |---|---|---|---:|---|---|---|
-| `espn_match_lifecycle` | derived | `var/lifecycle/match_lifecycle.parquet` | 0 B | Derived from ESPN public site/core API keyEvents (kickoff and end-regular-time wallclock) | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
+| `espn_match_lifecycle` | derived | `var/lifecycle/match_lifecycle.parquet` | 54.9 KB | Derived from ESPN public site/core API keyEvents (kickoff and end-regular-time wallclock) | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `polymarket_epl_tape` | raw | `../FundedBetBacktesting/data/polymarket/epl/epl_moneyline_tape.parquet` | 173.1 MB | Derived from SII sports trades + market metadata (EPL moneyline) | 2026-11-18 | MIT (upstream SII data); this repo does not redistribute it |
-| `polymarket_football_tape` | raw | `../FundedBetBacktesting/data/polymarket/football/football_moneyline_tape.parquet` | 376.5 MB | Derived from SII sports trades + market metadata (Big-4 moneyline) | 2026-11-18 | MIT (upstream SII data); this repo does not redistribute it |
+| `polymarket_football_tape` | raw | `../FundedBetBacktesting/data/polymarket/football/football_moneyline_tape.parquet` | 378.3 MB | Derived from SII sports trades + market metadata (Big-4 moneyline) | 2026-12-02 | MIT (upstream SII data); this repo does not redistribute it |
 | `polymarket_sii_markets` | raw | `../FundedBetBacktesting/data/polymarket/sii/markets.parquet` | 545.5 MB | SII Polymarket market metadata | 2026-11-18 | MIT (upstream SII metadata); this repo does not redistribute it |
-| `polymarket_results_markets` | raw | `../FundedBetBacktesting/data/results/polymarket_markets.parquet` | 1.3 MB | Derived from local SII market metadata + Big-4 results | 2026-11-18 | MIT (upstream SII metadata) |
+| `polymarket_results_markets` | raw | `../FundedBetBacktesting/data/results/polymarket_markets.parquet` | 1.3 MB | Derived from local SII market metadata + Big-4 results | 2026-12-02 | MIT (upstream SII metadata) |
 | `polymarket_orderbooks_compact` | raw | `../FundedBetBacktesting/data/cache/orderbooks_compact` | 1.6 GB | Derived compaction of the Predexon per-token L2 files | 2026-11-18 | Predexon API terms of service; not redistributable |
 | `espn_fixture_map` | raw | `../FundedBetBacktesting/data/events/fixture_map.parquet` | 32.9 KB | ESPN fixture spine (match_key to event id) | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `espn_summary_cache` | raw | `../FundedBetBacktesting/data/events/espn/summary` | 34.1 MB | ESPN match summaries with keyEvents kickoff/end wallclock | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `espn_match_events` | raw | `../FundedBetBacktesting/data/events/match_events.parquet` | 329.1 KB | ESPN in-play match events (goals, cards, VAR, penalties) for the match spine | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
-| `trader_factor_panel` | derived | `var/factors/trader_factor_panel.parquet` | 366.1 KB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
+| `trader_factor_panel` | derived | `var/factors/trader_factor_panel.parquet` | 339.0 KB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
 | `trader_model_fit` | derived | `var/factors/trader_model_fit.json` | 20.8 KB | Derived from trader_factor_panel, the wallet-event cache, polymarket_markets, match_lifecycle, and settlement | 2026-12-01 | Internal derived artifact |
 | `trader_monthly_leaderboards` | derived | `var/factors/trader_monthly_leaderboards.json` | 5.5 MB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
-| `trader_tape_events` | derived | `var/factors/trader_tape_events.parquet` | 876.7 MB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
+| `trader_tape_events` | derived | `var/factors/trader_tape_events.parquet` | 494.6 MB | Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement | 2026-11-30 | Internal derived artifact |
 | `polymarket_sii_trades_monthly` | raw | `../FundedBetBacktesting/data/polymarket/sii/trades_monthly` | 7.3 GB | Upstream SII Polymarket trade tape (monthly zstd Parquet partitions + _manifest.json) | 2026-12-02 | MIT (upstream SII data); this repo does not redistribute it |
 
 ## Re-download and rebuild notes
@@ -35,14 +35,14 @@ Registered: **14 datasets** (9 raw, 5 derived), **10.8 GB** on disk at registrat
 - **Kind:** derived
 - **Source:** Derived from ESPN public site/core API keyEvents (kickoff and end-regular-time wallclock) <https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/summary>
 - **Retrieved:** 2026-11-18
-- **Size:** 0 B (0 bytes)
+- **Size:** 54.9 KB (54,945 bytes)
 - **License:** ESPN terms of service; personal research use only, not redistributable
 - **Re-download / rebuild:**
 
   ```bash
   python scripts/build_match_lifecycle.py
   ```
-- **Notes:** One row per match: actual_kickoff_utc, actual_end_utc, source=espn_keyevents, precision=observed. Built by scripts/build_match_lifecycle.py; 2026 fixtures use data/events/espn/summary plus events/fixture_map.parquet (1,006/1,007 with both events); pre-2026 is backfilled through the ESPN scoreboard API. Rows without wallclock are omitted and phase is unknown, never a nominal duration. The derived file lives under var/, so a clean clone has no file and size_bytes is 0; run verify after building and re-measure the size if it is recorded.
+- **Notes:** One row per match: actual_kickoff_utc, actual_end_utc, source=espn_keyevents, precision=observed. Built by scripts/build_match_lifecycle.py; 2026 fixtures use data/events/espn/summary plus events/fixture_map.parquet (1,006/1,007 with both events); pre-2026 is backfilled through the ESPN scoreboard API. Rows without wallclock are omitted and phase is unknown, never a nominal duration. The derived file lives under var/; the local build is 54,945 bytes. A clean clone has no file until scripts/build_match_lifecycle.py runs.
 
 ### `polymarket_epl_tape`
 
@@ -64,15 +64,15 @@ Registered: **14 datasets** (9 raw, 5 derived), **10.8 GB** on disk at registrat
 - **Path:** `../FundedBetBacktesting/data/polymarket/football/football_moneyline_tape.parquet`
 - **Kind:** raw
 - **Source:** Derived from SII sports trades + market metadata (Big-4 moneyline) <https://huggingface.co/datasets/SII-WANGZJ/Polymarket_data>
-- **Retrieved:** 2026-11-18
-- **Size:** 376.5 MB (376,483,503 bytes)
+- **Retrieved:** 2026-12-02
+- **Size:** 378.3 MB (378,343,223 bytes)
 - **License:** MIT (upstream SII data); this repo does not redistribute it
 - **Re-download / rebuild:**
 
   ```bash
-  python scripts/build_bars.py --all --league big4
+  cd ../FundedBetBacktesting && python scripts/build_football_tape.py --refresh
   ```
-- **Notes:** Read-only v1 source for the Big-4 leagues. One row per fill with YES-normalised price_yes and USD notional usd_amount. Provenance: SII-WANGZJ/Polymarket_data on HuggingFace, transformed by the sibling repo. See docs/IMPLEMENTATION.md.
+- **Notes:** Read-only v1 source for the Big-4 leagues. One row per fill with YES-normalised price_yes and USD notional usd_amount. Coverage starts 2024-08-16 after the 2026-12-02 fix that resolved 69 legacy undated EPL events (207 markets, 27,640 fills) to dated match keys from big4_matches; the previous tape started 2024-10-08. Provenance: SII-WANGZJ/Polymarket_data on HuggingFace, transformed by the sibling repo. See docs/IMPLEMENTATION.md.
 
 ### `polymarket_sii_markets`
 
@@ -94,15 +94,15 @@ Registered: **14 datasets** (9 raw, 5 derived), **10.8 GB** on disk at registrat
 - **Path:** `../FundedBetBacktesting/data/results/polymarket_markets.parquet`
 - **Kind:** raw
 - **Source:** Derived from local SII market metadata + Big-4 results <https://huggingface.co/datasets/SII-WANGZJ/Polymarket_data>
-- **Retrieved:** 2026-11-18
-- **Size:** 1.3 MB (1,313,866 bytes)
+- **Retrieved:** 2026-12-02
+- **Size:** 1.3 MB (1,338,203 bytes)
 - **License:** MIT (upstream SII metadata)
 - **Re-download / rebuild:**
 
   ```bash
-  python scripts/build_match_lifecycle.py; settlement index is derived from this file
+  cd ../FundedBetBacktesting && python -c "from polymarket_research.data.market_results import build_market_results; build_market_results()"
   ```
-- **Notes:** Derived in the sibling repo from local SII market metadata plus Big-4 results. The result side inherits football-data.co.uk terms (personal use; not redistributable) and the metadata side is MIT. One row per (market_id, selection_index); settlement_value is 0/1. This repo indexes it into var/settlement/ and never rebuilds or edits the source table.
+- **Notes:** Derived in the sibling repo from local SII market metadata plus Big-4 results. The result side inherits football-data.co.uk terms (personal use; not redistributable) and the metadata side is MIT. One row per (market_id, selection_index); settlement_value is 0/1. The 2026-12-02 rebuild resolved the 207 legacy 2024-08/09 EPL markets from big4_matches; all 414 of their selection rows carry settlement_match=true. This repo indexes it into var/settlement/ and never rebuilds or edits the source table.
 
 ### `polymarket_orderbooks_compact`
 
@@ -170,14 +170,14 @@ Registered: **14 datasets** (9 raw, 5 derived), **10.8 GB** on disk at registrat
 - **Kind:** derived
 - **Source:** Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_factor_panel.parquet>
 - **Retrieved:** 2026-11-30
-- **Size:** 366.1 KB (366,099 bytes)
+- **Size:** 339.0 KB (339,004 bytes)
 - **License:** Internal derived artifact
 - **Re-download / rebuild:**
 
   ```bash
   uv run python scripts/build_trader_factors.py
   ```
-- **Notes:** Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), the 18 core factors and their cohort z-scores. Materialised as 1,251 (snapshot, wallet) rows across 26 monthly checkpoints (2024-10..2026-10) and 308 distinct wallets. The companion fit is `var/factors/trader_model_fit.json` (20,819 bytes). The panel is small because it holds one row per checkpoint per ranked wallet; the regression expands each checkpoint's later fills into observations (1,485,536 raw, see the model-fit register entry). The builder streams one projected, time-cut snapshot at a time and never materialises the 15.5M-row event table; the production build completed in 2m36s at 3.68 GiB peak RSS after the columnar numpy/Polars rewrite.
+- **Notes:** Point-in-time top-50 Polymarket football trader rankings (shrunk_roi, net_pnl_usd, shrunk_clv), the 18 core factors and their cohort z-scores. Materialised as 1,251 (snapshot, wallet) rows across 26 monthly checkpoints (2024-10..2026-10) and 309 distinct wallets. The companion fit is `var/factors/trader_model_fit.json` (20,784 bytes). The panel is small because it holds one row per checkpoint per ranked wallet; the regression expands each checkpoint's later fills into observations (1,487,457 fitted, see the model-fit register entry). The builder streams one projected, time-cut snapshot at a time and never materialises the 15.5M-row event table; the production build completed in 2m36s at 3.68 GiB peak RSS after the columnar numpy/Polars rewrite.
 
 ### `trader_model_fit`
 
@@ -185,14 +185,14 @@ Registered: **14 datasets** (9 raw, 5 derived), **10.8 GB** on disk at registrat
 - **Kind:** derived
 - **Source:** Derived from trader_factor_panel, the wallet-event cache, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_model_fit.json>
 - **Retrieved:** 2026-12-01
-- **Size:** 20.8 KB (20,819 bytes)
+- **Size:** 20.8 KB (20,784 bytes)
 - **License:** Internal derived artifact
 - **Re-download / rebuild:**
 
   ```bash
   uv run python scripts/build_trader_factors.py
   ```
-- **Notes:** Walk-forward panel Ridge fit of the 18 factors (l2_alpha=10, HC1 covariance, league/leg fixed effects, composite target from clv + markout_6h + net_return). 1,485,536 raw observations; 293 right-censored rows excluded, leaving 1,485,243 fitted observations (1,364,035 train through 2026-05-31, 121,208 holdout 2026-06-01..2026-09-30). Train r2=0.0028 / holdout r2=-0.0626; Spearman IC=-0.186 train / -0.381 holdout; 37,794 missing factor/control cells imputed to the training mean. The fit is descriptive, not a profitability claim. The file lives under var/ and is absent from a clean clone until the builder runs.
+- **Notes:** Walk-forward panel Ridge fit of the 18 factors (l2_alpha=10, HC1 covariance, league/leg fixed effects, composite target from clv + markout_6h + net_return). 1,487,457 fitted observations (1,366,287 train through 2026-05-31, 121,170 holdout 2026-06-01..2026-09-30); 293 right-censored rows excluded. Train r2=0.0028 / holdout r2=-0.0638; Spearman IC=-0.186 train / -0.369 holdout; 37,808 missing factor/control cells imputed to the training mean. The fit is descriptive, not a profitability claim. The file lives under var/ and is absent from a clean clone until the builder runs.
 
 ### `trader_monthly_leaderboards`
 
@@ -200,7 +200,7 @@ Registered: **14 datasets** (9 raw, 5 derived), **10.8 GB** on disk at registrat
 - **Kind:** derived
 - **Source:** Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_monthly_leaderboards.json>
 - **Retrieved:** 2026-11-30
-- **Size:** 5.5 MB (5,497,080 bytes)
+- **Size:** 5.5 MB (5,497,707 bytes)
 - **License:** Internal derived artifact
 - **Re-download / rebuild:**
 
@@ -215,14 +215,14 @@ Registered: **14 datasets** (9 raw, 5 derived), **10.8 GB** on disk at registrat
 - **Kind:** derived
 - **Source:** Derived from football_moneyline_tape, polymarket_markets, match_lifecycle, and settlement <local://var/factors/trader_tape_events.parquet>
 - **Retrieved:** 2026-11-30
-- **Size:** 876.7 MB (876,745,439 bytes)
+- **Size:** 494.6 MB (494,567,790 bytes)
 - **License:** Internal derived artifact
 - **Re-download / rebuild:**
 
   ```bash
   uv run python scripts/build_trader_factors.py
   ```
-- **Notes:** One row per (fill, role) wallet event: 15,527,630 rows of the 35-column contract (the 32nd of 35 columns is `settlement_known`; the 35th is `event_date`), streamed from the football tape in 500k-row chunks and external-sorted by DuckDB into the canonical wallet-first order. The on-disk `var/factors/trader_tape_events.parquet` predates the `settlement_known` column and is a 34-column artifact; rebuild it with `uv run python scripts/build_trader_factors.py` (AGENTS.md §4). Read only through projections (24 factor columns, 14 rank columns, 14 observation columns) with a timestamp cutoff per snapshot. The checked-in size is the final 2026-12-01 local build (876,745,439 bytes, Snappy Parquet); the file lives under var/ and is absent from a clean clone. **Naked sells and conversions (measured 2026-12-01, read-only over the football tape):** the tape records no conversion, merge or CTF event, and `neg_risk = 1` for all 5,781 conditions, so that flag does not discriminate conversions either. A sell with no recorded buy therefore has cause `unknown`; buy-side quantity is never fabricated (AGENTS.md §2). Over 15,527,630 rows (7,763,815 fills × 2 roles; 260,228 wallets, 5,781 conditions) the same 3,622,175 `(wallet, condition, token)` pairs are classified two ways; both are measured 2026-12-01, read-only, over the registered tape, and their class USD must not be added across views. **Shipped-clamp view** (`tape.wallet_inventory_completeness`; ordering-based, what the code computes): `no_buy_any` **2,235,128** pairs (61.7%, $650.5 M sell notional, 1,299.4 M naked tokens) and both legs present but an ordered sell still exceeding the on-tape buys **≈323,097** pairs, with matched pairs making up the rest of the 3,622,175; fill-level naked notional is **$904,478,577** of **$1,115,404,000** total sell USD (81.1%). **Order-independent view** (the earlier probe definition, kept for continuity with the WS3 research numbers): pairs with both legs where sells exceed buys **248,160** (±36 float-tie pairs against the previously documented 248,124/248,157), a **376,905,200**-token deficit, **$327,475,447** sell USD in the class and **$237,909,671** clamp-naked USD. Tie-order epsilon: events sharing `(timestamp, log_index, transaction_hash)` order arbitrarily, so a replica differs by ~0.1 % on a bucket (36,440 vs 36,472 in the Polars spot-check); a 2026-12-01 DuckDB replication run gives 2,235,128 `no_buy_any` pairs, 323,123 both-legs-naked pairs (Δ26), 248,159 sell-exceeds-buy pairs (Δ1), 376,905,236 deficit tokens (Δ36), $327,481,754 class sell USD (0.002 %) and $237,909,671 clamp-naked USD. Reproduce the shipped-clamp view with this bucketed DuckDB replica (one scan into a scratch table, then 64 `hash(wallet) % 64` buckets, `SET memory_limit='4GB'`, scratch under `/tmp`; measured 96 s, under the 600 s bound):
+- **Notes:** One row per (fill, role) wallet event: 15,527,630 rows of the 35-column contract (the 32nd of 35 columns is `settlement_known`; the 35th is `event_date`), streamed from the football tape in 500k-row chunks and external-sorted by DuckDB into the canonical wallet-first order. The on-disk `var/factors/trader_tape_events.parquet` predates the `settlement_known` column and is a 34-column artifact; rebuild it with `uv run python scripts/build_trader_factors.py` (AGENTS.md §4). Read only through projections (24 factor columns, 14 rank columns, 14 observation columns) with a timestamp cutoff per snapshot. The on-disk 2026-12-01 artifact is the 34-column, 494,567,790-byte build; the 35-column rebuild is pending. the file lives under var/ and is absent from a clean clone. **Naked sells and conversions (measured 2026-12-01, read-only over the football tape):** the tape records no conversion, merge or CTF event, and `neg_risk = 1` for all 5,781 conditions, so that flag does not discriminate conversions either. A sell with no recorded buy therefore has cause `unknown`; buy-side quantity is never fabricated (AGENTS.md §2). Over 15,527,630 rows (7,763,815 fills × 2 roles; 260,228 wallets, 5,781 conditions) the same 3,622,175 `(wallet, condition, token)` pairs are classified two ways; both are measured 2026-12-01, read-only, over the registered tape, and their class USD must not be added across views. **Shipped-clamp view** (`tape.wallet_inventory_completeness`; ordering-based, what the code computes): `no_buy_any` **2,235,128** pairs (61.7%, $650.5 M sell notional, 1,299.4 M naked tokens) and both legs present but an ordered sell still exceeding the on-tape buys **≈323,097** pairs, with matched pairs making up the rest of the 3,622,175; fill-level naked notional is **$904,478,577** of **$1,115,404,000** total sell USD (81.1%). **Order-independent view** (the earlier probe definition, kept for continuity with the WS3 research numbers): pairs with both legs where sells exceed buys **248,160** (±36 float-tie pairs against the previously documented 248,124/248,157), a **376,905,200**-token deficit, **$327,475,447** sell USD in the class and **$237,909,671** clamp-naked USD. Tie-order epsilon: events sharing `(timestamp, log_index, transaction_hash)` order arbitrarily, so a replica differs by ~0.1 % on a bucket (36,440 vs 36,472 in the Polars spot-check); a 2026-12-01 DuckDB replication run gives 2,235,128 `no_buy_any` pairs, 323,123 both-legs-naked pairs (Δ26), 248,159 sell-exceeds-buy pairs (Δ1), 376,905,236 deficit tokens (Δ36), $327,481,754 class sell USD (0.002 %) and $237,909,671 clamp-naked USD. Reproduce the shipped-clamp view with this bucketed DuckDB replica (one scan into a scratch table, then 64 `hash(wallet) % 64` buckets, `SET memory_limit='4GB'`, scratch under `/tmp`; measured 96 s, under the 600 s bound):
 
 ```bash
 uv run --no-sync python - <<'PY'

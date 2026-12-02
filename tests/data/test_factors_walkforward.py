@@ -1766,3 +1766,228 @@ def test_the_cli_accepts_a_markets_flag_and_forwards_it(
     assert script.build_artifact(args) is None
     assert captured["markets_path"] == str(markets)
     assert captured["tape_path"] == str(tape)
+
+
+# ---------------------------------------------------------------------------
+# Gap-aware next-trading window mode
+# ---------------------------------------------------------------------------
+
+GAP_DECISION_LABEL = "2026-05"
+GAP_DECISION_INDEX = 2026 * 12 + 5 - 1
+GAP_DECISION_MONTH_END = datetime(
+    2026, 5, 31, 23, 59, 59, 999999, tzinfo=timezone.utc
+)
+AUGUST_MONTH_END = datetime(2026, 8, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+SEPTEMBER_MONTH_END = datetime(
+    2026, 9, 30, 23, 59, 59, 999999, tzinfo=timezone.utc
+)
+
+
+def _gap_panel(wallet: str = "G1") -> pl.DataFrame:
+    """One hand-built member row at the 2026-05 month end.
+
+    The gap tests need a decision month with a known forward window, not the
+    eligibility floors, so every cohort flag is set and no source is named: a
+    panel without provenance columns cannot disagree with the tape it is
+    joined to.
+    """
+    return pl.DataFrame(
+        {
+            "wallet": [wallet],
+            "month_index": pl.Series([GAP_DECISION_INDEX], dtype=pl.Int32),
+            "month_end": [GAP_DECISION_MONTH_END],
+            **{name: [True] for name in COHORT_NAMES},
+        }
+    )
+
+
+def _gap_tape() -> tuple[pl.DataFrame, pl.DataFrame]:
+    """One 2026 YES fill in each of June, July, August and September.
+
+    Each fill is its own market, settles at 1.0 inside its own month, and is
+    worth 100 USD of notional for 200 tokens bought at 0.50: a filled window
+    therefore scores exactly +100 USD (ROI 1.0) per admitted fill.
+    """
+    rows: list[dict] = []
+    settlements: list[dict] = []
+    for offset, month in enumerate((6, 7, 8, 9)):
+        moment = datetime(2026, month, 10, 10, 0, tzinfo=timezone.utc)
+        condition = f"gap{offset:02d}"
+        settlements.append(
+            {
+                "condition_id": condition,
+                "yes_settlement": 1.0,
+                "no_settlement": 0.0,
+                "settled_ts_utc": moment + timedelta(days=1),
+                "source": "synthetic_walkforward_gap_fixture",
+            }
+        )
+        rows.append(
+            _fill(
+                condition_id=condition,
+                moment=moment,
+                log_index=0,
+                price_yes=0.5,
+                usd_amount=100.0,
+                token="YES",
+                taker="G1",
+                maker=f"0xmm-{condition}",
+                event_date=date(2026, month, 10),
+            )
+        )
+    return pl.DataFrame(rows, schema=TAPE_SCHEMA), pl.DataFrame(settlements)
+
+
+def _gap_forward(
+    fixture: dict,
+    *,
+    horizon_months: int = 2,
+    outcome_months: dict | None = None,
+) -> pl.DataFrame:
+    """``forward_returns`` on the gap tape, with the fixture's config pinned."""
+    tape, settlements = _gap_tape()
+    settlement_path = fixture["tmp"] / "gap_settlement.parquet"
+    settlements.write_parquet(settlement_path)
+    return forward_returns(
+        _gap_panel(),
+        tape,
+        settlement_path=settlement_path,
+        horizon_months=horizon_months,
+        window_mode="next_trading",
+        outcome_months=outcome_months
+        if outcome_months is not None
+        else {GAP_DECISION_LABEL: ["2026-08", "2026-09"]},
+    )
+
+
+def _gap_row(frame: pl.DataFrame) -> dict:
+    rows = frame.filter(
+        (pl.col("wallet") == "G1") & (pl.col("cohort") == "active_10k")
+    ).to_dicts()
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+def test_next_trading_maps_may_to_august_and_september(
+    forward_fixture: dict,
+) -> None:
+    """A gap month is skipped: only the listed outcome months may score.
+
+    The 2026-05 decision's contiguous window would be June and July; the
+    mapping names August and September instead, so the June and July fills in
+    the very same tape must not enter the window while the August and September
+    fills must.
+    """
+    row = _gap_row(_gap_forward(forward_fixture))
+    assert row["forward_fills"] == 2
+    assert row["forward_notional_usd"] == pytest.approx(200.0)
+    assert row["forward_roi"] == pytest.approx(1.0)
+    assert row["forward_window_start"] == GAP_DECISION_MONTH_END
+    assert row["forward_window_end"] == SEPTEMBER_MONTH_END
+
+
+def test_next_trading_empty_outcome_month_is_censored(
+    forward_fixture: dict,
+) -> None:
+    """Listed months without a fill stay null, never a fabricated zero.
+
+    October and November hold no fill, so the window has no evidence: the fill
+    count is 0 (a count of admitted fills is a real number) while notional, PnL,
+    ROI and CLV stay null.
+    """
+    row = _gap_row(
+        _gap_forward(
+            forward_fixture,
+            outcome_months={GAP_DECISION_LABEL: ["2026-10", "2026-11"]},
+        )
+    )
+    assert row["forward_fills"] == 0
+    assert row["forward_notional_usd"] is None
+    assert row["forward_pnl_usd"] is None
+    assert row["forward_roi"] is None
+    assert row["forward_clv"] is None
+    assert row["forward_window_start"] == GAP_DECISION_MONTH_END
+    assert row["forward_window_end"] == datetime(
+        2026, 11, 30, 23, 59, 59, 999999, tzinfo=timezone.utc
+    )
+
+
+def test_next_trading_is_deterministic(forward_fixture: dict) -> None:
+    """Two calls on the same sources and mapping produce identical frames."""
+    tape, settlements = _gap_tape()
+    settlement_path = (
+        forward_fixture["tmp"] / "gap_determinism_settlement.parquet"
+    )
+    settlements.write_parquet(settlement_path)
+    panel = _gap_panel()
+    kwargs = {
+        "horizon_months": 2,
+        "window_mode": "next_trading",
+        "outcome_months": {GAP_DECISION_LABEL: ["2026-08", "2026-09"]},
+    }
+    assert_frame_equal(
+        forward_returns(panel, tape, settlement_path=settlement_path, **kwargs),
+        forward_returns(panel, tape, settlement_path=settlement_path, **kwargs),
+    )
+
+
+def test_next_trading_rejects_bad_arguments(forward_fixture: dict) -> None:
+    """Every malformed mapping is refused before a window is built."""
+    tape, settlements = _gap_tape()
+    settlement_path = forward_fixture["tmp"] / "gap_reject_settlement.parquet"
+    settlements.write_parquet(settlement_path)
+    panel = _gap_panel()
+
+    def call(**kwargs) -> pl.DataFrame:
+        return forward_returns(
+            panel, tape, settlement_path=settlement_path, **kwargs
+        )
+
+    with pytest.raises(ValueError, match="window_mode"):
+        call(window_mode="calendar")
+    with pytest.raises(ValueError, match="outcome_months"):
+        call(outcome_months={GAP_DECISION_LABEL: ["2026-08", "2026-09"]})
+    with pytest.raises(ValueError, match="non-empty outcome_months"):
+        call(window_mode="next_trading")
+    with pytest.raises(ValueError, match="2026-13"):
+        call(
+            window_mode="next_trading",
+            horizon_months=2,
+            outcome_months={GAP_DECISION_LABEL: ["2026-13", "2026-09"]},
+        )
+    with pytest.raises(ValueError, match="2026-9"):
+        call(
+            window_mode="next_trading",
+            horizon_months=2,
+            outcome_months={
+                GAP_DECISION_LABEL: ["2026-08", "2026-9"]
+            },
+        )
+    with pytest.raises(ValueError, match="horizon_months"):
+        call(
+            window_mode="next_trading",
+            horizon_months=2,
+            outcome_months={GAP_DECISION_LABEL: ["2026-08"]},
+        )
+    with pytest.raises(ValueError, match="2026-04"):
+        call(
+            window_mode="next_trading",
+            horizon_months=2,
+            outcome_months={"2026-04": ["2026-08", "2026-09"]},
+        )
+    with pytest.raises(ValueError, match="2026-08"):
+        call(
+            window_mode="next_trading",
+            horizon_months=2,
+            outcome_months={
+                GAP_DECISION_LABEL: ["2026-09", "2026-08"]
+            },
+        )
+    with pytest.raises(ValueError, match="2026-05"):
+        call(
+            window_mode="next_trading",
+            horizon_months=2,
+            outcome_months={
+                GAP_DECISION_LABEL: ["2026-05", "2026-09"]
+            },
+        )

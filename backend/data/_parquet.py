@@ -20,8 +20,15 @@ def write_table(
     table: pa.Table,
     path: Path,
     metadata: Mapping[str, Any] | None = None,
+    *,
+    compression: str = "zstd",
+    compression_level: int = 3,
 ) -> Path:
-    """Write ``table`` atomically with JSON-encoded schema metadata."""
+    """Write ``table`` atomically with JSON-encoded schema metadata.
+
+    Compression defaults to zstd level 3.  ``compression_level`` is only passed
+    to pyarrow for zstd; other codecs reject it.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     clean = {str(k): str(v) for k, v in (metadata or {}).items()}
@@ -30,7 +37,15 @@ def write_table(
         existing.update({k.encode(): v.encode() for k, v in clean.items()})
         table = table.replace_schema_metadata(existing)
     tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    pq.write_table(table, tmp, compression="snappy")
+    if compression == "zstd":
+        pq.write_table(
+            table,
+            tmp,
+            compression=compression,
+            compression_level=compression_level,
+        )
+    else:
+        pq.write_table(table, tmp, compression=compression)
     os.replace(tmp, path)
     return path
 

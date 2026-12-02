@@ -80,13 +80,12 @@ Rules for the runner:
 - A selected domain with no tests is blocked; it cannot count as a passing check.
 - An operator skip (e2e without `HTF_E2E=1`) is reported `skipped`; it is
   neither a pass nor a failure and leaves the exit code at 0.
-- Parallelism is opt-in. `--jobs N|auto` adds `-n N` / `-n auto`; without it the
-  runner passes no `-n` flag, so the serial contract is unchanged. Artifact-
-  writing domains (the ones that build a shared `var/` path or a checked-in
-  golden file) default to serial: a test that writes a shared path must be
-  marked to run in one worker, and such a domain is not run with `--jobs` until
-  every one of its writers is isolated. `--jobs` changes scheduling only, never
-  the selected domains.
+- Parallelism is opt-in. With no `--jobs` the runner passes no `-n` flag, so
+  every selected pytest domain runs serially. `--jobs N|auto` adds `-n N` /
+  `-n auto` to every selected pytest domain, `data` included: its shared
+  `var/` paths are session-scoped and memoised by data version, and the suite
+  is proven xdist-safe by the twice-green acceptance run. `--jobs` changes
+  scheduling only, never the selected domains.
 
 ## Conventions
 

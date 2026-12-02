@@ -973,6 +973,14 @@ def _canonical_params(params: dict) -> str:
 #: under the requesting test's ``var/`` instead of rebuilding them.
 _WALLET_BUILDS: dict[str, dict] = {}
 
+#: The memo key each session build actually used, per builder name.
+#:
+#: A default per-test build must produce the *same* key, otherwise the session's
+#: expensive build is repeated once per worker.  The pin test compares against
+#: this record instead of inferring it from the memo contents, which an earlier
+#: test on the worker may already have populated.
+_SESSION_BUILD_KEYS: dict[str, str] = {}
+
 #: Immutable copy of every memoised build's artifacts, one directory per key.
 #:
 #: A build writes into whichever ``var/`` was current, and that caller may
@@ -1120,6 +1128,12 @@ def wallet_factor_artifacts(tmp_path_factory) -> WalletFactorArtifacts:
     _MEMO_STORE = store
     with pytest.MonkeyPatch.context() as patch:
         _patch_wallet_config(patch, dataset)
+        _SESSION_BUILD_KEYS["factor"] = _build_key(
+            "factor", dict(WALLET_FACTOR_BUILD_PARAMS)
+        )
+        _SESSION_BUILD_KEYS["leaderboards"] = _build_key(
+            "leaderboards", dict(WALLET_LEADERBOARD_BUILD_PARAMS)
+        )
         factor = reuse_or_build(
             "factor",
             build_factor_artifacts,
@@ -1149,13 +1163,28 @@ def wallet_factor_fixture(
 ) -> WalletFactorDataset:
     """A private ``var/`` over the session's wallet inputs.
 
-    The inputs are shared (the data version hashes their mtimes, so a per-test
-    copy would go stale) while ``var/`` is per-test: a test that rewrites the
-    event cache, the panel or a generated artifact must not be visible to the
-    next one.  Nothing is built here; a test that needs artifacts asks for them.
+    The session's *source* inputs (tapes, markets, results) stay shared: the
+    data version hashes their mtimes, so a per-test copy would go stale.  The
+    generated inputs the session build wrote under its own ``var/`` -- the
+    lifecycle and settlement artifacts -- are hashed relative to ``VAR_DIR``,
+    so this fixture copies them into the test's ``var/`` under the same relative
+    layout (``shutil.copy2`` keeps the mtime) and points the configuration at
+    the copies.  That makes ``factor_data_version()`` -- and therefore the memo
+    key -- identical to the session build's; without the copy the same file
+    hashes as an absolute path and every worker's first build is repeated.
     """
     var = tmp_path / "wallet_var"
     var.mkdir(parents=True, exist_ok=True)
-    dataset = replace(wallet_factor_artifacts.dataset, var=var)
+    source = wallet_factor_artifacts.dataset
+    lifecycle = var / "lifecycle/match_lifecycle.parquet"
+    settlement = var / "settlement/settlement.parquet"
+    generated = (
+        (source.lifecycle, lifecycle),
+        (source.settlement, settlement),
+    )
+    for original, local in generated:
+        local.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(original, local)
+    dataset = replace(source, var=var, lifecycle=lifecycle, settlement=settlement)
     _patch_wallet_config(monkeypatch, dataset)
     return dataset

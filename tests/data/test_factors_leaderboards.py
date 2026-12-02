@@ -40,6 +40,8 @@ from tests.data.conftest import (
     reuse_or_build,
 )
 
+from tests.data import factor_contracts as contracts
+
 
 MONTH_END = "2025-03-31T23:59:59.999999Z"
 
@@ -344,20 +346,21 @@ def test_two_named_markets_files_resolve_the_same_condition_differently(
     """
     named = Path(wallet_factor_fixture.markets)
     frame = pl.read_parquet(named)
-    late_end = datetime(2025, 6, 15, tzinfo=timezone.utc)
     shifted_frame = frame.with_columns(
-        pl.when(pl.col("condition_id") == "cond-epl-home")
-        .then(pl.lit(late_end, dtype=frame.schema["end_date"]))
+        pl.when(pl.col("condition_id") == contracts.LEADERBOARD_CONDITION_ID)
+        .then(pl.lit(contracts.shifted_markets_end(), dtype=frame.schema["end_date"]))
         .otherwise(pl.col("end_date"))
         .alias("end_date")
     )
     shifted = tmp_path / "markets_shifted_end_date.parquet"
     shifted_frame.write_parquet(shifted)
 
-    assert _resolved_ts_for(named, "cond-epl-home") == [
-        int(datetime(2025, 3, 2, 0, 0, tzinfo=timezone.utc).timestamp())
-    ]
-    assert _resolved_ts_for(shifted, "cond-epl-home") == [int(late_end.timestamp())]
+    assert _resolved_ts_for(
+        named, contracts.LEADERBOARD_CONDITION_ID
+    ) == [contracts.EVENT_DATE_FLOOR_TS]
+    assert _resolved_ts_for(
+        shifted, contracts.LEADERBOARD_CONDITION_ID
+    ) == [contracts.LEADERBOARD_SHIFTED_END_TS]
 
     baseline = _build(markets_path=named, write=False)
     after = _build(markets_path=shifted, write=False)

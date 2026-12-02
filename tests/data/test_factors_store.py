@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 import runpy
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 
 import polars as pl
@@ -49,6 +48,8 @@ from tests.data.conftest import (
     _FACTOR_FILES,
     reuse_or_build,
 )
+
+from tests.data import factor_contracts as contracts
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -301,11 +302,10 @@ def causal_as_of_fixture(
     would move the data version for every later test.
     """
     lifecycle = tmp_path / "causal_match_lifecycle.parquet"
-    frame = pl.read_parquet(wallet_factor_fixture.lifecycle).with_columns(
-        pl.when(pl.col("match_key") == "bun-bay-bvb-2025-03-01")
-        .then(pl.lit(datetime(2025, 3, 11, tzinfo=timezone.utc)))
-        .otherwise(pl.col("actual_end_utc"))
-        .alias("actual_end_utc")
+    frame = contracts.with_postponed_end(
+        pl.read_parquet(wallet_factor_fixture.lifecycle),
+        contracts.POSTPONED_MATCH_KEY,
+        contracts.utc(contracts.POSTPONED_RESOLVED_TS),
     )
     frame.write_parquet(lifecycle)
     monkeypatch.setattr(config, "LIFECYCLE_PATH", lifecycle)
@@ -316,7 +316,7 @@ def test_get_factor_model_summary_honours_a_causal_as_of(
     causal_as_of_fixture,
 ) -> None:
     _build()
-    cutoff = "2025-03-10T00:00:00Z"
+    cutoff = contracts.iso_z(contracts.STORE_AS_OF_TS)
     summary = get_factor_model_summary(as_of=cutoff)
     # No snapshot feature and no resolved outcome after the cutoff may enter
     # the fit, so both windows must end at or before it.
@@ -324,7 +324,7 @@ def test_get_factor_model_summary_honours_a_causal_as_of(
     assert summary["holdout_window"]["end_utc"] <= cutoff
     # The floored 2025-03-09 legs resolve exactly at the cutoff and stay in the
     # panel; the postponed Bun match is the one outcome the cutoff must drop.
-    cutoff_ts = int(datetime(2025, 3, 10, tzinfo=timezone.utc).timestamp())
+    cutoff_ts = contracts.STORE_AS_OF_TS
     resolved = {
         row["condition_id"]: row["resolved_ts"]
         for row in store_module._load_events()

@@ -57,6 +57,7 @@ from . import (
     compute_notional_shrunk_roi,
 )
 from .tape import (
+    _CACHE_COLUMNS,
     _DIRECTIONS,
     _EVENT_COLUMNS,
     _TOKEN_FROM_VENUE_SIDE,
@@ -64,6 +65,7 @@ from .tape import (
     _closing_prices,
     _condition_cutoffs,
     _epoch_utc,
+    _fingerprint_expr,
     _resolution_times,
     _settlement_map,
     _utc_expr,
@@ -473,7 +475,7 @@ def _compact_events(
         pl.col("condition_id"),
         pl.col("timestamp"),
         pl.col("log_index"),
-        pl.col("transaction_hash").cast(pl.Utf8).alias("tx_hash"),
+        _fingerprint_expr().alias("tx_hash"),
         (pl.col("token_symbol") == "YES").alias("is_yes"),
         (pl.col("role") == "maker").alias("is_maker"),
         pl.col("signed_tokens"),
@@ -541,7 +543,7 @@ def _event_cache_path(
         metadata = parquet.metadata
         if metadata is None or metadata.num_rows <= 0:
             return None
-        if not set(_EVENT_COLUMNS).issubset(parquet.schema_arrow.names):
+        if not set(_CACHE_COLUMNS).issubset(parquet.schema_arrow.names):
             return None
 
         version = factor_data_version()
@@ -629,14 +631,14 @@ def _aggregate(
                     f"""
                     CREATE TEMP TABLE events AS
                     SELECT wallet, condition_id, timestamp, log_index,
-                           transaction_hash AS tx_hash,
+                           tx_fingerprint AS tx_hash,
                            (token_symbol = 'YES') AS is_yes,
                            (role = 'maker') AS is_maker,
                            signed_tokens, cost_usd, usd_amount, clv,
                            yes_settlement, token_settlement, resolved_ts,
                            side, exec_price,
                            CASE WHEN actual_kickoff_utc IS NULL THEN NULL
-                                ELSE timestamp_utc <= actual_kickoff_utc
+                                ELSE to_timestamp(timestamp) <= actual_kickoff_utc
                            END AS pre_kickoff
                     FROM read_parquet('{source}')
                     WHERE role IN ('maker', 'taker'){roles}

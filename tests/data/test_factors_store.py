@@ -130,7 +130,16 @@ def test_load_events_streams_the_cache_then_short_circuits(
     assert cache.exists()
     assert events.height == len(wallet_factor_fixture.fills) * 2 == 42
     eager = extract_wallet_events()
-    assert_frame_equal(events, eager)
+    # The cache read restores the logical contract except the raw hash, which
+    # is represented by its order-preserving fingerprint.
+    assert_frame_equal(
+        events.drop("tx_fingerprint"), eager.drop("transaction_hash")
+    )
+    assert events.get_column("tx_fingerprint").equals(
+        eager.select(
+            tape_module._fingerprint_expr().alias("tx_fingerprint")
+        ).get_column("tx_fingerprint")
+    )
 
     # The second call is a cache hit: neither extractor may run again.
     def forbidden(*args, **kwargs):

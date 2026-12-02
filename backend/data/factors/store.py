@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from backend import config
 from backend.data._parquet import write_metadata_file, write_table
 from backend.data.timeutil import as_utc
-from backend.data.versions import factor_data_version
+from backend.data.versions import FACTOR_BUILDER_VERSION, factor_data_version
 
 from . import (
     CORE_18_FACTORS,
@@ -71,8 +71,10 @@ from .regression import (
     score_traders_and_consensus,
 )
 from .tape import (
+    _CACHE_COLUMNS,
     _EVENT_COLUMNS,
     _bucket_case,
+    _cache_frame,
     _epoch_seconds,
     _rank_many_from_buckets,
     _ranking_connection,
@@ -80,6 +82,7 @@ from .tape import (
     extract_wallet_events_to_parquet,
     rank_top_traders_as_of,
     rank_top_traders_many_as_of,
+    read_event_cache,
 )
 
 #: How many recent markets a trader profile lists.
@@ -275,7 +278,7 @@ def _load_events(*, write_cache: bool = True) -> pl.DataFrame:
     """
     path = Path(config.TRADER_TAPE_EVENTS_PATH)
     if path.exists():
-        return pl.read_parquet(path)
+        return read_event_cache(path)
     if isinstance(getattr(config, "FOOTBALL_TAPE", None), pl.DataFrame):
         events = extract_wallet_events()
         if write_cache and events.height:
@@ -287,11 +290,11 @@ def _load_events(*, write_cache: bool = True) -> pl.DataFrame:
         _write_events_meta(
             path, data_version=factor_data_version(), row_count=row_count
         )
-        return pl.read_parquet(path)
+        return read_event_cache(path)
     with tempfile.TemporaryDirectory(prefix=".factor-events-") as temp_dir:
         scratch = Path(temp_dir) / "events.parquet"
         extract_wallet_events_to_parquet(scratch)
-        return pl.read_parquet(scratch)
+        return read_event_cache(scratch)
 
 
 def canonical_var_dir() -> Path:
@@ -451,7 +454,7 @@ def _ensure_events_cache(
             parquet_file = pq.ParquetFile(path)
             row_count = int(parquet_file.metadata.num_rows)
             usable = (
-                set(_EVENT_COLUMNS).issubset(set(parquet_file.schema_arrow.names))
+                set(_CACHE_COLUMNS).issubset(set(parquet_file.schema_arrow.names))
                 and row_count > 0
             )
             parquet_file.close()
@@ -510,18 +513,19 @@ def _ensure_events_cache(
 
 def _read_panel_events(path: Path) -> pl.DataFrame:
     """One projected read of the event cache for the panel builder."""
-    return pl.read_parquet(path, columns=list(_PANEL_EVENT_COLUMNS))
+    return read_event_cache(path, columns=_PANEL_EVENT_COLUMNS)
 
 
 def _write_events(events: pl.DataFrame, path: Path, *, data_version: str) -> Path:
     written = write_table(
-        events.to_arrow(),
+        _cache_frame(events).to_arrow(),
         path,
         metadata={
             "data_version": data_version,
-            "builder": "trader_factors_v1",
+            "builder": FACTOR_BUILDER_VERSION,
             "rows": events.height,
         },
+        use_dictionary=["wallet"],
     )
     _write_events_meta(path, data_version=data_version, row_count=events.height)
     return written
@@ -2037,7 +2041,7 @@ def build_factor_artifacts(
     panel_path = write_table(
         panel.to_arrow(),
         Path(config.TRADER_FACTOR_PANEL_PATH),
-        metadata={"data_version": data_version, "builder": "trader_factors_v1"},
+        metadata={"data_version": data_version, "builder": FACTOR_BUILDER_VERSION},
     )
     # The panel's identity is the bytes on disk; it is deliberately *not*
     # stamped into the panel's own metadata (that would change the bytes it

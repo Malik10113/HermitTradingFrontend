@@ -70,12 +70,14 @@ _TAPE_REQUIRED_COLUMNS: tuple[str, ...] = (
 
 #: Column order the event table is sorted by, everywhere it is produced.  The
 #: writer streams chunks and lets DuckDB external-sort on exactly this key, so a
-#: streamed artefact and the eager frame agree row for row.
+#: streamed artefact and the eager frame agree row for row.  ``tx_fingerprint``
+#: is the order-preserving 64-bit prefix of ``transaction_hash`` (see
+#: :func:`_fingerprint_expr`), so the order is identical to the raw hash order.
 _EVENT_SORT_COLUMNS: tuple[str, ...] = (
     "condition_id",
     "timestamp",
     "log_index",
-    "transaction_hash",
+    "tx_fingerprint",
     "role",
     "wallet",
 )
@@ -134,6 +136,54 @@ _EVENT_COLUMNS: tuple[str, ...] = (
     # second derivation.
     "resolved_ts",
     "event_date",
+)
+
+
+def _fingerprint_expr(column: str = "transaction_hash") -> pl.Expr:
+    """Order-preserving 64-bit fingerprint of a ``0x`` transaction hash.
+
+    Polymarket hashes are 66-char lowercase ``0x`` + 64 hex, so the first 16 hex
+    digits are the top 64 bits of the hash and lexicographic hash order equals
+    numeric fingerprint order.  Two hashes colliding on those bits would still
+    tie on the full string, so the sort key is the same partition either way; at
+    15.5M rows the expected collision count is ~1e-5.
+
+    A non-conforming hash (only ever synthetic fixture data) falls back to its
+    first 16 characters, and a non-hex value yields null instead of raising.
+    """
+    text = pl.col(column).cast(pl.Utf8)
+    digits = (
+        pl.when(text.str.starts_with("0x") & (text.str.len_chars() >= 18))
+        .then(text.str.slice(2, 16))
+        .otherwise(text.str.slice(0, 16))
+    )
+    return digits.str.to_integer(base=16, dtype=pl.UInt64, strict=False).alias(
+        "tx_fingerprint"
+    )
+
+
+def _order_tie_break(columns: Iterable[str]) -> str | None:
+    """The final ordering key a frame carries, or ``None`` when it has none.
+
+    ``_event_order`` (a prepared frame's row position) wins, then the cache's
+    ``tx_fingerprint``, then the raw ``transaction_hash`` of an eager frame.
+    All three order rows identically; none is fabricated when absent.
+    """
+    present = set(columns)
+    for column in ("_event_order", "tx_fingerprint", "transaction_hash"):
+        if column in present:
+            return column
+    return None
+
+
+#: Physical columns written to the event cache: the logical contract minus the
+#: two derivable/expensive columns, plus the 64-bit fingerprint that replaces
+#: ``transaction_hash`` in the sort key.  Reads restore the logical contract
+#: through :func:`normalise_event_frame`.
+_CACHE_COLUMNS: tuple[str, ...] = tuple(
+    "tx_fingerprint" if column == "transaction_hash" else column
+    for column in _EVENT_COLUMNS
+    if column != "timestamp_utc"
 )
 
 
@@ -328,7 +378,10 @@ def _explode_roles(canonical: pl.DataFrame) -> pl.DataFrame:
             ),
         ]
     )
-    return events.with_columns(_epoch_utc("timestamp").alias("timestamp_utc"))
+    return events.with_columns(
+        _epoch_utc("timestamp").alias("timestamp_utc"),
+        _fingerprint_expr(),
+    )
 
 
 def _lifecycle_frame(lifecycle: pl.DataFrame) -> pl.DataFrame | None:
@@ -576,20 +629,36 @@ def extract_wallet_events(
     # -- per-event derived values ------------------------------------------
     events = _token_derivations(events)
 
-    return (
-        events.select(pl.col(column) for column in _EVENT_COLUMNS)
-        .sort(list(_EVENT_SORT_COLUMNS))
+    # Sorted by the fingerprint (the cache's own key), then projected back to
+    # the logical contract: the fingerprint column is transport only.
+    return events.sort(list(_EVENT_SORT_COLUMNS)).select(
+        pl.col(column) for column in _EVENT_COLUMNS
+    )
+
+
+def _cache_frame(events: pl.DataFrame) -> pl.DataFrame:
+    """Project a logical event frame onto the on-disk cache contract."""
+    frame = events
+    if "tx_fingerprint" not in frame.columns and "transaction_hash" in frame.columns:
+        frame = frame.with_columns(_fingerprint_expr())
+    schema = _empty_cache_schema()
+    return frame.select(
+        pl.col(column).cast(dtype, strict=False) for column, dtype in schema.items()
     )
 
 
 def _write_events_frame(events: pl.DataFrame, destination: Path) -> Path:
     """Atomically write a fully-materialised event frame (small tapes)."""
-    return write_table(events.to_arrow(), destination)
+    return write_table(
+        _cache_frame(events).to_arrow(),
+        destination,
+        use_dictionary=["wallet"],
+    )
 
 
 def _ordered_arrow(events: pl.DataFrame):
-    """Pin a streamed chunk to the declared event contract before appending."""
-    schema = _empty_event_schema()
+    """Pin a streamed chunk to the on-disk cache contract before appending."""
+    schema = _empty_cache_schema()
     cast = events.select(
         pl.col(column).cast(dtype, strict=False) for column, dtype in schema.items()
     )
@@ -609,7 +678,7 @@ def _stream_chunk(
     """Explode and enrich one bounded slice of the tape."""
     canonical = _canonical_tape(frame)
     if canonical.height == 0:
-        return pl.DataFrame(schema=_empty_event_schema())
+        return pl.DataFrame(schema=_empty_cache_schema())
     events = _explode_roles(canonical)
     events = _join_lifecycle_and_phase(events, lifecycle_frame)
     events = events.join(closing, on="condition_id", how="left")
@@ -623,7 +692,7 @@ def _stream_chunk(
         resolution=resolution,
     )
     events = _token_derivations(events)
-    return events.select(pl.col(column) for column in _EVENT_COLUMNS)
+    return events.select(pl.col(column) for column in _CACHE_COLUMNS)
 
 
 def _forward_reference_map(
@@ -911,6 +980,79 @@ def _empty_event_schema() -> dict[str, pl.DataType]:
         "resolved_ts": pl.Int64,
         "event_date": pl.Date,
     }
+
+
+def _empty_cache_schema() -> dict[str, pl.DataType]:
+    """The on-disk event-cache contract (see :data:`_CACHE_COLUMNS`)."""
+    base = {
+        column: dtype
+        for column, dtype in _empty_event_schema().items()
+        if column != "timestamp_utc"
+    }
+    # ``log_index`` only ever holds a small non-negative counter; Int32 halves
+    # its raw footprint and every reader sorts/compares, so no value changes.
+    base["log_index"] = pl.Int32
+    base["tx_fingerprint"] = pl.UInt64
+    # Keyed by ``_CACHE_COLUMNS`` so the fingerprint keeps the sorted slot
+    # ``transaction_hash`` used to occupy and the external sort's output order
+    # is exactly :data:`_CACHE_COLUMNS`.
+    return {column: base[column] for column in _CACHE_COLUMNS}
+
+
+def normalise_event_frame(frame: pl.DataFrame) -> pl.DataFrame:
+    """Restore the logical event contract on a frame read from the cache.
+
+    The one place ``timestamp_utc`` is re-derived: exactly the eager path's
+    ``from_epoch(timestamp, seconds).replace_time_zone("UTC")`` semantics, so a
+    chart, a ranking and a backtest see the same instant.  Any column the frame
+    does not carry (the pruned ``transaction_hash``, for one) stays absent
+    instead of being fabricated; ``tx_fingerprint`` is kept as an extra
+    ordering key at the end.
+    """
+    if "timestamp_utc" not in frame.columns and "timestamp" in frame.columns:
+        frame = frame.with_columns(_epoch_utc("timestamp").alias("timestamp_utc"))
+    ordered = [column for column in _EVENT_COLUMNS if column in frame.columns]
+    extra = [column for column in frame.columns if column not in ordered]
+    frame = frame.select(ordered + extra)
+    # The on-disk projection narrows ``log_index``; restore the logical dtype
+    # so every reader sees the contract's own types.
+    schema = _empty_event_schema()
+    casts = [
+        pl.col(column).cast(schema[column])
+        for column in ordered
+        if frame.schema[column] != schema[column]
+    ]
+    return frame.with_columns(casts) if casts else frame
+
+
+def read_event_cache(
+    path: Path | str,
+    *,
+    columns: Iterable[str] | None = None,
+) -> pl.DataFrame:
+    """Read the event cache through its physical projection and normalise it.
+
+    ``columns`` names logical columns.  ``timestamp_utc`` is derived and
+    ``transaction_hash`` is not stored, so neither is read from disk; every
+    other logical column maps to the same physical name.
+    """
+    wanted = tuple(_EVENT_COLUMNS if columns is None else columns)
+    physical: list[str] = []
+    for column in wanted:
+        if column == "timestamp_utc":
+            # Derived from ``timestamp``; never stored.
+            continue
+        # The cache keeps the hash's order-preserving fingerprint, not the
+        # 66-char string, so a caller asking for ``transaction_hash`` gets the
+        # fingerprint as the same ordering key.
+        name = "tx_fingerprint" if column == "transaction_hash" else column
+        if name in _CACHE_COLUMNS:
+            physical.append(name)
+    frame = pl.read_parquet(Path(path), columns=physical)
+    normalised = normalise_event_frame(frame)
+    keep = [column for column in wanted if column in normalised.columns]
+    keep += [column for column in normalised.columns if column not in keep]
+    return normalised.select(keep)
 
 
 def _condition_cutoffs(
@@ -1221,9 +1363,7 @@ def _resolution_times(
 
 def _prepare_events(events: pl.DataFrame) -> pl.DataFrame:
     """Normalise a caller-supplied event frame without changing its values."""
-    frame = events
-    if "timestamp_utc" not in frame.columns:
-        frame = frame.with_columns(_epoch_utc("timestamp").alias("timestamp_utc"))
+    frame = normalise_event_frame(events)
     if "resolved_ts_utc" not in frame.columns:
         if "resolved_ts" in frame.columns:
             # A caller that only kept the integer mirror still yields the aware
@@ -1272,14 +1412,13 @@ def _clamped_token_flows(resolved: pl.DataFrame) -> pl.DataFrame:
     """
     group = ["wallet", "condition_id", "token_symbol"]
     # ``_event_order`` (present on a prepared frame) carries the cache's
-    # canonical row order, which is the transaction-hash order the raw tape
-    # would sort on; either key makes the clamp deterministic.
-    tie_break = (
-        "_event_order" if "_event_order" in resolved.columns else "transaction_hash"
-    )
-    ordered = resolved.sort(
-        group + ["timestamp", "log_index", tie_break]
-    )
+    # canonical row order; the fingerprint (or, on a synthetic frame, the raw
+    # hash) makes the clamp deterministic when it is absent.
+    tie_break = _order_tie_break(resolved.columns)
+    order = group + ["timestamp", "log_index"]
+    if tie_break is not None:
+        order.append(tie_break)
+    ordered = resolved.sort(order)
     # A null or zero ``signed_tokens`` contributes no position change and no
     # cost: without the fill the cumulative sum would turn null for the rest of
     # the wallet, and pricing a token-less fill would inflate the cost basis.
@@ -1366,10 +1505,11 @@ def wallet_inventory_completeness(events: pl.DataFrame) -> pl.DataFrame:
     group = ["wallet", "condition_id", "token_symbol"]
     # The clamp is only well defined on one ordering; it is the one
     # ``_clamped_token_flows`` sorts on, so both functions clamp identically.
-    tie_break = (
-        "_event_order" if "_event_order" in events.columns else "transaction_hash"
-    )
-    ordered = events.sort(group + ["timestamp", "log_index", tie_break])
+    tie_break = _order_tie_break(events.columns)
+    order = group + ["timestamp", "log_index"]
+    if tie_break is not None:
+        order.append(tie_break)
+    ordered = events.sort(order)
 
     quantity = pl.col("signed_tokens").fill_null(0.0)
     cumulative = quantity.cum_sum().over(group)
@@ -1509,17 +1649,18 @@ def rank_top_traders_as_of(
         return []
     # Stable input order makes every grouped reduction below reproducible
     # even when the caller hands us an unsorted event frame.
-    fills = fills.sort(
-        [
-            "wallet",
-            "condition_id",
-            "token_symbol",
-            "timestamp",
-            "log_index",
-            "transaction_hash",
-            "role",
-        ]
-    )
+    order = [
+        "wallet",
+        "condition_id",
+        "token_symbol",
+        "timestamp",
+        "log_index",
+    ]
+    tie_break = _order_tie_break(fills.columns)
+    if tie_break is not None:
+        order.append(tie_break)
+    order.append("role")
+    fills = fills.sort(order)
 
     resolved = fills.filter(
         pl.col("yes_settlement").is_not_null()
@@ -1763,9 +1904,7 @@ def rank_top_traders_many_as_of(
     epoch_array = np.asarray(epochs, dtype=np.int64)
     position = {epoch: index for index, epoch in enumerate(epochs)}
     last_epoch = int(epoch_array[-1])
-    tie_break = (
-        "_event_order" if "_event_order" in events.columns else "transaction_hash"
-    )
+    tie_break = _order_tie_break(events.columns)
 
     # Project only the columns each reduction reads before filtering: a filter
     # over the full 25-column prepared frame would copy all 15.5M rows.

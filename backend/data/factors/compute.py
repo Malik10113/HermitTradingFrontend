@@ -55,6 +55,18 @@ _PREPARE_OMITTED_COLUMNS = frozenset(
     }
 )
 
+#: Logical event columns the cache derives on read rather than storing.
+#: ``timestamp_utc`` is re-derived by ``tape.normalise_event_frame`` for the
+#: callers that read it; neither the ranking nor the factor build does, so the
+#: projection drops it instead of materialising 15.5M datetimes.
+_CACHE_DERIVED_COLUMNS = frozenset({"timestamp_utc"})
+
+#: Logical columns never read from the cache by the prepare path: the above
+#: plus the raw hash, which the cache represents as ``tx_fingerprint``.
+_PREPARE_UNREAD_COLUMNS = _PREPARE_OMITTED_COLUMNS | _CACHE_DERIVED_COLUMNS | {
+    "transaction_hash"
+}
+
 _STRING_COLUMNS = (
     "wallet",
     "condition_id",
@@ -241,6 +253,18 @@ def _epoch_seconds(df: pl.DataFrame, column: str) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 # Event normalisation
 # ---------------------------------------------------------------------------
+
+
+def _restore_logical_dtypes(frame: pl.DataFrame) -> pl.DataFrame:
+    """Widen the cache's narrowed columns back to the logical contract.
+
+    The cache stores ``log_index`` as Int32; every consumer compares or sorts
+    it, so restoring Int64 keeps a cache read indistinguishable from an eager
+    frame.
+    """
+    if "log_index" in frame.columns and frame.schema["log_index"] != pl.Int64:
+        frame = frame.with_columns(pl.col("log_index").cast(pl.Int64))
+    return frame
 
 
 def _ensure_columns(df: pl.DataFrame) -> pl.DataFrame:
@@ -1180,9 +1204,7 @@ def _prepare_event_subset(
     from .tape import _EVENT_COLUMNS
 
     columns = [
-        column
-        for column in _EVENT_COLUMNS
-        if column not in _PREPARE_OMITTED_COLUMNS | {"transaction_hash"}
+        column for column in _EVENT_COLUMNS if column not in _PREPARE_UNREAD_COLUMNS
     ]
     if isinstance(events, pl.DataFrame):
         # The frame is already the caller's memory: prepare it whole (so the
@@ -1239,6 +1261,7 @@ def _prepare_event_subset(
             SEMI JOIN panel p ON e.wallet = p.wallet
             """
         ).pl()
+        wide = _restore_logical_dtypes(wide)
 
         # One pass materialises the flow inputs with their integer codes; the
         # chunk loop below then reads slices of that table instead of paying
@@ -1760,9 +1783,7 @@ def prepare_event_frame(
     from .tape import _EVENT_COLUMNS
 
     columns = [
-        column
-        for column in _EVENT_COLUMNS
-        if column not in _PREPARE_OMITTED_COLUMNS | {"transaction_hash"}
+        column for column in _EVENT_COLUMNS if column not in _PREPARE_UNREAD_COLUMNS
     ]
     if isinstance(events, pl.DataFrame):
         frame = events
@@ -1795,6 +1816,7 @@ def prepare_event_frame(
     # The tape writes the cache in canonical order, so the frame keeps that
     # order instead of paying for a second 15.5M-row string sort.  The two id
     # columns that dominate memory are dictionary-encoded up front.
+    frame = _restore_logical_dtypes(frame)
     frame = frame.with_columns(
         pl.col(column).cast(pl.Categorical)
         for column in ("wallet", "condition_id", "match_key", "league", "leg")

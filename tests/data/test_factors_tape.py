@@ -393,11 +393,33 @@ def test_streaming_writer_matches_the_eager_extraction(
     written = extract_wallet_events_to_parquet(destination, chunk_rows=7)
 
     assert written == destination
-    streamed = pl.read_parquet(destination)
-    assert streamed.columns == eager.columns
+    physical = pl.read_parquet(destination)
+    # The artefact is the pruned cache contract, not the logical frame.
+    assert physical.columns == list(tape_module._CACHE_COLUMNS)
+    assert "timestamp_utc" not in physical.columns
+    assert "transaction_hash" not in physical.columns
+    assert physical.schema["tx_fingerprint"] == pl.UInt64
+    assert physical.schema["log_index"] == pl.Int32
+    assert physical.schema["wallet"] == pl.Utf8
     # Chunks of 7 fills force three batches over the 21-fill fixture; the
-    # external sort still reproduces the eager row order exactly.
-    assert_frame_equal(streamed, eager)
+    # external sort still reproduces the eager row order exactly, and the
+    # normalising read restores the logical contract on top of it.
+    streamed = tape_module.read_event_cache(destination)
+    assert streamed.columns == [
+        column for column in eager.columns if column != "transaction_hash"
+    ] + ["tx_fingerprint"]
+    assert_frame_equal(
+        streamed.drop("tx_fingerprint"), eager.drop("transaction_hash")
+    )
+    expected = eager.select(
+        tape_module._fingerprint_expr().alias("tx_fingerprint")
+    )
+    assert physical.get_column("tx_fingerprint").equals(
+        expected.get_column("tx_fingerprint")
+    )
+    assert streamed.get_column("timestamp_utc").equals(
+        eager.get_column("timestamp_utc")
+    )
 
 
 def test_streaming_writer_takes_the_in_memory_frame_path(
@@ -410,7 +432,10 @@ def test_streaming_writer_takes_the_in_memory_frame_path(
     destination = tmp_path / "events.parquet"
     extract_wallet_events_to_parquet(destination, tape_path=frame, chunk_rows=3)
 
-    assert_frame_equal(pl.read_parquet(destination), eager)
+    normalised = tape_module.read_event_cache(destination)
+    assert_frame_equal(
+        normalised.drop("tx_fingerprint"), eager.drop("transaction_hash")
+    )
 
 
 def test_streaming_writer_never_reads_the_whole_tape(
@@ -446,6 +471,84 @@ def test_streaming_writer_never_reads_the_whole_tape(
     assert rows == len(wallet_factor_fixture.fills) * 2 == 42
 
 
+def test_written_cache_carries_exactly_the_pruned_contract(
+    wallet_factor_fixture, tmp_path: Path
+) -> None:
+    """The artefact is ``_CACHE_COLUMNS``; the normaliser restores the logical one."""
+    destination = tmp_path / "events.parquet"
+    extract_wallet_events_to_parquet(destination, chunk_rows=6)
+
+    physical = pl.read_parquet(destination)
+    assert tuple(physical.columns) == tape_module._CACHE_COLUMNS
+    assert "timestamp_utc" not in physical.columns
+    assert "transaction_hash" not in physical.columns
+    assert "tx_fingerprint" in physical.columns
+    assert physical.schema["tx_fingerprint"] == pl.UInt64
+    assert physical.schema["log_index"] == pl.Int32
+
+    restored = tape_module.read_event_cache(destination)
+    schema = tape_module._empty_event_schema()
+    for column in tape_module._EVENT_COLUMNS:
+        if column == "transaction_hash":
+            assert column not in restored.columns
+            continue
+        assert restored.schema[column] == schema[column], column
+    # The one derived column is exactly the eager path's conversion.
+    assert restored.get_column("timestamp_utc").equals(
+        pl.from_epoch(restored.get_column("timestamp"), time_unit="s")
+        .dt.replace_time_zone("UTC")
+    )
+
+
+def test_eager_small_tape_write_dictionary_encodes_the_wallet() -> None:
+    """``wallet`` is dictionary-encoded on disk by the pyarrow writer."""
+    import pyarrow.parquet as pq
+    import tempfile
+
+    schema = tape_module._empty_event_schema()
+    rows = [{column: None for column in schema} for _ in range(2)]
+    rows[0].update(wallet="0xa", transaction_hash="0x" + "a" * 64, timestamp=1)
+    rows[1].update(wallet="0xb", transaction_hash="0x" + "b" * 64, timestamp=2)
+    destination = Path(tempfile.mkdtemp()) / "events.parquet"
+
+    tape_module._write_events_frame(pl.DataFrame(rows, schema=schema), destination)
+
+    metadata = pq.ParquetFile(destination).metadata
+    ordinal = list(tape_module._CACHE_COLUMNS).index("wallet")
+    encodings = metadata.row_group(0).column(ordinal).encodings
+    assert any("DICTIONARY" in encoding for encoding in encodings)
+
+
+def test_fingerprint_sort_reproduces_the_transaction_hash_sort() -> None:
+    """``tx_fingerprint`` orders rows exactly like the 66-char hash it replaces."""
+    hashes = [
+        "0x" + f"{value:016x}" + "0" * 48
+        for value in (7, 3, 11, 1, 9, 5, 2, 8)
+    ]
+    frame = pl.DataFrame(
+        {
+            "condition_id": ["cond-a"] * 4 + ["cond-b"] * 4,
+            "timestamp": [10, 10, 10, 11, 10, 10, 11, 11],
+            "log_index": [0, 0, 1, 0, 0, 0, 0, 1],
+            "role": ["maker", "taker", "maker", "taker"] * 2,
+            "wallet": ["0xa", "0xb", "0xc", "0xd"] * 2,
+            "transaction_hash": hashes,
+        }
+    )
+
+    by_hash = frame.sort(
+        ["condition_id", "timestamp", "log_index", "transaction_hash", "role", "wallet"]
+    )
+    by_fingerprint = frame.with_columns(tape_module._fingerprint_expr()).sort(
+        list(tape_module._EVENT_SORT_COLUMNS)
+    )
+
+    # Order equality, not set equality: the columns are compared row for row.
+    assert_frame_equal(
+        by_fingerprint.drop("tx_fingerprint"), by_hash
+    )
+
+
 def test_streaming_writer_writes_the_empty_contract_for_an_empty_tape(
     wallet_factor_fixture, tmp_path: Path
 ) -> None:
@@ -461,7 +564,7 @@ def test_streaming_writer_writes_the_empty_contract_for_an_empty_tape(
     empty = pl.read_parquet(destination)
     assert empty.height == 0
     assert empty.schema == pl.DataFrame(
-        schema=tape_module._empty_event_schema()
+        schema=tape_module._empty_cache_schema()
     ).schema
 
 

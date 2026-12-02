@@ -973,11 +973,23 @@ def test_cache_tie_break_matches_the_single_as_of_ranking(
 ) -> None:
     """Two fills tied on ``(timestamp, log_index)`` order by raw transaction hash."""
     tape = pl.read_parquet(wallet_factor_fixture.tape)
+    # The cache keeps the hash's order-preserving 64-bit prefix, so this test
+    # uses the upstream shape (``0x`` + 64 hex) instead of the fixture's
+    # synthetic labels.  The mapping is order-preserving: the sorted labels map
+    # to ascending prefixes, so the expected ranking is unchanged.
+    labels = sorted(set(tape.get_column("transaction_hash").to_list()) | {"tx-tie-break"})
+    hexes = {
+        label: "0x" + f"{index:016x}" + "0" * 48
+        for index, label in enumerate(labels)
+    }
+    tied = tape.with_columns(
+        pl.col("transaction_hash").replace_strict(hexes).alias("transaction_hash")
+    )
     tied_tape = pl.concat(
         [
-            tape,
-            tape.slice(0, 1).with_columns(
-                pl.lit("tx-tie-break").alias("transaction_hash")
+            tied,
+            tied.slice(0, 1).with_columns(
+                pl.lit(hexes["tx-tie-break"]).alias("transaction_hash")
             ),
         ]
     )

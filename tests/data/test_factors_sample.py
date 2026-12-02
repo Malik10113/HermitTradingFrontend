@@ -402,6 +402,67 @@ def test_a_fully_redirected_tree_samples_and_caps(
     assert pl.read_parquet(capped["panel_path"]).height > 0
 
 
+def _dev_tree_under_canonical_var(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Path:
+    """The documented ``HTF_VAR=var/dev`` layout: a dev tree nested in ``var/``."""
+    root = tmp_path / "repo"
+    canonical_var = root / "var"
+    monkeypatch.setattr(config, "ROOT", root)
+    dev_var = canonical_var / "dev"
+    monkeypatch.setattr(config, "FACTORS_DIR", dev_var / "factors")
+    monkeypatch.setattr(
+        config,
+        "TRADER_TAPE_EVENTS_PATH",
+        dev_var / "factors/trader_tape_events.parquet",
+    )
+    monkeypatch.setattr(
+        config,
+        "TRADER_FACTOR_PANEL_PATH",
+        dev_var / "factors/trader_factor_panel.parquet",
+    )
+    monkeypatch.setattr(
+        config,
+        "TRADER_MODEL_FIT_PATH",
+        dev_var / "factors/trader_model_fit.json",
+    )
+    monkeypatch.setattr(config, "VAR_DIR", dev_var)
+    return dev_var
+
+
+def test_a_dev_tree_nested_under_the_canonical_var_is_not_canonical(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``HTF_VAR=var/dev`` must build: nesting is not identity (commit 1c38509)."""
+    dev_var = _dev_tree_under_canonical_var(monkeypatch, tmp_path)
+    window_from, window_to = "2025-03-01T00:00:00Z", "2025-03-05T00:00:00Z"
+
+    assert store_module.canonical_sample_targets(
+        sample_from=window_from, sample_to=window_to
+    ) == []
+    store_module.guard_sample_write_targets(
+        sample_from=window_from, sample_to=window_to
+    )
+
+    sampled = _build(
+        sample_from=window_from, sample_to=window_to, stages=["events"]
+    )
+    assert Path(sampled["events_path"]).is_relative_to(dev_var)
+    assert not (tmp_path / "repo/var/factors").exists()
+
+    # One target back on the canonical panel is canonical again and refused.
+    monkeypatch.setattr(
+        config,
+        "TRADER_FACTOR_PANEL_PATH",
+        tmp_path / "repo/var/factors/trader_factor_panel.parquet",
+    )
+    assert store_module.canonical_sample_targets(max_wallets=2) != []
+    with pytest.raises(
+        store_module.SampleIntoCanonicalVarError, match="HTF_VAR=var/dev"
+    ):
+        store_module.guard_sample_write_targets(max_wallets=2)
+
+
 def test_a_full_build_may_still_write_the_canonical_var(
     wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

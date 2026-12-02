@@ -1,5 +1,5 @@
 {
-  "schema_version": "walkforward_preregistration_v1",
+  "schema_version": "walkforward_preregistration_v2",
   "id": "p0b-2026-12-02",
   "registered_utc": "2026-12-02",
   "hypotheses": [
@@ -29,5 +29,6 @@
                            "2026-06", "2026-07", "2026-08", "2026-09", "2026-10"]
   },
   "multiplicity": { "family": "primary", "method": "holm", "alpha": 0.05 },
-  "overlap": { "method": "newey_west", "lag": 1 }
+  "overlap": { "method": "newey_west", "lag": 1 },
+  "reference": { "distribution": "student_t", "df": "n_minus_1" }
 }

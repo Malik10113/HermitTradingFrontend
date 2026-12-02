@@ -15,8 +15,12 @@ repository:
 - code version (`artifact.code_version`, the tree the run was made from):
   `02554d57a8c4d8ff27840cb511e79604f3e65e11`
 - pre-registration: `docs/p0b_preregistration.json`, id `p0b-2026-12-02`,
-  `sha256:0262a30190704bbbdc1f158df0fd9de22a6d4e7e361125f5a3b45e4286f9c5c0`
-  (`artifact.preregistration`)
+  registration hash `sha256:0262a30190704bbbdc1f158df0fd9de22a6d4e7e361125f5a3b45e4286f9c5c0`
+  (`artifact.preregistration.sha256`). This is the **canonical-form** hash —
+  `preregistration_hash` over the JSON's semantic content (sorted keys, compact
+  separators) — not the SHA-256 of the file's bytes, so it is invariant to
+  whitespace and key order; the file-bytes digest is a different value and is
+  not the one printed here.
 - registered design: `horizon_months = 2`, `decision_delay_days = 7`,
   family `primary` = the two hypotheses `p0b-a2` and `p0b-a3`
 
@@ -60,14 +64,16 @@ of notional, **no** skill requirement.
   to — 29,325 rows, 5,416 distinct wallets, 21 month ends with a forward
   window (`artifact.forward`).
 - Forward window: `horizon_months = 2` with `decision_delay_days = 7`. Each row
-  carries an explicit `forward_window_start`, the calendar month end plus seven
-  days (UTC); the window is the two months that open at that timestamp. A fill
-  counts only when it was placed *at or after* the window start and its outcome
-  became knowable *inside* the window
-  (`walkforward.py::forward_returns`, `_forward_aggregates`). The delay removes
-  the look-ahead of a decision taken at the month end and executed with the
-  month-end book already visible; at `decision_delay_days = 0` the predicate
-  reduces to the plain calendar window. PnL is **clamped**, not
+  carries an explicit `forward_window_start`, UTC seven days after the last
+  microsecond of the selection month end. A fill belongs to the window only if
+  it printed **strictly after** that start — a fill stamped exactly at the start
+  is excluded — and its outcome became knowable no later than the window close,
+  which is the last microsecond of the end of the second following month
+  (`walkforward.py::_bucket_aggregates`, `_exact_window_marks`,
+  `forward_returns`). The delay removes the look-ahead of a decision taken at
+  the month end and executed with the month-end book already visible; at
+  `decision_delay_days = 0` the predicate reduces to the plain calendar window.
+  PnL is **clamped**, not
   `(settlement − exec_price) × signed_tokens`: every `(wallet, token)`
   position is replayed with the reflecting barrier at zero that
   `targets._with_position_ledger` applies, so a sell only realises
@@ -168,11 +174,12 @@ view of the empty and thin months inside them.
 
 `cohorts_missing_summer` lists all six cohorts: **every cohort is empty in all
 four summer month ends**, and no cohort has a thin-but-non-empty summer month
-(`summer_thin_months` is empty for each). The panel therefore has no summer
-observation at all; the paired estimator averages over observed months only and
-no seasonal adjustment is possible from this tape. The two empty summer month
-ends inside the registered holdout, 2026-06 and 2026-07, are also the two
-registered months with no forward rows at all (see §4).
+(`summer_thin_months` is empty for each). The panel therefore has no observation
+at the four summer month-ends (June and July 2025 and June and July 2026); the
+paired estimator averages over observed months only and no seasonal adjustment
+is possible from this tape. The two empty summer month ends inside the
+registered holdout, 2026-06 and 2026-07, are also the two registered months
+with no forward rows at all (see §4).
 
 ---
 
@@ -365,9 +372,13 @@ persistence under the registered design, and no `not_evaluable` outcome may be
 read as an edge or as a failure of the strategy.
 
 **What did not survive.** No registered hypothesis produced a p-value, so there
-is no registered result to survive or fail. Descriptively, the equal-weighted
-intervals all span zero and the pooled edge is erased by dropping the top ten
-wallets; those observations are recorded for the next cycle, not as a verdict.
+is no registered result to survive or fail. Descriptively, four of the six
+cohort intervals span zero — A2 `[−9.076 %, 27.160 %]`, A3
+`[−3.068 %, 39.046 %]`, `roi_only` `[−4.217 %, 22.479 %]` and `random_active`
+`[−6.177 %, 1.520 %]` — while `active_10k` `[−78.486 %, −3.783 %]` and
+`clv_only` `[−170.160 %, −1.019 %]` exclude zero on the negative side, and the
+pooled edge is erased by dropping the top ten wallets; those observations are
+recorded for the next cycle, not as a verdict.
 
 **What remains unknown** (the honest list):
 

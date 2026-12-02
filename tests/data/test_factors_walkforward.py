@@ -10,7 +10,7 @@ observable CLV (only post-cutoff fills) and one with a losing forward month.
 from __future__ import annotations
 
 import importlib.util
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import polars as pl
@@ -278,6 +278,111 @@ def _forward(fixture: dict, panel: pl.DataFrame, **kwargs) -> pl.DataFrame:
         settlement_path=fixture["settlement"],
         **kwargs,
     )
+
+
+#: The 31 January month end the delay fixture's first window opens from.
+JAN_MONTH_END = datetime(2025, 1, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+JAN_MONTH_END_EPOCH = int(JAN_MONTH_END.timestamp())
+#: One, exactly seven and eight days after that month end (second precision).
+DELAY_FILL_ONE_DAY = datetime(2025, 2, 1, 23, 59, 59, tzinfo=timezone.utc)
+DELAY_FILL_SEVEN_DAYS = datetime.fromtimestamp(
+    JAN_MONTH_END_EPOCH + 7 * 86_400, tz=timezone.utc
+)
+DELAY_FILL_EIGHT_DAYS = datetime.fromtimestamp(
+    JAN_MONTH_END_EPOCH + 8 * 86_400, tz=timezone.utc
+)
+
+
+@pytest.fixture()
+def delay_fixture(forward_fixture: dict) -> dict:
+    """A tape whose post-cutoff fills straddle the decision-delay boundary.
+
+    ``D1`` clears the eligibility floors with twenty January markets, then
+    prints one buy one day after the 31 January month end, one exactly seven
+    days after it and one eight days after it.  Nothing else trades after the
+    month end, so the January window's ``forward_fills`` counts exactly the
+    fills a given ``decision_delay_days`` admits.
+    """
+    rows: list[dict] = []
+    settlements: list[dict] = []
+    for index in range(1, 21):
+        condition = f"d{index:02d}"
+        settlements.append(
+            {
+                "condition_id": condition,
+                "yes_settlement": 1.0,
+                "no_settlement": 0.0,
+                "settled_ts_utc": datetime(
+                    2025, 1, 11, 0, 0, tzinfo=timezone.utc
+                ),
+                "source": "synthetic_walkforward_delay_fixture",
+            }
+        )
+        rows.append(
+            _fill(
+                condition_id=condition,
+                moment=JAN_FILL_TS,
+                log_index=0,
+                price_yes=0.5,
+                usd_amount=600.0,
+                token="YES",
+                taker="D1",
+                maker=f"0xmm-{index}-d1",
+                event_date=JAN_EVENT_DATE,
+            )
+        )
+
+    # Each boundary fill is its own market and every one resolves inside the
+    # January window, so a fill's mark is never the reason it drops out.
+    for code, moment in (
+        ("d90", DELAY_FILL_ONE_DAY),
+        ("d91", DELAY_FILL_SEVEN_DAYS),
+        ("d92", DELAY_FILL_EIGHT_DAYS),
+    ):
+        settlements.append(
+            {
+                "condition_id": code,
+                "yes_settlement": 0.0,
+                "no_settlement": 1.0,
+                "settled_ts_utc": datetime(
+                    2025, 2, 20, 0, 0, tzinfo=timezone.utc
+                ),
+                "source": "synthetic_walkforward_delay_fixture",
+            }
+        )
+        rows.append(
+            _fill(
+                condition_id=code,
+                moment=moment,
+                log_index=0,
+                price_yes=0.5,
+                usd_amount=600.0,
+                token="YES",
+                taker="D1",
+                maker=f"0xmm-{code}-d1",
+                event_date=date(2025, 2, 10),
+            )
+        )
+    tape = pl.DataFrame(rows, schema=TAPE_SCHEMA)
+    settlement_path = forward_fixture["tmp"] / "delay_settlement.parquet"
+    pl.DataFrame(settlements).write_parquet(settlement_path)
+    return {"tape": tape, "settlement": settlement_path}
+
+
+def _delay_row(frame: pl.DataFrame, month_index: int) -> dict:
+    """``D1``'s ordinary active cohort row for one month end."""
+    rows = frame.filter(
+        (pl.col("wallet") == "D1")
+        & (pl.col("month_index") == month_index)
+        & (pl.col("cohort") == "active_10k")
+    ).to_dicts()
+    assert len(rows) == 1, rows
+    return rows[0]
+
+
+def _delay_month_index(panel: pl.DataFrame) -> int:
+    """The 2025-01 month index the delay fixture's fills fall after."""
+    return int(panel.filter(pl.col("month") == "2025-01")["month_index"].item())
 
 
 def _month_row(panel: pl.DataFrame, wallet: str, month: str) -> dict:
@@ -551,6 +656,139 @@ def test_horizon_and_input_validation(forward_fixture: dict) -> None:
             _forward(forward_fixture, panel), n=-1
         )
     assert _month_row_or_none(panel, "W1", "2024-12") is None
+
+
+# ---------------------------------------------------------------------------
+# Decision delay: the window opens later than the calendar month end
+# ---------------------------------------------------------------------------
+
+
+def test_decision_delay_excludes_fills_inside_the_delay(delay_fixture: dict) -> None:
+    panel = _panel(delay_fixture)
+    month_index = _delay_month_index(panel)
+    immediate = _forward(delay_fixture, panel)
+    delayed = _forward(delay_fixture, panel, decision_delay_days=7)
+
+    # All three boundary fills print after the calendar month end, so the
+    # undelayed window admits every one of them.
+    assert _delay_row(immediate, month_index)["forward_fills"] == 3
+    # Only the fill eight days out survives a seven-day decision delay: the
+    # one-day fill prints inside the delay, and the fill exactly seven days out
+    # is not *strictly* after the delayed start.
+    assert _delay_row(delayed, month_index)["forward_fills"] == 1
+    assert _delay_row(immediate, month_index)[
+        "forward_notional_usd"
+    ] == pytest.approx(1_800.0)
+    assert _delay_row(delayed, month_index)[
+        "forward_notional_usd"
+    ] == pytest.approx(600.0)
+
+
+def test_decision_delay_sets_the_window_start(delay_fixture: dict) -> None:
+    panel = _panel(delay_fixture)
+    month_index = _delay_month_index(panel)
+    delayed = _forward(delay_fixture, panel, decision_delay_days=7)
+
+    # The start is the calendar month end plus the delay, to the microsecond;
+    # at horizon one the end is still the next calendar month end.
+    assert _delay_row(delayed, month_index)["forward_window_start"] == (
+        JAN_MONTH_END + timedelta(days=7)
+    )
+    assert _delay_row(delayed, month_index)["forward_window_end"] == datetime(
+        2025, 2, 28, 23, 59, 59, 999999, tzinfo=timezone.utc
+    )
+
+    # The delay shifts only the start: a two-month horizon still ends on the
+    # month end two calendar months out.
+    wide = _forward(
+        delay_fixture, panel, decision_delay_days=7, horizon_months=2
+    )
+    assert _delay_row(wide, month_index)["forward_window_start"] == (
+        JAN_MONTH_END + timedelta(days=7)
+    )
+    assert _delay_row(wide, month_index)["forward_window_end"] == datetime(
+        2025, 3, 31, 23, 59, 59, 999999, tzinfo=timezone.utc
+    )
+
+
+def test_forward_frame_orders_the_window_start_before_the_end(
+    delay_fixture: dict,
+) -> None:
+    assert FORWARD_COLUMNS.index("forward_window_start") + 1 == (
+        FORWARD_COLUMNS.index("forward_window_end")
+    )
+    panel = _panel(delay_fixture)
+    frame = _forward(delay_fixture, panel, decision_delay_days=7)
+    assert frame.columns == list(FORWARD_COLUMNS)
+    assert frame.columns.index("forward_window_start") + 1 == (
+        frame.columns.index("forward_window_end")
+    )
+    assert frame.schema["forward_window_start"] == pl.Datetime("us", "UTC")
+    assert frame.schema["forward_window_start"] == frame.schema[
+        "forward_window_end"
+    ]
+
+
+@pytest.mark.parametrize("invalid_delay", [-1, 1.5, True, 91])
+def test_decision_delay_validation(
+    delay_fixture: dict, invalid_delay: object
+) -> None:
+    panel = _panel(delay_fixture)
+    with pytest.raises(
+        ValueError,
+        match="decision_delay_days must be an integer between 0 and 90",
+    ):
+        _forward(delay_fixture, panel, decision_delay_days=invalid_delay)
+
+    # The ends of the accepted range stay usable.
+    assert _forward(delay_fixture, panel, decision_delay_days=0).height > 0
+    assert _forward(delay_fixture, panel, decision_delay_days=90).height > 0
+
+
+def test_a_tape_with_no_resolvable_event_keeps_the_frozen_frame(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """The empty-aggregate branch still carries the window start, never null."""
+    tape = pl.DataFrame(
+        [
+            _fill(
+                condition_id="c01",
+                moment=JAN_FILL_TS,
+                log_index=0,
+                price_yes=0.5,
+                usd_amount=100.0,
+                token="YES",
+                taker="W",
+                maker="0xmm",
+                event_date=JAN_EVENT_DATE,
+            )
+        ],
+        schema=TAPE_SCHEMA,
+    )
+    settlement_path = tmp_path / "settlement_without_the_condition.parquet"
+    pl.DataFrame(
+        schema={
+            "condition_id": pl.Utf8,
+            "yes_settlement": pl.Float64,
+            "no_settlement": pl.Float64,
+            "settled_ts_utc": pl.Datetime("us", "UTC"),
+            "source": pl.Utf8,
+        }
+    ).write_parquet(settlement_path)
+
+    forward = forward_returns(
+        _single_month_panel("W"),
+        tape,
+        settlement_path=settlement_path,
+        decision_delay_days=7,
+    )
+    assert forward.height == len(COHORT_NAMES)
+    assert forward.columns == list(FORWARD_COLUMNS)
+    assert forward["forward_fills"].to_list() == [0] * len(COHORT_NAMES)
+    assert forward["forward_notional_usd"].null_count() == forward.height
+    assert forward["forward_window_start"].unique().to_list() == [
+        DEC_MONTH_END + timedelta(days=7)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1111,6 +1349,7 @@ def test_the_empty_fill_part_declares_the_full_bucket_schema(
     fill_part, marks = _bucket_aggregates(
         bucket,
         horizon_months=1,
+        decision_delay_days=0,
         months=range(DEC_MONTH_INDEX, DEC_MONTH_INDEX + 2),
     )
     assert fill_part.height > 0, "the bucket must produce a real fill row"

@@ -80,7 +80,7 @@ from .leaderboards import (
 from .tape import _as_frame, _resolution_times
 
 
-BUILDER_VERSION = "walk_forward_cohorts_v1"
+BUILDER_VERSION = "walk_forward_cohorts_v2"
 
 #: The selection rules the panel and the forward-return frame are split by.
 COHORT_NAMES: tuple[str, ...] = (
@@ -147,6 +147,7 @@ FORWARD_COLUMNS: tuple[str, ...] = (
     "month_index",
     "month_end",
     "cohort",
+    "forward_window_start",
     "forward_window_end",
     "forward_fills",
     "forward_naked_sells",
@@ -190,6 +191,7 @@ _FORWARD_SCHEMA: dict[str, pl.DataType] = {
     "month_index": pl.Int32,
     "month_end": pl.Datetime("us", "UTC"),
     "cohort": pl.Utf8,
+    "forward_window_start": pl.Datetime("us", "UTC"),
     "forward_window_end": pl.Datetime("us", "UTC"),
     "forward_fills": pl.Int64,
     "forward_naked_sells": pl.Int64,
@@ -255,6 +257,7 @@ def _empty_forward_aggregates() -> pl.DataFrame:
         schema={
             "wallet": pl.Utf8,
             "month_index": pl.Int32,
+            "forward_window_start": pl.Datetime("us", "UTC"),
             "forward_fills": pl.Int64,
             "forward_naked_sells": pl.Int64,
             "forward_n_fully_naked_sells": pl.Int64,
@@ -1178,7 +1181,11 @@ def _forward_ledger(bucket: pl.DataFrame) -> pl.DataFrame:
 
 
 def _exact_window_marks(
-    ledger: pl.DataFrame, *, month_index: int, horizon_months: int
+    ledger: pl.DataFrame,
+    *,
+    month_index: int,
+    horizon_months: int,
+    decision_delay_days: int,
 ) -> pl.DataFrame:
     """Settlement marks for one month end, per wallet, from the position state
     at that window's end.
@@ -1187,11 +1194,13 @@ def _exact_window_marks(
     (see :func:`_bucket_aggregates`); for every other pair the final state is
     the state at the window end and the vectorised path is exact.
     """
-    snapshot = int(_month_end(month_index).timestamp())
+    window_start = (
+        int(_month_end(month_index).timestamp()) + decision_delay_days * 86_400
+    )
     window_end = int(_month_end(month_index + horizon_months).timestamp())
     traded = (
         ledger.filter(
-            (pl.col("timestamp") > snapshot)
+            (pl.col("timestamp") > window_start)
             & (pl.col("timestamp") <= window_end)
             & pl.col("_eligible")
         )
@@ -1215,7 +1224,7 @@ def _exact_window_marks(
         (pl.col("_pos_end") > 0.0)
         & pl.col("_settlement").is_not_null()
         & pl.col("_resolved_ts").is_not_null()
-        & (pl.col("_resolved_ts") > snapshot)
+        & (pl.col("_resolved_ts") > window_start)
         & (pl.col("_resolved_ts") <= window_end)
     )
     if settled.height == 0:
@@ -1241,7 +1250,11 @@ _EMPTY_MARK: pl.DataFrame = pl.DataFrame(
 
 
 def _bucket_aggregates(
-    bucket: pl.DataFrame, *, horizon_months: int, months: range
+    bucket: pl.DataFrame,
+    *,
+    horizon_months: int,
+    decision_delay_days: int,
+    months: range,
 ) -> tuple[pl.DataFrame, list[pl.DataFrame]]:
     """One bucket's fill-level aggregates and its settlement marks.
 
@@ -1252,6 +1265,12 @@ def _bucket_aggregates(
     pass.  The visit is vectorised over ``(wallet, token, month_index)``; only
     the pairs with a fill after their resolution timestamp (a venue print that
     post-dates settlement) fall back to the exact per-window state.
+
+    A fill is admitted to a window only when it printed strictly after that
+    window's start — the calendar month end plus ``decision_delay_days``.  The
+    month-index expansion is a superset of the candidates, so the delay only
+    ever removes fills; at ``decision_delay_days = 0`` the timestamp predicate
+    is exactly the month-index admission it replaces.
     """
     ledger = _forward_ledger(bucket)
     del bucket
@@ -1275,6 +1294,15 @@ def _bucket_aggregates(
         .explode("month_index")
         .drop_nulls("month_index")
         .with_columns(pl.col("month_index").cast(pl.Int32))
+        .with_columns(
+            (
+                _month_end_from_index(pl.col("month_index"))
+                .dt.epoch("s")
+                .cast(pl.Int64)
+                + decision_delay_days * 86_400
+            ).alias("_window_start")
+        )
+        .filter(pl.col("timestamp") > pl.col("_window_start"))
         .group_by(["wallet", "month_index"])
         .agg(
             pl.col("_eligible").sum().cast(pl.Int64).alias("forward_fills"),
@@ -1332,6 +1360,15 @@ def _bucket_aggregates(
         )
         .explode("month_index")
         .drop_nulls("month_index")
+        .with_columns(
+            (
+                _month_end_from_index(pl.col("month_index"))
+                .dt.epoch("s")
+                .cast(pl.Int64)
+                + decision_delay_days * 86_400
+            ).alias("_window_start")
+        )
+        .filter(pl.col("timestamp") > pl.col("_window_start"))
         .select("wallet", "_token_key", "month_index")
         .unique()
     )
@@ -1339,10 +1376,12 @@ def _bucket_aggregates(
     marked = (
         traded_months.join(final, on=["wallet", "_token_key"], how="inner")
         .with_columns(
-            _month_end_from_index(pl.col("month_index"))
-            .dt.epoch("s")
-            .cast(pl.Int64)
-            .alias("_snapshot"),
+            (
+                _month_end_from_index(pl.col("month_index"))
+                .dt.epoch("s")
+                .cast(pl.Int64)
+                + decision_delay_days * 86_400
+            ).alias("_window_start"),
             _month_end_from_index(pl.col("month_index") + horizon_months)
             .dt.epoch("s")
             .cast(pl.Int64)
@@ -1352,7 +1391,7 @@ def _bucket_aggregates(
             (pl.col("_pos_end") > 0.0)
             & pl.col("_settlement").is_not_null()
             & pl.col("_resolved_ts").is_not_null()
-            & (pl.col("_resolved_ts") > pl.col("_snapshot"))
+            & (pl.col("_resolved_ts") > pl.col("_window_start"))
             & (pl.col("_resolved_ts") <= pl.col("_window_end"))
         )
         .with_columns(
@@ -1375,7 +1414,10 @@ def _bucket_aggregates(
             frame
             for frame in (
                 _exact_window_marks(
-                    late_ledger, month_index=index, horizon_months=horizon_months
+                    late_ledger,
+                    month_index=index,
+                    horizon_months=horizon_months,
+                    decision_delay_days=decision_delay_days,
                 )
                 for index in months
             )
@@ -1385,13 +1427,16 @@ def _bucket_aggregates(
 
 
 def _forward_aggregates(
-    events: pl.DataFrame, *, horizon_months: int
+    events: pl.DataFrame, *, horizon_months: int, decision_delay_days: int
 ) -> pl.DataFrame:
     """Per ``(wallet, month_index)`` realised forward PnL, notional and CLV.
 
     A fill enters month end ``m`` only when it was placed after ``m`` —
     ``m`` in ``[fill_month - horizon_months, fill_month - 1]`` in month-index
-    terms — and only when its outcome is known.  PnL is the clamped ledger's
+    terms — and only when its outcome is known.  ``decision_delay_days`` moves
+    the admission instant that far past the month end, so a fill in the first
+    days of a month belongs to no window rather than to a window a decision
+    taken on the month end could not have acted on.  PnL is the clamped ledger's
     realised amount (a sell only books ``matched * (exec_price - average cost)``
     against tokens actually held) plus the settlement mark of positions still
     open at the window end.  An unmatched sell is excluded from PnL and notional
@@ -1441,7 +1486,10 @@ def _forward_aggregates(
             {"_wallet_key": "wallet"}
         )
         fill_part, marks = _bucket_aggregates(
-            bucket, horizon_months=horizon_months, months=month_range
+            bucket,
+            horizon_months=horizon_months,
+            decision_delay_days=decision_delay_days,
+            months=month_range,
         )
         if fill_part.height:
             fill_frames.append(fill_part)
@@ -1555,6 +1603,7 @@ def forward_returns(
     tape_path: Path | str | pl.DataFrame | None = None,
     *,
     horizon_months: int = 1,
+    decision_delay_days: int = 0,
     settlement_path: Path | str | pl.DataFrame | None = None,
     lifecycle_path: Path | str | pl.DataFrame | None = None,
     markets_path: Path | str | pl.DataFrame | None = None,
@@ -1566,6 +1615,13 @@ def forward_returns(
     months after the month end; a fill counts only when it was placed after the
     cutoff and its outcome is known.  A member whose window holds no such
     fill keeps ``forward_fills`` = 0 and null ROI/CLV — never a fabricated 0.
+
+    ``decision_delay_days`` moves the window start that far past the calendar
+    month end: a fill is admitted only when it printed strictly after
+    ``month_end + decision_delay_days``, so the window answers "what did a
+    decision taken this many days after the month end earn?".  ``0`` keeps the
+    calendar-month window.  ``forward_window_start`` records the per-row start
+    and ``forward_window_end`` the end.
 
     PnL is clamped: a sell only realises against tokens the wallet actually
     held (the ledger mirrors ``targets._with_position_ledger``), an unmatched
@@ -1589,6 +1645,14 @@ def forward_returns(
     """
     if horizon_months < 1:
         raise ValueError("horizon_months must be at least 1")
+    if (
+        isinstance(decision_delay_days, bool)
+        or not isinstance(decision_delay_days, int)
+        or not 0 <= decision_delay_days <= 90
+    ):
+        raise ValueError(
+            "decision_delay_days must be an integer between 0 and 90"
+        )
     required = {"wallet", "month_end", "month_index", *COHORT_NAMES}
     missing = sorted(required.difference(panel.columns))
     if missing:
@@ -1611,6 +1675,7 @@ def forward_returns(
             markets_path=markets_path,
         ),
         horizon_months=horizon_months,
+        decision_delay_days=decision_delay_days,
     )
     members = (
         panel.select(
@@ -1630,6 +1695,10 @@ def forward_returns(
     )
     joined = members.join(aggregates, on=["wallet", "month_index"], how="left")
     joined = joined.with_columns(
+        (
+            _month_end_from_index(pl.col("month_index"))
+            + pl.duration(seconds=decision_delay_days * 86_400)
+        ).alias("forward_window_start"),
         _month_end_from_index(
             pl.col("month_index") + horizon_months
         ).alias("forward_window_end"),

@@ -531,9 +531,10 @@ def holdout_frame(
     The pre-registered verdict may read *only* these months; every descriptive
     block keeps the full panel.  The label is derived from the frame's own
     ``month_end`` column, so no column is added and no month is inferred from a
-    file name or the clock.  A registered month with no row in the frame raises
-    rather than being dropped: silently shrinking the holdout is the failure
-    mode the registration exists to prevent.
+    file name or the clock.  A label passed here that has no row in the frame
+    raises: the caller decides which registered months exist in the forward
+    frame and reports the rest as ``missing_forward_month_ends``, so a month is
+    never dropped silently.
     """
 
     labels = [str(month) for month in holdout_month_ends]
@@ -596,7 +597,11 @@ def _paired_differences(
     return differences, months, None
 
 
-def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
+def verdict_block(
+    spec: dict,
+    forward: pl.DataFrame,
+    missing_forward_month_ends: Sequence[str] = (),
+) -> dict:
     """The registered inference over an already holdout-filtered frame.
 
     Each hypothesis compares its cohort with its baseline month by month inside
@@ -613,7 +618,10 @@ def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
     holdout-filtered forward frame carries.  Which of those months actually
     enters a hypothesis's paired sample is reported per hypothesis in
     ``paired_month_ends``, because a month where one side has no realised mean
-    is present in the frame but not in the difference.
+    is present in the frame but not in the difference.  A registered month with
+    no forward row at all is named in ``missing_forward_month_ends`` (registered
+    order), stays in ``holdout_month_ends`` and is excluded from both evaluated
+    views: it is reported as missing, never imputed or filled with a zero.
 
     A hypothesis with fewer than :data:`MIN_PAIRED_MONTHS` shared months, or one
     whose paired sample has no finite standard error, is ``not_evaluable`` with
@@ -629,9 +637,16 @@ def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
     lag = int(spec["overlap"]["lag"])
     registered = holdout_month_ends(spec)
     registered_set = set(registered)
+    present_labels = set(_month_labels(forward))
     evaluated = sorted(
-        label for label in _month_labels(forward) if label in registered_set
+        label for label in present_labels if label in registered_set
     )
+    absent = set(str(label) for label in missing_forward_month_ends)
+    missing = [
+        label
+        for label in registered
+        if label in absent and label not in present_labels
+    ]
 
     entries: list[dict[str, Any]] = []
     correction_input: list[float] = []
@@ -725,6 +740,7 @@ def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
         "n_evaluable": n_evaluable,
         "holdout_month_ends": registered,
         "evaluated_month_ends": evaluated,
+        "missing_forward_month_ends": missing,
         "hypotheses": entries,
         "summary": {
             "rejected": sum(
@@ -952,12 +968,21 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
     if spec is not None:
         progress("verdict", last="seasonal coverage", next_="registered verdict")
         holdout = holdout_month_ends(spec)
+        # A registered month with no forward row (an empty summer month-end is
+        # the known case) is reported, not imputed and not a refusal: the
+        # suffix guard above already proved every label is a panel month.
+        forward_labels = set(_month_labels(forward))
+        observed = [label for label in holdout if label in forward_labels]
+        missing = [label for label in holdout if label not in forward_labels]
         try:
-            verdict = verdict_block(spec, holdout_frame(forward, holdout))
+            verdict = verdict_block(
+                spec,
+                holdout_frame(forward, observed),
+                missing_forward_month_ends=missing,
+            )
         except ValueError as exc:
-            # A forward frame that cannot produce every registered month is a
-            # registration failure, not a crash: the run is refused and no
-            # artifact is written under the registered name.
+            # The guard above keeps a non-suffix registration out; a frame that
+            # still cannot be filtered is a registration failure, not a crash.
             raise PreregistrationGuardError(
                 f"preregistration holdout: {exc}"
             ) from exc

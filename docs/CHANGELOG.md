@@ -43,7 +43,9 @@ measured. Keep entries short enough to scan; link the commit or PR.
   numbers are not evidence for or against persistence. Artifact
   `var/factors/trader_walkforward.json`, data version
   `sha256:69ddb21627a3eb85be982017255321ab444536a60af3c598e497dc38df8c2c06`,
-  pre-registration `sha256:0262a30190704bbbdc1f158df0fd9de22a6d4e7e361125f5a3b45e4286f9c5c0`.
+  pre-registration `sha256:0262a30190704bbbdc1f158df0fd9de22a6d4e7e361125f5a3b45e4286f9c5c0`,
+  the canonical-form registration hash (`preregistration_hash` over the JSON's
+  semantic content, not the SHA-256 of the file bytes).
   Code `382ca08`..`02554d5`.
 
 ## 2026-12-01  Orchestrator supervision: per-atom budgets, watchdog, bounded steering

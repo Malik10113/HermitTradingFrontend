@@ -61,6 +61,7 @@ VERDICT_KEYS = {
     "n_evaluable",
     "holdout_month_ends",
     "evaluated_month_ends",
+    "missing_forward_month_ends",
     "hypotheses",
     "summary",
 }
@@ -675,8 +676,8 @@ def test_main_refuses_a_panel_whose_months_do_not_end_with_the_holdout(
     assert not output.exists()
 
 
-def test_main_refuses_a_forward_frame_missing_a_registered_month(
-    script, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+def test_main_reports_a_forward_frame_missing_a_registered_month(
+    script, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     months = ["2026-05", "2026-06"]
     document = _spec_document(list(months))
@@ -685,7 +686,8 @@ def test_main_refuses_a_forward_frame_missing_a_registered_month(
 
     # The panel ends with the registered block, so the suffix guard passes; the
     # forward frame then loses the last registered month, which only the
-    # holdout filter can see.
+    # holdout filter can see.  That is reported, not refused: an empty month-end
+    # is a missing observation, never a number.
     panel = pl.DataFrame(
         {
             "wallet": ["W001", "W002"],
@@ -715,11 +717,43 @@ def test_main_refuses_a_forward_frame_missing_a_registered_month(
         ]
     )
 
-    assert code == 2
-    message = capsys.readouterr().err
-    assert "preregistration holdout:" in message
-    assert "2026-06" in message
-    assert not output.exists()
+    assert code == 0
+    verdict = json.loads(output.read_text())["verdict"]
+    assert verdict["holdout_month_ends"] == months
+    assert verdict["missing_forward_month_ends"] == ["2026-06"]
+    assert verdict["evaluated_month_ends"] == ["2026-05"]
+    paired = {
+        entry["id"]: entry for entry in verdict["hypotheses"]
+    }["test-a2"]
+    assert paired["paired_month_ends"] == ["2026-05"]
+    assert paired["n_months"] == 1
+    assert paired["outcome"] == "not_evaluable"
+    json.dumps(verdict, allow_nan=False)
+
+
+def test_verdict_names_missing_months_in_registered_order(script) -> None:
+    months = ["2026-01", "2026-02", "2026-03", "2026-04"]
+    document = _spec_document(months)
+    forward = _artifact_forward_frame(["2026-01", "2026-02"])
+
+    verdict = script.verdict_block(
+        document,
+        forward,
+        # Deliberately out of order: the report follows the registration.
+        missing_forward_month_ends=["2026-04", "2026-03"],
+    )
+
+    assert verdict["holdout_month_ends"] == months
+    assert verdict["missing_forward_month_ends"] == ["2026-03", "2026-04"]
+    assert verdict["evaluated_month_ends"] == ["2026-01", "2026-02"]
+    paired = {
+        entry["id"]: entry for entry in verdict["hypotheses"]
+    }["test-a2"]
+    assert paired["paired_month_ends"] == ["2026-01", "2026-02"]
+    assert paired["n_months"] == 2
+    assert "2026-03" not in paired["paired_month_ends"]
+    assert "2026-04" not in paired["paired_month_ends"]
+    json.dumps(verdict, allow_nan=False)
 
 
 def test_write_artifact_refuses_a_non_finite_value(script, tmp_path: Path) -> None:

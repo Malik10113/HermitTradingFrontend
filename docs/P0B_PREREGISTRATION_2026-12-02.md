@@ -96,6 +96,14 @@ For each hypothesis in the primary family:
   `reject` stay `null`. It is not a measured p-value and must not be read as
   one.
 
+A registered holdout month that has **no forward row** is not a refusal and not a
+number: it is named in `verdict.missing_forward_month_ends`, stays in
+`verdict.holdout_month_ends`, is excluded from `evaluated_month_ends` and from
+every hypothesis' `paired_month_ends`, and is **never imputed** with a zero, a
+mean or a fill. `n_months` counts only the observed shared months, so an empty
+month-end can only push a hypothesis toward `not_evaluable`; it can never enter a
+statistic.
+
 No other rule may be substituted after the fact. Adding a cohort, dropping a
 month, widening α or shortening the horizon would be a different registration
 with a different hash.

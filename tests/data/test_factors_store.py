@@ -8,12 +8,18 @@ the assertions drive the real pipeline
 ``extract_wallet_events -> compute_trader_factors_as_of -> fit_factor_regression
 -> score_traders_and_consensus`` through ``build_factor_artifacts`` and the four
 read functions.
+
+``_build()`` is memoised per (parameters, data version): the first call in the
+session is a real build, later calls re-materialise those artifacts under the
+current ``var/`` instead of rebuilding, so the version gate still decides when
+a build must run again.
 """
 
 from __future__ import annotations
 
 import json
 import runpy
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -38,20 +44,19 @@ from backend.data.factors import (
 from backend.data.factors import store as store_module
 from backend.data.factors import tape as tape_module
 from backend.data.factors.regression import FactorRegressionError, fit_factor_regression
+from tests.data.conftest import (
+    WALLET_FACTOR_BUILD_PARAMS,
+    _FACTOR_FILES,
+    reuse_or_build,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _build(**overrides):
-    params = {
-        "min_resolved_markets": 1,
-        "min_notional_usd": 0.0,
-        "target": "composite",
-        "l2_alpha": 10.0,
-        "l1_ratio": 0.0,
-    }
+    params = dict(WALLET_FACTOR_BUILD_PARAMS)
     params.update(overrides)
-    return build_factor_artifacts(**params)
+    return reuse_or_build("factor", build_factor_artifacts, params, _FACTOR_FILES)
 
 
 def _query(**overrides):
@@ -279,7 +284,9 @@ def test_get_trader_profile_links_markets_and_factor_contributions(
 
 
 @pytest.fixture()
-def causal_as_of_fixture(wallet_factor_fixture):
+def causal_as_of_fixture(
+    wallet_factor_fixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     """The wallet fixture with one observed end postponed past the cutoff.
 
     ``resolved_ts`` is floored at ``event_date + 1 day``, so the two fixtures
@@ -288,16 +295,21 @@ def causal_as_of_fixture(wallet_factor_fixture):
     evening.  Postponing the Bun fixture's observed end to 2025-03-11T00:00Z
     leaves exactly one outcome past the cutoff, which keeps the as-of boundary
     exercised instead of trivially including every resolution.
+
+    The lifecycle is a shared session input, so the edit goes to a private copy
+    and the configuration is pointed at it: rewriting the shared file in place
+    would move the data version for every later test.
     """
-    lifecycle = Path(wallet_factor_fixture.lifecycle)
-    frame = pl.read_parquet(lifecycle).with_columns(
+    lifecycle = tmp_path / "causal_match_lifecycle.parquet"
+    frame = pl.read_parquet(wallet_factor_fixture.lifecycle).with_columns(
         pl.when(pl.col("match_key") == "bun-bay-bvb-2025-03-01")
         .then(pl.lit(datetime(2025, 3, 11, tzinfo=timezone.utc)))
         .otherwise(pl.col("actual_end_utc"))
         .alias("actual_end_utc")
     )
     frame.write_parquet(lifecycle)
-    return wallet_factor_fixture
+    monkeypatch.setattr(config, "LIFECYCLE_PATH", lifecycle)
+    return replace(wallet_factor_fixture, lifecycle=lifecycle)
 
 
 def test_get_factor_model_summary_honours_a_causal_as_of(

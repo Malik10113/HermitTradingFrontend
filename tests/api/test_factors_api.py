@@ -15,9 +15,18 @@ import polars as pl
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import config
 from backend.data.factors import CORE_18_FACTORS, build_factor_artifacts
 from backend.main import app
-from tests.data.conftest import wallet_factor_fixture  # noqa: F401 - pytest fixture
+from tests.data.conftest import (  # noqa: F401 - pytest fixtures
+    WALLET_FACTOR_BUILD_PARAMS,
+    _FACTOR_FILES,
+    materialize_factor_artifacts,
+    materialize_monthly_leaderboards,
+    reuse_or_build,
+    wallet_factor_artifacts,
+    wallet_factor_fixture,
+)
 
 # The synthetic wallets are too small to clear the production sample floors,
 # so the tests pass the same relaxed floors the store tests use.  The floors
@@ -25,20 +34,22 @@ from tests.data.conftest import wallet_factor_fixture  # noqa: F401 - pytest fix
 RELAXED = {"min_resolved_markets": 0, "min_notional_usd": 0}
 
 
-@pytest.fixture()
-def factor_artifacts(wallet_factor_fixture):
-    """Build the factor artifacts once per test under the tmp ``var/``."""
-    return build_factor_artifacts(
-        min_resolved_markets=1,
-        min_notional_usd=0.0,
-        target="composite",
-    )
+@pytest.fixture(scope="session")
+def factor_artifacts(wallet_factor_artifacts):
+    """The factor artifacts built once for the session, shared read-only.
+
+    Nothing here rebuilds per test: ``client`` copies the stored artifacts into
+    the test's private ``var/``, which is what the routes read.
+    """
+    return wallet_factor_artifacts
 
 
 @pytest.fixture()
-def client(factor_artifacts, tmp_path, monkeypatch):
+def client(factor_artifacts, wallet_factor_fixture, tmp_path, monkeypatch):
     from backend.jobs import state
 
+    materialize_factor_artifacts(factor_artifacts.factor)
+    materialize_monthly_leaderboards(factor_artifacts.leaderboards_path)
     # The app lifespan initialises SQLite; keep it off the real state file.
     monkeypatch.setattr(state, "APP_DB", tmp_path / "app.db")
     with TestClient(app) as test_client:
@@ -60,23 +71,26 @@ def postponed_client(wallet_factor_fixture, tmp_path, monkeypatch):
     Under the floored resolution rule every 2025-03-01 condition resolves at
     ``event_date + 1 day`` (``2025-03-02T00:00Z``), and the two of them jointly
     carry all six fixture wallets, so no single ``as_of`` can show only part of
-    the roster.  The shared fixture is outside this file's write set, so the
-    observed end of one condition is postponed here, before the artifacts are
+    the roster.  The lifecycle is a shared session input, so the observed end of
+    one condition is postponed in a private copy before the artifacts are
     built, exactly as a rescheduled match would move its own end later.
     """
     from backend.jobs import state
 
-    lifecycle = pl.read_parquet(wallet_factor_fixture.lifecycle).with_columns(
+    lifecycle = tmp_path / "postponed_match_lifecycle.parquet"
+    frame = pl.read_parquet(wallet_factor_fixture.lifecycle).with_columns(
         pl.when(pl.col("match_key") == POSTPONED_MATCH_KEY)
         .then(pl.lit(datetime(2025, 3, 4, tzinfo=timezone.utc)))
         .otherwise(pl.col("actual_end_utc"))
         .alias("actual_end_utc")
     )
-    lifecycle.write_parquet(wallet_factor_fixture.lifecycle)
-    build_factor_artifacts(
-        min_resolved_markets=1,
-        min_notional_usd=0.0,
-        target="composite",
+    frame.write_parquet(lifecycle)
+    monkeypatch.setattr(config, "LIFECYCLE_PATH", lifecycle)
+    reuse_or_build(
+        "factor",
+        build_factor_artifacts,
+        dict(WALLET_FACTOR_BUILD_PARAMS),
+        _FACTOR_FILES,
     )
     monkeypatch.setattr(state, "APP_DB", tmp_path / "app.db")
     with TestClient(app) as test_client:

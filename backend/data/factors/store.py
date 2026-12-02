@@ -21,10 +21,13 @@ factor that cannot be computed is ``None`` and never a plausible placeholder.
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import math
 import os
+import resource
 import tempfile
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -70,6 +73,7 @@ from .regression import (
 from .tape import (
     _EVENT_COLUMNS,
     _bucket_case,
+    _epoch_seconds,
     _rank_many_from_buckets,
     _ranking_connection,
     extract_wallet_events,
@@ -202,12 +206,26 @@ def _events_meta_path(events_path: Path) -> Path:
 
 
 def _write_events_meta(
-    events_path: Path, *, data_version: str, row_count: int
+    events_path: Path,
+    *,
+    data_version: str,
+    row_count: int,
+    sample: dict[str, Any] | None = None,
 ) -> Path:
-    """Atomically write the two-field cache descriptor (no mtime, no clock)."""
+    """Atomically write the cache descriptor (no mtime, no clock).
+
+    The descriptor is exactly ``data_version`` + ``row_count`` for a full build.
+    A sampled cache adds one ``sample`` block naming the window it was extracted
+    from, so an unsampled run never adopts a slice (and vice versa).
+    """
     path = _events_meta_path(events_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"data_version": str(data_version), "row_count": int(row_count)}
+    payload: dict[str, Any] = {
+        "data_version": str(data_version),
+        "row_count": int(row_count),
+    }
+    if sample is not None:
+        payload["sample"] = dict(sample)
     fd, tmp = tempfile.mkstemp(
         dir=str(path.parent), prefix=f"{path.name}.", suffix=".tmp"
     )
@@ -260,12 +278,50 @@ def _load_events(*, write_cache: bool = True) -> pl.DataFrame:
         return pl.read_parquet(scratch)
 
 
+def _sample_block(
+    sample_from: str | int | float | datetime | None,
+    sample_to: str | int | float | datetime | None,
+) -> dict[str, Any] | None:
+    """The sidecar's ``sample`` block, or ``None`` when the build is complete.
+
+    The block names the requested window as epoch seconds so two spellings of
+    the same instant (``Z`` vs ``+00:00``) describe the same cache.
+    """
+    if sample_from is None and sample_to is None:
+        return None
+    return {
+        "timestamp_from": _epoch_seconds(sample_from, "sample_from"),
+        "timestamp_to": _epoch_seconds(sample_to, "sample_to"),
+    }
+
+
+def _sample_matches(
+    sidecar_sample: Any, expected_sample: dict[str, Any] | None
+) -> bool:
+    """Whether a cache's recorded window is the one this build asked for.
+
+    An unsampled build accepts only a sidecar with no ``sample`` block; a
+    sampled build accepts only the identical block.  Both directions matter:
+    a full run must never read a slice and a slice must never read the tape.
+    """
+    if expected_sample is None:
+        return sidecar_sample is None
+    if not isinstance(sidecar_sample, dict):
+        return False
+    return {
+        "timestamp_from": sidecar_sample.get("timestamp_from"),
+        "timestamp_to": sidecar_sample.get("timestamp_to"),
+    } == expected_sample
+
+
 def _ensure_events_cache(
     *,
     tape_path: Path | None = None,
     lifecycle_path: Path | None = None,
     settlement_path: Path | None = None,
     markets_path: Path | None = None,
+    sample_from: str | int | float | datetime | None = None,
+    sample_to: str | int | float | datetime | None = None,
 ) -> Path:
     """Return the on-disk event cache, re-extracting only when it is unusable.
 
@@ -274,9 +330,15 @@ def _ensure_events_cache(
     current data version and the footer row count.  A valid cache with no
     sidecar (the historical production state) is adopted by writing the
     sidecar from the footer; nothing re-streams the tape.
+
+    ``sample_from`` / ``sample_to`` request a windowed extraction (see
+    :func:`backend.data.factors.tape.extract_wallet_events_to_parquet`).  The
+    sidecar records that window, so a cache extracted for one window is never
+    reused for another -- or for a full build.
     """
     path = Path(config.TRADER_TAPE_EVENTS_PATH)
     resolved_version = factor_data_version()
+    expected_sample = _sample_block(sample_from, sample_to)
     row_count: int | None = None
     if path.exists() and path.stat().st_size > 0:
         try:
@@ -291,9 +353,10 @@ def _ensure_events_cache(
             usable = False
         if usable:
             meta_path = _events_meta_path(path)
-            if not meta_path.exists():
+            if not meta_path.exists() and expected_sample is None:
                 # A valid cache with no descriptor (the historical production
-                # state) is adopted; the footer is the authority.
+                # state) is adopted; the footer is the authority.  A sampled
+                # build cannot adopt it: nothing proves the slice is windowed.
                 _write_events_meta(
                     path, data_version=resolved_version, row_count=row_count
                 )
@@ -303,11 +366,13 @@ def _ensure_events_cache(
             if (
                 meta is not None
                 and meta.get("data_version") == resolved_version
+                and sidecar_rows is not None
                 and isinstance(sidecar_rows, int)
                 and not isinstance(sidecar_rows, bool)
                 and sidecar_rows > 0
                 and row_count is not None
                 and sidecar_rows == row_count
+                and _sample_matches(meta.get("sample"), expected_sample)
             ):
                 return path
             # A descriptor that is present but stale or unreadable cannot prove
@@ -324,10 +389,15 @@ def _ensure_events_cache(
         lifecycle_path=lifecycle_path,
         settlement_path=settlement_path,
         markets_path=markets_path,
+        timestamp_from=sample_from,
+        timestamp_to=sample_to,
     )
     written_rows = int(pq.ParquetFile(path).metadata.num_rows)
     _write_events_meta(
-        path, data_version=resolved_version, row_count=written_rows
+        path,
+        data_version=resolved_version,
+        row_count=written_rows,
+        sample=expected_sample,
     )
     return path
 
@@ -1308,6 +1378,23 @@ def _point_in_time_stats(
         axis=1,
     )
     del sorted_keys
+
+    # DuckDB's parallel aggregation emits groups in an unstable order and every
+    # downstream mean is a float sum over those rows, so each summary frame gets
+    # its canonical order here.  Without it two builds of the same input can
+    # differ in the last bit, which would also make the panel hash (and the
+    # observations cache keyed on it) unstable.
+    fill_stats = fill_stats.sort(["wallet", "_bucket"])
+    clv_stats = clv_stats.sort(["wallet", "_bucket"])
+    condition_stats = condition_stats.sort(["wallet", "_bucket"])
+    population_roi = population_roi.sort(
+        ["_bucket", "league", "leg", "price_bucket"]
+    )
+    pre_clv = pre_clv.sort(["_bucket", "_kickoff_bucket"])
+    inplay = inplay.sort(["_bucket"])
+    condition_volume = condition_volume.sort(["condition_id", "_bucket"])
+    baseline = baseline.sort(["condition_id", "token_symbol", "_bucket"])
+
     return _PointInTimeStats(
         epochs=epochs,
         fill_stats=fill_stats,
@@ -1431,6 +1518,183 @@ def _condition_volume_by_moment_from_stats(stats: _PointInTimeStats) -> list[dic
     return moments
 
 
+# ---------------------------------------------------------------------------
+# Stage plan, panel hash and the observations cache
+# ---------------------------------------------------------------------------
+
+#: The builder's ordered stages.  ``stages`` stops after the last named one.
+STAGE_ORDER: tuple[str, ...] = ("events", "panel", "observations", "fit")
+
+
+def _resolve_stages(stages: Sequence[str] | str | None) -> tuple[str, ...]:
+    """The stages to execute, in canonical order.
+
+    ``None`` is the full build.  Otherwise the plan reaches the last named
+    stage, so ``("events", "panel")`` and ``("panel",)`` are the same request --
+    a stage cannot run without its inputs.
+    """
+    if stages is None:
+        return STAGE_ORDER
+    if isinstance(stages, str):
+        names: list[str] = stages.split(",")
+    else:
+        names = list(stages)
+    requested = [str(name).strip().lower() for name in names]
+    requested = [name for name in requested if name]
+    if not requested:
+        raise ValueError(
+            f"stages was empty; choose from {list(STAGE_ORDER)}"
+        )
+    unknown = [name for name in requested if name not in STAGE_ORDER]
+    if unknown:
+        raise ValueError(
+            f"unknown stage(s) {sorted(set(unknown))}; choose from "
+            f"{list(STAGE_ORDER)}"
+        )
+    last = max(requested, key=STAGE_ORDER.index)
+    return STAGE_ORDER[: STAGE_ORDER.index(last) + 1]
+
+
+def _cap_rankings(
+    rankings: Sequence[list[dict[str, Any]]], max_wallets: int | None
+) -> list[list[dict[str, Any]]]:
+    """Cap each checkpoint's cohort to its top ``max_wallets`` rows.
+
+    The ranking is already ordered by the ranking metric, then net PnL, then
+    wallet, so the slice is the highest-ranked wallets with a deterministic
+    wallet tie-break; ``rank`` stays contiguous from one.
+    """
+    if max_wallets is None:
+        return list(rankings)
+    limit = max(0, int(max_wallets))
+    return [list(ranking[:limit]) for ranking in rankings]
+
+
+def _rss_mb() -> float:
+    """Peak resident set size of this process so far, in MiB."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+
+
+def _factors_cache_dir() -> Path:
+    """``var/cache/factors`` -- derived at call time so ``HTF_VAR`` follows."""
+    return Path(config.VAR_DIR) / "cache" / "factors"
+
+
+def _panel_hash(panel_path: Path) -> str:
+    """SHA-256 over the panel Parquet bytes as written."""
+    digest = hashlib.sha256()
+    with Path(panel_path).open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _observations_cache_paths(panel_hash: str) -> tuple[Path, Path]:
+    """``observations-<panel_hash>.parquet`` and its ``.meta.json`` sibling."""
+    frame_path = _factors_cache_dir() / f"observations-{panel_hash}.parquet"
+    meta_path = frame_path.with_name(
+        frame_path.name.replace(".parquet", ".meta.json")
+    )
+    return frame_path, meta_path
+
+
+def _read_observations_cache(
+    *, panel_hash: str, data_version: str
+) -> pl.DataFrame | None:
+    """The cached observations for this panel, or ``None`` on any mismatch.
+
+    A hit requires the descriptor and the Parquet footer to agree with each
+    other and with the current data version; anything less is a miss and the
+    caller rebuilds the frame.
+    """
+    frame_path, meta_path = _observations_cache_paths(panel_hash)
+    if not frame_path.exists() or not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    try:
+        parquet_file = pq.ParquetFile(frame_path)
+        footer_rows = int(parquet_file.metadata.num_rows)
+        footer_meta = {
+            key.decode(): value.decode()
+            for key, value in (parquet_file.schema_arrow.metadata or {}).items()
+        }
+        parquet_file.close()
+    except (OSError, ValueError, pa.ArrowInvalid):
+        return None
+    expected_rows = meta.get("rows")
+    if (
+        meta.get("data_version") != data_version
+        or meta.get("panel_hash") != panel_hash
+        or not isinstance(expected_rows, int)
+        or isinstance(expected_rows, bool)
+        or expected_rows != footer_rows
+        or footer_meta.get("data_version") != data_version
+        or footer_meta.get("panel_hash") != panel_hash
+        or footer_meta.get("rows") != str(footer_rows)
+    ):
+        return None
+    try:
+        frame = pl.read_parquet(frame_path)
+    except (OSError, ValueError, pa.ArrowInvalid):
+        return None
+    if frame.height != footer_rows:
+        return None
+    return frame
+
+
+def _write_observations_cache(
+    observations: pl.DataFrame,
+    *,
+    panel_hash: str,
+    data_version: str,
+    moments: Sequence[datetime],
+) -> tuple[Path, Path]:
+    """Store the observations frame and its descriptor, atomically."""
+    frame_path, meta_path = _observations_cache_paths(panel_hash)
+    frame_path.parent.mkdir(parents=True, exist_ok=True)
+    write_table(
+        observations.to_arrow(),
+        frame_path,
+        metadata={
+            "data_version": data_version,
+            "panel_hash": panel_hash,
+            "rows": observations.height,
+        },
+    )
+    _write_json_atomic(
+        meta_path,
+        {
+            "data_version": data_version,
+            "panel_hash": panel_hash,
+            "rows": int(observations.height),
+            "moments": [_iso(moment) for moment in moments],
+        },
+    )
+    return frame_path, meta_path
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> Path:
+    """Write one small JSON descriptor through a temp file and ``os.replace``."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f"{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True))
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return path
+
+
 def build_factor_artifacts(
     *,
     tape_path: Path | None = None,
@@ -1445,8 +1709,61 @@ def build_factor_artifacts(
     target: str = "composite",
     l2_alpha: float = 10.0,
     l1_ratio: float = 0.0,
+    sample_from: str | int | float | datetime | None = None,
+    sample_to: str | int | float | datetime | None = None,
+    max_wallets: int | None = None,
+    stages: Sequence[str] | str | None = None,
 ) -> dict[str, Any]:
-    """Build the event cache, the point-in-time panel and the model fit."""
+    """Build the event cache, the point-in-time panel and the model fit.
+
+    Every argument is optional and defaults to the full historical build.
+
+    ``sample_from`` / ``sample_to`` bound the extracted tape rows to a
+    half-open window so a development loop does not restream fifteen million
+    fills; ``max_wallets`` caps each checkpoint's ranked cohort.  ``stages``
+    stops the build after the last named stage (``events``, ``panel``,
+    ``observations``, ``fit``) and returns the artifact paths reached so far.
+    The caller (the CLI) prints the timings; this module never writes to stdout.
+    """
+    planned = _resolve_stages(stages)
+    cap = None if max_wallets is None else max(0, int(max_wallets))
+    payload: dict[str, Any] = {
+        "data_version": None,
+        "events_path": None,
+        "panel_path": None,
+        "panel_hash": None,
+        "observations_path": None,
+        "observations_cached": False,
+        "model_fit_path": None,
+        "snapshot_count": None,
+        "trader_count": None,
+        "observation_count": None,
+        "train_metrics": {},
+        "holdout_metrics": {},
+        "stages": list(planned),
+        "completed_stage": None,
+        "stage_timings": [],
+    }
+    marks: list[dict[str, Any]] = []
+    last = time.perf_counter()
+
+    def mark(stage: str) -> None:
+        nonlocal last
+        now = time.perf_counter()
+        marks.append(
+            {
+                "stage": stage,
+                "wall_s": round(now - last, 3),
+                "rss_mb": round(_rss_mb(), 1),
+            }
+        )
+        last = now
+
+    def finish(stage: str) -> dict[str, Any]:
+        payload["completed_stage"] = stage
+        payload["stage_timings"] = [dict(item) for item in marks]
+        return payload
+
     # Stream the tape into the cache instead of materialising the eager 9.3 GiB
     # event frame; then read its projected columns exactly once.
     events_path = _ensure_events_cache(
@@ -1454,7 +1771,13 @@ def build_factor_artifacts(
         lifecycle_path=lifecycle_path,
         settlement_path=settlement_path,
         markets_path=markets_path,
+        sample_from=sample_from,
+        sample_to=sample_to,
     )
+    payload["events_path"] = str(events_path)
+    mark("events")
+    if "panel" not in planned:
+        return finish("events")
 
     # The checkpoints come from the Parquet footer, before the event frame
     # exists: a 15.5M-row table is never materialised just to read its bounds.
@@ -1477,6 +1800,7 @@ def build_factor_artifacts(
         min_notional_usd=min_notional_usd,
         shrinkage_lambda=shrinkage_lambda,
     )
+    rankings = _cap_rankings(rankings, cap)
     if not any(rankings):
         raise ValueError(
             "the football tape produced no wallet events; register the dataset "
@@ -1555,37 +1879,69 @@ def build_factor_artifacts(
         Path(config.TRADER_FACTOR_PANEL_PATH),
         metadata={"data_version": data_version, "builder": "trader_factors_v1"},
     )
-
-    observations = _observation_rows(
-        prepared,
-        moments,
-        top_k=top_k,
-        min_resolved_markets=min_resolved_markets,
-        min_notional_usd=min_notional_usd,
-        shrinkage_lambda=shrinkage_lambda,
-        factor_frames=factor_frames,
-        condition_volume=condition_volume,
-        wallets=cohort_wallets or None,
+    # The panel's identity is the bytes on disk; it is deliberately *not*
+    # stamped into the panel's own metadata (that would change the bytes it
+    # hashes).
+    panel_hash = _panel_hash(panel_path)
+    payload.update(
+        {
+            "data_version": data_version,
+            "panel_path": str(panel_path),
+            "panel_hash": panel_hash,
+            "snapshot_count": len(moments),
+            "trader_count": int(panel.get_column("wallet").n_unique())
+            if "wallet" in panel.columns
+            else 0,
+        }
     )
+    mark("panel")
+    if "observations" not in planned:
+        return finish("panel")
+
+    observations_path, _observations_meta = _observations_cache_paths(panel_hash)
+    observations = _read_observations_cache(
+        panel_hash=panel_hash, data_version=data_version
+    )
+    payload["observations_cached"] = observations is not None
+    if observations is None:
+        observations = _observation_rows(
+            prepared,
+            moments,
+            top_k=top_k,
+            min_resolved_markets=min_resolved_markets,
+            min_notional_usd=min_notional_usd,
+            shrinkage_lambda=shrinkage_lambda,
+            factor_frames=factor_frames,
+            condition_volume=condition_volume,
+            wallets=cohort_wallets or None,
+        )
+        if observations.height:
+            _write_observations_cache(
+                observations,
+                panel_hash=panel_hash,
+                data_version=data_version,
+                moments=moments,
+            )
+    payload["observations_path"] = str(observations_path)
+    payload["observation_count"] = int(observations.height)
+    mark("observations")
+    if "fit" not in planned:
+        return finish("observations")
+
     fit = _fit_panel(
         observations, target=target, l2_alpha=l2_alpha, l1_ratio=l1_ratio
     )
-    payload = _jsonable({"data_version": data_version, **fit})
-    fit_path = write_metadata_file(Path(config.TRADER_MODEL_FIT_PATH), payload)
-
-    return {
-        "data_version": data_version,
-        "events_path": str(events_path),
-        "panel_path": str(panel_path),
-        "model_fit_path": str(fit_path),
-        "snapshot_count": len(moments),
-        "trader_count": int(panel.get_column("wallet").n_unique())
-        if "wallet" in panel.columns
-        else 0,
-        "observation_count": int(observations.height),
-        "train_metrics": fit["train_metrics"],
-        "holdout_metrics": fit["holdout_metrics"],
-    }
+    fit_payload = _jsonable({"data_version": data_version, **fit})
+    fit_path = write_metadata_file(Path(config.TRADER_MODEL_FIT_PATH), fit_payload)
+    payload.update(
+        {
+            "model_fit_path": str(fit_path),
+            "train_metrics": fit["train_metrics"],
+            "holdout_metrics": fit["holdout_metrics"],
+        }
+    )
+    mark("fit")
+    return finish("fit")
 
 
 # ---------------------------------------------------------------------------

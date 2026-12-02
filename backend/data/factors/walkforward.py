@@ -253,11 +253,19 @@ def _empty_forward_fill_part() -> pl.DataFrame:
 
 
 def _empty_forward_aggregates() -> pl.DataFrame:
+    """The aggregate frame when no fill is resolvable, in the same shape.
+
+    It mirrors the projection :func:`_forward_aggregates` returns for a real
+    bucket, column for column and dtype for dtype, because the two are joined
+    and concatenated downstream: ``forward_window_start`` is *not* here — the
+    final :func:`forward_returns` frame adds it after the join — and neither are
+    the internal ``forward_realised_usd`` / ``forward_mark_usd`` parts, which do
+    not survive the aggregate's own projection.
+    """
     return pl.DataFrame(
         schema={
             "wallet": pl.Utf8,
             "month_index": pl.Int32,
-            "forward_window_start": pl.Datetime("us", "UTC"),
             "forward_fills": pl.Int64,
             "forward_naked_sells": pl.Int64,
             "forward_n_fully_naked_sells": pl.Int64,
@@ -266,8 +274,6 @@ def _empty_forward_aggregates() -> pl.DataFrame:
             "forward_naked_share": pl.Float64,
             "forward_notional_usd": pl.Float64,
             "forward_pnl_usd": pl.Float64,
-            "forward_realised_usd": pl.Float64,
-            "forward_mark_usd": pl.Float64,
             "forward_clv_weighted": pl.Float64,
             "forward_clv_notional": pl.Float64,
         }

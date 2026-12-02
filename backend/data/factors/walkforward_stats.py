@@ -63,6 +63,7 @@ __all__ = [
     "concentration_stats",
     "newey_west_paired_t",
     "paired_month_uplift",
+    "student_t_two_sided_p",
 ]
 
 
@@ -782,3 +783,146 @@ def newey_west_paired_t(
         "p_two_sided": _finite(p_two_sided),
         "lag": lag_value,
     }
+
+
+# ---------------------------------------------------------------------------
+# Student-t tail
+# ---------------------------------------------------------------------------
+
+_BETA_MAX_ITERATIONS = 200
+"""Continued-fraction iterations before the tail is declared unusable."""
+
+_BETA_EPSILON = 3.0e-16
+"""Convergence tolerance of the continued fraction (machine epsilon scale)."""
+
+_BETA_TINY = 1.0e-300
+"""Floor on a continued-fraction denominator; below it the value is unusable."""
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for the incomplete beta function (Numerical Recipes).
+
+    Lentz's modified algorithm on ``x`` in ``[0, 1]``; the caller supplies the
+    branch that keeps ``x`` on the convergent side.  Deterministic, no cache.
+    """
+
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < _BETA_TINY:
+        d = _BETA_TINY
+    d = 1.0 / d
+    h = d
+    for m in range(1, _BETA_MAX_ITERATIONS + 1):
+        m2 = 2 * m
+        # Even step.
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < _BETA_TINY:
+            d = _BETA_TINY
+        c = 1.0 + aa / c
+        if abs(c) < _BETA_TINY:
+            c = _BETA_TINY
+        d = 1.0 / d
+        h *= d * c
+        # Odd step.
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < _BETA_TINY:
+            d = _BETA_TINY
+        c = 1.0 + aa / c
+        if abs(c) < _BETA_TINY:
+            c = _BETA_TINY
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < _BETA_EPSILON:
+            break
+    return h
+
+
+def _regularized_incomplete_beta(x: float, a: float, b: float) -> float:
+    """``I_x(a, b)`` for ``a, b > 0`` and ``x`` in ``[0, 1]``, via ``betacf``.
+
+    The continued fraction converges quickly only for ``x`` below the mean, so
+    the upper half is evaluated through the symmetry
+    ``I_x(a, b) = 1 - I_{1-x}(b, a)``.  ``math.lgamma`` supplies the leading
+    factor; no SciPy, no table, no iteration-dependent result.
+    """
+
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    log_front = (
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log1p(-x)
+    )
+    front = math.exp(log_front)
+    if not math.isfinite(front):
+        raise WalkforwardStatsError(
+            "the incomplete beta factor is not finite for these parameters"
+        )
+    if x < (a + 1.0) / (a + b + 2.0):
+        value = front * _betacf(a, b, x) / a
+    else:
+        value = 1.0 - front * _betacf(b, a, 1.0 - x) / b
+    return value
+
+
+def student_t_two_sided_p(t_stat: float, df: int) -> float | None:
+    """Two-sided p-value of a t-statistic under Student-t with ``df`` freedom.
+
+    The walk-forward verdict is decided on six to ten monthly observations.  A
+    normal tail understates how heavy the small-sample tail is, so the verdict
+    uses ``P(|T_df| >= |t|)`` with ``df = n - 1`` instead of
+    ``erfc(|t| / sqrt(2))``.
+
+    Parameters
+    ----------
+    t_stat
+        Finite real t-statistic; booleans, NaN and infinities are rejected
+        rather than coerced.
+    df
+        Degrees of freedom, an integer of at least one.
+
+    Returns
+    -------
+    float | None
+        ``I_{df / (df + t^2)}(df / 2, 1 / 2)`` clamped to ``[0, 1]`` — the
+        regularized incomplete beta evaluated by the continued fraction in
+        :func:`_betacf`, with no SciPy dependency.  ``t_stat == 0`` returns
+        ``1.0``.  The value is a finite float, safe for
+        ``json.dumps(..., allow_nan=False)``.
+
+    Raises
+    ------
+    WalkforwardStatsError
+        On a boolean, non-real or non-finite ``t_stat``, or an ``df`` that is
+        not an integer of at least one (booleans included).
+
+    Notes
+    -----
+    Nothing here is cached, seeded or clock-dependent: the same pair always
+    yields the same float, and the chart and the backtest report the same tail.
+    """
+
+    t_value = _require_real(t_stat, what="t_stat")
+    if isinstance(df, bool) or not isinstance(df, numbers.Integral):
+        raise WalkforwardStatsError(
+            f"df must be an integer >= 1; got {type(df).__name__}"
+        )
+    df_value = int(df)
+    if df_value < 1:
+        raise WalkforwardStatsError(f"df must be an integer >= 1; got {df_value}")
+
+    if t_value == 0.0:
+        return 1.0
+    x = df_value / (df_value + t_value * t_value)
+    tail = _regularized_incomplete_beta(x, df_value / 2.0, 0.5)
+    return min(1.0, max(0.0, float(tail)))

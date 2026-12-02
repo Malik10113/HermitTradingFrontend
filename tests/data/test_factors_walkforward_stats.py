@@ -23,6 +23,7 @@ from backend.data.factors.walkforward_stats import (
     concentration_stats,
     newey_west_paired_t,
     paired_month_uplift,
+    student_t_two_sided_p,
 )
 
 
@@ -666,3 +667,74 @@ def test_newey_west_result_is_json_safe(lag: int) -> None:
         assert "Infinity" not in encoded
         assert "NaN" not in encoded
         assert json.loads(encoded) == result
+
+
+# ---------------------------------------------------------------------------
+# Student-t tail
+# ---------------------------------------------------------------------------
+
+#: ``(df, t_stat, expected two-sided p, tolerance)``; the critical values are
+#: the published 5% two-sided points and the Cauchy closed form is exact.
+_STUDENT_T_POINTS = (
+    (1, 1.0, 0.5, 1e-12),
+    (10, 2.0, 0.073388, 1e-6),
+    (10, 2.2281389, 0.05, 1e-5),
+    (30, 2.0422725, 0.05, 1e-5),
+    (5, 0.0, 1.0, 1e-15),
+)
+
+
+@pytest.mark.parametrize("df, t_stat, expected, tolerance", _STUDENT_T_POINTS)
+def test_student_t_matches_hand_computed_points(
+    df: int, t_stat: float, expected: float, tolerance: float
+) -> None:
+    p_value = student_t_two_sided_p(t_stat, df)
+
+    assert p_value is not None
+    assert abs(p_value - expected) <= tolerance
+
+
+def test_student_t_is_symmetric_monotone_and_bounded() -> None:
+    for df in (1, 3, 6, 10, 30):
+        previous = 1.0
+        for t_stat in (0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 12.0):
+            p_value = student_t_two_sided_p(t_stat, df)
+            assert p_value is not None
+            assert 0.0 <= p_value <= 1.0
+            # A heavier |t| can only carry less tail: never a non-monotone step.
+            assert p_value <= previous
+            previous = p_value
+
+        # The tail only depends on |t|; the sign is not evidence.
+        for t_stat in (0.25, 1.0, 2.5, 7.0):
+            assert student_t_two_sided_p(-t_stat, df) == pytest.approx(
+                student_t_two_sided_p(t_stat, df), abs=0.0, rel=1e-15
+            )
+
+    # A normal tail would say 0.0455 at 2; ten observations are heavier.
+    assert student_t_two_sided_p(2.0, 10) > math.erfc(2.0 / math.sqrt(2.0))
+
+
+def test_student_t_rejects_invalid_arguments() -> None:
+    for bad_t in (True, float("nan"), float("inf"), float("-inf"), "1.96", None):
+        with pytest.raises(WalkforwardStatsError, match="t_stat"):
+            student_t_two_sided_p(bad_t, 10)  # type: ignore[arg-type]
+
+    with pytest.raises(WalkforwardStatsError, match="df"):
+        student_t_two_sided_p(2.0, 0)
+    with pytest.raises(WalkforwardStatsError, match="df"):
+        student_t_two_sided_p(2.0, -1)
+    with pytest.raises(WalkforwardStatsError, match="df"):
+        student_t_two_sided_p(2.0, True)
+    with pytest.raises(WalkforwardStatsError, match="df"):
+        student_t_two_sided_p(2.0, 10.0)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("t_stat", [0.0, 0.3, 2.0, 9.5, -3.2])
+def test_student_t_result_is_json_safe(t_stat: float) -> None:
+    for df in (1, 2, 6, 10, 30, 120):
+        p_value = student_t_two_sided_p(t_stat, df)
+        encoded = json.dumps(p_value, allow_nan=False)
+        assert "Infinity" not in encoded
+        assert "NaN" not in encoded
+        assert json.loads(encoded) == p_value

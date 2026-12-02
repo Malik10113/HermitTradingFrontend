@@ -26,7 +26,9 @@ from backend.data.factors.walkforward import (
     PANEL_COLUMNS,
     RANDOM_SEED,
     _bucket_aggregates,
+    _empty_forward_aggregates,
     _empty_forward_fill_part,
+    _forward_aggregates,
     _load_events,
     _prepared_forward,
     build_wallet_month_panel,
@@ -1327,6 +1329,156 @@ def test_a_custom_markets_path_moves_the_resolution_instant(
     # knowable until February, so there is no settlement mark to book.
     assert unresolved_row["forward_notional_usd"] == pytest.approx(40.0)
     assert unresolved_row["forward_pnl_usd"] == pytest.approx(0.0)
+
+
+def test_the_empty_aggregate_declares_the_populated_schema(
+    forward_fixture: dict, tmp_path: Path
+) -> None:
+    """Min-1: the empty aggregate and a real one must agree column for column.
+
+    ``_forward_aggregates`` returns ``_empty_forward_aggregates()`` when nothing
+    resolves and its own projection otherwise; downstream code joins either
+    frame, so a column declared on one and not the other is a schema mismatch
+    waiting for an empty input.  ``forward_window_start`` is intentionally not
+    an aggregate column — ``forward_returns`` stamps it after the join — and it
+    must still be present in the final frame.
+    """
+    settlement_path = _naked_settlement(tmp_path / "settlement_aggregate.parquet")
+    events = _load_events(_one_resolving_buy(), settlement_path=settlement_path)
+    populated = _forward_aggregates(
+        events, horizon_months=1, decision_delay_days=0
+    )
+    empty = _empty_forward_aggregates()
+
+    assert populated.height > 0, "the fixture must produce a real aggregate row"
+    assert empty.height == 0
+    assert set(empty.columns) == set(populated.columns)
+    assert dict(empty.schema) == dict(populated.schema)
+    assert "forward_window_start" not in empty.columns
+
+    forward = forward_returns(
+        _single_month_panel("W"),
+        _one_resolving_buy(),
+        settlement_path=settlement_path,
+    )
+    assert forward.columns == list(FORWARD_COLUMNS)
+    assert {"forward_window_start", "forward_window_end"} <= set(forward.columns)
+    assert forward["forward_window_start"].null_count() == 0
+
+
+#: ``late01`` settles on 20 February; its last print is five weeks after that.
+LATE_RESOLUTION_TS = datetime(2025, 2, 20, 12, 0, tzinfo=timezone.utc)
+
+_LATE_EVENT_SCHEMA = {
+    "wallet": pl.Utf8,
+    "condition_id": pl.Utf8,
+    "token_symbol": pl.Utf8,
+    "timestamp": pl.Int64,
+    "resolved_ts": pl.Int64,
+    "clv": pl.Float64,
+    "exec_price": pl.Float64,
+    "signed_tokens": pl.Float64,
+    "token_settlement": pl.Float64,
+    "usd_amount": pl.Float64,
+}
+
+
+def _late_resolution_events() -> pl.DataFrame:
+    """Two pairs: one printed after its own settlement, one inside the delay.
+
+    ``L1`` buys 100 ``late01`` YES at 0.40 on 10 February (after the delayed
+    January window opens on 5 February) and the market settles at 0.0 on 20
+    February; a second 100-token buy prints on 25 March, *after* that
+    settlement, so the pair's final state (200 tokens, 90 USD) is not the state
+    at the January window end (100 tokens, 40 USD) and only the exact
+    per-window replay books the right mark.  ``L2`` buys 50 ``late02`` YES at
+    0.50 on 3 February — inside the calendar window, before the delayed start.
+    """
+
+    def event(wallet: str, condition: str, moment: datetime, *, price: float, tokens: float, resolved: datetime) -> dict:
+        return {
+            "wallet": wallet,
+            "condition_id": condition,
+            "token_symbol": "YES",
+            "timestamp": int(moment.timestamp()),
+            "resolved_ts": int(resolved.timestamp()),
+            "clv": None,
+            "exec_price": price,
+            "signed_tokens": tokens,
+            "token_settlement": 0.0,
+            "usd_amount": tokens * price,
+        }
+
+    return pl.DataFrame(
+        [
+            event(
+                "L1",
+                "late01",
+                datetime(2025, 2, 10, 10, 0, tzinfo=timezone.utc),
+                price=0.40,
+                tokens=100.0,
+                resolved=LATE_RESOLUTION_TS,
+            ),
+            event(
+                "L1",
+                "late01",
+                datetime(2025, 3, 25, 10, 0, tzinfo=timezone.utc),
+                price=0.50,
+                tokens=100.0,
+                resolved=LATE_RESOLUTION_TS,
+            ),
+            event(
+                "L2",
+                "late02",
+                datetime(2025, 2, 3, 10, 0, tzinfo=timezone.utc),
+                price=0.50,
+                tokens=50.0,
+                resolved=datetime(2025, 2, 20, 12, 0, tzinfo=timezone.utc),
+            ),
+        ],
+        schema=_LATE_EVENT_SCHEMA,
+    )
+
+
+def _marks_by_month(delay: int) -> dict[int, float]:
+    prepared = _prepared_forward(_late_resolution_events())
+    bucket = prepared.drop("wallet", "_bucket").rename({"_wallet_key": "wallet"})
+    _, marks = _bucket_aggregates(
+        bucket,
+        horizon_months=1,
+        decision_delay_days=delay,
+        months=range(DEC_MONTH_INDEX, DEC_MONTH_INDEX + 4),
+    )
+    frames = marks or []
+    totals: dict[int, float] = {}
+    for frame in frames:
+        for row in frame.select("month_index", "forward_mark_usd").to_dicts():
+            # ``_forward_aggregates`` sums the per-month mark frames; do the
+            # same so two pairs settling in one month are one number.
+            month = int(row["month_index"])
+            totals[month] = totals.get(month, 0.0) + float(row["forward_mark_usd"])
+    return totals
+
+
+def test_a_late_resolution_marks_only_the_window_that_holds_it() -> None:
+    """The post-settlement print replays each window instead of the final state.
+
+    The February settlement falls inside the January window, whose delayed start
+    is 5 February: 100 tokens bought for 40 USD are held at its end, so January
+    carries exactly -40 USD.  The final state — 200 tokens bought for 90 USD
+    after the March re-buy — would book -90 USD in that window, so the value
+    proves the per-window replay ran.  February opens after the settlement and
+    has no settled position, and December has no trade at all: neither carries a
+    mark.  Without the delay ``L2`` also marks -25 USD in January (-65 total),
+    which is what makes the delay observable.
+    """
+    delayed = _marks_by_month(5)
+    assert delayed == {DEC_MONTH_INDEX + 1: pytest.approx(-40.0)}
+
+    undelayed = _marks_by_month(0)
+    assert undelayed[DEC_MONTH_INDEX + 1] == pytest.approx(-65.0)
+    assert DEC_MONTH_INDEX not in undelayed
+    assert DEC_MONTH_INDEX + 2 not in undelayed
 
 
 def test_the_empty_fill_part_declares_the_full_bucket_schema(

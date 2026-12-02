@@ -29,6 +29,20 @@ def utc(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc)
 
 
+def tx_hash(*parts: object) -> str:
+    """A valid Polymarket-shaped transaction hash for the fixture rows.
+
+    Real hashes are ``0x`` + 64 lowercase hex digits, and
+    ``tape._fingerprint_expr`` reads the top 64 bits of exactly that shape; a
+    placeholder like ``"tx1"`` yields a null fingerprint, so every fixture sort
+    would tie on nulls and never exercise the cache's ordering key.  SHA-256
+    over the given parts is deterministic -- no randomness, no clock -- and
+    differs per row.
+    """
+    seed = ":".join(str(part) for part in parts)
+    return "0x" + hashlib.sha256(seed.encode()).hexdigest()
+
+
 def _write(path: Path, table: pa.Table) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(table, path)
@@ -157,7 +171,7 @@ def dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dataset:
             condition_id="cond-home",
             timestamp=100 * 60 + 5,
             log_index=0,
-            transaction_hash="tx1",
+            transaction_hash=tx_hash("dataset", 1),
             price_yes=0.40,
             usd_amount=10.0,
             token_amount=25.0,
@@ -169,7 +183,7 @@ def dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dataset:
             condition_id="cond-home",
             timestamp=100 * 60 + 15,
             log_index=1,
-            transaction_hash="tx2",
+            transaction_hash=tx_hash("dataset", 2),
             price_yes=0.42,
             usd_amount=5.0,
             token_amount=12.0,
@@ -181,7 +195,7 @@ def dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dataset:
             condition_id="cond-home",
             timestamp=101 * 60 + 1,
             log_index=0,
-            transaction_hash="tx3",
+            transaction_hash=tx_hash("dataset", 3),
             price_yes=0.38,
             usd_amount=7.0,
             token_amount=18.0,
@@ -193,7 +207,7 @@ def dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dataset:
             condition_id="cond-home",
             timestamp=103 * 60 + 10,
             log_index=0,
-            transaction_hash="tx4",
+            transaction_hash=tx_hash("dataset", 4),
             price_yes=0.41,
             usd_amount=3.0,
             token_amount=7.0,
@@ -207,7 +221,7 @@ def dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dataset:
             condition_id="cond-draw",
             timestamp=200 * 60,
             log_index=0,
-            transaction_hash="tx5",
+            transaction_hash=tx_hash("dataset", 5),
             price_yes=0.55,
             usd_amount=4.0,
             token_amount=8.0,
@@ -221,7 +235,7 @@ def dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dataset:
             condition_id="cond-tape-only",
             timestamp=300 * 60,
             log_index=0,
-            transaction_hash="tx6",
+            transaction_hash=tx_hash("dataset", 6),
             price_yes=0.50,
             usd_amount=1.0,
             token_amount=2.0,
@@ -235,7 +249,7 @@ def dataset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Dataset:
             condition_id="cond-mismatch",
             timestamp=400 * 60,
             log_index=0,
-            transaction_hash="tx7",
+            transaction_hash=tx_hash("dataset", 7),
             price_yes=0.60,
             usd_amount=1.0,
             token_amount=2.0,
@@ -569,7 +583,7 @@ def _wallet_fill(
             (match["kickoff"] + timedelta(minutes=minute_offset)).timestamp()
         ),
         "log_index": log_index,
-        "transaction_hash": f"tx-{match['match_key']}-{log_index}",
+        "transaction_hash": tx_hash(match["match_key"], log_index),
         "price_yes": price_yes,
         "usd_amount": usd_amount,
         "token_amount": round(usd_amount / token_price, 6),

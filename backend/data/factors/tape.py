@@ -999,6 +999,13 @@ def _empty_cache_schema() -> dict[str, pl.DataType]:
     return {column: base[column] for column in _CACHE_COLUMNS}
 
 
+#: The dtypes the on-disk cache narrows, and the logical dtype each is widened
+#: back to on read.  This is the whole cast list of
+#: :func:`normalise_event_frame`: every other column keeps the dtype its writer
+#: or caller gave it, so a Categorical-encoded frame is preserved as encoded.
+_CACHE_WIDENINGS: dict[str, pl.DataType] = {"log_index": pl.Int64}
+
+
 def normalise_event_frame(frame: pl.DataFrame) -> pl.DataFrame:
     """Restore the logical event contract on a frame read from the cache.
 
@@ -1007,20 +1014,23 @@ def normalise_event_frame(frame: pl.DataFrame) -> pl.DataFrame:
     chart, a ranking and a backtest see the same instant.  Any column the frame
     does not carry (the pruned ``transaction_hash``, for one) stays absent
     instead of being fabricated; ``tx_fingerprint`` is kept as an extra
-    ordering key at the end.
+    ordering key at the end.  The only dtype it restores is the cache's
+    ``log_index`` narrowing; a column the caller already typed (a Categorical
+    ``wallet``, for one) keeps that encoding.
     """
     if "timestamp_utc" not in frame.columns and "timestamp" in frame.columns:
         frame = frame.with_columns(_epoch_utc("timestamp").alias("timestamp_utc"))
     ordered = [column for column in _EVENT_COLUMNS if column in frame.columns]
     extra = [column for column in frame.columns if column not in ordered]
     frame = frame.select(ordered + extra)
-    # The on-disk projection narrows ``log_index``; restore the logical dtype
-    # so every reader sees the contract's own types.
-    schema = _empty_event_schema()
+    # Only the one dtype the on-disk projection narrows is restored.  Casting
+    # every column to ``_empty_event_schema`` would inflate encodings a caller
+    # already chose -- a Categorical ``wallet`` becomes Utf8 and doubles the
+    # memory of a prepared frame -- without changing a value.
     casts = [
-        pl.col(column).cast(schema[column])
-        for column in ordered
-        if frame.schema[column] != schema[column]
+        pl.col(column).cast(dtype)
+        for column, dtype in _CACHE_WIDENINGS.items()
+        if column in ordered and frame.schema[column] != dtype
     ]
     return frame.with_columns(casts) if casts else frame
 

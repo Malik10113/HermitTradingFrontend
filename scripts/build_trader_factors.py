@@ -32,7 +32,12 @@ from backend.data.factors import (  # noqa: E402
     DEFAULT_TOP_K,
     build_factor_artifacts,
 )
-from backend.data.factors.store import STAGE_ORDER  # noqa: E402
+from backend.data.factors.store import (  # noqa: E402
+    SAMPLE_VAR_MESSAGE,
+    STAGE_ORDER,
+    SampleIntoCanonicalVarError,
+    is_canonical_var_dir,
+)
 from backend.data.factors.regression import TARGET_CHOICES  # noqa: E402
 
 
@@ -177,23 +182,34 @@ def main(argv: list[str] | None = None) -> int:
         and _parse_utc(args.sample_from) >= _parse_utc(args.sample_to)
     ):
         parser.error("--sample-from must be before --sample-to")
+    sampling = args.sample_from is not None or args.sample_to is not None
+    if sampling and is_canonical_var_dir():
+        # A sample rewrites the shared event cache and its sidecar, so it may
+        # only run against a redirected ``HTF_VAR``; refuse before any work.
+        parser.error(SAMPLE_VAR_MESSAGE)
     stages = _parse_stages(parser, args.stages)
 
     ensure_dirs()
-    result = build_factor_artifacts(
-        snapshots=[args.as_of] if args.as_of else None,
-        top_k=args.top_k,
-        min_resolved_markets=args.min_resolved_markets,
-        min_notional_usd=args.min_notional_usd,
-        shrinkage_lambda=args.shrinkage_lambda,
-        target=args.target,
-        l2_alpha=args.l2_alpha,
-        l1_ratio=args.l1_ratio,
-        sample_from=args.sample_from,
-        sample_to=args.sample_to,
-        max_wallets=args.max_wallets,
-        stages=stages,
-    )
+    try:
+        result = build_factor_artifacts(
+            snapshots=[args.as_of] if args.as_of else None,
+            top_k=args.top_k,
+            min_resolved_markets=args.min_resolved_markets,
+            min_notional_usd=args.min_notional_usd,
+            shrinkage_lambda=args.shrinkage_lambda,
+            target=args.target,
+            l2_alpha=args.l2_alpha,
+            l1_ratio=args.l1_ratio,
+            sample_from=args.sample_from,
+            sample_to=args.sample_to,
+            max_wallets=args.max_wallets,
+            stages=stages,
+        )
+    except SampleIntoCanonicalVarError as exc:
+        # The library guard carries the same message and the same exit code, so
+        # a caller that skipped the CLI validation sees one error, not a trace.
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     for key in ("events_path", "panel_path", "model_fit_path"):
         if result.get(key):
             print(f"{key}={result[key]}")

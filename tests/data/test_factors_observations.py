@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import runpy
+import shutil
+from datetime import datetime, timezone
 from pathlib import Path
 
 import polars as pl
@@ -209,3 +212,71 @@ def test_the_cli_rejects_an_inverted_sample_window(wallet_factor_fixture) -> Non
             ]
         )
     assert raised.value.code != 0
+
+
+def _write_plan(index: int, *, frame: pl.DataFrame, mtime_s: int) -> Path:
+    """Write one plan and pin its mtime, so eviction order is deterministic."""
+    panel_hash = f"{index:064x}"
+    store_module._write_observations_cache(
+        frame,
+        panel_hash=panel_hash,
+        data_version="dv-eviction",
+        moments=[datetime(2026, 1, 1, tzinfo=timezone.utc)],
+    )
+    frame_path, meta_path = store_module._observations_cache_paths(panel_hash)
+    stamp = mtime_s * 1_000_000_000
+    os.utime(frame_path, ns=(stamp, stamp))
+    os.utime(meta_path, ns=(stamp, stamp))
+    return frame_path
+
+
+def test_the_observations_cache_keeps_the_newest_eight_plans(
+    wallet_factor_fixture,
+) -> None:
+    cache_dir = Path(config.VAR_DIR) / "cache" / "factors"
+    shutil.rmtree(cache_dir, ignore_errors=True)
+    frame = pl.DataFrame({"wallet": ["w"], "forward_return": [0.25]})
+
+    for index in range(10):
+        _write_plan(index, frame=frame, mtime_s=1_700_000_000 + index)
+
+    frames = sorted(cache_dir.glob("observations-*.parquet"))
+    assert len(frames) == store_module.MAX_OBSERVATIONS_PLANS == 8
+    assert {path.stem.split("-", 1)[1] for path in frames} == {
+        f"{index:064x}" for index in range(2, 10)
+    }
+    # The evicted plans lose both the frame and its descriptor.
+    for index in (0, 1):
+        frame_path, meta_path = store_module._observations_cache_paths(
+            f"{index:064x}"
+        )
+        assert not frame_path.exists()
+        assert not meta_path.exists()
+    # The newest plan is still a valid hit.
+    newest = pl.read_parquet(frames[-1])
+    assert_frame_equal(newest, frame)
+
+
+def test_a_failed_eviction_unlink_does_not_raise(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_dir = Path(config.VAR_DIR) / "cache" / "factors"
+    shutil.rmtree(cache_dir, ignore_errors=True)
+    frame = pl.DataFrame({"wallet": ["w"], "forward_return": [0.5]})
+    real_unlink = Path.unlink
+
+    def failing_unlink(self: Path, *args, **kwargs):
+        name = self.name
+        if name.startswith("observations-") and (
+            name.endswith(".parquet") or name.endswith(".meta.json")
+        ):
+            raise OSError("cache directory is read-only")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    for index in range(10):
+        _write_plan(index, frame=frame, mtime_s=1_700_000_000 + index)
+
+    # Eviction is best-effort: the write path completes and the surplus stays.
+    assert len(list(cache_dir.glob("observations-*.parquet"))) == 10

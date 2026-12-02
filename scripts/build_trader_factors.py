@@ -36,7 +36,7 @@ from backend.data.factors.store import (  # noqa: E402
     SAMPLE_VAR_MESSAGE,
     STAGE_ORDER,
     SampleIntoCanonicalVarError,
-    is_canonical_var_dir,
+    canonical_sample_targets,
 )
 from backend.data.factors.regression import TARGET_CHOICES  # noqa: E402
 
@@ -145,7 +145,10 @@ def main(argv: list[str] | None = None) -> int:
         "--max-wallets",
         type=int,
         default=None,
-        help="cap each checkpoint's ranked cohort (default: no cap)",
+        help=(
+            "cap each checkpoint's ranked cohort (default: no cap); a sample "
+            "flag, so the build must write to HTF_VAR=var/dev"
+        ),
     )
     parser.add_argument(
         "--timings",
@@ -182,10 +185,14 @@ def main(argv: list[str] | None = None) -> int:
         and _parse_utc(args.sample_from) >= _parse_utc(args.sample_to)
     ):
         parser.error("--sample-from must be before --sample-to")
-    sampling = args.sample_from is not None or args.sample_to is not None
-    if sampling and is_canonical_var_dir():
-        # A sample rewrites the shared event cache and its sidecar, so it may
-        # only run against a redirected ``HTF_VAR``; refuse before any work.
+    if canonical_sample_targets(
+        sample_from=args.sample_from,
+        sample_to=args.sample_to,
+        max_wallets=args.max_wallets,
+    ):
+        # A sample build (including a capped cohort) rewrites the shared event
+        # cache, panel and fit, so every resolved target must be a dev var;
+        # refuse before any work.
         parser.error(SAMPLE_VAR_MESSAGE)
     stages = _parse_stages(parser, args.stages)
 

@@ -299,16 +299,87 @@ def canonical_var_dir() -> Path:
     return Path(config.ROOT) / "var"
 
 
-def is_canonical_var_dir() -> bool:
-    """Whether ``config.VAR_DIR`` resolves to the canonical repo ``var/``.
+def _resolved(path: Path | str) -> Path:
+    """An absolute path even when the tree does not exist yet.
 
-    ``HTF_VAR`` may be relative (``var/dev``), so both sides are resolved; an
-    unresolvable path is treated as redirected, where the guard is moot.
+    ``HTF_VAR`` may be relative (``var/dev``) and a target's parents may be
+    absent, so ``resolve`` is used for the symbolic answer and ``absolute``
+    only when the filesystem refuses to answer.
     """
+    target = Path(path).expanduser()
     try:
-        return Path(config.VAR_DIR).resolve() == canonical_var_dir().resolve()
+        return target.resolve()
     except OSError:
-        return False
+        return target.absolute()
+
+
+def is_canonical_write_target(path: Path | str) -> bool:
+    """Whether the *resolved* ``path`` lands inside the canonical repo ``var/``.
+
+    The check is on the file the build writes, not on ``VAR_DIR``: every
+    generated path is a module constant frozen at import, so redirecting one of
+    them is not redirecting the others.
+    """
+    target = _resolved(path)
+    canonical = _resolved(canonical_var_dir())
+    return target == canonical or canonical in target.parents
+
+
+def is_sampling_requested(
+    sample_from: str | int | float | datetime | None = None,
+    sample_to: str | int | float | datetime | None = None,
+    max_wallets: int | None = None,
+) -> bool:
+    """Whether a build asked for any sample flag, including ``--max-wallets``.
+
+    A capped build is a sample build: it ranks a smaller cohort and rewrites
+    the shared panel and fit with the result.
+    """
+    return sample_from is not None or sample_to is not None or max_wallets is not None
+
+
+def sample_write_targets(*, max_wallets: int | None = None) -> list[Path]:
+    """Every artifact path a sampled build may write, in write order.
+
+    The event cache and its sidecar are always written; a capped build also
+    rewrites the panel and the fit.  The observations plans under
+    ``<VAR_DIR>/cache/factors`` are written whenever the budget is reached.
+    """
+    events_path = Path(config.TRADER_TAPE_EVENTS_PATH)
+    targets = [events_path, _events_meta_path(events_path), _factors_cache_dir()]
+    if max_wallets is not None:
+        targets.append(Path(config.TRADER_FACTOR_PANEL_PATH))
+        targets.append(Path(config.TRADER_MODEL_FIT_PATH))
+    return targets
+
+
+def canonical_sample_targets(
+    *,
+    sample_from: str | int | float | datetime | None = None,
+    sample_to: str | int | float | datetime | None = None,
+    max_wallets: int | None = None,
+) -> list[Path]:
+    """The canonical paths a sampled build would write; empty when redirected."""
+    if not is_sampling_requested(sample_from, sample_to, max_wallets):
+        return []
+    return [
+        path
+        for path in sample_write_targets(max_wallets=max_wallets)
+        if is_canonical_write_target(path)
+    ]
+
+
+def guard_sample_write_targets(
+    *,
+    sample_from: str | int | float | datetime | None = None,
+    sample_to: str | int | float | datetime | None = None,
+    max_wallets: int | None = None,
+) -> None:
+    """Refuse a sampled build whose resolved targets reach the canonical var."""
+    if canonical_sample_targets(
+        sample_from=sample_from, sample_to=sample_to, max_wallets=max_wallets
+    ):
+        raise SampleIntoCanonicalVarError(SAMPLE_VAR_MESSAGE)
 
 
 def _sample_block(
@@ -370,13 +441,10 @@ def _ensure_events_cache(
     reused for another -- or for a full build.
     """
     path = Path(config.TRADER_TAPE_EVENTS_PATH)
-    resolved_version = factor_data_version()
     expected_sample = _sample_block(sample_from, sample_to)
-    if expected_sample is not None and is_canonical_var_dir():
-        # The sample sidecar describes a windowed slice of the shared cache, so
-        # writing one under the canonical ``var/`` would silently replace the
-        # production provenance every other reader trusts.
-        raise SampleIntoCanonicalVarError(SAMPLE_VAR_MESSAGE)
+    if expected_sample is not None:
+        guard_sample_write_targets(sample_from=sample_from, sample_to=sample_to)
+    resolved_version = factor_data_version()
     row_count: int | None = None
     if path.exists() and path.stat().st_size > 0:
         try:
@@ -1804,13 +1872,21 @@ def build_factor_artifacts(
 
     ``sample_from`` / ``sample_to`` bound the extracted tape rows to a
     half-open window so a development loop does not restream fifteen million
-    fills; ``max_wallets`` caps each checkpoint's ranked cohort.  ``stages``
+    fills; ``max_wallets`` caps each checkpoint's ranked cohort and is likewise
+    a sample flag (it rewrites the shared panel and fit).  Either one requires
+    every resolved write target to live under a redirected ``HTF_VAR``; a
+    canonical target raises :class:`SampleIntoCanonicalVarError`.  ``stages``
     stops the build after the last named stage (``events``, ``panel``,
     ``observations``, ``fit``) and returns the artifact paths reached so far.
     The caller (the CLI) prints the timings; this module never writes to stdout.
     """
     planned = _resolve_stages(stages)
     cap = None if max_wallets is None else max(0, int(max_wallets))
+    # A capped build rewrites the shared panel and fit with a smaller cohort, so
+    # it is a sample build: every resolved target must be redirected.
+    guard_sample_write_targets(
+        sample_from=sample_from, sample_to=sample_to, max_wallets=max_wallets
+    )
     payload: dict[str, Any] = {
         "data_version": None,
         "events_path": None,

@@ -56,8 +56,8 @@ print exactly which months it dropped and why — `2024-10, 2025-05, 2025-06,
 
 - `2025-06, 2025-07, 2026-06, 2026-07` — Big-4 off-season: no cohort and no
   outcomes exist in any source. Structurally empty, not missing at random.
-- `2026-09, 2026-10` — forward window beyond the tape end (last fill
-  2026-10-05); they cannot be evaluated and are not part of the series.
+- `2026-09, 2026-10` — forward window beyond the tape end (last UTC fill
+  2026-10-04T23:59Z); they cannot be evaluated and are not part of the series.
   `2026-09` is still an outcome month of the `2026-05` decision; an outcome
   month is not a decision month.
 - `2025-05` gap-aware — only 4 A2 / 4 A3 members at the decision month.

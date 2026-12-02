@@ -8,11 +8,13 @@
 ## Verdict
 
 - **2024 May→August pair: not available.** No Big-4 match markets exist in May 2024. The
-  earliest EPL match market is 2024-08-13; La Liga, Bundesliga and Ligue 1 start 2025-08-15.
+  earliest EPL match market is 2024-08-13; La Liga and Ligue 1 start 2025-08-15, the
+  Bundesliga 2025-08-22.
 - **2024 August–September: now available.** The 207 legacy EPL markets (69 matches, 27,640
   fills) are in the tape and the settlement map after the 2026-12-02 fix. They add
   **2024-08 and 2024-09 as panel months**, not as A2/A3 holdout months: both cohorts are
-  empty at those two month ends (see below).
+  empty at those two month ends (see below). The tape's **event-date** coverage starts
+  2024-08-16; its first fill timestamp is 2024-08-13T19:19Z.
 
 ## What changed on 2026-12-02
 
@@ -38,7 +40,7 @@ Measured after the rebuild:
 | Selection rows in `polymarket_markets.parquet` | **414** |
 | `settlement_match = true` on those rows | **414 / 414** |
 | Settlement-mismatch rows in the whole build | **0** |
-| Tape coverage | **2024-08-16 … 2026-10-17** |
+| Tape event-date coverage | **2024-08-16 … 2026-10-17** (first fill 2024-08-13T19:19Z) |
 | Panel coverage | **2024-08 … 2026-10** (129,546 rows, 14,051 wallets) |
 
 The 414/414 settlement check is the mapping validation: each legacy market's published
@@ -111,5 +113,8 @@ FROM read_parquet('{results}') r SEMI JOIN legacy l ON r.market_id = l.condition
 """).fetchall())
 ```
 
-The May-2024 check is the same `markets` scan with
-`end_date >= DATE '2024-05-01' AND end_date < DATE '2024-06-01'`; it returns 0.
+The May-2024 check is the same `markets` scan with the Big-4 match filter
+(`lower(split_part(event_slug, '-', 1)) IN ('epl','lal','bun','fl1') AND
+event_slug LIKE '%-vs-%'`) and `end_date >= DATE '2024-05-01' AND end_date <
+DATE '2024-06-01'`; it returns 0. The unfiltered markets table has 520 rows with
+a May-2024 `end_date` for other questions, which is why the filter matters.

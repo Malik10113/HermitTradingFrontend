@@ -23,8 +23,9 @@ measured. Keep entries short enough to scan; link the commit or PR.
   `epl-<home>-vs-<away>` events (207 markets, 27,640 fills) to dated match keys
   from `big4_matches`, moves `EPL_START` to 2024-08-01, and adds the markets to
   the tape and `polymarket_markets.parquet` (414 selection rows, all
-  `settlement_match = true`; 0 mismatches). The tape now starts 2024-08-16 and
-  the panel has 129,546 rows / 14,051 wallets / 27 months (2024-08…2026-10).
+  `settlement_match = true`; 0 mismatches). The tape's event-date coverage now
+  starts 2024-08-16 (first fill 2024-08-13T19:19Z) and the panel has 129,546
+  rows / 14,051 wallets / 27 months (2024-08…2026-10).
   In this repo, power/MDE now use the same Newey–West lag-1 standard error as
   the verdict; `partial_window_months` flags a window that outruns the tape; the
   contiguous forward path has a frozen golden fixture; the data register is
@@ -42,8 +43,10 @@ measured. Keep entries short enough to scan; link the commit or PR.
   `mean_diff_pp = 53.410`, `p_adjusted = 0.03891`, `power = 0.4117`,
   `mde_pp = 79.24`; A3 `n = 16`, `mean_diff_pp = 70.809`,
   `p_adjusted = 0.03861`, `power = 0.5518`, `mde_pp = 90.70`. A3's 2024-11 is
-  dropped (one member, no paired mean); `partial_window_months = ["2026-08"]`.
-  Sensitivity on the pre-extension tape (7,763,815 fills, panel 127,290 rows)
+  dropped (its lone member has no realised forward fill, so the month's A3 mean
+  is null); `partial_window_months = ["2026-08"]` (four UTC days of October
+  enter that window). Sensitivity on the pre-extension tape (7,763,815 fills,
+  panel 127,290 rows)
   also rejects: A2 `p_adjusted = 0.03456`, A3 `0.02702`. Panel 6m52s at
   6,130 MiB; forward 69s at 7,196 MiB.
 - **Notes:** 2024-08/09 are in the panel but both primary cohorts are empty

@@ -20,6 +20,13 @@ varies at:
 * :func:`concentration_stats` quantifies how much of the forward PnL sits with
   the few wallets at the top, because a mean driven by five wallets is not a
   property of the selection rule.
+* :func:`adjust_p_values` corrects a family of look-level p-values for the
+  number of variants examined (Holm step-down or Benjamini-Hochberg step-up),
+  so a grid of five trials cannot report its best look as if it were the only
+  one.
+* :func:`newey_west_paired_t` forms the paired month difference and tests its
+  mean with a Bartlett-kernel HAC standard error, which stays honest when
+  neighbouring months are correlated.
 
 Conventions
 -----------
@@ -43,15 +50,18 @@ historical estimate is, not what a strategy will earn.
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable
+import numbers
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 import polars as pl
 
 __all__ = [
     "WalkforwardStatsError",
+    "adjust_p_values",
     "clustered_bootstrap_ci",
     "concentration_stats",
+    "newey_west_paired_t",
     "paired_month_uplift",
 ]
 
@@ -489,4 +499,286 @@ def concentration_stats(
         ),
         "n_wallets": _finite(float(n_wallets)),
         "gini_pnl": _finite(_gini(shifted)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# multiplicity adjustment
+# ---------------------------------------------------------------------------
+
+_ADJUST_METHODS = ("holm", "bh")
+"""Family-wise (``holm``) and false-discovery (``bh``) procedures."""
+
+_MAX_NEWEY_WEST_LAG = 12
+"""Longest Bartlett lag accepted; a longer window is not estimateable here."""
+
+
+def _require_real(value: Any, *, what: str) -> float:
+    """A finite real number, rejecting ``bool`` and anything non-numeric."""
+
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise WalkforwardStatsError(
+            f"{what} must be a real number; got {type(value).__name__}"
+        )
+    number = float(value)
+    if not math.isfinite(number):
+        raise WalkforwardStatsError(f"{what} must be finite; got {value!r}")
+    return number
+
+
+def adjust_p_values(
+    p_values: Sequence[float | None],
+    *,
+    method: str = "holm",
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """Correct a family of look-level p-values for multiple comparisons.
+
+    A walk-forward verdict is chosen after several looks; the raw p-value of the
+    winning look overstates the evidence by exactly the search that produced it.
+    This function applies a step procedure across the non-null p-values and
+    reports the adjusted value per input.
+
+    Parameters
+    ----------
+    p_values
+        Raw two-sided p-values in ``[0, 1]``, or ``None`` for a look that has no
+        p-value.  ``None`` is "not available": it is excluded from the family
+        (and from ``family_size``) but keeps an aligned entry in ``tests``.
+    method
+        ``"holm"`` (step-down, controls the family-wise error rate) or ``"bh"``
+        (Benjamini-Hochberg step-up, controls the false discovery rate).
+    alpha
+        Significance level in the open interval ``(0, 1)``, used for ``reject``.
+
+    Returns
+    -------
+    dict[str, Any]
+        ``method``, ``alpha``, ``family_size`` (number of non-null p-values),
+        ``n_tested`` (equal to ``family_size``), ``n_missing`` (number of
+        nulls) and ``tests``: one ``{"index", "p_raw", "p_adjusted", "reject"}``
+        entry per input, in input order.  ``reject`` is ``p_adjusted <= alpha``,
+        or ``None`` where no p-value exists.
+
+    Raises
+    ------
+    WalkforwardStatsError
+        On an unknown ``method``, an ``alpha`` outside ``(0, 1)``, a p-value
+        that is not a finite real in ``[0, 1]``, or an input that is not a
+        sequence of numbers/``None``.
+
+    Notes
+    -----
+    Holm sorts the ``m`` non-null p-values ascending (ties broken by input
+    index) and reports ``min(1, max_{j <= i} (m - j + 1) * p_(j))``.
+    Benjamini-Hochberg reports ``min(1, min_{j >= i} (m / j) * p_(j))``.  Both
+    sequences are monotone by construction and never fall below the raw value.
+    Every returned float is finite, so the result is valid ``json.dumps(...,
+    allow_nan=False)`` output.
+    """
+
+    if not isinstance(method, str) or method not in _ADJUST_METHODS:
+        raise WalkforwardStatsError(
+            f"method must be one of {list(_ADJUST_METHODS)!r}; got {method!r}"
+        )
+    alpha_value = _require_real(alpha, what="alpha")
+    if not 0.0 < alpha_value < 1.0:
+        raise WalkforwardStatsError(f"alpha must be in (0, 1); got {alpha!r}")
+
+    try:
+        raw = list(p_values)
+    except TypeError as error:
+        raise WalkforwardStatsError(
+            "p_values must be a sequence of floats or None; "
+            f"got {type(p_values).__name__}"
+        ) from error
+
+    values: list[float | None] = []
+    for position, entry in enumerate(raw):
+        if entry is None:
+            values.append(None)
+            continue
+        number = _require_real(entry, what=f"p_values[{position}]")
+        if not 0.0 <= number <= 1.0:
+            raise WalkforwardStatsError(
+                f"p_values[{position}] must be a probability in [0, 1]; got {entry!r}"
+            )
+        values.append(number)
+
+    tested = [(position, value) for position, value in enumerate(values) if value is not None]
+    family_size = len(tested)
+    # Ascending p-value, ties broken by input index: the rank order both
+    # procedures are defined on.
+    order = sorted(tested, key=lambda item: (item[1], item[0]))
+    adjusted: dict[int, float] = {}
+
+    if family_size:
+        m = family_size
+        if method == "holm":
+            running = 0.0
+            for rank, (position, raw_p) in enumerate(order, start=1):
+                running = max(running, (m - rank + 1) * raw_p)
+                adjusted[position] = min(1.0, running)
+        else:
+            running = 1.0
+            for rank in range(m, 0, -1):
+                position, raw_p = order[rank - 1]
+                running = min(running, (m / rank) * raw_p)
+                adjusted[position] = min(1.0, running)
+
+    tests: list[dict[str, Any]] = []
+    for position, value in enumerate(values):
+        if value is None:
+            tests.append(
+                {"index": position, "p_raw": None, "p_adjusted": None, "reject": None}
+            )
+            continue
+        p_adjusted = _finite(adjusted[position])
+        tests.append(
+            {
+                "index": position,
+                "p_raw": value,
+                "p_adjusted": p_adjusted,
+                "reject": None if p_adjusted is None else bool(p_adjusted <= alpha_value),
+            }
+        )
+
+    return {
+        "method": method,
+        "alpha": alpha_value,
+        "family_size": family_size,
+        "n_tested": family_size,
+        "n_missing": len(values) - family_size,
+        "tests": tests,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Newey-West paired t
+# ---------------------------------------------------------------------------
+
+
+def newey_west_paired_t(
+    differences: Sequence[float],
+    *,
+    lag: int = 0,
+) -> dict[str, Any]:
+    """Test the mean of paired month differences with a HAC standard error.
+
+    The observation is the month: ``differences`` holds one paired difference
+    per month.  Adjacent months are not independent observations of the same
+    regime, so the standard error of the mean is estimated with a
+    Bartlett-kernel (Newey-West) long-run variance instead of ``sd / sqrt(n)``.
+
+    Parameters
+    ----------
+    differences
+        Finite real paired differences, one per month.  Booleans are rejected
+        rather than counted as 0/1.
+    lag
+        Bartlett truncation lag, an integer in ``[0, 12]`` and strictly below
+        the sample size when ``n >= 2``.  ``lag = 0`` is the plain variance of
+        the mean.
+
+    Returns
+    -------
+    dict[str, Any]
+        ``n``, ``mean``, ``se``, ``t_stat``, ``p_two_sided`` and ``lag``.
+        ``mean`` is ``None`` only when there is no observation.  ``se``,
+        ``t_stat`` and ``p_two_sided`` are ``None`` when ``n < 2`` or when the
+        HAC variance is non-positive or non-finite: a degenerate sample has no
+        finite standard error, and neither ``0`` nor ``inf`` is reported.
+
+    Raises
+    ------
+    WalkforwardStatsError
+        On a non-numeric, boolean or non-finite difference, or a ``lag`` that is
+        not an integer in range or not smaller than the sample.
+
+    Notes
+    -----
+    With ``dbar`` the sample mean and ``gamma_l`` the lag-``l`` autocovariance
+    ``(1/n) * sum_{t=l+1..n} (d_t - dbar) * (d_{t-l} - dbar)``, the reported
+    variance is ``(gamma_0 + 2 * sum_{l=1..L} (1 - l/(L+1)) * gamma_l) / n``
+    and the statistic is ``t = mean / se`` with the same two-sided
+    ``erfc(|t| / sqrt(2))`` p-value the rest of this module uses.  With no
+    lags the bracketed sum is ``gamma_0`` alone, so ``lag = 0`` reproduces the
+    plain population variance of the mean exactly.
+    """
+
+    try:
+        raw = list(differences)
+    except TypeError as error:
+        raise WalkforwardStatsError(
+            "differences must be a sequence of floats; "
+            f"got {type(differences).__name__}"
+        ) from error
+
+    values: list[float] = []
+    for position, entry in enumerate(raw):
+        values.append(_require_real(entry, what=f"differences[{position}]"))
+
+    if isinstance(lag, bool) or not isinstance(lag, numbers.Integral):
+        raise WalkforwardStatsError(
+            f"lag must be an integer in [0, {_MAX_NEWEY_WEST_LAG}]; got {lag!r}"
+        )
+    lag_value = int(lag)
+    if not 0 <= lag_value <= _MAX_NEWEY_WEST_LAG:
+        raise WalkforwardStatsError(
+            f"lag must be an integer in [0, {_MAX_NEWEY_WEST_LAG}]; got {lag_value}"
+        )
+    n = len(values)
+    if n >= 2 and lag_value >= n:
+        raise WalkforwardStatsError(f"lag must be smaller than n={n}; got {lag_value}")
+
+    if n == 0:
+        return {
+            "n": 0,
+            "mean": None,
+            "se": None,
+            "t_stat": None,
+            "p_two_sided": None,
+            "lag": lag_value,
+        }
+
+    mean = _finite(math.fsum(values) / n)
+    if mean is None or n < 2:
+        return {
+            "n": n,
+            "mean": mean,
+            "se": None,
+            "t_stat": None,
+            "p_two_sided": None,
+            "lag": lag_value,
+        }
+
+    deviations = np.asarray(values, dtype=float) - mean
+    # gamma_0 with the 1/n convention; gamma_l pairs t with t - l.
+    long_run = float(deviations @ deviations) / n
+    for step in range(1, lag_value + 1):
+        gamma = float(deviations[step:] @ deviations[:-step]) / n
+        long_run += 2.0 * (1.0 - step / (lag_value + 1.0)) * gamma
+    variance = long_run / n
+
+    if not math.isfinite(variance) or variance <= 0.0:
+        return {
+            "n": n,
+            "mean": mean,
+            "se": None,
+            "t_stat": None,
+            "p_two_sided": None,
+            "lag": lag_value,
+        }
+
+    se = math.sqrt(variance)
+    t_stat = mean / se
+    p_two_sided = math.erfc(abs(t_stat) / math.sqrt(2.0))
+
+    return {
+        "n": n,
+        "mean": mean,
+        "se": _finite(se),
+        "t_stat": _finite(t_stat),
+        "p_two_sided": _finite(p_two_sided),
+        "lag": lag_value,
     }

@@ -18,8 +18,10 @@ import pytest
 
 from backend.data.factors.walkforward_stats import (
     WalkforwardStatsError,
+    adjust_p_values,
     clustered_bootstrap_ci,
     concentration_stats,
+    newey_west_paired_t,
     paired_month_uplift,
 )
 
@@ -411,3 +413,256 @@ def test_empty_or_null_only_input_raises(case: str) -> None:
         paired_month_uplift(panel, "month", "flag_a", "flag_b", "value", min_months=1)
     with pytest.raises(ValueError):
         concentration_stats(panel, "wallet", "value")
+
+
+# ---------------------------------------------------------------------------
+# multiplicity adjustment
+# ---------------------------------------------------------------------------
+
+_FAMILY = [0.01, 0.02, 0.03, 0.5]
+"""Four looks; the first three are the small ones the family must penalise."""
+
+
+def test_adjust_p_values_holm_matches_hand_computation() -> None:
+    result = adjust_p_values(_FAMILY, method="holm", alpha=0.05)
+
+    assert result["method"] == "holm"
+    assert result["alpha"] == 0.05
+    assert result["family_size"] == 4
+    assert result["n_tested"] == 4
+    assert result["n_missing"] == 0
+    assert [entry["index"] for entry in result["tests"]] == [0, 1, 2, 3]
+
+    # m = 4: 4 * 0.01 = 0.04; max(0.04, 3 * 0.02) = 0.06;
+    # max(0.06, 2 * 0.03) = 0.06; max(0.06, 1 * 0.5) = 0.5.
+    adjusted = [entry["p_adjusted"] for entry in result["tests"]]
+    assert adjusted == pytest.approx([0.04, 0.06, 0.06, 0.5], abs=1e-12)
+    assert [entry["reject"] for entry in result["tests"]] == [True, False, False, False]
+
+    # Step-down is monotone in rank and never below the raw p-value.
+    assert all(high >= low for low, high in zip(adjusted, adjusted[1:]))
+    for entry in result["tests"]:
+        assert entry["p_adjusted"] >= entry["p_raw"]
+
+
+def test_adjust_p_values_benjamini_hochberg_matches_hand_computation() -> None:
+    result = adjust_p_values(_FAMILY, method="bh", alpha=0.05)
+
+    # min_{j>=i} (4 / j) * p_(j) over ranks 1..4:
+    # rank 1 min(0.04, 0.04, 0.04, 0.5) = 0.04, likewise ranks 2 and 3; rank 4 0.5.
+    adjusted = [entry["p_adjusted"] for entry in result["tests"]]
+    assert adjusted == pytest.approx([0.04, 0.04, 0.04, 0.5], abs=1e-12)
+    assert [entry["reject"] for entry in result["tests"]] == [True, True, True, False]
+    assert result["family_size"] == 4
+    for entry in result["tests"]:
+        assert entry["p_adjusted"] >= entry["p_raw"]
+
+
+@pytest.mark.parametrize("method", ["holm", "bh"])
+def test_adjust_p_values_single_look_is_identity(method: str) -> None:
+    result = adjust_p_values([0.03], method=method)
+
+    assert result["family_size"] == 1
+    assert result["tests"][0]["p_adjusted"] == 0.03
+    assert result["tests"][0]["reject"] is True
+
+
+@pytest.mark.parametrize("method", ["holm", "bh"])
+def test_adjust_p_values_all_missing_keeps_an_empty_family(method: str) -> None:
+    result = adjust_p_values([None, None], method=method)
+
+    assert result["family_size"] == 0
+    assert result["n_tested"] == 0
+    assert result["n_missing"] == 2
+    assert result["tests"] == [
+        {"index": 0, "p_raw": None, "p_adjusted": None, "reject": None},
+        {"index": 1, "p_raw": None, "p_adjusted": None, "reject": None},
+    ]
+
+    empty = adjust_p_values([], method=method)
+    assert empty["family_size"] == 0
+    assert empty["tests"] == []
+
+
+def test_adjust_p_values_mixed_missing_entries_keep_alignment() -> None:
+    result = adjust_p_values([0.02, None, 0.01])
+
+    assert result["family_size"] == 2
+    assert result["n_missing"] == 1
+    assert [entry["index"] for entry in result["tests"]] == [0, 1, 2]
+    assert result["tests"][1] == {
+        "index": 1,
+        "p_raw": None,
+        "p_adjusted": None,
+        "reject": None,
+    }
+    # The family is the pair (0.01, 0.02): Holm gives both 2 * 0.01 = 0.02.
+    assert result["tests"][0]["p_adjusted"] == pytest.approx(0.02, abs=1e-12)
+    assert result["tests"][2]["p_adjusted"] == pytest.approx(0.02, abs=1e-12)
+    assert result["tests"][2]["reject"] is True
+
+
+@pytest.mark.parametrize("method", ["holm", "bh"])
+def test_adjust_p_values_is_monotone_in_family_size(method: str) -> None:
+    """Adding an extra look may raise an earlier adjusted value, never lower it."""
+
+    base = adjust_p_values([0.01, 0.02, 0.03], method=method)
+    grown = adjust_p_values([0.01, 0.02, 0.03, 0.9], method=method)
+
+    assert grown["family_size"] == 4
+    for before, after in zip(base["tests"], grown["tests"][:3]):
+        assert after["p_adjusted"] >= before["p_adjusted"] - 1e-12
+
+
+def test_adjust_p_values_rejects_invalid_arguments() -> None:
+    with pytest.raises(WalkforwardStatsError, match="method"):
+        adjust_p_values(_FAMILY, method="bonferroni")
+    for alpha in (0.0, 1.0, -0.1, 1.5, True):
+        with pytest.raises(WalkforwardStatsError, match="alpha"):
+            adjust_p_values(_FAMILY, alpha=alpha)
+    with pytest.raises(WalkforwardStatsError, match=r"p_values\[1\]"):
+        adjust_p_values([0.1, 1.5])
+    with pytest.raises(WalkforwardStatsError, match=r"p_values\[0\]"):
+        adjust_p_values([-0.01])
+    with pytest.raises(WalkforwardStatsError, match=r"p_values\[0\]"):
+        adjust_p_values([float("nan")])
+    with pytest.raises(WalkforwardStatsError, match=r"p_values\[0\]"):
+        adjust_p_values([float("inf")])
+    with pytest.raises(WalkforwardStatsError, match=r"p_values\[0\]"):
+        adjust_p_values([True])
+    with pytest.raises(WalkforwardStatsError, match=r"p_values\[0\]"):
+        adjust_p_values(["0.01"])
+    with pytest.raises(WalkforwardStatsError, match="p_values"):
+        adjust_p_values(None)
+
+
+@pytest.mark.parametrize("method", ["holm", "bh"])
+def test_adjust_p_values_result_is_json_safe(method: str) -> None:
+    for family in (_FAMILY, [0.03], [None, None], [0.02, None, 0.01], []):
+        result = adjust_p_values(family, method=method)
+        encoded = json.dumps(result, allow_nan=False)
+        assert "Infinity" not in encoded
+        assert "NaN" not in encoded
+        assert json.loads(encoded) == result
+
+
+# ---------------------------------------------------------------------------
+# Newey-West paired t
+# ---------------------------------------------------------------------------
+
+_SERIAL = [0.01, 0.012, 0.05, 0.052, 0.09, 0.092]
+"""Three pairs of adjacent months: strongly positively autocorrelated."""
+
+
+def test_newey_west_lag_zero_equals_plain_variance_of_mean() -> None:
+    result = newey_west_paired_t(_SERIAL, lag=0)
+    values = np.asarray(_SERIAL, dtype=float)
+
+    # The frozen contract divides the sum of squares by n, so lag 0 is the
+    # population (ddof=0) standard error of the mean, not the ddof=1 one.
+    expected_se = values.std(ddof=0) / math.sqrt(values.size)
+    expected_t = values.mean() / expected_se
+
+    assert result["n"] == 6
+    assert result["lag"] == 0
+    assert result["mean"] == pytest.approx(values.mean(), rel=1e-12)
+    assert result["se"] == pytest.approx(expected_se, rel=1e-12)
+    assert result["t_stat"] == pytest.approx(expected_t, rel=1e-12)
+    assert result["p_two_sided"] == pytest.approx(
+        math.erfc(abs(expected_t) / math.sqrt(2.0)), rel=1e-12
+    )
+
+
+def test_newey_west_lag_one_matches_hand_computed_bartlett_sum() -> None:
+    # [1, 2, 4]: mean 7/3, deviations (-4/3, -1/3, 5/3).
+    # gamma_0 = 42/27, gamma_1 = -1/27, kernel weight at lag 1 is 1 - 1/2 = 1/2.
+    # long run = 42/27 - 1/27 = 41/27; var = 41/81; se = sqrt(41)/9.
+    result = newey_west_paired_t([1.0, 2.0, 4.0], lag=1)
+
+    assert result["mean"] == pytest.approx(7.0 / 3.0, rel=1e-12)
+    assert result["se"] == pytest.approx(math.sqrt(41.0) / 9.0, rel=1e-12)
+    assert result["t_stat"] == pytest.approx(21.0 / math.sqrt(41.0), rel=1e-12)
+    assert result["p_two_sided"] == pytest.approx(
+        math.erfc((21.0 / math.sqrt(41.0)) / math.sqrt(2.0)), rel=1e-12
+    )
+
+
+def test_newey_west_lag_widens_the_error_on_a_serial_series() -> None:
+    plain = newey_west_paired_t(_SERIAL, lag=0)
+    hac = newey_west_paired_t(_SERIAL, lag=1)
+
+    assert hac["mean"] == plain["mean"]
+    assert hac["se"] > 1.2 * plain["se"]
+    assert abs(hac["t_stat"]) < abs(plain["t_stat"])
+    assert hac["p_two_sided"] > plain["p_two_sided"]
+
+
+def test_newey_west_degenerate_samples_report_nulls() -> None:
+    single = newey_west_paired_t([0.05])
+    assert single == {
+        "n": 1,
+        "mean": 0.05,
+        "se": None,
+        "t_stat": None,
+        "p_two_sided": None,
+        "lag": 0,
+    }
+
+    nothing = newey_west_paired_t([])
+    assert nothing["n"] == 0
+    assert nothing["mean"] is None
+    assert nothing["se"] is None
+
+    # Zero spread: no finite standard error, so no t.  Never 0 and never inf.
+    flat = newey_west_paired_t([0.02, 0.02, 0.02])
+    assert flat["mean"] == pytest.approx(0.02)
+    assert flat["se"] is None
+    assert flat["t_stat"] is None
+    assert flat["p_two_sided"] is None
+
+
+def test_newey_west_rejects_invalid_lag_and_values() -> None:
+    with pytest.raises(WalkforwardStatsError, match="lag"):
+        newey_west_paired_t(_SERIAL, lag=-1)
+    with pytest.raises(WalkforwardStatsError, match="lag"):
+        newey_west_paired_t(_SERIAL, lag=13)
+    with pytest.raises(WalkforwardStatsError, match="lag"):
+        newey_west_paired_t([0.01, 0.02, 0.03], lag=3)
+    with pytest.raises(WalkforwardStatsError, match="lag"):
+        newey_west_paired_t(_SERIAL, lag=True)
+    with pytest.raises(WalkforwardStatsError, match="lag"):
+        newey_west_paired_t(_SERIAL, lag=1.5)
+    with pytest.raises(WalkforwardStatsError, match="lag"):
+        newey_west_paired_t(_SERIAL, lag="1")
+    with pytest.raises(WalkforwardStatsError, match=r"differences\[1\]"):
+        newey_west_paired_t([0.01, float("nan")])
+    with pytest.raises(WalkforwardStatsError, match=r"differences\[0\]"):
+        newey_west_paired_t([float("-inf")])
+    with pytest.raises(WalkforwardStatsError, match=r"differences\[0\]"):
+        newey_west_paired_t([True])
+    with pytest.raises(WalkforwardStatsError, match=r"differences\[0\]"):
+        newey_west_paired_t(["0.01"])
+    with pytest.raises(WalkforwardStatsError, match="differences"):
+        newey_west_paired_t(None)
+
+
+def test_newey_west_lag_is_allowed_to_equal_one_at_a_single_observation() -> None:
+    """``lag < n`` only binds from two observations; one look reports nulls."""
+
+    result = newey_west_paired_t([0.05], lag=1)
+
+    assert result["lag"] == 1
+    assert result["mean"] == 0.05
+    assert result["se"] is None
+
+
+@pytest.mark.parametrize("lag", [0, 1, 12])
+def test_newey_west_result_is_json_safe(lag: int) -> None:
+    long_series = [0.01 * (index % 3) - 0.005 for index in range(13)]
+    usable_lag = lag if lag < 13 else 0
+    for series in (_SERIAL, long_series, [0.05], [], [0.02, 0.02, 0.02], [-0.03, 0.02, 0.0]):
+        result = newey_west_paired_t(series, lag=usable_lag if lag < len(series) else 0)
+        encoded = json.dumps(result, allow_nan=False)
+        assert "Infinity" not in encoded
+        assert "NaN" not in encoded
+        assert json.loads(encoded) == result

@@ -35,6 +35,8 @@ from backend.data.versions import factor_data_version
 from tests.data.conftest import (
     WALLET_LEADERBOARD_BUILD_PARAMS,
     _LEADERBOARD_FILES,
+    _SESSION_BUILD_KEYS,
+    _build_key,
     reuse_or_build,
 )
 
@@ -108,6 +110,46 @@ def _compare_rows(expected, actual):
                 assert got[field] is None, (field, want["wallet"])
             else:
                 assert got[field] == pytest.approx(want[field], rel=1e-9, abs=1e-12)
+
+
+def test_default_build_is_served_from_the_session_memo(
+    wallet_factor_fixture, tmp_path, monkeypatch
+) -> None:
+    """A default per-test build must reuse the session's one real build.
+
+    The session fixture already built these inputs, so a default ``_build()``
+    has to compute the same memo key and materialise the stored payload without
+    invoking the builder.  The version gate must still bite: pointing the
+    lifecycle at a private copy with different content changes the data version,
+    so that build misses the memo and runs the builder exactly once.
+    """
+    params = dict(WALLET_LEADERBOARD_BUILD_PARAMS)
+    key = _build_key("leaderboards", params)
+    assert key == _SESSION_BUILD_KEYS["leaderboards"]
+
+    invocations: list[int] = []
+    original = build_monthly_leaderboards
+
+    def spy(**kwargs):
+        invocations.append(1)
+        return original(**kwargs)
+
+    monkeypatch.setattr(
+        "tests.data.test_factors_leaderboards.build_monthly_leaderboards", spy
+    )
+    _build()
+    assert invocations == [], "the session build was not reused"
+
+    lifecycle = pl.read_parquet(wallet_factor_fixture.lifecycle).filter(
+        pl.col("match_key") == "epl-ars-che-2025-03-01"
+    )
+    private = tmp_path / "private_match_lifecycle.parquet"
+    lifecycle.write_parquet(private)
+    monkeypatch.setattr(config, "LIFECYCLE_PATH", private)
+    assert _build_key("leaderboards", params) != key
+
+    _build()
+    assert invocations == [1], "a rewritten input must rebuild"
 
 
 def test_monthly_leaderboards_match_the_point_in_time_ranking(

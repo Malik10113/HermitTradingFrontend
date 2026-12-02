@@ -99,7 +99,7 @@ graph.
 
 | Domain | Tests | Owns | Depends on |
 |---|---|---|---|
-| `frontend` | co-located `frontend/src/**/*.test.ts(x)` | `frontend/src` | — |
+| `frontend` | co-located `frontend/{src,dev}/**/*.test.ts(x)` | `frontend/src` | — |
 | `data` | `tests/data` | `backend/data`, `scripts/build_bars.py`, `scripts/build_catalog.py` | — |
 | `indicators` | `tests/indicators` | `backend/indicators` | data |
 | `engine` | `tests/engine` | `backend/engine` | data, indicators |
@@ -121,6 +121,67 @@ Rules for the runner:
   `var/` paths are session-scoped and memoised by data version, and the suite
   is proven xdist-safe by the twice-green acceptance run. `--jobs` changes
   scheduling only, never the selected domains.
+
+## Dev artifacts and recorded snapshots
+
+For dashboard work that does not need the full canonical `var/`, one script
+builds structurally faithful sample artifacts and records what the pages read:
+
+```bash
+scripts/build_dev_artifacts.sh --sample-from 2025-01-01 --sample-to 2025-02-01
+scripts/build_dev_artifacts.sh --sample-from 2025-01-01 --sample-to 2025-02-01 --record
+scripts/build_dev_artifacts.sh --check
+```
+
+- **`var/dev` boundary.** The script exports `HTF_VAR=var/dev` and refuses a
+  pre-set `HTF_VAR` that is not `var/dev*`. The sample factor build and the
+  monthly leaderboards write only under `var/dev/`; `var/dev/{lifecycle,
+  settlement,instruments,raw}` are copied from the canonical `var/` once, when
+  absent, and never written back. The canonical `var/` and the sibling data
+  tree stay read-only. A bare `--sample-from`/`--sample-to` date means midnight
+  UTC and the end is exclusive, so `2025-01-01 .. 2025-02-01` is exactly
+  January 2025. `--max-wallets N` caps each checkpoint's cohort (useful
+  for a fast build), and the factor stage prints `wall_s=` / `rss_mb=` with
+  `--timings`.
+- **`--record`** starts `HTF_VAR=var/dev HTF_PORT=8799 uv run uvicorn
+  backend.main:app` on loopback, waits for `/api/health`, and writes exactly six
+  paths into `var/dev/snapshots/`: `/api/meta`,
+  `/api/factors/top-traders`, `/api/factors/top-traders/monthly`,
+  `/api/factors/model`, `/api/factors/consensus`, and
+  `/api/factors/traders/<top trader>`, plus `index.json`
+  (`generated_at_utc`, `data_version`, `paths`). The server is killed on any
+  exit (process group, including failures).
+- **`--check`** starts the same server on 8799 and asserts `/api/meta` is 200
+  and `/api/factors/top-traders` returns at least one trader. `--check` alone
+  verifies the artifacts already under `var/dev`; pass `--record` to build and
+  record first.
+
+### Snapshot mode in the dashboard
+
+With a recording in place, open the app with `?snapshot=1` (Vite dev or preview
+only; the production FastAPI server does not serve `/dev-snapshot/`):
+
+- `frontend/src/api/snapshot.ts` reads `window.location.search` **at call
+  time** (runtime-only, no `VITE_*` build flag) and answers every `request()`
+  from `index.json`. Keys are full request paths with the query stripped, so
+  `?as_of=...&metric=...` maps to the recorded path. A path that was not
+  recorded throws `snapshot missing for <key>`; it never falls back to
+  `/api`. `resetSnapshotCache()` drops the cached index and bodies.
+- `frontend/dev/snapshotServerPlugin.ts` serves `/dev-snapshot/<file>` from
+  `<repo>/var/dev/snapshots/` in both `vite` and `vite preview`, rejecting
+  traversal and 404ing with JSON that names the recorder command. The recording
+  lives under gitignored `var/`, never under `frontend/`.
+- `FactorsPage` shows a "Recorded snapshot" badge and disables the controls
+  that would otherwise re-query (as-of, custom as-of, Apply, Refresh, metric,
+  league, monthly cohort/active-only). Rendering is otherwise unchanged, and a
+  trader whose profile was not recorded shows the normal error state.
+
+Tests for this area (no build, no network, no `var/` writes):
+
+```bash
+cd frontend && npx vitest run src/api/snapshot.test.ts src/pages/FactorsPage.snapshot.test.tsx dev/snapshotServerPlugin.test.ts
+uv run pytest tests/tooling -q
+```
 
 ## Conventions
 

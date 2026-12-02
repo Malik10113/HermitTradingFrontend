@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
+import { snapshotEnabled } from "../api/snapshot";
 import {
   FACTOR_GROUPS,
   TRADER_RANKING_METRICS,
@@ -180,6 +181,9 @@ export function FactorsPage() {
   const [metric, setMetric] = useState<TraderRankingMetric>("shrunk_roi");
   const [league, setLeague] = useState("");
   const [asOf, setAsOf] = useState("");
+  // Runtime-only recorded-snapshot mode (`?snapshot=1`): every read comes from
+  // the recording, so the filters that would re-query are frozen and labelled.
+  const snapshotMode = snapshotEnabled();
   const [customAsOf, setCustomAsOf] = useState("");
   const [asOfError, setAsOfError] = useState<string | null>(null);
   const [selectedWallet, setSelectedWallet] = useState<string | null>(null);
@@ -317,6 +321,15 @@ export function FactorsPage() {
             value={data?.data_version}
             title={data?.data_version ?? undefined}
           />
+          {snapshotMode ? (
+            <span
+              className="badge"
+              data-testid="snapshot-badge"
+              title="Recorded snapshot: every value comes from the checked-in development recording. The filters below are frozen because changing them cannot re-query."
+            >
+              Recorded snapshot
+            </span>
+          ) : null}
           <span className="numeric text-[10px] text-ink-muted" data-testid="as-of-utc">
             as of {fmtTimestamp(data?.as_of_utc)}
           </span>
@@ -325,12 +338,17 @@ export function FactorsPage() {
             <select
               className="input mt-1 w-auto"
               value={asOf}
+              disabled={snapshotMode}
               onChange={(event) => {
                 setAsOf(event.target.value);
                 setAsOfError(null);
               }}
               aria-label="As-of snapshot"
-              title="Inspect top traders, factors and consensus as they stood at this instant; only trades at or before it enter the decomposition"
+              title={
+                snapshotMode
+                  ? "Frozen: this page is showing one recorded snapshot"
+                  : "Inspect top traders, factors and consensus as they stood at this instant; only trades at or before it enter the decomposition"
+              }
             >
               <option value="">Latest</option>
               {snapshotOptions.map((snapshot) => (
@@ -346,6 +364,7 @@ export function FactorsPage() {
               <input
                 className="input mt-1 w-[190px]"
                 value={customAsOf}
+                disabled={snapshotMode}
                 onChange={(event) => setCustomAsOf(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") applyCustomAsOf();
@@ -353,7 +372,11 @@ export function FactorsPage() {
                 placeholder="2026-05-31T23:59:59Z"
                 aria-label="Custom as-of snapshot"
                 aria-invalid={asOfError ? true : undefined}
-                title="Apply an arbitrary ISO-8601 UTC instant, not only the stored snapshots"
+                title={
+                  snapshotMode
+                    ? "Frozen: this page is showing one recorded snapshot"
+                    : "Apply an arbitrary ISO-8601 UTC instant, not only the stored snapshots"
+                }
               />
             </label>
             {asOfError ? (
@@ -362,7 +385,7 @@ export function FactorsPage() {
               </p>
             ) : null}
           </div>
-          <button type="button" className="btn" onClick={applyCustomAsOf}>
+          <button type="button" className="btn" onClick={applyCustomAsOf} disabled={snapshotMode}>
             Apply as-of
           </button>
           <div>
@@ -378,6 +401,12 @@ export function FactorsPage() {
                   type="button"
                   className={metric === option ? "btn-primary" : "btn"}
                   aria-pressed={metric === option}
+                  disabled={snapshotMode}
+                  title={
+                    snapshotMode
+                      ? "Frozen: this page is showing one recorded snapshot"
+                      : undefined
+                  }
                   onClick={() => setMetric(option)}
                 >
                   {metricLabel(option, data?.shrinkage_lambda)}
@@ -390,8 +419,14 @@ export function FactorsPage() {
             <select
               className="input mt-1 w-auto"
               value={league}
+              disabled={snapshotMode}
               onChange={(event) => setLeague(event.target.value)}
               aria-label="Filter by league"
+              title={
+                snapshotMode
+                  ? "Frozen: this page is showing one recorded snapshot"
+                  : "Restrict the ranking and consensus to one competition"
+              }
             >
               {LEAGUE_OPTIONS.map((option) => (
                 <option key={option.value} value={option.value}>
@@ -400,7 +435,7 @@ export function FactorsPage() {
               ))}
             </select>
           </label>
-          <button type="button" className="btn" onClick={topTraders.reload}>
+          <button type="button" className="btn" onClick={topTraders.reload} disabled={snapshotMode}>
             Refresh
           </button>
         </div>
@@ -591,9 +626,14 @@ export function FactorsPage() {
                   type="checkbox"
                   className="h-3.5 w-3.5 accent-current"
                   checked={monthlyActiveOnly}
+                  disabled={snapshotMode}
                   onChange={(event) => setMonthlyActiveOnly(event.target.checked)}
                   aria-label="Show only traders active in the last 31 days"
-                  title="Keep only wallets with a fill in the last 31 days"
+                  title={
+                    snapshotMode
+                      ? "Frozen: this page is showing one recorded snapshot"
+                      : "Keep only wallets with a fill in the last 31 days"
+                  }
                 />
                 <span className="label">Active ≤31d</span>
               </label>
@@ -602,11 +642,16 @@ export function FactorsPage() {
                 <select
                   className="input mt-1 w-auto"
                   value={monthlyCohort}
+                  disabled={snapshotMode}
                   onChange={(event) =>
                     setMonthlyCohort(event.target.value as MonthlyLeaderboardCohort)
                   }
                   aria-label="Monthly leaderboard cohort preset"
-                  title="Apply a stored sharp-cohort preset to the top-50 rows"
+                  title={
+                    snapshotMode
+                      ? "Frozen: this page is showing one recorded snapshot"
+                      : "Apply a stored sharp-cohort preset to the top-50 rows"
+                  }
                 >
                   {COHORT_OPTIONS.map((option) => (
                     <option key={option.value} value={option.value}>

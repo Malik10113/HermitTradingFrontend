@@ -16,6 +16,36 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-02  Pre-registered P0-b walk-forward: decision delay, corrected verdict, seasonal windows
+
+- **Changed:** `scripts/build_trader_walkforward.py` accepts
+  `--preregistration docs/p0b_preregistration.json` and `--decision-delay-days`;
+  each forward row now carries `forward_window_start` (month end + delay); the
+  artifact gains `preregistration` (id, path, SHA-256, spec), `verdict` (Holm
+  over the two registered hypotheses, Student-t `df = n − 1`, Newey–West lag 1)
+  and `seasonal_windows` (four summer month-ends, per-cohort empty/thin lists).
+  `docs/RESEARCH_WS1_STATISTICAL_VALIDATION.md` is rewritten to this run and the
+  implementation plan marks P0-b delivered.
+- **Why:** the previous A3 result did not survive any multiple-testing
+  correction and the thresholds were developed in-sample on the same tape; the
+  next test had to fix cohorts, horizon and delay in writing before it ran.
+- **Measured:** canonical run at `--horizon-months 2 --decision-delay-days 7`:
+  panel 127,290 rows / 13,965 wallets / 25 months, forward 29,325 rows /
+  5,416 wallets, 2,314,326 naked sells excluded. Panel phase 3m32s at 3,753 MiB
+  peak RSS; forward phase 56s at 6,388 MiB (logged warning: over the 6,144 MiB
+  budget). Verdict `rejected = 0`, `failed = 0`, `not_evaluable = 2`,
+  `n_evaluable = 0`: both hypotheses have 5 shared holdout months against a floor
+  of 6, and 2026-06 / 2026-07 have no forward rows. All six cohorts are empty in
+  all four summer month-ends.
+- **Notes:** the 2026 window is pre-committed, not data unseen by the cohort
+  thresholds, so this is a pre-registered evaluation, not a true out-of-sample
+  test. No pre-registered hypothesis was tested; the descriptive full-panel
+  numbers are not evidence for or against persistence. Artifact
+  `var/factors/trader_walkforward.json`, data version
+  `sha256:69ddb21627a3eb85be982017255321ab444536a60af3c598e497dc38df8c2c06`,
+  pre-registration `sha256:0262a30190704bbbdc1f158df0fd9de22a6d4e7e361125f5a3b45e4286f9c5c0`.
+  Code `382ca08`..`02554d5`.
+
 ## 2026-12-01  Orchestrator supervision: per-atom budgets, watchdog, bounded steering
 
 - **Changed:** `plan.tsv` takes an optional sixth field `budget_s` (validated by

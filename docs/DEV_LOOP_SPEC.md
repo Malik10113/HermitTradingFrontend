@@ -1,8 +1,9 @@
 # Development loop and storage — design spec
 
-> Status: **approved design, to be built before P0-b** (see
-> `docs/RESEARCH_IMPLEMENTATION_PLAN.md` §2 P0-d). This is a design spec, not a
-> trading document; it makes no claim about any strategy or cohort.
+> Status: **approved design, delivered** — rungs 1–3 are shipped and the P0-b
+> gate is satisfied (P0-b delivered `382ca08`..`02554d5`; its registered verdict
+> is `not_evaluable` for both hypotheses). This is a design spec, not a trading
+> document; it makes no claim about any strategy or cohort.
 >
 > Owner: single-user operator. Scope: the trader-factor feature and the repo's local
 > verification loop. Upstream data stays read-only.
@@ -169,8 +170,10 @@ acceptable; the complaint this spec answers is iteration latency.
 | 3 | D6, S2 | UI loop and the cache-size cut |
 | Deferred | S3 | Only with a consumer need |
 
-P0-b (the pre-registered walk-forward) starts only after rungs 1–2 are merged and the
-full gate is green, so the test it needs is cheap enough to iterate on safely.
+P0-b (the pre-registered walk-forward) started only after rungs 1–2 were merged
+and the full gate was green, so the test it needs was cheap enough to iterate on
+safely. That gate is now satisfied: rungs 1–3 shipped and P0-b is delivered
+(`382ca08`..`02554d5`).
 
 ## 6. Verification and rollout
 

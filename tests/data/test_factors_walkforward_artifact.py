@@ -365,7 +365,7 @@ def _spec_document(holdout: Sequence[str], *, delay: int = 0) -> dict:
     """A small registration over the two cohorts this fixture can evaluate."""
 
     return {
-        "schema_version": "walkforward_preregistration_v1",
+        "schema_version": "walkforward_preregistration_v2",
         "id": "p0b-artifact-test",
         "registered_utc": "2026-12-02",
         "hypotheses": [
@@ -393,6 +393,7 @@ def _spec_document(holdout: Sequence[str], *, delay: int = 0) -> dict:
         "evaluation": {"holdout_month_ends": list(holdout)},
         "multiplicity": {"family": "primary", "method": "holm", "alpha": 0.05},
         "overlap": {"method": "newey_west", "lag": 1},
+        "reference": {"distribution": "student_t", "df": "n_minus_1"},
     }
 
 

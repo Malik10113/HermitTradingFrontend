@@ -186,6 +186,27 @@ def _require_columns(frame: pl.DataFrame, columns: Iterable[str], name: str) -> 
         raise ValueError(f"{name} is missing required columns: {missing}")
 
 
+def _epoch_seconds(
+    value: str | int | float | datetime | None, name: str
+) -> int | None:
+    """A half-open window bound as epoch seconds, ``None`` when unbounded."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an ISO-8601 UTC timestamp or epoch seconds")
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, datetime):
+        return int(as_utc(value).timestamp())
+    try:
+        return int(as_utc(str(value)).timestamp())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name} must be a timezone-aware ISO-8601 UTC timestamp, got {value!r}"
+        ) from exc
+
+
+
 # ---------------------------------------------------------------------------
 # Extraction
 # ---------------------------------------------------------------------------
@@ -659,6 +680,8 @@ def extract_wallet_events_to_parquet(
     *,
     results_path: Path | str | pl.DataFrame | None = None,
     chunk_rows: int = DEFAULT_STREAM_CHUNK_ROWS,
+    timestamp_from: str | int | float | datetime | None = None,
+    timestamp_to: str | int | float | datetime | None = None,
 ) -> Path:
     """Write the wallet-event table to one Parquet file with bounded memory.
 
@@ -667,11 +690,28 @@ def extract_wallet_events_to_parquet(
     external-sorted by :data:`_EVENT_SORT_COLUMNS`, so the result matches
     :func:`extract_wallet_events` row for row.  An in-memory frame keeps the
     eager path, which is already bounded by the caller's own frame.
+
+    ``timestamp_from`` / ``timestamp_to`` bound the streamed rows to the
+    half-open window ``[from, to)`` on the tape's own epoch-second timestamp.
+    The window is a development convenience -- it makes a month of the tape
+    cheap to iterate on -- so it deliberately filters *only* the streamed chunk
+    rows: the per-condition lookups above (closing price, forward markouts,
+    resolution, settlement) are still built from the whole tape, which is what
+    keeps a sampled slice's tail markouts non-null.  The eager in-memory path
+    derives its lookups from the frame it is given, so a window there would
+    silently truncate them; it is rejected instead.
     """
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if chunk_rows <= 0:
         raise ValueError("chunk_rows must be positive")
+    window_from = _epoch_seconds(timestamp_from, "timestamp_from")
+    window_to = _epoch_seconds(timestamp_to, "timestamp_to")
+    if window_from is not None and window_to is not None and window_from > window_to:
+        raise ValueError(
+            f"timestamp_from ({window_from}) must not be after timestamp_to "
+            f"({window_to})"
+        )
 
     lifecycle = _as_frame(
         lifecycle_path, name="match lifecycle", default=config.LIFECYCLE_PATH
@@ -687,6 +727,12 @@ def extract_wallet_events_to_parquet(
     )
 
     if isinstance(tape_path, pl.DataFrame):
+        if window_from is not None or window_to is not None:
+            raise ValueError(
+                "timestamp_from/timestamp_to require a parquet tape path; an "
+                "in-memory tape builds its lookups from the frame it is given, "
+                "so a window would truncate them"
+            )
         events = extract_wallet_events(
             tape_path,
             lifecycle_path=lifecycle,
@@ -785,8 +831,20 @@ def extract_wallet_events_to_parquet(
             for batch in parquet.iter_batches(
                 batch_size=chunk_rows, columns=chunk_columns
             ):
+                raw = pl.from_arrow(batch)
+                if window_from is not None or window_to is not None:
+                    # The window is applied to the raw tape rows, before the
+                    # maker/taker explosion: both legs of a fill share one
+                    # timestamp, so filtering here cannot split a fill.
+                    epoch = pl.col("timestamp").cast(pl.Int64)
+                    keep = pl.lit(True)
+                    if window_from is not None:
+                        keep = keep & (epoch >= window_from)
+                    if window_to is not None:
+                        keep = keep & (epoch < window_to)
+                    raw = raw.filter(keep)
                 events = _stream_chunk(
-                    pl.from_arrow(batch),
+                    raw,
                     lifecycle_frame=lifecycle_frame,
                     closing=closing,
                     forward=forward,

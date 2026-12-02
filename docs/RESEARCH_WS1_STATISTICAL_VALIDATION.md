@@ -1,7 +1,7 @@
 # WS1 — Walk-forward statistical validation of the A2/A3 trader selection
 
 **Question.** Do the sharp-trader cohorts the monthly leaderboards select ("A2"
-scalable-sharp, "A3" whale-sharp) go on to earn a better *subsequent* month than
+scalable-sharp, "A3" whale-sharp) go on to earn a better *subsequent* period than
 an ordinary active wallet? The test is deliberately adversarial: H1 is the claim
 that selection persists, and the analysis is built to kill it.
 
@@ -10,11 +10,15 @@ repository:
 
 - producer: `scripts/build_trader_walkforward.py`
 - artifact: `var/factors/trader_walkforward.json` (disposable, gitignored)
-- data version: `sha256:182a48943adfcc29154fc4d46f8aeca3db2a726e5d6e03c0bc780988fade9cd1`
-- builder/library version: `walk_forward_cohorts_v1`
+- data version: `sha256:69ddb21627a3eb85be982017255321ab444536a60af3c598e497dc38df8c2c06`
+- builder/library version: `walk_forward_cohorts_v2`
 - code version (`artifact.code_version`, the tree the run was made from):
-  `dc17c91022395bf26aa19b12d859192b990a9f6a` — the commit that carries this
-  report contains that same code
+  `02554d57a8c4d8ff27840cb511e79604f3e65e11`
+- pre-registration: `docs/p0b_preregistration.json`, id `p0b-2026-12-02`,
+  `sha256:0262a30190704bbbdc1f158df0fd9de22a6d4e7e361125f5a3b45e4286f9c5c0`
+  (`artifact.preregistration`)
+- registered design: `horizon_months = 2`, `decision_delay_days = 7`,
+  family `primary` = the two hypotheses `p0b-a2` and `p0b-a3`
 
 No figure in this document is typed from memory, from an earlier report or from
 the research spec. Where a statistic could not be computed it says "not
@@ -50,16 +54,21 @@ of notional, **no** skill requirement.
 
 ### 1.2 Panel and forward windows
 
-- Panel: 127,748 wallet-month rows, 13,965 eligible wallets, 25 month ends from
+- Panel: 127,290 wallet-month rows, 13,965 eligible wallets, 25 month ends from
   **2024-10** to **2026-10** (`artifact.panel`).
 - Forward frame: one row per `(wallet, month end, cohort)` the wallet belongs
-  to — 29,627 rows, 5,418 distinct wallets, 21 month ends with a forward
+  to — 29,325 rows, 5,416 distinct wallets, 21 month ends with a forward
   window (`artifact.forward`).
-- Forward window: `horizon_months = 1`, i.e. the calendar month after the
-  month end. A fill counts only when it was placed *after* the cutoff and its
-  outcome became knowable *inside* the window
-  (`walkforward.py::forward_returns`, `_forward_aggregates`). PnL is **clamped**,
-  not `(settlement − exec_price) × signed_tokens`: every `(wallet, token)`
+- Forward window: `horizon_months = 2` with `decision_delay_days = 7`. Each row
+  carries an explicit `forward_window_start`, the calendar month end plus seven
+  days (UTC); the window is the two months that open at that timestamp. A fill
+  counts only when it was placed *at or after* the window start and its outcome
+  became knowable *inside* the window
+  (`walkforward.py::forward_returns`, `_forward_aggregates`). The delay removes
+  the look-ahead of a decision taken at the month end and executed with the
+  month-end book already visible; at `decision_delay_days = 0` the predicate
+  reduces to the plain calendar window. PnL is **clamped**, not
+  `(settlement − exec_price) × signed_tokens`: every `(wallet, token)`
   position is replayed with the reflecting barrier at zero that
   `targets._with_position_ledger` applies, so a sell only realises
   `matched × (exec_price − average cost)` against tokens actually held, and a
@@ -78,10 +87,9 @@ token it acquired only by being on the other side of *that same* trade. The
 previous version of this report scored every fill as if it were bought and held
 to settlement, so each of those sells booked a fabricated `(settlement −
 exec_price) × tokens` profit. `artifact.forward.naked_sells` counts them: after
-the clamp **1,840,740 wallet-month fills** are sells that found no inventory and
+the clamp **2,314,326 wallet-month fills** are sells that found no inventory and
 are now excluded from both PnL and notional. Every figure in this report is
-computed after that exclusion, which is why none of them matches the numbers in
-the earlier revision of this document (`sha256:a5cf230c…`, code `fac772c`).
+computed after that exclusion.
 
 ### 1.4 Statistics
 
@@ -91,15 +99,27 @@ selects inputs and reports outputs.
 | Statistic | Function | Unit of resampling / observation |
 |---|---|---|
 | Percentile CI for a cohort mean ROI (and CLV) | `clustered_bootstrap_ci(n_boot=1000, seed=0, alpha=0.05)` | whole wallets |
-| Paired monthly uplift vs baseline | `paired_month_uplift` | the shared calendar month |
+| Paired monthly uplift vs baseline (descriptive) | `paired_month_uplift` | the shared calendar month |
+| Paired monthly uplift vs baseline (registered verdict) | `newey_west_paired_t(lag=1)` + `student_t_two_sided_p` | the shared calendar month |
+| Family-wise correction | `adjust_p_values(method="holm", alpha=0.05)` | the two registered hypotheses |
 | Whale ablation | `walkforward.py::exclude_top_wallets` | wallets ranked by cumulative forward PnL |
 | Concentration | `concentration_stats(top_n=5)` | per-wallet cumulative forward PnL |
 
 The paired estimate reduces each month to one mean per cohort, then forms the
 within-month difference; only months present on both sides count as a
-transition. `p_normal_two_sided` is the normal approximation
-`erfc(|t|/√2)` of that t-statistic and is reported as a rough scale, not as an
-exact Student-t tail.
+transition. Two p-values exist and must not be confused:
+
+- `paired.<comparison>.p_normal_two_sided` is the normal approximation
+  `erfc(|t|/√2)` on the plain standard error. It is descriptive only and is
+  **not** the registered test.
+- `verdict.hypotheses[].p_raw` / `p_adjusted` are the registered test: the
+  Newey–West HAC standard error at lag 1 (adjacent months are not independent
+  observations of the same regime), the two-sided Student-t tail with
+  `df = n_months − 1` (`verdict.p_method = student_t_df_n_minus_1`), and Holm
+  adjustment over the registered family (`verdict.method = holm`,
+  `verdict.alpha = 0.05`, `verdict.family_size = 2`). An unevaluable hypothesis
+  enters the correction at the neutral placeholder `1.0`, so the surviving
+  p-value is multiplied by the full registered count of looks.
 
 ---
 
@@ -109,27 +129,50 @@ Source: `var/factors/trader_walkforward.json` → `cohorts`, `forward`.
 
 | Cohort | member rows | wallets | rows with a realised fill | dormant share | forward notional (USD) |
 |---|---|---|---|---|---|
-| `a2_scalable_sharp` | 290 | 139 | 168 | 42.07 % | 29,839,721.66 |
-| `a3_whale_sharp` | 158 | 76 | 92 | 41.77 % | 28,662,076.84 |
-| `active_10k` (baseline) | 17,716 | 5,418 | 9,135 | 48.44 % | 783,537,089.22 |
-| `roi_only` | 453 | 229 | 256 | 43.49 % | 42,306,830.87 |
-| `clv_only` | 7,465 | 2,495 | 4,155 | 44.34 % | 521,763,116.78 |
-| `random_active` (control) | 3,545 | 2,469 | 1,807 | 49.03 % | 147,771,122.13 |
+| `a2_scalable_sharp` | 281 | 133 | 151 | 46.26 % | 43,675,992.54 |
+| `a3_whale_sharp` | 155 | 74 | 86 | 44.52 % | 41,625,517.65 |
+| `active_10k` (baseline) | 17,541 | 5,416 | 8,722 | 50.28 % | 1,089,093,835.17 |
+| `roi_only` | 453 | 225 | 247 | 45.47 % | 68,723,035.72 |
+| `clv_only` | 7,387 | 2,477 | 3,983 | 46.08 % | 733,732,117.56 |
+| `random_active` (control) | 3,508 | 2,451 | 1,737 | 50.48 % | 212,678,458.88 |
 
 Two facts shape every reading below:
 
-1. **The tested cohorts are tiny.** A2 is 290 wallet-months over 139 wallets;
-   A3 is 158 wallet-months over 76 wallets. A3's whole forward PnL is earned on
-   92 transitions.
-2. **Four in ten cohort months are dormant.** 42 % of A2 rows and 42 % of A3
-   rows place no fill whose outcome lands in the forward month. A null ROI is
-   "no evidence", not "flat".
+1. **The tested cohorts are tiny.** A2 is 281 wallet-months over 133 wallets;
+   A3 is 155 wallet-months over 74 wallets. A3's whole forward PnL is earned on
+   86 transitions.
+2. **Nearly half of the cohort months are dormant.** 46.26 % of A2 rows and
+   44.52 % of A3 rows place no fill whose outcome lands in the forward window.
+   A null ROI is "no evidence", not "flat".
 
 Cohort coverage (`artifact.cohort_month_coverage`): of the 25 panel month ends,
 A2 and A3 appear in 20 and the baseline in 21. The empty months are the same
 for every cohort — **2025-06, 2025-07, 2026-06, 2026-07** (no eligible member at
 that month end) — and A2/A3 are additionally empty in **2026-10**. The paired
 test therefore has fewer months than the panel.
+
+### 2.1 Seasonal windows
+
+Source: `artifact.seasonal_windows`. The block reports four summer month ends,
+**2025-06, 2025-07, 2026-06, 2026-07** (`summer_month_ends`), and a per-cohort
+view of the empty and thin months inside them.
+
+| Cohort | empty month ends | summer empty months | summer thin months |
+|---|---|---|---|
+| `a2_scalable_sharp` | 2025-06, 2025-07, 2026-06, 2026-07, 2026-10 | 2025-06, 2025-07, 2026-06, 2026-07 | none |
+| `a3_whale_sharp` | 2025-06, 2025-07, 2026-06, 2026-07, 2026-10 | 2025-06, 2025-07, 2026-06, 2026-07 | none |
+| `active_10k` | 2025-06, 2025-07, 2026-06, 2026-07 | 2025-06, 2025-07, 2026-06, 2026-07 | none |
+| `roi_only` | 2025-06, 2025-07, 2026-06, 2026-07 | 2025-06, 2025-07, 2026-06, 2026-07 | none |
+| `clv_only` | 2025-06, 2025-07, 2026-06, 2026-07 | 2025-06, 2025-07, 2026-06, 2026-07 | none |
+| `random_active` | 2025-06, 2025-07, 2026-06, 2026-07 | 2025-06, 2025-07, 2026-06, 2026-07 | none |
+
+`cohorts_missing_summer` lists all six cohorts: **every cohort is empty in all
+four summer month ends**, and no cohort has a thin-but-non-empty summer month
+(`summer_thin_months` is empty for each). The panel therefore has no summer
+observation at all; the paired estimator averages over observed months only and
+no seasonal adjustment is possible from this tape. The two empty summer month
+ends inside the registered holdout, 2026-06 and 2026-07, are also the two
+registered months with no forward rows at all (see §4).
 
 ---
 
@@ -142,72 +185,105 @@ wallet-clustered bootstrap interval of that mean.
 
 | Cohort | pooled ROI | mean ROI | median ROI | positive-transition rate | mean ROI 95 % CI | clusters |
 |---|---|---|---|---|---|---|
-| `a2_scalable_sharp` | **9.623 %** | 8.590 % | 5.686 % | 60.12 % | [−5.683 %, 23.231 %] | 96 |
-| `a3_whale_sharp` | **9.912 %** | 16.907 % | 11.650 % | 68.48 % | [−2.390 %, 38.460 %] | 51 |
-| `active_10k` | 4.442 % | −21.763 % | 0.710 % | 56.98 % | [−54.560 %, −3.018 %] | 3,461 |
-| `roi_only` | 10.773 % | 9.346 % | 5.268 % | 60.94 % | [−1.919 %, 20.881 %] | 150 |
-| `clv_only` | 3.952 % | −39.699 % | 1.190 % | 60.24 % | [−112.583 %, −0.362 %] | 1,663 |
-| `random_active` | 4.596 % | −1.506 % | 0.943 % | 57.55 % | [−4.207 %, 1.523 %] | 1,340 |
+| `a2_scalable_sharp` | **6.883 %** | 6.677 % | 2.072 % | 54.97 % | [−9.076 %, 27.160 %] | 87 |
+| `a3_whale_sharp` | **7.335 %** | 15.015 % | 4.515 % | 63.95 % | [−3.068 %, 39.046 %] | 50 |
+| `active_10k` | 3.262 % | −31.221 % | 0.592 % | 56.58 % | [−78.486 %, −3.783 %] | 3,171 |
+| `roi_only` | 10.534 % | 8.972 % | 2.202 % | 57.89 % | [−4.217 %, 22.479 %] | 144 |
+| `clv_only` | 2.800 % | −57.912 % | 0.939 % | 59.65 % | [−170.160 %, −1.019 %] | 1,526 |
+| `random_active` | 2.945 % | −2.700 % | 0.331 % | 55.96 % | [−6.177 %, 1.520 %] | 1,270 |
 
 Reading:
 
 - Both tested cohorts beat the baseline on the **dollar-weighted** measure
-  (9.62 % and 9.91 % against 4.44 %), and on the positive-transition rate
-  (60.1 % / 68.5 % against 57.0 %).
+  (6.883 % and 7.335 % against 3.262 %), and on the positive-transition rate
+  (54.97 % / 63.95 % against 56.58 %; A2 is below the baseline on that measure).
 - Neither tested cohort's equal-weighted mean is distinguishable from zero:
-  A2 `[−5.68 %, 23.23 %]` and A3 `[−2.39 %, 38.46 %]` both span zero. The
-  baseline's interval does not: its mean is −21.8 % because a handful of
+  A2 `[−9.076 %, 27.160 %]` and A3 `[−3.068 %, 39.046 %]` both span zero. The
+  baseline's interval does not: its mean is −31.221 % because a handful of
   ordinary active wallets lose most of their forward stake.
 - The control behaves as a control on the pooled measure: `random_active`
-  (4.60 %) is a near-copy of `active_10k` (4.44 %); its equal-weighted mean is
-  the milder −1.51 % against −21.76 %, so the baseline's tail losses are not a
+  (2.945 %) is close to `active_10k` (3.262 %); its equal-weighted mean is the
+  milder −2.700 % against −31.221 %, so the baseline's tail losses are not a
   property of the random draw.
-- `roi_only` (10.77 % pooled) now *reaches* the A2/A3 pooled level on its own:
-  the ROI component alone carries the dollar-weighted edge, and CLV adds
-  nothing on top of it (`clv_only` 3.95 %). The earlier revision's claim that
-  the *conjunction* beats either component does not survive the clamped
-  accounting.
+- `roi_only` (10.534 % pooled) *exceeds* the A2/A3 pooled level on its own: the
+  ROI component alone carries the dollar-weighted edge, and CLV adds nothing on
+  top of it (`clv_only` 2.800 %).
 
 CLV of the forward window (`artifact.cohorts.<name>.bootstrap_mean_clv`, price
 points, mean over member rows):
 
 | Cohort | mean forward CLV | 95 % CI | clusters |
 |---|---|---|---|
-| `a2_scalable_sharp` | −0.563 pp | [−2.402 pp, 1.054 pp] | 88 |
-| `a3_whale_sharp` | +0.620 pp | [−0.532 pp, 1.971 pp] | 46 |
-| `active_10k` | −0.080 pp | [−0.252 pp, 0.101 pp] | 2,702 |
-| `roi_only` | −0.466 pp | [−1.759 pp, 0.682 pp] | 136 |
-| `clv_only` | +0.161 pp | [−0.076 pp, 0.405 pp] | 1,321 |
-| `random_active` | −0.051 pp | [−0.445 pp, 0.273 pp] | 1,006 |
+| `a2_scalable_sharp` | −0.511 pp | [−2.684 pp, 1.481 pp] | 80 |
+| `a3_whale_sharp` | +1.507 pp | [−0.502 pp, 4.174 pp] | 45 |
+| `active_10k` | −0.193 pp | [−0.399 pp, −0.012 pp] | 2,454 |
+| `roi_only` | −0.271 pp | [−1.527 pp, 0.962 pp] | 129 |
+| `clv_only` | +0.087 pp | [−0.160 pp, 0.332 pp] | 1,227 |
+| `random_active` | −0.308 pp | [−0.714 pp, 0.095 pp] | 970 |
 
-Every cohort's forward CLV is indistinguishable from zero once the naked sells
-are excluded (the CLV weight is now the matched exposure, not the raw fill
-notional). This is the weakest of the four sources of evidence and is reported
-for completeness.
+Every cohort's forward CLV is indistinguishable from zero except the baseline's
+narrowly negative interval (the CLV weight is the matched exposure, not the raw
+fill notional). This is the weakest of the four sources of evidence and is
+reported for completeness.
 
 ---
 
 ## 4. Paired monthly uplift against `active_10k`
 
+### 4.1 Full panel (descriptive, outside the pre-registered family)
+
 Source: `var/factors/trader_walkforward.json` → `paired`. `mean_diff_pp` is
-`100 × mean over shared months of (cohort mean ROI − baseline mean ROI)`.
+`100 × mean over shared months of (cohort mean ROI − baseline mean ROI)`. These
+numbers use the whole panel, not the registered holdout, and are **descriptive**:
+they are not the pre-registered test and cannot be read as its result.
 
 | Comparison | mean diff | t-stat | shared months | positive-month hit rate | p (normal approx.) |
 |---|---|---|---|---|---|
-| `a2_scalable_sharp` vs `active_10k` | **+42.018 pp** | **1.708** | 17 | **76.47 %** | 0.0876 |
-| `a3_whale_sharp` vs `active_10k` | **+51.799 pp** | **2.430** | 17 | **76.47 %** | 0.0151 |
-
-- A2 wins on the month-level hit rate (13 of 17 months) but not on the
-  t-statistic: with 17 monthly observations the uplift is not significant at a
-  two-sided 5 % level (p = 0.088). Its monthly A2 samples are small (290 member
-  rows over 20 month ends), so month means are noisy.
-- A3 clears a two-sided 5 % test (t = 2.43, p = 0.0151) but not a 5 % test with
-  any correction for the number of looks (see §7). It is also the smallest
-  cohort (76 wallets, 51 bootstrap clusters), so the interval is wide.
+| `a2_scalable_sharp` vs `active_10k` | **+55.258 pp** | **2.092** | 17 | **58.82 %** | 0.0365 |
+| `a3_whale_sharp` vs `active_10k` | **+71.986 pp** | **2.554** | 17 | **82.35 %** | 0.0106 |
 
 `n_months = 17` is the number of **transitions** available for the pairing: the
 forward frame has 21 months, A2 appears in 20, and only 17 months carry both A2
 and baseline observations.
+
+### 4.2 Pre-registered verdict
+
+Source: `artifact.verdict` (spec `artifact.preregistration.spec`). The family is
+exactly the two registered hypotheses; the decision rule is **Holm-adjusted
+two-sided p ≤ 0.05**, with the raw tail from Student-t `df = n_months − 1` and
+the standard error from Newey–West lag 1. `family_size = 2`, `n_evaluable = 0`.
+
+| Hypothesis | Cohort | registered holdout months | `n_months` | `mean_diff_pp` | `t_stat` | `p_raw` | `p_adjusted` | `reject` | `outcome` | `reason` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `p0b-a2` | `a2_scalable_sharp` | 10 | 5 | not available | not available | not available | not available | not available | `not_evaluable` | fewer than 6 shared holdout months |
+| `p0b-a3` | `a3_whale_sharp` | 10 | 5 | not available | not available | not available | not available | not available | `not_evaluable` | fewer than 6 shared holdout months |
+
+The verdict summary is `rejected = 0`, `failed = 0`, `not_evaluable = 2`. The
+registered test **could not be evaluated on the registered holdout**: each
+hypothesis has five shared months against a floor of six
+(`MIN_PAIRED_MONTHS = 6`), so no `mean_diff_pp`, `t_stat` or p-value exists and
+none is invented here.
+
+What entered and what did not:
+
+- The five months in each paired sample (`paired_month_ends`):
+  **2026-01, 2026-02, 2026-03, 2026-04, 2026-08**.
+- The registered holdout is ten month ends, 2026-01 … 2026-10. Eight of them
+  appear in the holdout-filtered forward frame (`evaluated_month_ends`):
+  2026-01, 2026-02, 2026-03, 2026-04, 2026-05, 2026-08, 2026-09, 2026-10.
+- Two registered months have **no forward rows at all**
+  (`missing_forward_month_ends`): **2026-06, 2026-07** — the two summer month
+  ends that §2.1 shows empty for every cohort. They are reported as missing,
+  never imputed or filled with a zero.
+- Of the eight evaluated months, the three that are not in the paired sample
+  (2026-05, 2026-09, 2026-10) are in the frame but one side has no realised
+  mean for that month, so the within-month difference does not exist. In
+  particular A2 and A3 have no eligible member in 2026-10 (§2).
+
+**Recommendation for the next cycle:** register a longer holdout, so that after
+the empty summer months and the months where one side has no realised mean the
+paired sample still clears the six-month floor. As it stands the registered
+design produced zero evaluable hypotheses and therefore no decision.
 
 ---
 
@@ -216,29 +292,28 @@ and baseline observations.
 Source: `var/factors/trader_walkforward.json` → `ablations`. Each variant drops
 the `n` wallets with the largest cumulative forward PnL (summed over the
 wallet's distinct `(wallet, month end)` windows, so a multi-cohort wallet counts
-once) and re-runs the same statistics.
+once) and re-runs the same statistics. This block is **descriptive and outside
+the pre-registered family**: the registered verdict in §4.2 is unchanged by it.
 
 | Drop | wallets removed | A2 pooled ROI | A2 mean ROI | A2 mean CI | A2 paired t | A3 pooled ROI | A3 mean ROI | A3 mean CI | A3 paired t |
 |---|---|---|---|---|---|---|---|---|---|
-| 0 | 0 | 9.623 % | 8.590 % | [−5.683 %, 23.231 %] | 1.708 | 9.912 % | 16.907 % | [−2.390 %, 38.460 %] | 2.430 |
-| top 5 | 5 | 8.355 % | 8.550 % | [−6.714 %, 25.490 %] | 1.709 | 8.646 % | 16.924 % | [−3.062 %, 38.065 %] | 2.431 |
-| top 10 | 10 | 8.099 % | 7.619 % | [−6.934 %, 23.738 %] | 1.672 | 8.500 % | 15.948 % | [−4.176 %, 40.319 %] | 2.382 |
+| 0 | 0 | 6.883 % | 6.677 % | [−9.076 %, 27.160 %] | 2.092 | 7.335 % | 15.015 % | [−3.068 %, 39.046 %] | 2.554 |
+| top 5 | 5 | 6.151 % | 6.582 % | [−10.708 %, 25.620 %] | 2.089 | 6.589 % | 14.946 % | [−3.685 %, 38.980 %] | 2.549 |
+| top 10 | 10 | −0.625 % | 6.234 % | [−11.059 %, 27.063 %] | 2.092 | −0.405 % | 15.290 % | [−6.024 %, 42.859 %] | 2.559 |
 
 Ablation reading (all figures from the same artifact key):
 
-- The **dollar-weighted** result is robust: A2's pooled ROI moves 9.623 % →
-  8.355 % → 8.099 % and A3's 9.912 % → 8.646 % → 8.500 % as the top five and
-  top ten wallets are removed. The notional-weighted edge is not produced by
-  the largest wallets.
-- The **equal-weighted** result is weaker but does not collapse: removing ten
-  wallets takes A2's mean from 8.590 % to 7.619 % and the positive-transition
-  rate from 60.12 % to 59.12 %.
-- A2's bootstrap interval spans zero in every variant, and so does A3's
-  `[−2.390 %, 38.460 %]` → `[−4.176 %, 40.319 %]`. With the clamped accounting
-  the *equal-weighted* A3 interval no longer excludes zero even before any
-  ablation, so the ablation cannot show it "crossing" zero — it never left it.
-  The paired monthly t is the only measure on which A3 separates from the
-  baseline, and it is stable across the ablations (2.430 → 2.431 → 2.382).
+- The **dollar-weighted** result does not survive the top-ten removal: A2's
+  pooled ROI moves 6.883 % → 6.151 % → −0.625 % and A3's 7.335 % → 6.589 % →
+  −0.405 %. The pooled edge is therefore produced by a small number of large
+  wallets, and dropping ten of them turns it negative.
+- The **equal-weighted** mean is stable but never significant: A2 6.677 % →
+  6.582 % → 6.234 % and A3 15.015 % → 14.946 % → 15.290 %, with every bootstrap
+  interval spanning zero. The positive-transition rate drifts down slightly
+  (A2 54.97 % → 54.67 % → 53.19 %; A3 63.95 % → 63.53 % → 61.84 %).
+- The paired monthly t is stable across the ablations (A2 2.092 → 2.089 →
+  2.092; A3 2.554 → 2.549 → 2.559), but it is the **descriptive** full-panel
+  statistic of §4.1, not the registered test.
 
 ---
 
@@ -247,74 +322,76 @@ Ablation reading (all figures from the same artifact key):
 Source: `var/factors/trader_walkforward.json` → `concentration`. The top-5
 share is signed forward PnL of the five largest wallets over total cohort
 forward PnL; Gini is computed on per-wallet cumulative PnL shifted by its
-negative minimum.
+negative minimum. A share above 100 % means the five largest wallets' PnL
+exceeds the cohort's net PnL, i.e. the denominator nets losing wallets against
+winners. Descriptive, outside the pre-registered family.
 
 | Cohort | top-5 PnL share | Gini | profitable wallets | wallets |
 |---|---|---|---|---|
-| `a2_scalable_sharp` | **85.24 %** | 0.337 | 52.08 % | 96 |
-| `a3_whale_sharp` | **86.16 %** | 0.459 | 64.71 % | 51 |
-| `active_10k` | 33.35 % | 0.014 | 56.75 % | 3,461 |
-| `roi_only` | 81.30 % | 0.223 | 52.67 % | 150 |
-| `clv_only` | 41.26 % | 0.016 | 59.11 % | 1,663 |
-| `random_active` | 43.35 % | 0.046 | 58.81 % | 1,340 |
+| `a2_scalable_sharp` | **124.00 %** | 0.151 | 49.43 % | 87 |
+| `a3_whale_sharp` | **121.90 %** | 0.230 | 62.00 % | 50 |
+| `active_10k` | 42.44 % | 0.008 | 55.28 % | 3,171 |
+| `roi_only` | 103.77 % | 0.179 | 52.08 % | 144 |
+| `clv_only` | 47.75 % | 0.011 | 57.67 % | 1,526 |
+| `random_active` | 76.90 % | 0.010 | 55.67 % | 1,270 |
 
-Five wallets out of 96 hold 85.2 % of A2's forward dollar PnL; five out of 51
-hold 86.2 % of A3's. The baseline's top five out of 3,461 hold 33.4 % and its
-Gini is 0.014. Whichever way the cohort is cut, the cohort's dollar result is a
-few wallets' outcome — and after the clamp the concentration is *higher* than
-the earlier revision reported, because the excluded naked sells had been
-spreading fabricated profit across the population.
+Five wallets out of 87 hold 124.00 % of A2's net forward dollar PnL; five out of
+50 hold 121.90 % of A3's. The baseline's top five out of 3,171 hold 42.44 % and
+its Gini is 0.008. Whichever way the cohort is cut, the cohort's dollar result
+is a few wallets' outcome, and the rest of the cohort nets negative.
 
 ---
 
 ## 7. Falsification
 
-The analysis was built to kill H1 ("sharp selection persists"). These were the
-kill conditions, and what happened to each:
+The analysis was built to kill H1 ("sharp selection persists"). The
+pre-registered kill condition is a Holm-adjusted two-sided p ≤ 0.05 on the
+registered holdout for either hypothesis. What happened to each condition:
 
 | Kill condition | Result | Verdict |
 |---|---|---|
-| A2's paired monthly t < 2 and hit rate near 50 % | t = 1.708, hit 76.47 %, n = 17 | **A2 does not survive** a two-sided 5 % test, despite winning most months |
-| A3's paired monthly t < 2 | t = 2.430, hit 76.47 %, n = 17 | survives a two-sided 5 % test (p = 0.0151), on 76 wallets and 51 clusters |
-| A3's bootstrap mean interval excludes zero | [−2.390 %, 38.460 %] | **fails** — the equal-weighted interval spans zero |
-| Uplift vanishes once the top 5/10 wallets are removed | pooled ROI stable (9.6 → 8.1 / 9.9 → 8.5); equal-weighted A2 mean 8.590 % → 7.619 %; A3 CI spans zero throughout | **partly fails**: dollar edge survives, per-member edge is unproven |
-| The baseline is not a fair control | `random_active` ≈ `active_10k` (4.596 % vs 4.442 % pooled; 57.55 % vs 56.98 % positive) | control is sound |
-| Only one component of the rule matters | `roi_only` 10.773 % pooled ≥ A2/A3 9.6–9.9 %; `clv_only` 3.952 % | **fails**: CLV adds nothing over ROI alone |
-| A2 confidence interval excludes zero | [−5.683 %, 23.231 %] | **fails** |
+| Registered family, Holm-adjusted two-sided p ≤ 0.05 | `n_evaluable = 0`; both hypotheses `not_evaluable` (5 shared months < 6) | **not tested** |
+| A2's equal-weighted mean CI excludes zero | [−9.076 %, 27.160 %] | **fails** (descriptive) |
+| A3's equal-weighted mean CI excludes zero | [−3.068 %, 39.046 %] | **fails** (descriptive) |
+| Uplift vanishes once the top 5/10 wallets are removed | pooled ROI 6.883 % → −0.625 % (A2) and 7.335 % → −0.405 % (A3) at top 10; equal-weighted means stable, intervals span zero | **the dollar edge does not survive** (descriptive) |
+| The baseline is not a fair control | `random_active` ≈ `active_10k` (2.945 % vs 3.262 % pooled; 55.96 % vs 56.58 % positive) | control is sound (descriptive) |
+| Only one component of the rule matters | `roi_only` 10.534 % pooled ≥ A2/A3 6.9–7.3 %; `clv_only` 2.800 % | **fails**: CLV adds nothing over ROI alone (descriptive) |
 
-**What survived.** A3 (`a3_whale_sharp`) shows a dollar-weighted forward edge
-over the active baseline: pooled ROI 9.91 % vs 4.44 %, paired +51.80 pp
-(t = 2.430 over 17 months, p = 0.0151), and the pooled result holds in all
-three ablation variants. The positive-transition rate is 68.5 % vs 57.0 %.
-Its per-wallet evidence is *not* significant: the bootstrap mean interval spans
-zero, and only 51 wallets carry it.
+**What survived.** Nothing was tested. Both registered hypotheses returned
+`not_evaluable`, so the pre-registered design produced **no verdict for or
+against persistence**; zero hypotheses were rejected and zero failed. The
+descriptive full-panel figures in §3–§6 are not evidence for or against
+persistence under the registered design, and no `not_evaluable` outcome may be
+read as an edge or as a failure of the strategy.
 
-**What did not survive.** A2's evidence is a hit-rate result, not a
-significance result. Its mean-ROI interval spans zero, its paired t is 1.71,
-and treating A2 as validated would be over-reading 290 wallet-months. The
-component claim also fails: `roi_only` alone matches the A2/A3 pooled level.
+**What did not survive.** No registered hypothesis produced a p-value, so there
+is no registered result to survive or fail. Descriptively, the equal-weighted
+intervals all span zero and the pooled edge is erased by dropping the top ten
+wallets; those observations are recorded for the next cycle, not as a verdict.
 
 **What remains unknown** (the honest list):
 
-1. **Multiple testing.** Six cohort definitions and two primary comparisons plus
-   three ablation variants were examined without pre-registration. A3's normal
-   p = 0.0151 clears a two-sided 5 % level but **not** a 6-way Bonferroni
-   threshold (0.05 / 6 = 0.0083) and not a 20-way one (0.0025); no correction
-   was pre-specified, and on the corrected bar A3 does not survive either.
-2. **No out-of-sample design.** The A2/A3 predicates were developed on this
-   same tape, and the whole panel is in-sample for those thresholds. This
-   analysis measures persistence, not the rules' discovery bias.
-3. **Seasonality.** The panel covers 2024-10 … 2026-10 with four empty month
-   ends (2025-06, 2025-07, 2026-06, 2026-07), i.e. the summer windows are
-   missing for every cohort. The paired estimator averages over observed months
-   only; no seasonal adjustment was attempted.
-4. **Whale dominance.** With 85–86 % of forward PnL in five wallets, the dollar
-   result is a small number of outcomes. A single wallet's month moves it.
-5. **Dormancy.** 42 % of A2 and 42 % of A3 member months never trade inside the
-   forward window; the per-wallet evidence is thinner than the row counts
-   suggest.
-6. **Horizon.** Only the one-month forward horizon was run. Persistence at two
-   or three months, and the effect of a decision delay, are not available.
+1. **Multiple testing.** The correction is now explicit and pre-registered
+   (Holm over a family of two, α = 0.05), but it had **zero evaluable
+   hypotheses** to correct. The family size is fixed; no p-value was produced.
+2. **No true out-of-sample design.** The 2026 window is **pre-committed**, not
+   data unseen by the cohort thresholds: the A2/A3 predicates were developed on
+   this same tape. This is a pre-registered evaluation, not a true out-of-sample
+   test, and it cannot measure the rules' discovery bias.
+3. **Seasonality.** All six cohorts are empty in all four summer month ends
+   (2025-06, 2025-07, 2026-06, 2026-07), and no cohort has a thin summer month.
+   Two of those, 2026-06 and 2026-07, sit inside the registered holdout and have
+   no forward rows; they are reported as missing. No seasonal adjustment is
+   possible from this tape.
+4. **Whale dominance.** With 124.00 % of A2's and 121.90 % of A3's net forward
+   PnL in five wallets, the dollar result is a small number of outcomes. A
+   single wallet's month moves it.
+5. **Dormancy.** 46.26 % of A2 and 44.52 % of A3 member months never trade
+   inside the forward window; the per-wallet evidence is thinner than the row
+   counts suggest.
+6. **Horizon.** The registered horizon is now two months with a seven-day
+   decision delay. Three-month and longer horizons, and other delays, were not
+   run; the horizon sensitivity of the result is unknown.
 7. **Costs.** Forward PnL is realised tape PnL (clamped round trips plus
    settlement marks) and carries no explicit fee or slippage model; relative
    cohort comparison is unaffected only to the extent that cohorts face the
@@ -334,41 +411,44 @@ cp -p <canonical-var>/factors/trader_tape_events.parquet{,.meta.json} var/factor
 cp -p <canonical-var>/lifecycle/match_lifecycle.parquet var/lifecycle/
 cp -p <canonical-var>/settlement/settlement.parquet var/settlement/
 
-# phase 1 — panel, 5m01s, peak RSS 3,817 MiB
+# phase 1 — panel, 3m32s, peak RSS 3,753 MiB
 uv run python scripts/build_trader_walkforward.py --panel-only
 
-# phase 2 — forward returns + statistics + artifact, 55s, peak RSS 5,506 MiB
-uv run python scripts/build_trader_walkforward.py --from-panel
+# phase 2 — forward returns + statistics + artifact, 56s, peak RSS 6,388 MiB
+uv run python scripts/build_trader_walkforward.py --from-panel \
+  --horizon-months 2 --decision-delay-days 7 \
+  --preregistration docs/p0b_preregistration.json
 ```
 
-The two phases are separate processes because the merged `forward_returns` loads
-and replays the full 15.5 M-row event cache in one Polars frame, which peaks near
-5.4 GiB on its own; the panel build peaks at 3.8 GiB. One process would add the
-two peaks. `--panel-only` writes `var/cache/walkforward/panel.parquet`;
-`--from-panel` reads it and verifies the recorded data version before and after
-the forward step. The DuckDB ceiling is set to 1 GiB
-(`--duckdb-memory-limit`) so the shared aggregation spills into
-`var/cache/walkforward` rather than growing the process, and `--max-rss-mb`
-defaults to 6,144 MiB, which is the run's measured budget.
+The two phases are separate processes because `forward_returns` loads and
+replays the full event cache in one Polars frame; the panel build peaked at
+3,753 MiB and the forward phase at 6,388 MiB, so one process would add the two
+peaks. The forward phase's peak exceeded the builder's 6,144 MiB budget and the
+run logged `WARNING peak RSS 6388 MiB exceeds the 6144 MiB budget`; the artifact
+was still written and every figure above comes from it. `--panel-only` writes
+`var/cache/walkforward/panel.parquet`; `--from-panel` reads it and verifies the
+recorded data version before and after the forward step. The DuckDB ceiling is
+set to 1 GiB (`--duckdb-memory-limit`) so the shared aggregation spills into
+`var/cache/walkforward` rather than growing the process.
 
 The forward phase replays the clamped ledger one hash bucket of tokens at a
-time (eight buckets, `FORWARD_LEDGER_BUCKETS`): a single 15.5 M-row sort of the
-whole frame peaked at 5.5 GiB before the window work even started. Bucketing by
-token keeps every `(wallet, token)` position whole, so the per-bucket outputs
-are additive.
+time (`FORWARD_LEDGER_BUCKETS`), keeping every `(wallet, token)` position whole
+so the per-bucket outputs are additive. The verdict is then computed on the
+holdout-filtered frame against the pre-registration file, and the artifact
+records the file path and its SHA-256.
 
 Determinism: the artifact is a pure function of the tape, the lifecycle and
-settlement artifacts and the frozen constants. Re-running with the same inputs
-reproduces every reported statistic; the only variation observed across
-different Polars thread counts was floating-point last-digit rounding in the
-summation order of a paired mean (e.g. `1.7083077656845165` vs
-`1.708307765684517`).
+settlement artifacts, the pre-registration file and the frozen constants.
+Re-running with the same inputs reproduces every reported statistic; the only
+variation observed across different Polars thread counts was floating-point
+last-digit rounding in the summation order of a paired mean.
 
 Test scope for the change:
 
 ```bash
 uv run pytest tests/data/test_factors_walkforward.py \
   tests/data/test_factors_walkforward_stats.py \
+  tests/data/test_factors_preregistration.py \
   tests/data/test_factors_targets.py \
   tests/data/test_factors_leaderboards.py -q
 ```
@@ -380,10 +460,13 @@ uv run pytest tests/data/test_factors_walkforward.py \
 | Section | Artifact key (`var/factors/trader_walkforward.json`) |
 |---|---|
 | Panel size, months, data version | `panel` |
-| Forward rows / wallets / months | `forward` |
-| Naked sells excluded from PnL and notional | `forward.naked_sells`, `cohorts.<cohort>.naked_sells` |
-| Per-cohort ROI, medians, hit rates, CIs, CLV | `cohorts.<cohort>` |
-| Paired monthly uplift, t, hit rate, p | `paired.<cohort>_vs_active_10k` |
+| Forward rows / wallets / months / naked sells | `forward` |
+| Registered horizon and decision delay | `horizon_months`, `decision_delay_days` |
+| Pre-registration id, path, SHA-256, spec | `preregistration` |
+| Per-cohort ROI, medians, hit rates, CIs, CLV, dormancy | `cohorts.<cohort>` |
+| Paired monthly uplift, t, hit rate, p (descriptive) | `paired.<cohort>_vs_active_10k` |
+| Pre-registered verdict, months, reasons | `verdict` |
+| Seasonal windows and empty/thin months | `seasonal_windows` |
 | Whale ablation | `ablations[exclude_top_n=0,5,10]` |
 | Concentration | `concentration.<cohort>` |
 | Empty cohort months | `cohort_month_coverage.<cohort>` |

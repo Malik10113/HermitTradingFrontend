@@ -1,0 +1,378 @@
+"""Pre-registered out-of-sample walk-forward specification.
+
+The P0-b experiment states, *before* the run, which cohorts are compared,
+against which baseline, over which months, and how multiplicity and overlapping
+windows are handled.  Freezing that in a checked-in JSON file is what makes the
+result a test rather than a search: every knob a later reader might suspect was
+tuned after seeing the numbers is already written down here.
+
+This module is the leaf that reads and validates that file.  It knows nothing
+about panels, returns or statistics; it does not import the walk-forward
+runner, reads no file except the one it is handed, and never looks at the clock.
+The registered date is a literal in the document, not the day the loader ran.
+
+Conventions
+-----------
+* Every validation failure raises :class:`PreregistrationError` (a
+  ``ValueError``) whose message starts with the offending field path, for
+  example ``hypotheses[1].horizon_months``.
+* A ``bool`` is never accepted where an integer is required: ``True`` is not
+  ``1``.
+* ``NaN`` and ``Infinity`` are invalid JSON for this contract.  They are
+  rejected while parsing, so a document that contains them cannot reach the
+  validator at all.
+* The hash is taken over the canonical form (:func:`canonicalise_preregistration`)
+  so key order and whitespace in the file do not change the identity of the
+  registration, but any semantic edit does.
+
+Nothing here claims a cohort is profitable or tradeable.  It records what will
+be measured and how the decision will be made.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "PreregistrationError",
+    "canonicalise_preregistration",
+    "holdout_month_ends",
+    "hypotheses_for_family",
+    "load_preregistration",
+    "preregistration_hash",
+    "validate_preregistration",
+]
+
+
+SCHEMA_VERSION = "walkforward_preregistration_v1"
+
+_TOP_LEVEL_KEYS = (
+    "schema_version",
+    "id",
+    "registered_utc",
+    "hypotheses",
+    "evaluation",
+    "multiplicity",
+    "overlap",
+)
+
+_HYPOTHESIS_KEYS = (
+    "id",
+    "cohort",
+    "baseline",
+    "metric",
+    "direction",
+    "horizon_months",
+    "decision_delay_days",
+    "family",
+)
+
+_EVALUATION_KEYS = ("holdout_month_ends",)
+_MULTIPLICITY_KEYS = ("family", "method", "alpha")
+_OVERLAP_KEYS = ("method", "lag")
+
+_METRIC = "paired_month_mean_roi_diff"
+_DIRECTION = "two_sided"
+_MULTIPLICITY_METHODS = frozenset({"holm", "bh"})
+_OVERLAP_METHOD = "newey_west"
+
+_REGISTERED_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+class PreregistrationError(ValueError):
+    """A pre-registration document that cannot be honoured as written."""
+
+
+# ---------------------------------------------------------------------------
+# small typed helpers
+# ---------------------------------------------------------------------------
+
+
+def _error(path: str, message: str) -> PreregistrationError:
+    return PreregistrationError(f"{path}: {message}")
+
+
+def _require_mapping(value: Any, path: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise _error(path, f"expected an object, got {type(value).__name__}")
+    return value
+
+
+def _check_keys(obj: Mapping[str, Any], expected: Sequence[str], path: str) -> None:
+    expected_set = set(expected)
+    for key in obj:
+        if key not in expected_set:
+            raise _error(f"{path}.{key}" if path else str(key), "unknown field")
+    for key in expected:
+        if key not in obj:
+            raise _error(
+                f"{path}.{key}" if path else str(key), "missing required field"
+            )
+
+
+def _require_str(value: Any, path: str, *, non_empty: bool = True) -> str:
+    if not isinstance(value, str):
+        raise _error(path, f"expected a string, got {type(value).__name__}")
+    if non_empty and not value.strip():
+        raise _error(path, "must be a non-empty string")
+    return value
+
+
+def _require_int(value: Any, path: str) -> int:
+    # bool is a subclass of int; a boolean answer is not an integer answer.
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _error(path, f"expected an integer, got {type(value).__name__}")
+    return value
+
+
+def _require_real(value: Any, path: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _error(path, f"expected a number, got {type(value).__name__}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise _error(path, "must be finite")
+    return number
+
+
+# ---------------------------------------------------------------------------
+# public API
+# ---------------------------------------------------------------------------
+
+
+def _reject_constant(token: str) -> Any:
+    raise PreregistrationError(
+        f"document: {token} is not valid JSON for a pre-registration"
+    )
+
+
+def load_preregistration(path: Path | str) -> dict[str, Any]:
+    """Read and shape-check a pre-registration document.
+
+    Cohort membership is *not* checked here: the caller owns the cohort
+    vocabulary and passes it to :func:`validate_preregistration`.  Everything
+    structural — keys, types, ranges, month ordering, hashing invariants — is
+    checked, and ``NaN``/``Infinity`` are rejected at parse time.
+    """
+
+    text = Path(path).read_text(encoding="utf-8")
+    try:
+        spec = json.loads(text, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise PreregistrationError(f"document: malformed JSON ({exc})") from exc
+    if not isinstance(spec, dict):
+        raise _error("document", f"expected a JSON object, got {type(spec).__name__}")
+
+    validate_preregistration(spec, allowed_cohorts=None)
+    return spec
+
+
+def validate_preregistration(
+    spec: Mapping[str, Any], *, allowed_cohorts: Sequence[str] | None
+) -> None:
+    """Validate ``spec`` in full; raise :class:`PreregistrationError` on the first defect.
+
+    ``allowed_cohorts`` is the cohort vocabulary the caller can actually
+    evaluate.  Pass ``None`` to skip only that membership test (used by the
+    loader, which has no panel in hand).
+    """
+
+    spec = _require_mapping(spec, "document")
+    _check_keys(spec, _TOP_LEVEL_KEYS, "")
+
+    if spec["schema_version"] != SCHEMA_VERSION:
+        raise _error(
+            "schema_version",
+            f"expected {SCHEMA_VERSION!r}, got {spec['schema_version']!r}",
+        )
+    _require_str(spec["id"], "id")
+
+    registered = _require_str(spec["registered_utc"], "registered_utc")
+    if not _REGISTERED_UTC_RE.match(registered):
+        raise _error("registered_utc", "expected YYYY-MM-DD")
+
+    allowed = None if allowed_cohorts is None else frozenset(allowed_cohorts)
+
+    _validate_hypotheses(spec["hypotheses"], allowed)
+
+    family_names = {h["family"] for h in spec["hypotheses"]}
+    _validate_evaluation(spec["evaluation"])
+    _validate_multiplicity(spec["multiplicity"], family_names)
+    _validate_overlap(spec["overlap"])
+
+
+def _validate_hypotheses(value: Any, allowed: frozenset[str] | None) -> None:
+    if not isinstance(value, (list, tuple)):
+        raise _error("hypotheses", f"expected a list, got {type(value).__name__}")
+    if not value:
+        raise _error("hypotheses", "must not be empty")
+
+    seen_ids: set[str] = set()
+    for index, entry in enumerate(value):
+        path = f"hypotheses[{index}]"
+        entry = _require_mapping(entry, path)
+        _check_keys(entry, _HYPOTHESIS_KEYS, path)
+
+        hypothesis_id = _require_str(entry["id"], f"{path}.id")
+        if hypothesis_id in seen_ids:
+            raise _error(f"{path}.id", f"duplicate hypothesis id {hypothesis_id!r}")
+        seen_ids.add(hypothesis_id)
+
+        cohort = _require_str(entry["cohort"], f"{path}.cohort")
+        baseline = _require_str(entry["baseline"], f"{path}.baseline")
+        if allowed is not None:
+            if cohort not in allowed:
+                raise _error(
+                    f"{path}.cohort",
+                    f"{cohort!r} is not an evaluable cohort",
+                )
+            if baseline not in allowed:
+                raise _error(
+                    f"{path}.baseline",
+                    f"{baseline!r} is not an evaluable cohort",
+                )
+        if cohort == baseline:
+            raise _error(f"{path}.baseline", "must differ from cohort")
+
+        metric = _require_str(entry["metric"], f"{path}.metric")
+        if metric != _METRIC:
+            raise _error(f"{path}.metric", f"expected {_METRIC!r}, got {metric!r}")
+
+        direction = _require_str(entry["direction"], f"{path}.direction")
+        if direction != _DIRECTION:
+            raise _error(
+                f"{path}.direction", f"expected {_DIRECTION!r}, got {direction!r}"
+            )
+
+        horizon = _require_int(entry["horizon_months"], f"{path}.horizon_months")
+        if not 1 <= horizon <= 3:
+            raise _error(f"{path}.horizon_months", "must be in [1, 3]")
+
+        delay = _require_int(
+            entry["decision_delay_days"], f"{path}.decision_delay_days"
+        )
+        if not 0 <= delay <= 90:
+            raise _error(f"{path}.decision_delay_days", "must be in [0, 90]")
+
+        _require_str(entry["family"], f"{path}.family")
+
+
+def _validate_evaluation(value: Any) -> None:
+    value = _require_mapping(value, "evaluation")
+    _check_keys(value, _EVALUATION_KEYS, "evaluation")
+
+    months = value["holdout_month_ends"]
+    path = "evaluation.holdout_month_ends"
+    if not isinstance(months, (list, tuple)):
+        raise _error(path, f"expected a list, got {type(months).__name__}")
+    if not months:
+        raise _error(path, "must not be empty")
+
+    seen: set[str] = set()
+    previous: tuple[int, int] | None = None
+    for index, month in enumerate(months):
+        item_path = f"{path}[{index}]"
+        if not isinstance(month, str):
+            raise _error(item_path, f"expected a YYYY-MM string, got {type(month).__name__}")
+        if not _MONTH_RE.match(month):
+            raise _error(item_path, f"expected YYYY-MM, got {month!r}")
+        if month in seen:
+            raise _error(item_path, f"duplicate month {month!r}")
+        seen.add(month)
+        key = (int(month[:4]), int(month[5:]))
+        if previous is not None and key <= previous:
+            raise _error(item_path, "months must be strictly increasing")
+        previous = key
+
+
+def _validate_multiplicity(value: Any, family_names: set[str]) -> None:
+    value = _require_mapping(value, "multiplicity")
+    _check_keys(value, _MULTIPLICITY_KEYS, "multiplicity")
+
+    family = _require_str(value["family"], "multiplicity.family")
+    if family not in family_names:
+        raise _error(
+            "multiplicity.family",
+            f"{family!r} is not a family declared by any hypothesis",
+        )
+
+    method = _require_str(value["method"], "multiplicity.method")
+    if method not in _MULTIPLICITY_METHODS:
+        raise _error(
+            "multiplicity.method",
+            f"expected one of {sorted(_MULTIPLICITY_METHODS)}, got {method!r}",
+        )
+
+    alpha = _require_real(value["alpha"], "multiplicity.alpha")
+    if not 0.0 < alpha < 1.0:
+        raise _error("multiplicity.alpha", "must be in (0, 1)")
+
+
+def _validate_overlap(value: Any) -> None:
+    value = _require_mapping(value, "overlap")
+    _check_keys(value, _OVERLAP_KEYS, "overlap")
+
+    method = _require_str(value["method"], "overlap.method")
+    if method != _OVERLAP_METHOD:
+        raise _error("overlap.method", f"expected {_OVERLAP_METHOD!r}, got {method!r}")
+
+    lag = _require_int(value["lag"], "overlap.lag")
+    if not 0 <= lag <= 12:
+        raise _error("overlap.lag", "must be in [0, 12]")
+
+
+def canonicalise_preregistration(spec: Mapping[str, Any]) -> str:
+    """The exact byte string the hash is taken over (sorted keys, no spaces)."""
+
+    return json.dumps(
+        spec,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def preregistration_hash(spec: Mapping[str, Any]) -> str:
+    """Lowercase hex SHA-256 of the canonical form."""
+
+    return hashlib.sha256(
+        canonicalise_preregistration(spec).encode("utf-8")
+    ).hexdigest()
+
+
+def hypotheses_for_family(
+    spec: Mapping[str, Any], family: str = "primary"
+) -> list[dict[str, Any]]:
+    """Hypotheses in ``family``, in document order."""
+
+    entries = spec.get("hypotheses")
+    if not isinstance(entries, (list, tuple)):
+        raise _error("hypotheses", "expected a list of hypotheses")
+
+    selected: list[dict[str, Any]] = []
+    for index, entry in enumerate(entries):
+        entry = _require_mapping(entry, f"hypotheses[{index}]")
+        if entry.get("family") == family:
+            selected.append(dict(entry))
+    if not selected:
+        raise _error("hypotheses", f"no hypothesis declares family {family!r}")
+    return selected
+
+
+def holdout_month_ends(spec: Mapping[str, Any]) -> list[str]:
+    """The registered holdout month ends, in order, as copied from the spec."""
+
+    evaluation = spec.get("evaluation")
+    if not isinstance(evaluation, Mapping):
+        raise _error("evaluation", "expected an object")
+    months = evaluation.get("holdout_month_ends")
+    if not isinstance(months, (list, tuple)):
+        raise _error("evaluation.holdout_month_ends", "expected a list")
+    return list(months)

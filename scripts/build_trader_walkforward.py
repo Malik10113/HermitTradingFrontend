@@ -24,6 +24,18 @@ the network, or a prior report.  A metric that cannot be computed (too few
 clusters, too few shared months, a zero-PnL cohort) is written as
 ``{"status": "not_available", "reason": ...}`` — never as a placeholder zero.
 
+Two optional readings ride alongside the descriptive blocks.  Passing
+``--preregistration docs/p0b_preregistration.json`` pins the run to a
+specification frozen before it was executed: the horizon and decision delay
+must equal the registered ones, the registered holdout months must be the
+trailing months of the panel, and the ``verdict`` block tests each registered
+hypothesis on those months only, with a Newey-West paired t-statistic and a
+Holm/BH correction across the family.  The ``seasonal_windows`` block is always
+written: it lists the June/July month ends and, per cohort, the summer months
+with no member row and with members but no realised fill, because a summer hole
+averaged into an annual mean is exactly the kind of artefact that makes a rule
+look stable when it is not.
+
 Output: ``var/factors/trader_walkforward.json`` (disposable, gitignored) with
 the data version and the exact source paths the run read.
 
@@ -49,7 +61,7 @@ import resource
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import polars as pl
 
@@ -57,6 +69,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from backend import config  # noqa: E402
 from backend.config import ensure_dirs  # noqa: E402
+from backend.data.factors.preregistration import (  # noqa: E402
+    PreregistrationError,
+    holdout_month_ends,
+    hypotheses_for_family,
+    load_preregistration,
+    preregistration_hash,
+    validate_preregistration,
+)
 from backend.data.factors.walkforward import (  # noqa: E402
     BUILDER_VERSION,
     COHORT_NAMES,
@@ -66,8 +86,10 @@ from backend.data.factors.walkforward import (  # noqa: E402
 )
 from backend.data.factors.walkforward_stats import (  # noqa: E402
     WalkforwardStatsError,
+    adjust_p_values,
     clustered_bootstrap_ci,
     concentration_stats,
+    newey_west_paired_t,
     paired_month_uplift,
 )
 
@@ -83,6 +105,12 @@ ABLATION_SIZES: tuple[int, ...] = (0, 5, 10)
 
 #: Minimum shared months for a paired month estimate (the module default).
 MIN_PAIRED_MONTHS = 6
+
+#: Calendar months the seasonal block reports as summer (``MM`` labels).  June
+#: and July are the two month ends whose forward window is entirely inside the
+#: football close season, so a rule that only trades in the other ten months
+#: must not be summarised as if all twelve were equally populated.
+SUMMER_MONTHS: tuple[str, ...] = ("06", "07")
 
 #: In-memory ceiling for the shared DuckDB aggregation, enforced on the
 #: ``backend.data.factors.leaderboards`` helper before any work starts.  The
@@ -397,6 +425,334 @@ def ablation_block(
 
 
 # ---------------------------------------------------------------------------
+# pre-registration and seasonal windows
+# ---------------------------------------------------------------------------
+
+
+class PreregistrationGuardError(RuntimeError):
+    """A registered run whose panel cannot honour the registration as written.
+
+    The holdout months can only be checked against the months the tape actually
+    produced, so this is raised after the panel exists.  :func:`main` catches
+    it, prints the message on stderr and exits ``2`` without writing an
+    artifact: a run that cannot reproduce its registration is not the
+    pre-registered experiment.
+    """
+
+
+def repo_relative_path(value: str) -> str:
+    """``value`` as a repo-relative POSIX path when it resolves under the root.
+
+    A manifest that records an absolute home-directory path is not portable, and
+    one that records a made-up relative path is misleading; so the path is
+    reported relative only when it genuinely lies inside the repository, and is
+    otherwise copied exactly as the operator typed it.
+    """
+
+    root = Path(__file__).resolve().parent.parent
+    try:
+        return Path(value).resolve().relative_to(root).as_posix()
+    except (OSError, ValueError):
+        return value
+
+
+def _month_labels(frame: pl.DataFrame) -> list[str]:
+    """The frame's ``month_end`` column as sorted ``YYYY-MM`` labels."""
+
+    if frame.height == 0 or "month_end" not in frame.columns:
+        return []
+    return (
+        frame.select(pl.col("month_end").dt.strftime("%Y-%m").alias("month"))[
+            "month"
+        ]
+        .drop_nulls()
+        .unique()
+        .sort()
+        .to_list()
+    )
+
+
+def spec_run_mismatch(
+    spec: dict, *, horizon_months: int, decision_delay_days: int
+) -> str | None:
+    """The first registered field this run does not reproduce, or ``None``.
+
+    Returns ``"<hypothesis-id>.<field> <registered> != <cli>"``.  Both the
+    horizon and the decision delay change what the forward window measures, so
+    a run whose knobs drifted from the registration must not be written out
+    under the registered name.
+    """
+
+    family = spec["multiplicity"]["family"]
+    for hypothesis in hypotheses_for_family(spec, family):
+        for field, cli_value in (
+            ("horizon_months", int(horizon_months)),
+            ("decision_delay_days", int(decision_delay_days)),
+        ):
+            registered = int(hypothesis[field])
+            if registered != cli_value:
+                return f"{hypothesis['id']}.{field} {registered} != {cli_value}"
+    return None
+
+
+def holdout_suffix_problem(spec: dict, months: Sequence[str]) -> str | None:
+    """Why the registered holdout months are not a suffix of the panel months.
+
+    The holdout has to be the *tail* of the panel: a registered block that
+    skipped a month in the middle would let a later month be summarised as if
+    it were part of a contiguous out-of-sample window, and a registered month
+    the panel never produced cannot be evaluated at all.
+    """
+
+    registered = holdout_month_ends(spec)
+    panel_months = list(months)
+    missing = [label for label in registered if label not in panel_months]
+    if missing:
+        return (
+            "preregistration holdout month(s) absent from the panel months: "
+            + ", ".join(missing)
+        )
+    tail = panel_months[-len(registered) :]
+    if tail != registered:
+        return (
+            "preregistration holdout is not a suffix of the panel months: "
+            f"registered {registered[0]}..{registered[-1]} but the panel ends "
+            f"{panel_months[-1] if panel_months else 'never'}"
+        )
+    return None
+
+
+def holdout_frame(
+    forward: pl.DataFrame, holdout_month_ends: Sequence[str]
+) -> pl.DataFrame:
+    """The forward rows whose month-end label is one of the registered months.
+
+    The pre-registered verdict may read *only* these months; every descriptive
+    block keeps the full panel.  The label is derived from the frame's own
+    ``month_end`` column, so no column is added and no month is inferred from a
+    file name or the clock.  A registered month with no row in the frame raises
+    rather than being dropped: silently shrinking the holdout is the failure
+    mode the registration exists to prevent.
+    """
+
+    labels = [str(month) for month in holdout_month_ends]
+    if "month_end" not in forward.columns:
+        raise ValueError("forward frame has no 'month_end' column")
+    present = set(_month_labels(forward))
+    missing = [label for label in labels if label not in present]
+    if missing:
+        raise ValueError(
+            "holdout month(s) absent from the forward frame: " + ", ".join(missing)
+        )
+    label = pl.col("month_end").dt.strftime("%Y-%m")
+    return forward.filter(label.is_in(labels))
+
+
+def _paired_differences(
+    forward: pl.DataFrame, cohort: str, baseline: str
+) -> tuple[list[float], str | None]:
+    """Within-month mean-ROI differences (cohort minus baseline), one per month.
+
+    The mean is formed per cohort inside each month and only months where both
+    sides have a non-null realised mean enter, so a month where one cohort is
+    dormant is not a transition.  Returns the differences in month order and a
+    short reason when they cannot be formed.
+    """
+
+    if forward.height == 0 or "month_end" not in forward.columns:
+        return [], "the holdout frame has no row"
+    if "forward_roi" not in forward.columns:
+        return [], "the forward frame has no forward_roi column"
+    wide = paired_input(forward)
+    for name in (cohort, baseline):
+        if name not in wide.columns:
+            return [], f"cohort {name!r} is not a forward-frame cohort"
+    per_month = (
+        wide.group_by("month")
+        .agg(
+            pl.col("forward_roi").filter(pl.col(cohort)).mean().alias("mean_cohort"),
+            pl.col("forward_roi")
+            .filter(pl.col(baseline))
+            .mean()
+            .alias("mean_baseline"),
+        )
+        .drop_nulls(["mean_cohort", "mean_baseline"])
+        .sort("month")
+    )
+    differences = [
+        float(row["mean_cohort"]) - float(row["mean_baseline"])
+        for row in per_month.iter_rows(named=True)
+    ]
+    if not all(math.isfinite(value) for value in differences):
+        return [], "a paired month difference was not finite"
+    if not differences:
+        return [], (
+            f"no holdout month carries rows for both {cohort!r} and {baseline!r}"
+        )
+    return differences, None
+
+
+def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
+    """The registered inference over an already holdout-filtered frame.
+
+    Each hypothesis compares its cohort with its baseline month by month inside
+    the registered months, tests the paired mean difference with a Newey-West
+    HAC standard error at the registered lag, and is then corrected across the
+    whole family with the registered multiplicity method.  ``reject`` follows
+    the adjusted p-value.  A hypothesis with fewer than
+    :data:`MIN_PAIRED_MONTHS` shared months, or one whose paired sample has no
+    finite standard error, is ``not_evaluable`` with a reason and null
+    inference fields — never a zero, and never a number read as a result.
+    """
+
+    family = spec["multiplicity"]["family"]
+    hypotheses = hypotheses_for_family(spec, family)
+    method = spec["multiplicity"]["method"]
+    alpha = float(spec["multiplicity"]["alpha"])
+    lag = int(spec["overlap"]["lag"])
+    registered = holdout_month_ends(spec)
+    registered_set = set(registered)
+    evaluated = sorted(
+        label for label in _month_labels(forward) if label in registered_set
+    )
+
+    entries: list[dict[str, Any]] = []
+    raw_p_values: list[float | None] = []
+    for hypothesis in hypotheses:
+        cohort = hypothesis["cohort"]
+        baseline = hypothesis["baseline"]
+        differences, reason = _paired_differences(forward, cohort, baseline)
+        entry: dict[str, Any] = {
+            "id": hypothesis["id"],
+            "cohort": cohort,
+            "baseline": baseline,
+            "horizon_months": int(hypothesis["horizon_months"]),
+            "decision_delay_days": int(hypothesis["decision_delay_days"]),
+            "n_months": len(differences),
+            "mean_diff_pp": None,
+            "t_stat": None,
+            "p_raw": None,
+            "p_adjusted": None,
+            "reject": None,
+            "outcome": "not_evaluable",
+            "reason": reason,
+        }
+        if reason is None:
+            if len(differences) < MIN_PAIRED_MONTHS:
+                entry["reason"] = (
+                    f"fewer than {MIN_PAIRED_MONTHS} shared holdout months"
+                )
+            else:
+                try:
+                    test = newey_west_paired_t(differences, lag=lag)
+                except WalkforwardStatsError as exc:
+                    entry["reason"] = f"paired test not computable ({exc})"
+                else:
+                    p_raw = _finite(test["p_two_sided"])
+                    if p_raw is None:
+                        entry["reason"] = (
+                            "paired differences have no finite standard error"
+                        )
+                    else:
+                        entry["mean_diff_pp"] = _finite(100.0 * float(test["mean"]))
+                        entry["t_stat"] = _finite(test["t_stat"])
+                        entry["p_raw"] = p_raw
+        entries.append(entry)
+        raw_p_values.append(entry["p_raw"])
+
+    adjusted = adjust_p_values(raw_p_values, method=method, alpha=alpha)
+    for entry, test in zip(entries, adjusted["tests"]):
+        entry["p_adjusted"] = test["p_adjusted"]
+        entry["reject"] = test["reject"]
+        if entry["reject"] is True:
+            entry["outcome"] = "reject_null"
+        elif entry["reject"] is False:
+            entry["outcome"] = "fail_to_reject"
+        else:
+            entry["outcome"] = "not_evaluable"
+
+    return {
+        "mode": "preregistered",
+        "method": method,
+        "alpha": alpha,
+        "overlap": {"method": spec["overlap"]["method"], "lag": lag},
+        "family": family,
+        "family_size": len(hypotheses),
+        "holdout_month_ends": registered,
+        "evaluated_month_ends": evaluated,
+        "hypotheses": entries,
+        "summary": {
+            "rejected": sum(
+                1 for entry in entries if entry["outcome"] == "reject_null"
+            ),
+            "failed": sum(
+                1 for entry in entries if entry["outcome"] == "fail_to_reject"
+            ),
+            "not_evaluable": sum(
+                1 for entry in entries if entry["outcome"] == "not_evaluable"
+            ),
+        },
+    }
+
+
+def _is_summer(label: str) -> bool:
+    """Whether a ``YYYY-MM`` label names a summer month (June or July)."""
+
+    return len(label) >= 7 and label[5:7] in SUMMER_MONTHS
+
+
+def seasonal_windows_block(
+    per_month: list[dict], months: Sequence[str], cohorts: Sequence[str]
+) -> dict:
+    """Per-cohort summer coverage, derived from the per-month table.
+
+    ``empty_month_ends`` is every panel month in which the cohort has no member
+    row at all; ``summer_thin_months`` is every summer month where members
+    exist but none produced a realised fill.  The two are different failures —
+    a cohort that is absent in July and a cohort that is present but never
+    fills in July — and both are invisible in an annual mean.  Nothing here
+    hardcodes a year: the summer labels come from the panel's own months.
+    """
+
+    ordered = [str(label) for label in months]
+    summer = [label for label in ordered if _is_summer(label)]
+    per_cohort: dict[str, Any] = {}
+    missing_summer: list[str] = []
+    for cohort in cohorts:
+        rows = {
+            row["month"]: row
+            for row in per_month
+            if row.get("cohort") == cohort and "month" in row
+        }
+        empty = [
+            label
+            for label in ordered
+            if label not in rows or int(rows[label].get("members") or 0) == 0
+        ]
+        empty_set = set(empty)
+        summer_empty = [label for label in summer if label in empty_set]
+        summer_thin = [
+            label
+            for label in summer
+            if label in rows
+            and int(rows[label].get("members") or 0) > 0
+            and int(rows[label].get("with_realised_fills") or 0) == 0
+        ]
+        per_cohort[cohort] = {
+            "empty_month_ends": empty,
+            "summer_empty_months": summer_empty,
+            "summer_thin_months": summer_thin,
+        }
+        if summer_empty:
+            missing_summer.append(cohort)
+    return {
+        "summer_month_ends": summer,
+        "per_cohort": per_cohort,
+        "cohorts_missing_summer": missing_summer,
+    }
+
+
+# ---------------------------------------------------------------------------
 # substrate
 # ---------------------------------------------------------------------------
 
@@ -444,6 +800,7 @@ def write_panel(panel: pl.DataFrame, path: Path) -> None:
 def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
     sources = resolve_sources(args)
     panel_path = Path(args.panel_cache)
+    spec = getattr(args, "preregistration_spec", None)
 
     if args.from_panel:
         progress("panel-load", last="sources resolved", next_="load cached panel")
@@ -465,19 +822,31 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
         if panel.height == 0:
             raise SystemExit("panel is empty: no eligible wallet-month in the tape")
         panel_meta_block = panel_meta(panel)
-        if args.panel_only:
-            write_panel(panel, panel_path)
-            print(
-                f"panel rows={panel_meta_block['rows']} "
-                f"wallets={panel_meta_block['wallets']} "
-                f"months={panel_meta_block['months']} "
-                f"{panel_meta_block['first_month']}..{panel_meta_block['last_month']}",
-                flush=True,
-            )
-            print(f"panel_cache={panel_path}")
-            print(f"peak_rss_mb={rss_mb():.1f}")
-            progress("panel-only", last="panel written", next_="forward phase")
-            return None
+
+    months = sorted(panel["month"].unique().to_list())
+
+    # The registered holdout months can only be checked against the months the
+    # tape produced, so the guard runs here — before either phase writes
+    # anything — and refuses the run rather than building an artifact whose
+    # holdout is not the registered block.
+    if spec is not None:
+        problem = holdout_suffix_problem(spec, months)
+        if problem is not None:
+            raise PreregistrationGuardError(problem)
+
+    if args.panel_only and not args.from_panel:
+        write_panel(panel, panel_path)
+        print(
+            f"panel rows={panel_meta_block['rows']} "
+            f"wallets={panel_meta_block['wallets']} "
+            f"months={panel_meta_block['months']} "
+            f"{panel_meta_block['first_month']}..{panel_meta_block['last_month']}",
+            flush=True,
+        )
+        print(f"panel_cache={panel_path}")
+        print(f"peak_rss_mb={rss_mb():.1f}")
+        progress("panel-only", last="panel written", next_="forward phase")
+        return None
 
     print(
         f"panel rows={panel_meta_block['rows']} "
@@ -487,12 +856,12 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
         flush=True,
     )
 
-    months = sorted(panel["month"].unique().to_list())
     progress("forward", last="panel built", next_="forward returns")
     forward = forward_returns(
         panel,
         args.tape,
         horizon_months=args.horizon_months,
+        decision_delay_days=args.decision_delay_days,
         settlement_path=args.settlement,
         lifecycle_path=args.lifecycle,
         markets_path=args.markets,
@@ -531,12 +900,33 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
     table = per_month_table(forward)
     coverage = {name: month_coverage(table, months, name) for name in COHORT_NAMES}
 
+    progress("seasonal", last="per-month table", next_="summer coverage")
+    seasonal = seasonal_windows_block(table, months, COHORT_NAMES)
+
+    registered: dict[str, Any] = {}
+    if spec is not None:
+        progress("verdict", last="seasonal coverage", next_="registered verdict")
+        holdout = holdout_month_ends(spec)
+        registered = {
+            "preregistration": {
+                "id": spec["id"],
+                "path": repo_relative_path(args.preregistration),
+                "sha256": preregistration_hash(spec),
+                "spec": spec,
+            },
+            # The verdict reads the registered holdout months only; every block
+            # above keeps the full panel, and the verdict is the only
+            # pre-registered inference in the artifact.
+            "verdict": verdict_block(spec, holdout_frame(forward, holdout)),
+        }
+
     artifact: dict[str, Any] = {
         "generated_by": "scripts/build_trader_walkforward.py",
         "builder_version": BUILDER_VERSION,
         "code_version": config.code_version(),
         "data_version": forward_versions[0] if forward_versions else None,
         "horizon_months": args.horizon_months,
+        "decision_delay_days": args.decision_delay_days,
         "n_boot": args.n_boot,
         "seed": args.seed,
         "baseline_cohort": BASELINE_COHORT,
@@ -562,6 +952,8 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
         "concentration": concentration,
         "cohort_month_coverage": coverage,
         "per_month": table,
+        "seasonal_windows": seasonal,
+        **registered,
     }
     return artifact
 
@@ -631,6 +1023,30 @@ def print_summary(artifact: dict[str, Any]) -> None:
             f"positive_wallets={block['positive_wallet_share']} "
             f"wallets={block['n_wallets']}"
         )
+    seasonal = artifact.get("seasonal_windows") or {}
+    print(
+        "seasonal: summer="
+        + (",".join(seasonal.get("summer_month_ends") or []) or "none")
+        + " cohorts_missing_summer="
+        + (",".join(seasonal.get("cohorts_missing_summer") or []) or "none")
+    )
+    verdict = artifact.get("verdict")
+    if verdict is not None:
+        summary = verdict["summary"]
+        print(
+            f"verdict mode={verdict['mode']} family={verdict['family']} "
+            f"method={verdict['method']} alpha={verdict['alpha']} "
+            f"rejected={summary['rejected']} failed={summary['failed']} "
+            f"not_evaluable={summary['not_evaluable']}"
+        )
+        for entry in verdict["hypotheses"]:
+            print(
+                f"verdict {entry['id']}: {entry['outcome']} "
+                f"n_months={entry['n_months']} "
+                f"diff_pp={entry['mean_diff_pp']} t={entry['t_stat']} "
+                f"p_raw={entry['p_raw']} p_adjusted={entry['p_adjusted']}"
+                + (f" reason={entry['reason']}" if entry["reason"] else "")
+            )
     peak = rss_mb()
     print(f"peak_rss_mb={peak:.1f}")
 
@@ -667,6 +1083,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--horizon-months", type=int, default=1, help="forward window (default 1)"
+    )
+    parser.add_argument(
+        "--decision-delay-days",
+        type=int,
+        default=0,
+        help=(
+            "days between the month end and the forward window start; a fill "
+            "counts only if it printed after month_end + delay (default 0)"
+        ),
+    )
+    parser.add_argument(
+        "--preregistration",
+        default=None,
+        help=(
+            "pre-registration JSON (e.g. docs/p0b_preregistration.json); the "
+            "horizon and delay must match the registered hypotheses and the "
+            "registered holdout months must be the panel's last months, and "
+            "the artifact gains the preregistration and verdict blocks"
+        ),
     )
     parser.add_argument(
         "--n-boot", type=int, default=1000, help="bootstrap draws (default 1000)"
@@ -712,10 +1147,36 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.horizon_months < 1:
         parser.error("--horizon-months must be >= 1")
+    if not 0 <= args.decision_delay_days <= 90:
+        parser.error("--decision-delay-days must be between 0 and 90")
     if args.n_boot < 1:
         parser.error("--n-boot must be >= 1")
     if args.panel_only and args.from_panel:
         parser.error("--panel-only and --from-panel cannot be combined")
+
+    # The registration is checked before anything is built or written: a run
+    # that cannot honour it is not the pre-registered experiment, and a partial
+    # artifact under the registered name would be worse than none.
+    spec: dict[str, Any] | None = None
+    if args.preregistration:
+        try:
+            spec = load_preregistration(args.preregistration)
+            validate_preregistration(spec, allowed_cohorts=COHORT_NAMES)
+        except PreregistrationError as exc:
+            print(f"preregistration invalid: {exc}", file=sys.stderr, flush=True)
+            return 2
+        except OSError as exc:
+            print(f"preregistration invalid: {exc}", file=sys.stderr, flush=True)
+            return 2
+        mismatch = spec_run_mismatch(
+            spec,
+            horizon_months=args.horizon_months,
+            decision_delay_days=args.decision_delay_days,
+        )
+        if mismatch is not None:
+            print(f"preregistration mismatch: {mismatch}", file=sys.stderr, flush=True)
+            return 2
+    args.preregistration_spec = spec
 
     ensure_dirs()
     # Bound the shared DuckDB helper before it opens a connection: this run has
@@ -725,7 +1186,11 @@ def main(argv: list[str] | None = None) -> int:
 
     _leaderboards.DUCKDB_MEMORY_LIMIT = args.duckdb_memory_limit
     progress("start", last="args parsed", next_="build artifact")
-    artifact = build_artifact(args)
+    try:
+        artifact = build_artifact(args)
+    except PreregistrationGuardError as exc:
+        print(str(exc), file=sys.stderr, flush=True)
+        return 2
     if artifact is None:
         # --panel-only: the panel is written and the forward phase is a separate
         # process so neither phase's resident set has to carry both.

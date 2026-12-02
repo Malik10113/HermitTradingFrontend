@@ -1,20 +1,30 @@
 #!/usr/bin/env bash
 # Domain-scoped test runner. See TESTING.md.
 #
-#   scripts/test_domains.sh --changed [--fast]
-#   scripts/test_domains.sh --domain engine
-#   scripts/test_domains.sh --domain engine --fast
-#   scripts/test_domains.sh --all
+#   scripts/test_domains.sh --changed [--since <ref>] [--fast]
+#   scripts/test_domains.sh --module <path> [--fast]
+#   scripts/test_domains.sh --domain engine [--jobs N|auto]
+#   scripts/test_domains.sh --all [--jobs auto]
 #
 # Exit: 0 nothing to run, all passed, or only operator skips; 1 tests failed; 2 blocked or bad usage.
 set -uo pipefail
 
-cd "$(dirname "$0")/.."
+# The checkout the runner maps and tests. `HTF_REPO_ROOT` is a test-only
+# override (mirroring the `HTF_E2E_*` precedent) so the harness tests can drive
+# a throwaway git repo; production runs use the script's own parent.
+REPO_ROOT="${HTF_REPO_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+cd "$REPO_ROOT" || { echo "cannot enter repo root: $REPO_ROOT" >&2; exit 2; }
 
 ALL_DOMAINS=(data indicators engine api frontend e2e tooling)
 FAST=0
 MODE=""
 SELECTED=()
+# `--changed` compares against the merge-base of this ref and HEAD, so a commit
+# on a topic branch still counts as "changed" until it is merged/pushed.
+SINCE="origin/master"
+MODULE_PATH=""
+JOBS=""
+PYTEST_XDIST_ARGS=()
 
 usage() {
   sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
@@ -25,6 +35,31 @@ while (($#)); do
   case "$1" in
     --changed) MODE=changed ;;
     --all) MODE=all ;;
+    --since)
+      shift
+      [[ $# -gt 0 ]] || usage
+      SINCE="$1"
+      ;;
+    --module)
+      MODE=module
+      shift
+      [[ $# -gt 0 ]] || usage
+      MODULE_PATH="$1"
+      ;;
+    --jobs)
+      shift
+      [[ $# -gt 0 ]] || usage
+      case "$1" in
+        auto) ;;
+        *)
+          if [[ ! "$1" =~ ^[1-9][0-9]*$ ]]; then
+            echo "invalid --jobs: $1 (expected auto or a positive integer)" >&2
+            usage
+          fi
+          ;;
+      esac
+      JOBS="$1"
+      ;;
     --domain)
       MODE=domain
       shift
@@ -44,8 +79,27 @@ done
 
 [[ -n "$MODE" ]] || usage
 
+if [[ -n "$JOBS" ]]; then
+  if [[ "$JOBS" == "auto" ]]; then
+    PYTEST_XDIST_ARGS=(-n auto)
+  else
+    PYTEST_XDIST_ARGS=(-n "$JOBS")
+  fi
+fi
+
+# Paths that differ from the merge-base of `SINCE` and HEAD, plus untracked
+# files. The merge-base two-dot form (`git diff <base>`) is deliberate: the
+# three-dot form (`<base>...HEAD`) compares committed trees only and would miss
+# uncommitted edits. `git diff HEAD` would miss everything already committed on
+# a topic branch, which was the false-green bug this replaces.
 changed_files() {
-  { git diff --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; } | sort -u
+  local base
+  base="$(git merge-base "$SINCE" HEAD 2>/dev/null)"
+  if [[ -z "$base" ]]; then
+    echo "cannot resolve --since ref: $SINCE" >&2
+    return 3
+  fi
+  { git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u
 }
 
 owns() {
@@ -57,7 +111,7 @@ owns() {
     api) [[ "$path" == backend/api/* || "$path" == backend/jobs/* || "$path" == backend/main.py || "$path" == backend/config.py ]] ;;
     frontend) [[ "$path" == frontend/src/* || "$path" == frontend/package.json || "$path" == frontend/vite.config.* || "$path" == frontend/tsconfig*.json ]] ;;
     e2e) [[ "$path" == tests/e2e/* || "$path" == frontend/e2e/* || "$path" == frontend/playwright* ]] ;;
-    tooling) [[ "$path" == scripts/* || "$path" == pyproject.toml || "$path" == docs/* || "$path" == AGENTS.md || "$path" == TESTING.md ]] ;;
+    tooling) [[ "$path" == scripts/* || "$path" == tests/tooling/* || "$path" == uv.lock || "$path" == pyproject.toml || "$path" == docs/* || "$path" == AGENTS.md || "$path" == TESTING.md ]] ;;
     *) return 1 ;;
   esac
 }
@@ -72,6 +126,90 @@ dependents() {
     e2e) echo "" ;;
     tooling) echo "" ;;
   esac
+}
+
+# Add every transitive dependent to a set of domains, de-duplicated and sorted.
+with_dependents() {
+  local out=() d dep
+  for d in "$@"; do
+    out+=("$d")
+    for dep in $(dependents "$d"); do
+      out+=("$dep")
+    done
+  done
+  printf '%s\n' "${out[@]}" | awk 'NF' | sort -u
+}
+
+# Map a list of paths (stdin, one per line) to domains by owning glob, then add
+# dependents. Unattributed paths are printed and routed to `tooling`, never
+# dropped.
+domains_for_files() {
+  local list=() unknown=() f d matched
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    matched=0
+    for d in "${ALL_DOMAINS[@]}"; do
+      if owns "$d" "$f"; then
+        list+=("$d")
+        matched=1
+        break
+      fi
+    done
+    [[ $matched -eq 0 ]] && unknown+=("$f")
+  done
+  if ((${#unknown[@]})); then
+    echo "Unattributed paths (routed to tooling):" >&2
+    printf '  %s\n' "${unknown[@]}" >&2
+    list+=(tooling)
+  fi
+  ((${#list[@]})) || return 0
+  with_dependents "${list[@]}"
+}
+
+map_changed() {
+  local files rc
+  files="$(changed_files)"
+  rc=$?
+  ((rc == 0)) || return "$rc"
+  printf '%s\n' "$files" | domains_for_files
+}
+
+# `backend/data/factors/tape.py` -> `backend.data.factors.tape`; a package
+# `__init__.py` maps to the package itself.
+dotted_module() {
+  local path="${1#./}"
+  path="${path%.py}"
+  path="${path%/__init__}"
+  printf '%s' "${path//\//.}"
+}
+
+# Select the domains whose tests import a module, unioned with dependents. When
+# no test imports it, fall back to the owning-glob mapping and say so. The first
+# line of stdout is the rule that fired (`module-import` / `domain-fallback`);
+# the remaining lines are the domains.
+module_domains() {
+  local path="$1" dotted hit domain d
+  local hits=() list=()
+  dotted="$(dotted_module "$path")"
+  mapfile -t hits < <(grep -rlF --include='*.py' -- "$dotted" tests/ 2>/dev/null || true)
+  for hit in "${hits[@]}"; do
+    [[ -z "$hit" ]] && continue
+    domain="${hit#tests/}"
+    domain="${domain%%/*}"
+    for d in "${ALL_DOMAINS[@]}"; do
+      if [[ "$d" == "$domain" ]]; then
+        list+=("$d")
+        break
+      fi
+    done
+  done
+  if ((${#list[@]} == 0)); then
+    echo "domain-fallback"
+    printf '%s\n' "$path" | domains_for_files
+    return 0
+  fi
+  echo "module-import"
+  with_dependents "${list[@]}"
 }
 
 # Roots the Playwright runner scans for specs. `frontend/e2e` is what the runner
@@ -103,36 +241,13 @@ e2e_toolchain_present() {
   return 0
 }
 
-map_changed() {
-  local files
-  files="$(changed_files)"
-  local list=()
-  local unknown=()
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
-    local matched=0
-    for d in "${ALL_DOMAINS[@]}"; do
-      if owns "$d" "$f"; then
-        list+=("$d")
-        matched=1
-        break
-      fi
-    done
-    [[ $matched -eq 0 ]] && unknown+=("$f")
-  done <<< "$files"
-  if ((${#unknown[@]})); then
-    echo "Unattributed paths (routed to tooling):" >&2
-    printf '  %s\n' "${unknown[@]}" >&2
-    list+=(tooling)
-  fi
-  # add transitive dependents
-  local out=("${list[@]}")
-  for d in "${list[@]}"; do
-    for dep in $(dependents "$d"); do
-      out+=("$dep")
-    done
-  done
-  printf '%s\n' "${out[@]}" | awk 'NF' | sort -u
+# One pytest invocation for a domain directory. `--jobs` is appended last; when
+# it was not requested no `-n` flag is passed at all (the pre-xdist behaviour).
+pytest_domain() {
+  local dir="$1"
+  shift
+  (uv run pytest "$dir" "$@" ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || return 1
+  return 0
 }
 
 run_domain() {
@@ -185,18 +300,18 @@ run_domain() {
       fi
       if [[ -d "tests/tooling" ]] && find "tests/tooling" -name 'test_*.py' -o -name '*_test.py' | grep -q .; then
         if [[ $FAST -eq 1 ]]; then
-          (uv run pytest "tests/tooling" -q -x --no-header -m 'not slow') || failed=1
+          pytest_domain "tests/tooling" -q -x --no-header -m 'not slow' || failed=1
         else
-          (uv run pytest "tests/tooling" -q) || failed=1
+          pytest_domain "tests/tooling" -q || failed=1
         fi
       fi
       ;;
     *)
       if [[ -d "tests/$domain" ]] && find "tests/$domain" -name 'test_*.py' -o -name '*_test.py' | grep -q .; then
         if [[ $FAST -eq 1 ]]; then
-          (uv run pytest "tests/$domain" -q -x --no-header -m 'not slow') || failed=1
+          pytest_domain "tests/$domain" -q -x --no-header -m 'not slow' || failed=1
         else
-          (uv run pytest "tests/$domain" -q) || failed=1
+          pytest_domain "tests/$domain" -q || failed=1
         fi
       else
         echo "   BLOCKED: no tests found for domain '$domain'"
@@ -215,15 +330,38 @@ run_domain() {
 
 case "$MODE" in
   changed)
-    mapfile -t SELECTED < <(map_changed)
+    CHANGED_OUT="$(changed_files)"
+    CHANGED_RC=$?
+    if ((CHANGED_RC != 0)); then
+      exit 2
+    fi
+    mapfile -t CHANGED_PATHS <<< "$CHANGED_OUT"
+    echo "== changed paths (--since $SINCE):"
+    printed=0
+    for f in ${CHANGED_PATHS[@]+"${CHANGED_PATHS[@]}"}; do
+      [[ -n "$f" ]] || continue
+      echo "  $f"
+      printed=1
+    done
+    [[ $printed -eq 1 ]] || echo "  (none)"
+    mapfile -t SELECTED < <(printf '%s\n' "${CHANGED_PATHS[@]}" | domains_for_files)
     echo "Domains for changed paths: ${SELECTED[*]:-none}"
+    ;;
+  module)
+    MODULE_OUT="$(module_domains "$MODULE_PATH")"
+    MODULE_RULE="${MODULE_OUT%%$'\n'*}"
+    mapfile -t SELECTED < <(printf '%s\n' "$MODULE_OUT" | tail -n +2)
+    echo "== module $MODULE_PATH (rule: $MODULE_RULE)"
+    echo "Domains for module: ${SELECTED[*]:-none}"
     ;;
   all)
     SELECTED=("${ALL_DOMAINS[@]}")
     ;;
 esac
 
-[[ ${#SELECTED[@]} -gt 0 ]] || { echo "nothing to run"; exit 0; }
+[[ ${#SELECTED[@]} -gt 0 ]] || { echo "nothing to run: no domain selected (see the mapping above)"; exit 0; }
+
+[[ -z "$JOBS" ]] || echo "== pytest parallelism: -n $JOBS"
 
 STATUS=0
 PASSED=()

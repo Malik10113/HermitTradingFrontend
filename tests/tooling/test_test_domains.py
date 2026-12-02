@@ -206,3 +206,207 @@ def test_summary_keys_stay_append_only(tmp_path):
     line = next(l for l in result.stdout.splitlines() if l.startswith("== summary:"))
     keys = [part.partition("=")[0] for part in line.removeprefix("== summary: ").split("; ")]
     assert keys == ["passed", "blocked", "failed", "skipped"]
+
+
+# ---------------------------------------------------------------------------
+# `--changed` / `--module` / `--jobs` (D2 + D3).
+#
+# The regression these pin: `--changed` used to diff HEAD against the worktree,
+# so after a commit on a topic branch it printed nothing and exited 0 ("nothing
+# to run" = false green). It now diffs the merge-base of `--since` (default
+# `origin/master`) and HEAD.
+# ---------------------------------------------------------------------------
+
+SELECTED_PREFIX = "Domains for changed paths:"
+MODULE_PREFIX = "Domains for module:"
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=test",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _make_repo(tmp_path: Path) -> Path:
+    """A throwaway git repo: one commit on `master`, released to `HTF_REPO_ROOT`."""
+    repo = tmp_path / "repo"
+    (repo / "backend" / "data" / "factors").mkdir(parents=True)
+    (repo / "backend" / "data" / "factors" / "tape.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "README.md").write_text("fixture repo\n", encoding="utf-8")
+    _git(repo, "init", "-b", "master")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    return repo
+
+
+def _fake_uv(tmp_path: Path) -> tuple[Path, Path]:
+    """A PATH shim that records each `uv` argv line instead of running pytest.
+
+    The selection/mapping logic is what these tests exercise; running the real
+    suite inside a throwaway repo would need a full uv project and the real
+    backend. The shim fails nothing, so a selected domain reports `passed`.
+    """
+    log = tmp_path / "uv-calls.log"
+    log.write_text("", encoding="utf-8")
+    shim = tmp_path / "bin"
+    shim.mkdir(exist_ok=True)
+    fake = shim / "uv"
+    fake.write_text(
+        '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$HTF_UV_LOG"\nexit 0\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    return shim, log
+
+
+def _sandbox_env(repo: Path, tmp_path: Path) -> tuple[dict[str, str], Path]:
+    shim, log = _fake_uv(tmp_path)
+    env = os.environ.copy()
+    env.pop("HTF_E2E", None)
+    env.pop("HTF_E2E_SPEC_DIRS", None)
+    env["HTF_REPO_ROOT"] = str(repo)
+    env["PATH"] = f"{shim}{os.pathsep}{env['PATH']}"
+    env["HTF_UV_LOG"] = str(log)
+    return env, log
+
+
+def _selected(stdout: str, prefix: str) -> list[str]:
+    line = next(candidate for candidate in stdout.splitlines() if candidate.startswith(prefix))
+    value = line.split(":", 1)[1].strip()
+    return [] if value in ("", "none") else value.split()
+
+
+def test_changed_sees_a_commit_on_a_topic_branch(tmp_path):
+    """Regression pin: a committed change used to select nothing (false green)."""
+    repo = _make_repo(tmp_path)
+    env, log = _sandbox_env(repo, tmp_path)
+
+    _git(repo, "switch", "-c", "topic")
+    (repo / "backend" / "data" / "probe.py").write_text("X = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "probe")
+
+    # The old probe (`git diff --name-only HEAD`) is blind to this commit.
+    assert _git(repo, "diff", "--name-only", "HEAD").stdout.strip() == ""
+
+    result = _run("--changed", "--since", "master", env=env)
+
+    selected = _selected(result.stdout, SELECTED_PREFIX)
+    assert {"data", "indicators", "engine", "api", "e2e"} <= set(selected)
+    assert "backend/data/probe.py" in result.stdout
+    assert "nothing to run" not in result.stdout
+    assert log.exists()
+
+
+def test_changed_without_a_base_ref_is_exit_2(tmp_path):
+    """An unresolvable `--since` is bad usage, never an empty selection."""
+    result = _run("--changed", "--since", "no-such-ref")
+
+    assert result.returncode == 2
+    assert "cannot resolve --since ref: no-such-ref" in result.stderr
+    assert "== summary:" not in result.stdout
+
+
+def test_jobs_rejects_non_positive_and_junk(tmp_path):
+    repo = _make_repo(tmp_path)
+    env, _log = _sandbox_env(repo, tmp_path)
+
+    for bad in ("0", "-1", "many", "1x", "auto "):
+        result = _run("--domain", "tooling", "--jobs", bad, env=env)
+        assert result.returncode == 2, bad
+        assert f"invalid --jobs: {bad}" in result.stderr, bad
+
+
+def test_jobs_defaults_to_no_xdist_flag(tmp_path):
+    repo = _make_repo(tmp_path)
+    (repo / "tests" / "tooling").mkdir(parents=True)
+    (repo / "tests" / "tooling" / "test_probe.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    env, log = _sandbox_env(repo, tmp_path)
+
+    result = _run("--domain", "tooling", env=env)
+
+    assert result.returncode == 0
+    argv = log.read_text(encoding="utf-8").split("\n")[0]
+    assert "pytest" in argv
+    assert "tests/tooling" in argv
+    assert "-n" not in argv.split()
+
+
+def test_jobs_auto_and_n_pass_the_xdist_flag(tmp_path):
+    repo = _make_repo(tmp_path)
+    (repo / "tests" / "tooling").mkdir(parents=True)
+    (repo / "tests" / "tooling" / "test_probe.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    env, log = _sandbox_env(repo, tmp_path)
+
+    assert _run("--domain", "tooling", "--jobs", "auto", env=env).returncode == 0
+    assert "-n auto" in log.read_text(encoding="utf-8")
+
+    log.write_text("", encoding="utf-8")
+    assert _run("--domain", "tooling", "--jobs", "2", env=env).returncode == 0
+    assert "-n 2" in log.read_text(encoding="utf-8")
+
+
+def test_module_mapping_uses_importing_tests(tmp_path):
+    """`tests/data/test_tape.py` imports the module, so `data` is selected."""
+    repo = _make_repo(tmp_path)
+    (repo / "tests" / "data").mkdir(parents=True)
+    (repo / "tests" / "data" / "test_tape.py").write_text(
+        "from backend.data.factors.tape import VALUE\n\n\ndef test_value():\n    assert VALUE == 1\n",
+        encoding="utf-8",
+    )
+    env, log = _sandbox_env(repo, tmp_path)
+
+    result = _run("--module", "backend/data/factors/tape.py", env=env)
+
+    # The tmp repo only ships `tests/data`; dependent domains have no tests and
+    # are therefore blocked, which is correct (exit 2). What matters is that
+    # `data` was selected through the import scan and that pytest ran there.
+    assert "rule: module-import" in result.stdout
+    assert "data" in _selected(result.stdout, MODULE_PREFIX)
+    assert _summary(result.stdout)["passed"] == ["data"]
+    assert "tests/data" in log.read_text(encoding="utf-8")
+
+
+def test_module_mapping_falls_back_to_owning_glob(tmp_path):
+    """No test imports the module, so the owning glob decides and says so."""
+    repo = _make_repo(tmp_path)
+    env, _log = _sandbox_env(repo, tmp_path)
+    (repo / "backend" / "data" / "orphan.py").write_text("Y = 2\n", encoding="utf-8")
+
+    result = _run("--module", "backend/data/orphan.py", env=env)
+
+    assert "rule: domain-fallback" in result.stdout
+    assert "data" in _selected(result.stdout, MODULE_PREFIX)
+
+
+def test_module_mapping_on_a_real_checkout_file(tmp_path):
+    """`backend/data/factors/tape.py` maps to `data` through real imports."""
+    env, log = _sandbox_env(Path(ROOT), tmp_path)
+    env.pop("HTF_REPO_ROOT", None)  # default root: this checkout
+    env.setdefault("HTF_UV_LOG", str(log))
+
+    assert (Path(ROOT) / "tests" / "data" / "test_factors_tape.py").is_file()
+
+    result = _run("--module", "backend/data/factors/tape.py", env=env)
+
+    assert "rule: module-import" in result.stdout
+    assert "data" in _selected(result.stdout, MODULE_PREFIX)
+    assert "tests/data" in log.read_text(encoding="utf-8")

@@ -60,6 +60,41 @@ selected check is blocked). The final summary lists
 `passed=...; blocked=...; failed=...; skipped=...`; a `skipped` domain is never
 a pass.
 
+## Minimal per-edit run: `scripts/dev_check.sh`
+
+Domain scoping is the floor; when only one module changed, run its own tests:
+
+```bash
+scripts/dev_check.sh backend/data/factors/tape.py
+scripts/dev_check.sh --since origin/master
+scripts/dev_check.sh --since origin/master tests/api/test_factors_api.py
+```
+
+File-level reverse dependencies, then one `uv run pytest <files…> -x -q --lf`.
+For each touched `.py` file it takes the public symbols from
+`trail skeleton --json`, asks `trail callers --json` for each and keeps the hits
+under `tests/` (an ambiguous name is scoped to the file that defines it). The
+dotted-module import scan (`backend/data/factors/tape.py` →
+`backend.data.factors.tape`, plus `from <package> import …` users) is always
+unioned in, so a test that merely imports the module is never lost. A touched
+test file selects itself. Results are deduped; a bare directory is never passed
+to pytest.
+
+The default touched set is the merge-base diff of `--since` (default
+`origin/master`) plus untracked files, exactly as `--changed` computes it. A
+non-`.py` path, or a selection that resolves to no test file, delegates to
+`scripts/test_domains.sh --module <path>`; if that also has nothing, the script
+says `nothing to run` and exits `0`.
+
+Exit codes: `0` all passed, nothing to run, or pytest `5` (no tests collected —
+reported, never silently green); `1` a test failed; `2` bad usage, an
+unresolvable `--since`, or `trail` missing/stale. A stale graph is an error, not
+a reason to run the full suite.
+
+Hooks (both test-only): `HTF_REPO_ROOT` overrides the checkout; `HTF_TRAIL_BIN`
+points at another `trail` (a PATH shim works too), so the harness needs no real
+graph.
+
 ## Domains
 
 | Domain | Tests | Owns | Depends on |

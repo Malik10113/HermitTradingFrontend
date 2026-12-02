@@ -24,6 +24,11 @@ Conventions
 * The hash is taken over the canonical form (:func:`canonicalise_preregistration`)
   so key order and whitespace in the file do not change the identity of the
   registration, but any semantic edit does.
+* The ``evaluation`` block may also carry ``window_mode`` and
+  ``outcome_months``.  A document that omits both is the contiguous window
+  mode, which is what the first registration used; ``next_trading`` names the
+  outcome months of a decision month whose calendar window spans a structural
+  gap.
 * The ``reference`` block is registered too: the null distribution the verdict
   reads its p-values from (Student-t, ``df = n_minus_1``) is part of the frozen
   contract, because switching the tail after seeing a t-statistic is a
@@ -80,6 +85,10 @@ _HYPOTHESIS_KEYS = (
 )
 
 _EVALUATION_KEYS = ("holdout_month_ends",)
+# Optional evaluation keys: a v2 document written before the gap-aware window
+# existed carries neither, and must keep validating unchanged.
+_EVALUATION_OPTIONAL_KEYS = ("window_mode", "outcome_months")
+_WINDOW_MODES = frozenset({"contiguous", "next_trading"})
 _MULTIPLICITY_KEYS = ("family", "method", "alpha")
 _OVERLAP_KEYS = ("method", "lag")
 _REFERENCE_KEYS = ("distribution", "df")
@@ -114,16 +123,32 @@ def _require_mapping(value: Any, path: str) -> Mapping[str, Any]:
     return value
 
 
-def _check_keys(obj: Mapping[str, Any], expected: Sequence[str], path: str) -> None:
+def _join(path: str, key: str) -> str:
+    return f"{path}.{key}" if path else str(key)
+
+
+def _check_keys(
+    obj: Mapping[str, Any],
+    expected: Sequence[str],
+    path: str,
+    *,
+    optional: Sequence[str] = (),
+) -> None:
+    """Reject unknown fields and missing required ones.
+
+    ``optional`` names fields that may be present but need not be.  Only the
+    evaluation block uses it: ``window_mode`` and ``outcome_months`` were added
+    to schema v2 after the first registration was frozen.
+    """
+
     expected_set = set(expected)
+    optional_set = set(optional)
     for key in obj:
-        if key not in expected_set:
-            raise _error(f"{path}.{key}" if path else str(key), "unknown field")
+        if key not in expected_set and key not in optional_set:
+            raise _error(_join(path, key), "unknown field")
     for key in expected:
         if key not in obj:
-            raise _error(
-                f"{path}.{key}" if path else str(key), "missing required field"
-            )
+            raise _error(_join(path, key), "missing required field")
 
 
 def _require_str(value: Any, path: str, *, non_empty: bool = True) -> str:
@@ -161,6 +186,23 @@ def _reject_constant(token: str) -> Any:
     )
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build one JSON object, refusing a repeated key.
+
+    ``json`` keeps the last value for a duplicated key, which would let a
+    document mean something other than what it prints.  A frozen registration
+    cannot afford that ambiguity, and the ``outcome_months`` mapping is
+    keyed by month label, so it is checked here as well as in the validator.
+    """
+
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise PreregistrationError(f"document: duplicate key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def load_preregistration(path: Path | str) -> dict[str, Any]:
     """Read and shape-check a pre-registration document.
 
@@ -172,7 +214,11 @@ def load_preregistration(path: Path | str) -> dict[str, Any]:
 
     text = Path(path).read_text(encoding="utf-8")
     try:
-        spec = json.loads(text, parse_constant=_reject_constant)
+        spec = json.loads(
+            text,
+            parse_constant=_reject_constant,
+            object_pairs_hook=_no_duplicate_keys,
+        )
     except json.JSONDecodeError as exc:
         raise PreregistrationError(f"document: malformed JSON ({exc})") from exc
     if not isinstance(spec, dict):
@@ -217,7 +263,7 @@ def validate_preregistration(
     _validate_hypotheses(spec["hypotheses"], allowed)
 
     family_names = {h["family"] for h in spec["hypotheses"]}
-    _validate_evaluation(spec["evaluation"])
+    _validate_evaluation(spec["evaluation"], spec["hypotheses"])
     _validate_multiplicity(spec["multiplicity"], family_names)
     _validate_overlap(spec["overlap"])
     _validate_reference(spec["reference"])
@@ -279,9 +325,15 @@ def _validate_hypotheses(value: Any, allowed: frozenset[str] | None) -> None:
         _require_str(entry["family"], f"{path}.family")
 
 
-def _validate_evaluation(value: Any) -> None:
+def _month_key(label: str) -> tuple[int, int]:
+    return (int(label[:4]), int(label[5:]))
+
+
+def _validate_evaluation(value: Any, hypotheses: Sequence[Any]) -> None:
     value = _require_mapping(value, "evaluation")
-    _check_keys(value, _EVALUATION_KEYS, "evaluation")
+    _check_keys(
+        value, _EVALUATION_KEYS, "evaluation", optional=_EVALUATION_OPTIONAL_KEYS
+    )
 
     months = value["holdout_month_ends"]
     path = "evaluation.holdout_month_ends"
@@ -301,10 +353,123 @@ def _validate_evaluation(value: Any) -> None:
         if month in seen:
             raise _error(item_path, f"duplicate month {month!r}")
         seen.add(month)
-        key = (int(month[:4]), int(month[5:]))
+        key = _month_key(month)
         if previous is not None and key <= previous:
             raise _error(item_path, "months must be strictly increasing")
         previous = key
+
+    window_mode = _require_str(
+        value.get("window_mode", "contiguous"), "evaluation.window_mode"
+    )
+    if window_mode not in _WINDOW_MODES:
+        raise _error(
+            "evaluation.window_mode",
+            f"expected one of {sorted(_WINDOW_MODES)}, got {window_mode!r}",
+        )
+    _validate_outcome_months(
+        value.get("outcome_months"), window_mode, tuple(months), hypotheses
+    )
+
+
+def _primary_horizon(hypotheses: Sequence[Any]) -> int:
+    """The single ``horizon_months`` shared by the primary hypotheses."""
+
+    horizons = {
+        entry["horizon_months"]
+        for entry in hypotheses
+        if isinstance(entry, Mapping) and entry.get("family") == "primary"
+    }
+    if len(horizons) != 1:
+        raise _error(
+            "evaluation.outcome_months",
+            "primary hypotheses must share one horizon_months "
+            f"under window_mode 'next_trading', found {sorted(horizons)}",
+        )
+    return next(iter(horizons))
+
+
+def _validate_outcome_months(
+    raw: Any, window_mode: str, holdout: Sequence[str], hypotheses: Sequence[Any]
+) -> None:
+    """The gap-aware decision → outcome month mapping.
+
+    ``contiguous`` windows need no mapping.  ``next_trading`` windows do: a
+    decision month whose next two calendar months fall in a structural gap
+    names its outcome months explicitly, so the window that was measured is
+    written down rather than inferred.
+    """
+
+    path = "evaluation.outcome_months"
+    if raw is None:
+        raw = {}
+    raw = _require_mapping(raw, path)
+
+    if window_mode == "contiguous":
+        if raw:
+            raise _error(path, "must be absent or empty for window_mode 'contiguous'")
+        return
+
+    if not raw:
+        raise _error(path, "must not be empty for window_mode 'next_trading'")
+
+    horizon = _primary_horizon(hypotheses)
+    registered = set(holdout)
+    seen_keys: set[str] = set()
+
+    for decision, labels in raw.items():
+        key_path = f"{path}.{decision}"
+        if not isinstance(decision, str) or not _MONTH_RE.match(decision):
+            raise _error(
+                key_path, f"expected a YYYY-MM decision month, got {decision!r}"
+            )
+        if decision in seen_keys:
+            raise _error(key_path, f"duplicate decision month {decision!r}")
+        seen_keys.add(decision)
+        if decision not in registered:
+            raise _error(
+                key_path, "decision month is not a registered holdout month end"
+            )
+        if not isinstance(labels, (list, tuple)):
+            raise _error(
+                key_path,
+                f"expected a list of YYYY-MM outcome months, got {type(labels).__name__}",
+            )
+        if not labels:
+            raise _error(key_path, "must not be empty")
+        if len(labels) != horizon:
+            raise _error(
+                key_path,
+                f"expected {horizon} outcome months for horizon_months={horizon}, "
+                f"got {len(labels)}",
+            )
+
+        decision_key = _month_key(decision)
+        previous: tuple[int, int] | None = None
+        seen_labels: set[str] = set()
+        for index, label in enumerate(labels):
+            label_path = f"{key_path}[{index}]"
+            if not isinstance(label, str):
+                raise _error(
+                    label_path, f"expected a YYYY-MM string, got {type(label).__name__}"
+                )
+            if not _MONTH_RE.match(label):
+                raise _error(label_path, f"expected YYYY-MM, got {label!r}")
+            if label in seen_labels:
+                raise _error(label_path, f"duplicate outcome month {label!r}")
+            seen_labels.add(label)
+            label_key = _month_key(label)
+            if label_key <= decision_key:
+                raise _error(
+                    label_path,
+                    f"outcome month {label!r} must be strictly after "
+                    f"decision month {decision!r}",
+                )
+            if previous is not None and label_key <= previous:
+                raise _error(
+                    label_path,
+                    f"outcome month {label!r} does not follow the previous label",
+                )
+            previous = label_key
 
 
 def _validate_multiplicity(value: Any, family_names: set[str]) -> None:

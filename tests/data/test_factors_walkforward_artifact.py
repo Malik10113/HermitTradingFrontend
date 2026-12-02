@@ -46,6 +46,8 @@ HYPOTHESIS_KEYS = {
     "p_raw",
     "p_adjusted",
     "reject",
+    "power",
+    "mde_pp",
     "outcome",
     "reason",
 }
@@ -59,6 +61,9 @@ VERDICT_KEYS = {
     "family",
     "family_size",
     "n_evaluable",
+    "window_mode",
+    "trading_months",
+    "excluded_months",
     "holdout_month_ends",
     "evaluated_month_ends",
     "missing_forward_month_ends",
@@ -188,6 +193,99 @@ def test_holdout_suffix_problem_rejects_a_block_that_is_not_the_tail(
     assert "not a suffix" in message
 
 
+GAP_MONTHS = [
+    "2024-11",
+    "2024-12",
+    "2025-01",
+    "2025-02",
+    "2025-03",
+    "2025-04",
+    "2025-08",
+    "2025-09",
+    "2025-10",
+    "2025-11",
+    "2025-12",
+    "2026-01",
+    "2026-02",
+    "2026-03",
+    "2026-04",
+    "2026-05",
+    "2026-08",
+]
+GAP_EXCLUDED = [
+    "2024-10",
+    "2025-05",
+    "2025-06",
+    "2025-07",
+    "2026-06",
+    "2026-07",
+    "2026-09",
+    "2026-10",
+]
+
+
+def _gap_spec_document() -> dict:
+    """The v2-shaped registration: 17 decision months over a two-month gap window."""
+
+    document = _spec_document(GAP_MONTHS)
+    document["evaluation"].update(
+        {
+            "window_mode": "next_trading",
+            "outcome_months": {"2026-05": ["2026-08", "2026-09"]},
+            "excluded_months": list(GAP_EXCLUDED),
+        }
+    )
+    for hypothesis in document["hypotheses"]:
+        hypothesis["horizon_months"] = 2
+    return document
+
+
+def _gap_suffix_document(*, outcome: str = "2026-09") -> dict:
+    """A registration whose decision months end one month before its outcome."""
+
+    document = _spec_document(["2026-07", "2026-08"])
+    document["evaluation"].update(
+        {
+            "window_mode": "next_trading",
+            "outcome_months": {"2026-07": [outcome]},
+            "excluded_months": ["2026-06", "2026-10"],
+        }
+    )
+    return document
+
+
+def test_holdout_suffix_problem_accepts_a_gap_aware_tail(script) -> None:
+    document = _gap_suffix_document()
+    months = ["2026-05", "2026-06", "2026-07", "2026-08", "2026-09", "2026-10"]
+
+    assert script.holdout_suffix_problem(document, months) is None
+
+    # A panel month after the last accounted-for label must be excluded.
+    message = script.holdout_suffix_problem(document, months + ["2026-11"])
+    assert message is not None
+    assert "2026-11" in message
+
+    # An interior month the registration never names is not a gap it covered.
+    unexplained = _gap_suffix_document(outcome="2026-11")
+    message = script.holdout_suffix_problem(
+        unexplained,
+        ["2026-05", "2026-06", "2026-07", "2026-08", "2026-09", "2026-10"],
+    )
+    assert message is not None
+    assert "2026-09" in message
+
+
+def test_holdout_suffix_problem_keeps_the_contiguous_rule(script) -> None:
+    document = _gap_suffix_document()
+    document["evaluation"] = {"holdout_month_ends": ["2026-08"]}
+
+    assert script.holdout_suffix_problem(document, ["2026-07", "2026-08"]) is None
+    message = script.holdout_suffix_problem(document, ["2026-08", "2026-09"])
+    assert message is not None
+    assert "not a suffix" in message
+
+
+
 def test_repo_relative_path_keeps_an_outside_path_as_given(script) -> None:
     assert (
         script.repo_relative_path(str(SPEC_PATH))
@@ -311,6 +409,8 @@ def test_verdict_is_not_evaluable_below_the_minimum_shared_months(script, spec) 
     assert a2["p_adjusted"] is None
     assert a2["reject"] is None
     assert a2["mean_diff_pp"] is None
+    assert a2["power"] is None
+    assert a2["mde_pp"] is None
     assert a2["reason"] == "fewer than 6 shared holdout months"
 
     assert verdict["summary"] == {
@@ -370,6 +470,62 @@ def test_verdict_tests_a_family_once_six_months_are_shared(script, spec) -> None
     assert json.loads(text) == verdict
     for word in ("works", "profitable", "tradeable", "should be traded"):
         assert word not in text.lower()
+
+
+def test_verdict_reports_the_gap_aware_window_and_power(script) -> None:
+    document = _gap_spec_document()
+    months = list(GAP_MONTHS)
+    frame = _forward_frame(
+        {
+            "a2_scalable_sharp": [0.10 + 0.02 * (index % 3) for index in range(len(months))],
+            "active_10k": [0.05] * len(months),
+        },
+        months,
+    )
+    verdict = script.verdict_block(document, frame)
+
+    assert set(verdict) == VERDICT_KEYS
+    assert verdict["window_mode"] == "next_trading"
+    assert verdict["trading_months"] == months
+    assert "2026-05" in verdict["trading_months"]
+    assert verdict["excluded_months"] == GAP_EXCLUDED
+    assert verdict["evaluated_month_ends"] == months
+
+    a2 = verdict["hypotheses"][0]
+    assert set(a2) == HYPOTHESIS_KEYS
+    assert a2["outcome"] in {"reject_null", "fail_to_reject"}
+    # 17 paired months, a non-zero spread: power and MDE are numbers, and the
+    # MDE is in percentage points of the same ROI metric mean_diff_pp reports.
+    assert a2["power"] is not None
+    assert 0.0 <= a2["power"] <= 1.0
+    assert a2["mde_pp"] is not None
+    assert a2["mde_pp"] > 0.0
+
+    # A3 has no row, so its hypothesis cannot support a power statement.
+    a3 = verdict["hypotheses"][1]
+    assert a3["outcome"] == "not_evaluable"
+    assert a3["power"] is None
+    assert a3["mde_pp"] is None
+
+    text = json.dumps(verdict, allow_nan=False)
+    assert json.loads(text) == verdict
+
+
+def test_verdict_keeps_the_contiguous_default_when_unregistered(script) -> None:
+    months = [f"2026-0{index}" for index in range(1, 8)]
+    document = _spec_document(months)
+    frame = _forward_frame(
+        {
+            "a2_scalable_sharp": [0.10 + 0.01 * index for index in range(len(months))],
+            "active_10k": [0.05] * len(months),
+        },
+        months,
+    )
+    verdict = script.verdict_block(document, frame)
+
+    assert verdict["window_mode"] == "contiguous"
+    assert verdict["trading_months"] == months
+    assert verdict["excluded_months"] == []
 
 
 def test_verdict_doubles_a_small_p_value_over_the_registered_family(script, spec) -> None:
@@ -599,6 +755,10 @@ def test_main_writes_the_registered_and_seasonal_blocks(
     assert code == 0
     assert captured["decision_delay_days"] == 0
     assert captured["horizon_months"] == 1
+    # A registration without a window_mode keeps the calendar rule and threads
+    # it through unchanged; the runner adds no CLI flag of its own.
+    assert captured["window_mode"] == "contiguous"
+    assert captured["outcome_months"] is None
     artifact = json.loads(output.read_text())
 
     # The delay is recorded for unregistered runs too: it changes what the
@@ -615,6 +775,9 @@ def test_main_writes_the_registered_and_seasonal_blocks(
     assert set(verdict) == VERDICT_KEYS
     assert verdict["holdout_month_ends"] == months
     assert verdict["evaluated_month_ends"] == months
+    assert verdict["window_mode"] == "contiguous"
+    assert verdict["trading_months"] == months
+    assert verdict["excluded_months"] == []
     assert verdict["family_size"] == 2
     assert verdict["summary"] == {
         "rejected": 0,
@@ -636,6 +799,98 @@ def test_main_writes_the_registered_and_seasonal_blocks(
     assert seasonal["per_cohort"]["a2_scalable_sharp"]["summer_thin_months"] == []
 
     json.dumps(artifact, allow_nan=False)
+
+
+def test_main_threads_the_gap_aware_window_into_forward_returns(
+    script, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    months = ["2026-06", "2026-07", "2026-08"]
+    document = _gap_suffix_document()
+    spec_path = tmp_path / "preregistration.json"
+    spec_path.write_text(json.dumps(document))
+
+    panel = pl.DataFrame(
+        {
+            "wallet": ["W001", "W002", "W003"],
+            "month": list(months),
+            "data_version": ["sha256:fixture"] * len(months),
+        }
+    )
+    forward = _artifact_forward_frame(["2026-07", "2026-08"])
+    captured: dict = {}
+
+    def fake_forward(frame, *args, **kwargs) -> pl.DataFrame:
+        captured.update(kwargs)
+        return forward
+
+    monkeypatch.setattr(script, "build_wallet_month_panel", lambda **kw: panel)
+    monkeypatch.setattr(script, "forward_returns", fake_forward)
+
+    output = tmp_path / "trader_walkforward.json"
+    code = script.main(
+        [
+            "--preregistration",
+            str(spec_path),
+            "--horizon-months",
+            "1",
+            "--decision-delay-days",
+            "0",
+            "--n-boot",
+            "20",
+            "--output",
+            str(output),
+            "--panel-cache",
+            str(tmp_path / "panel.parquet"),
+        ]
+    )
+
+    assert code == 0
+    assert captured["window_mode"] == "next_trading"
+    assert captured["outcome_months"] == {"2026-07": ["2026-09"]}
+
+    verdict = json.loads(output.read_text())["verdict"]
+    assert verdict["window_mode"] == "next_trading"
+    assert verdict["trading_months"] == ["2026-07", "2026-08"]
+    assert verdict["excluded_months"] == ["2026-06", "2026-10"]
+    assert verdict["holdout_month_ends"] == ["2026-07", "2026-08"]
+
+
+def test_main_refuses_a_gap_registration_the_panel_does_not_cover(
+    script, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    document = _gap_suffix_document()
+    spec_path = tmp_path / "preregistration.json"
+    spec_path.write_text(json.dumps(document))
+
+    panel = pl.DataFrame(
+        {
+            "wallet": ["W001", "W002", "W003", "W004"],
+            "month": ["2026-06", "2026-07", "2026-08", "2026-11"],
+            "data_version": ["sha256:fixture"] * 4,
+        }
+    )
+    monkeypatch.setattr(script, "build_wallet_month_panel", lambda **kw: panel)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("the holdout guard must run before the forward phase")
+
+    monkeypatch.setattr(script, "forward_returns", boom)
+
+    output = tmp_path / "trader_walkforward.json"
+    code = script.main(
+        [
+            "--preregistration",
+            str(spec_path),
+            "--output",
+            str(output),
+            "--panel-cache",
+            str(tmp_path / "panel.parquet"),
+        ]
+    )
+
+    assert code == 2
+    assert "2026-11" in capsys.readouterr().err
+    assert not output.exists()
 
 
 def test_main_refuses_a_panel_whose_months_do_not_end_with_the_holdout(

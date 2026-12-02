@@ -90,7 +90,9 @@ from backend.data.factors.walkforward_stats import (  # noqa: E402
     clustered_bootstrap_ci,
     concentration_stats,
     newey_west_paired_t,
+    paired_mde_pp,
     paired_month_uplift,
+    paired_power,
     student_t_two_sided_p,
 )
 
@@ -496,6 +498,17 @@ def spec_run_mismatch(
     return None
 
 
+def _registered_outcome_labels(spec: dict) -> list[str]:
+    """Every ``YYYY-MM`` label the registration names as a window's outcome."""
+
+    evaluation = spec.get("evaluation") or {}
+    mapping = evaluation.get("outcome_months") or {}
+    labels: list[str] = []
+    for months in mapping.values():
+        labels.extend(str(label) for label in months)
+    return labels
+
+
 def holdout_suffix_problem(spec: dict, months: Sequence[str]) -> str | None:
     """Why the registered holdout months are not a suffix of the panel months.
 
@@ -503,6 +516,16 @@ def holdout_suffix_problem(spec: dict, months: Sequence[str]) -> str | None:
     skipped a month in the middle would let a later month be summarised as if
     it were part of a contiguous out-of-sample window, and a registered month
     the panel never produced cannot be evaluated at all.
+
+    A ``window_mode`` of ``"next_trading"`` makes the tail gap-aware: the
+    registered decision months end at the last registered label, but a decision
+    month's forward window can reach a later *outcome* month, so the panel is
+    allowed to walk from ``registered[0]`` through the latest label the
+    registration names — registered, outcome or ``excluded_months``.  Past that
+    point every panel month must be an explicitly excluded one; anything else
+    is a month the registration never accounted for, and the reason names it.
+    ``"contiguous"`` (and any document without the field) keeps the plain
+    suffix rule.
     """
 
     registered = holdout_month_ends(spec)
@@ -513,12 +536,42 @@ def holdout_suffix_problem(spec: dict, months: Sequence[str]) -> str | None:
             "preregistration holdout month(s) absent from the panel months: "
             + ", ".join(missing)
         )
-    tail = panel_months[-len(registered) :]
-    if tail != registered:
+    evaluation = spec.get("evaluation") or {}
+    window_mode = str(evaluation.get("window_mode", "contiguous"))
+    if window_mode != "next_trading":
+        tail = panel_months[-len(registered) :]
+        if tail != registered:
+            return (
+                "preregistration holdout is not a suffix of the panel months: "
+                f"registered {registered[0]}..{registered[-1]} but the panel ends "
+                f"{panel_months[-1] if panel_months else 'never'}"
+            )
+        return None
+
+    excluded = [str(label) for label in evaluation.get("excluded_months") or []]
+    outcomes = _registered_outcome_labels(spec)
+    span_start = min([*registered, *outcomes], key=str)
+    span_end = max([*registered, *outcomes], key=str)
+    accounted = set(registered) | set(outcomes) | set(excluded)
+    span_problem = [
+        label
+        for label in panel_months
+        if span_start <= label <= span_end and label not in accounted
+    ]
+    if span_problem:
         return (
-            "preregistration holdout is not a suffix of the panel months: "
-            f"registered {registered[0]}..{registered[-1]} but the panel ends "
-            f"{panel_months[-1] if panel_months else 'never'}"
+            "preregistration next_trading window covers a panel month that is "
+            "neither registered, an outcome month, nor excluded: "
+            + ", ".join(span_problem)
+        )
+    beyond = [
+        label for label in panel_months if label > span_end and label not in set(excluded)
+    ]
+    if beyond:
+        return (
+            "preregistration next_trading holdout ends at "
+            f"{span_end} but later panel month(s) are not excluded: "
+            + ", ".join(beyond)
         )
     return None
 
@@ -597,6 +650,31 @@ def _paired_differences(
     return differences, months, None
 
 
+def _power_fields(
+    differences: Sequence[float], *, alpha: float
+) -> dict[str, float | None]:
+    """Power and minimum detectable effect of one paired month sample.
+
+    ``alpha`` is the *per-test* threshold (the registered family alpha divided
+    by the registered family size, i.e. the first Holm step), and the
+    differences are the ROI-fraction month differences the verdict tests.  The
+    MDE comes back in percentage points.  A sample that cannot support the
+    statement — fewer than two months, zero spread — reports ``None`` for both,
+    never a placeholder number.
+    """
+
+    count = len(differences)
+    if count < 2:
+        return {"power": None, "mde_pp": None}
+    mean = math.fsum(differences) / count
+    variance = math.fsum((value - mean) ** 2 for value in differences) / (count - 1)
+    sd = math.sqrt(variance) if variance > 0.0 else 0.0
+    return {
+        "power": _finite(paired_power(mean, sd, count, alpha=alpha)),
+        "mde_pp": _finite(paired_mde_pp(mean, sd, count, alpha=alpha)),
+    }
+
+
 def verdict_block(
     spec: dict,
     forward: pl.DataFrame,
@@ -628,6 +706,20 @@ def verdict_block(
     a reason and null inference fields — never a zero, and never a number read
     as a result.  ``family_size`` stays the registered count; ``n_evaluable``
     says how many of them produced a p-value.
+
+    An evaluable hypothesis also carries ``power`` (the two-sided paired t-test
+    power at the first Holm threshold, ``alpha / family_size``) and ``mde_pp``
+    (the smallest paired difference, in percentage points, that sample would
+    have detected with 80% power).  They are ``None`` when the sample cannot
+    support the statement, and they describe the *test*, never a return: an
+    underpowered null is an absence of evidence, not evidence of absence.
+
+    ``window_mode`` is copied from the registration (``"contiguous"`` when the
+    document predates the gap-aware window), ``excluded_months`` is the
+    registered exclusion list (``[]`` when absent) and ``trading_months`` is
+    every ``YYYY-MM`` label the holdout-filtered forward frame carries, so a
+    reader can see which months were actually traded and which were ruled out
+    by rule rather than missing.
     """
 
     family = spec["multiplicity"]["family"]
@@ -635,9 +727,13 @@ def verdict_block(
     method = spec["multiplicity"]["method"]
     alpha = float(spec["multiplicity"]["alpha"])
     lag = int(spec["overlap"]["lag"])
+    evaluation = spec.get("evaluation") or {}
+    window_mode = str(evaluation.get("window_mode", "contiguous"))
+    excluded_months = [str(label) for label in evaluation.get("excluded_months") or []]
     registered = holdout_month_ends(spec)
     registered_set = set(registered)
-    present_labels = set(_month_labels(forward))
+    trading_months = _month_labels(forward)
+    present_labels = set(trading_months)
     evaluated = sorted(
         label for label in present_labels if label in registered_set
     )
@@ -647,6 +743,9 @@ def verdict_block(
         for label in registered
         if label in absent and label not in present_labels
     ]
+    # The first Holm step compares against alpha / m; a power statement made at
+    # the unadjusted 0.05 would describe a test the verdict never runs.
+    per_test_alpha = alpha / len(hypotheses)
 
     entries: list[dict[str, Any]] = []
     correction_input: list[float] = []
@@ -670,6 +769,8 @@ def verdict_block(
             "p_raw": None,
             "p_adjusted": None,
             "reject": None,
+            "power": None,
+            "mde_pp": None,
             "outcome": "not_evaluable",
             "reason": reason,
         }
@@ -706,6 +807,9 @@ def verdict_block(
                             )
                             entry["t_stat"] = t_stat
                             entry["p_raw"] = p_raw
+                            entry.update(
+                                _power_fields(differences, alpha=per_test_alpha)
+                            )
         if entry["p_raw"] is None:
             # Not evaluable still occupies its slot in the registered family:
             # the neutral placeholder keeps the other p-values multiplied by
@@ -738,6 +842,9 @@ def verdict_block(
         "family": family,
         "family_size": len(hypotheses),
         "n_evaluable": n_evaluable,
+        "window_mode": window_mode,
+        "trading_months": trading_months,
+        "excluded_months": excluded_months,
         "holdout_month_ends": registered,
         "evaluated_month_ends": evaluated,
         "missing_forward_month_ends": missing,
@@ -885,6 +992,9 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
         panel_meta_block = panel_meta(panel)
 
     months = sorted(panel["month"].unique().to_list())
+    evaluation = (spec or {}).get("evaluation") or {}
+    window_mode = str(evaluation.get("window_mode", "contiguous"))
+    outcome_months = evaluation.get("outcome_months")
 
     # The registered holdout months can only be checked against the months the
     # tape produced, so the guard runs here — before either phase writes
@@ -923,6 +1033,8 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
         args.tape,
         horizon_months=args.horizon_months,
         decision_delay_days=args.decision_delay_days,
+        window_mode=window_mode,
+        outcome_months=outcome_months,
         settlement_path=args.settlement,
         lifecycle_path=args.lifecycle,
         markets_path=args.markets,
@@ -1120,15 +1232,24 @@ def print_summary(artifact: dict[str, Any]) -> None:
         print(
             f"verdict mode={verdict['mode']} family={verdict['family']} "
             f"method={verdict['method']} alpha={verdict['alpha']} "
+            f"window_mode={verdict['window_mode']} "
+            f"trading_months={len(verdict['trading_months'])} "
             f"rejected={summary['rejected']} failed={summary['failed']} "
             f"not_evaluable={summary['not_evaluable']}"
         )
         for entry in verdict["hypotheses"]:
+            power = (
+                entry["power"] if entry["power"] is not None else "not available"
+            )
+            mde = (
+                entry["mde_pp"] if entry["mde_pp"] is not None else "not available"
+            )
             print(
                 f"verdict {entry['id']}: {entry['outcome']} "
                 f"n_months={entry['n_months']} "
                 f"diff_pp={entry['mean_diff_pp']} t={entry['t_stat']} "
-                f"p_raw={entry['p_raw']} p_adjusted={entry['p_adjusted']}"
+                f"p_raw={entry['p_raw']} p_adjusted={entry['p_adjusted']} "
+                f"power={power} mde_pp={mde}"
                 + (f" reason={entry['reason']}" if entry["reason"] else "")
             )
     peak = rss_mb()

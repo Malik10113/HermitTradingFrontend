@@ -22,7 +22,10 @@ from backend.data.factors.walkforward_stats import (
     clustered_bootstrap_ci,
     concentration_stats,
     newey_west_paired_t,
+    paired_mde_pp,
     paired_month_uplift,
+    paired_power,
+    student_t_quantile,
     student_t_two_sided_p,
 )
 
@@ -738,3 +741,148 @@ def test_student_t_result_is_json_safe(t_stat: float) -> None:
         assert "Infinity" not in encoded
         assert "NaN" not in encoded
         assert json.loads(encoded) == p_value
+
+
+# ---------------------------------------------------------------------------
+# Student-t quantile, power and MDE
+# ---------------------------------------------------------------------------
+
+
+_STUDENT_T_QUANTILES = (
+    (0.975, 16, 2.119905299221255),
+    (0.9875, 16, 2.4728783224615736),
+    (0.80, 16, 0.8646670017982925),
+    (0.995, 4, 4.604094871349996),
+    (0.05, 10, -1.8124611228107335),
+)
+
+
+@pytest.mark.parametrize("p, df, expected", _STUDENT_T_QUANTILES)
+def test_student_t_quantile_matches_hand_computed_points(
+    p: float, df: int, expected: float
+) -> None:
+    assert student_t_quantile(p, df) == pytest.approx(expected, abs=1e-6)
+
+
+def test_student_t_quantile_inverts_the_two_sided_tail() -> None:
+    for df in (1, 3, 6, 16, 30):
+        for probability in (0.60, 0.80, 0.90, 0.975, 0.99):
+            quantile = student_t_quantile(probability, df)
+            tail = student_t_two_sided_p(quantile, df)
+            assert tail is not None
+            # P(|T| >= t_q) = 2 * (1 - p) is exactly what the quantile solves.
+            assert tail == pytest.approx(2.0 * (1.0 - probability), abs=1e-9)
+
+        # Symmetry and the median: t_0.5 = 0, t_p = -t_{1-p}.
+        assert student_t_quantile(0.5, df) == 0.0
+        assert student_t_quantile(0.25, df) == pytest.approx(
+            -student_t_quantile(0.75, df), abs=1e-12
+        )
+
+
+def test_student_t_quantile_is_monotone_in_p() -> None:
+    previous = -math.inf
+    for probability in (0.01, 0.10, 0.25, 0.50, 0.75, 0.90, 0.975, 0.999):
+        quantile = student_t_quantile(probability, 9)
+        assert quantile > previous
+        assert math.isfinite(quantile)
+        previous = quantile
+
+
+def test_student_t_quantile_rejects_invalid_arguments() -> None:
+    for bad_p in (0.0, 1.0, -0.1, 1.5, float("nan"), float("inf"), True, "0.5"):
+        with pytest.raises(WalkforwardStatsError, match="p"):
+            student_t_quantile(bad_p, 10)  # type: ignore[arg-type]
+
+    for bad_df in (0, -1, True, 10.0, 2.5):
+        with pytest.raises(WalkforwardStatsError, match="df"):
+            student_t_quantile(0.975, bad_df)  # type: ignore[arg-type]
+
+
+#: (mean, sd, n, alpha, power, mde_pp) — the registered A2/A3-like samples.
+_POWER_CASES = (
+    (0.5526, 1.0893, 17, 0.025, 0.3515, 88.18),
+    (0.7199, 1.1621, 17, 0.025, 0.5324, 94.07),
+)
+
+
+@pytest.mark.parametrize("mean, sd, n, alpha, expected_power, expected_mde", _POWER_CASES)
+def test_paired_power_and_mde_match_the_hand_computed_values(
+    mean: float,
+    sd: float,
+    n: int,
+    alpha: float,
+    expected_power: float,
+    expected_mde: float,
+) -> None:
+    power = paired_power(mean, sd, n, alpha=alpha)
+    mde = paired_mde_pp(mean, sd, n, alpha=alpha)
+
+    assert power == pytest.approx(expected_power, abs=1e-4)
+    assert mde == pytest.approx(expected_mde, abs=0.02)
+    # The MDE is the effect 80% power could detect: at exactly the MDE the
+    # power statement lands on 0.80 (up to the normal-approximation step the
+    # pinned formula uses for the power integral).
+    at_mde = paired_power(mde / 100.0, sd, n, alpha=alpha)
+    assert at_mde == pytest.approx(0.80, abs=0.01)
+
+
+def test_paired_power_rises_with_the_effect_and_the_sample() -> None:
+    powers = [
+        paired_power(mean, 1.0, 17, alpha=0.025)
+        for mean in (0.0, 0.1, 0.3, 0.6, 1.0)
+    ]
+    assert all(value is not None for value in powers)
+    assert powers == sorted(powers)
+    # A zero effect is the null: its rejection rate is the per-test alpha, up
+    # to the normal-approximation step of the pinned formula.
+    assert 0.0 < powers[0] < 0.05
+
+    # A larger sample can only detect a smaller difference at the same power.
+    mdes = [
+        paired_mde_pp(0.2, 1.0, n, alpha=0.025) for n in (6, 12, 24, 48)
+    ]
+    assert all(value is not None for value in mdes)
+    assert mdes == sorted(mdes, reverse=True)
+
+
+def test_paired_power_and_mde_report_none_for_a_degenerate_sample() -> None:
+    for n in (0, 1):
+        assert paired_power(0.2, 1.0, n, alpha=0.05) is None
+        assert paired_mde_pp(0.2, 1.0, n, alpha=0.05) is None
+
+    assert paired_power(0.2, 0.0, 17, alpha=0.05) is None
+    assert paired_mde_pp(0.2, 0.0, 17, alpha=0.05) is None
+    assert paired_power(0.2, -1.0, 17, alpha=0.05) is None
+    assert paired_mde_pp(0.2, -1.0, 17, alpha=0.05) is None
+
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        assert paired_power(0.2, bad, 17, alpha=0.05) is None
+        assert paired_mde_pp(0.2, bad, 17, alpha=0.05) is None
+        assert paired_power(bad, 1.0, 17, alpha=0.05) is None
+        assert paired_mde_pp(bad, 1.0, 17, alpha=0.05) is None
+
+
+def test_paired_power_and_mde_reject_a_bad_alpha_or_count() -> None:
+    for bad_alpha in (0.0, 1.0, -0.05, 1.2, float("nan")):
+        with pytest.raises(WalkforwardStatsError, match="alpha"):
+            paired_power(0.2, 1.0, 17, alpha=bad_alpha)
+        with pytest.raises(WalkforwardStatsError, match="alpha"):
+            paired_mde_pp(0.2, 1.0, 17, alpha=bad_alpha)
+
+    for bad_n in (True, 17.0, "17"):
+        with pytest.raises(WalkforwardStatsError, match="n"):
+            paired_power(0.2, 1.0, bad_n, alpha=0.05)  # type: ignore[arg-type]
+        with pytest.raises(WalkforwardStatsError, match="n"):
+            paired_mde_pp(0.2, 1.0, bad_n, alpha=0.05)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("mean, sd", [(0.0, 1.0), (0.55, 1.09), (-0.4, 2.3)])
+def test_paired_power_and_mde_are_json_safe(mean: float, sd: float) -> None:
+    for n in (2, 6, 17, 60):
+        for value in (
+            paired_power(mean, sd, n, alpha=0.025),
+            paired_mde_pp(mean, sd, n, alpha=0.025),
+        ):
+            encoded = json.dumps(value, allow_nan=False)
+            assert json.loads(encoded) == value

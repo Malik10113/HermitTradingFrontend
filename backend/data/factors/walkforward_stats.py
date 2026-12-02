@@ -62,7 +62,10 @@ __all__ = [
     "clustered_bootstrap_ci",
     "concentration_stats",
     "newey_west_paired_t",
+    "paired_mde_pp",
     "paired_month_uplift",
+    "paired_power",
+    "student_t_quantile",
     "student_t_two_sided_p",
 ]
 
@@ -926,3 +929,222 @@ def student_t_two_sided_p(t_stat: float, df: int) -> float | None:
     x = df_value / (df_value + t_value * t_value)
     tail = _regularized_incomplete_beta(x, df_value / 2.0, 0.5)
     return min(1.0, max(0.0, float(tail)))
+
+
+# ---------------------------------------------------------------------------
+# power and minimum detectable effect
+# ---------------------------------------------------------------------------
+
+
+def _require_probability(p: Any, *, what: str = "p") -> float:
+    """A finite real in the open interval ``(0, 1)``."""
+
+    if isinstance(p, bool) or not isinstance(p, numbers.Real):
+        raise WalkforwardStatsError(
+            f"{what} must be a real number in (0, 1); got {type(p).__name__}"
+        )
+    number = float(p)
+    if not math.isfinite(number) or not 0.0 < number < 1.0:
+        raise WalkforwardStatsError(f"{what} must lie in (0, 1); got {p!r}")
+    return number
+
+
+def _require_df(df: Any, *, what: str = "df") -> int:
+    """An integer of at least one; a boolean is never a count."""
+
+    if isinstance(df, bool) or not isinstance(df, numbers.Integral):
+        raise WalkforwardStatsError(
+            f"{what} must be an integer >= 1; got {type(df).__name__}"
+        )
+    value = int(df)
+    if value < 1:
+        raise WalkforwardStatsError(f"{what} must be an integer >= 1; got {value}")
+    return value
+
+
+def student_t_quantile(p: float, df: int) -> float:
+    """The Student-t quantile ``t`` with ``P(T_df <= t) = p``.
+
+    The paired walk-forward sample has one observation per shared month, so a
+    power or minimum-detectable-effect statement has to use the small-sample
+    tail rather than the normal one.  The quantile is inverted from the same
+    :func:`student_t_two_sided_p` the verdict reads its p-values from, by
+    bisection, so the two can never disagree about the reference distribution
+    and no SciPy (or any other) dependency is added.
+
+    Parameters
+    ----------
+    p
+        Cumulative probability, a finite real in the open interval ``(0, 1)``.
+    df
+        Degrees of freedom, an integer of at least one.
+
+    Returns
+    -------
+    float
+        ``0.0`` at ``p = 0.5``; negative below it, positive above it.  The
+        value is found by bisection on ``P(|T_df| >= |t|) = 2 * (1 - p)``
+        (evaluated by :func:`student_t_two_sided_p`), so it is deterministic
+        and carries no table or cache.
+
+    Raises
+    ------
+    WalkforwardStatsError
+        On ``p`` outside ``(0, 1)`` (or not a real number), or an ``df`` that is
+        not an integer of at least one (booleans included).
+
+    Notes
+    -----
+    A two-sided tail of ``2 * (1 - p)`` is a decreasing function of ``|t|``;
+    the search brackets a positive root by doubling an upper bound, then halves
+    the interval 200 times, which resolves to machine precision.  ``p`` close
+    to one can name a very large quantile, and a very small one names its
+    negation by symmetry: ``t_p = -t_{1-p}``.
+    """
+
+    probability = _require_probability(p)
+    df_value = _require_df(df)
+    if probability == 0.5:
+        return 0.0
+    if probability < 0.5:
+        return -student_t_quantile(1.0 - probability, df_value)
+
+    target = 2.0 * (1.0 - probability)
+    lower = 0.0
+    upper = 1.0
+    for _ in range(200):
+        tail = student_t_two_sided_p(upper, df_value)
+        if tail is not None and tail <= target:
+            break
+        upper *= 2.0
+    for _ in range(200):
+        middle = 0.5 * (lower + upper)
+        tail = student_t_two_sided_p(middle, df_value)
+        if tail is None or tail > target:
+            lower = middle
+        else:
+            upper = middle
+    return float(0.5 * (lower + upper))
+
+
+def _paired_power_terms(
+    mean: Any, sd: Any, n: Any, alpha: Any
+) -> tuple[float, float, float] | None:
+    """``(mean, se, t_crit)`` for a paired power/MDE statement, or ``None``.
+
+    ``None`` is the honest answer when the sample cannot support the statement:
+    fewer than two observations, a non-positive spread, or a value that is not
+    finite.  ``n`` and ``alpha`` are validated rather than silently defaulted,
+    because they are part of the registered decision rule.
+    """
+
+    alpha_value = _require_probability(alpha, what="alpha")
+    if isinstance(n, bool) or not isinstance(n, numbers.Integral):
+        raise WalkforwardStatsError(
+            f"n must be an integer >= 2; got {type(n).__name__}"
+        )
+    n_value = int(n)
+
+    def finite_number(value: Any, what: str) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise WalkforwardStatsError(
+                f"{what} must be a real number; got {type(value).__name__}"
+            )
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    mean_value = finite_number(mean, "mean")
+    sd_value = finite_number(sd, "sd")
+    if mean_value is None or sd_value is None:
+        return None
+    if n_value < 2 or sd_value <= 0.0:
+        return None
+    se = sd_value / math.sqrt(n_value)
+    if not math.isfinite(se) or se <= 0.0:
+        return None
+    t_crit = student_t_quantile(1.0 - alpha_value / 2.0, n_value - 1)
+    return mean_value, se, t_crit
+
+
+def _normal_cdf(value: float) -> float:
+    """Standard normal CDF from ``math.erf`` (no dependency, deterministic)."""
+
+    return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
+
+
+def paired_power(mean: float, sd: float, n: int, *, alpha: float) -> float | None:
+    """Power of the two-sided paired t-test at the registered per-test alpha.
+
+    The walk-forward verdict tests one paired month difference per shared month
+    and corrects a family of looks, so the honest power statement is made at
+    the *per-test* threshold (``family alpha / family size`` for the first Holm
+    test), not at ``0.05``.  ``mean`` and ``sd`` are the paired differences in
+    the measured unit (an ROI fraction); the result is a probability in
+    ``[0, 1]``, never a claim that the cohort is profitable.
+
+    Parameters
+    ----------
+    mean
+        Observed mean paired difference (cohort minus baseline), in whatever
+        unit the differences are measured in.
+    sd
+        Sample standard deviation of those differences (``ddof = 1``).
+    n
+        Number of paired observations (shared months).
+    alpha
+        Per-test two-sided significance threshold in ``(0, 1)``.
+
+    Returns
+    -------
+    float | None
+        ``Φ(λ - t_crit) + Φ(-λ - t_crit)`` with ``λ = |mean| / (sd / sqrt(n))``
+        and ``t_crit = t_{1 - alpha/2, n-1}``; ``None`` when ``n < 2``, when
+        ``sd <= 0`` (a degenerate sample has no standard error), or when a
+        value is not finite.
+
+    Raises
+    ------
+    WalkforwardStatsError
+        On a non-real ``mean``/``sd``, an ``n`` that is not an integer, or an
+        ``alpha`` outside ``(0, 1)``.
+    """
+
+    terms = _paired_power_terms(mean, sd, n, alpha)
+    if terms is None:
+        return None
+    mean_value, se, t_crit = terms
+    lam = abs(mean_value) / se
+    power = _normal_cdf(lam - t_crit) + _normal_cdf(-lam - t_crit)
+    return _finite(power)
+
+
+def paired_mde_pp(mean: float, sd: float, n: int, *, alpha: float) -> float | None:
+    """Smallest paired difference (percentage points) power 0.80 could detect.
+
+    ``mde = 100 * (t_{1 - alpha/2, n-1} + t_{0.80, n-1}) * sd / sqrt(n)``: the
+    effect size the registered sample would have found with 80% probability at
+    the per-test threshold.  It is reported beside the observed difference so a
+    null result is read as "this sample could not see a difference smaller than
+    the MDE", not as "there is no difference".  Nothing here predicts a return.
+
+    Parameters
+    ----------
+    mean, sd, n, alpha
+        As in :func:`paired_power`.  ``mean`` is accepted (the port is
+        symmetric) but does not enter the MDE formula.
+
+    Returns
+    -------
+    float | None
+        The MDE in percentage points, or ``None`` under the same degenerate
+        rules as :func:`paired_power`.
+    """
+
+    terms = _paired_power_terms(mean, sd, n, alpha)
+    if terms is None:
+        return None
+    _, se, t_crit = terms
+    t_power = student_t_quantile(0.80, int(n) - 1)
+    return _finite(100.0 * (t_crit + t_power) * se)

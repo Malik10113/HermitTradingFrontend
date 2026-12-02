@@ -3,7 +3,7 @@
 Machine contract: [`docs/p0b_v2_preregistration.json`](p0b_v2_preregistration.json).
 Frozen before the run. Canonical hash:
 
-`sha256:87b032f1b13c563f2e6c11c218a5ce540b6de09d6a419304a481e0e2392c3602`
+`sha256:a0fa58c9b90fd227ee8b14b401e58d1c93d170a661633d480f36247b756994c8`
 
 The hash is SHA-256 over the sorted-key, whitespace-free JSON of that file. Any
 semantic edit to the registration changes the hash; an unchanged file always
@@ -45,10 +45,17 @@ lag 1. Reference null: Student-t with `df = n_minus_1`. The window is
 
 ## Pre-registered exclusions (exact labels and reasons)
 
+The same eight labels are machine-readable in `evaluation.excluded_months`, in
+ascending order, disjoint from the 17 decision months, so the artifact can
+print exactly which months it dropped and why — `2024-10, 2025-05, 2025-06,
+2025-07, 2026-06, 2026-07, 2026-09, 2026-10`.
+
 - `2025-06, 2025-07, 2026-06, 2026-07` — Big-4 off-season: no cohort and no
   outcomes exist in any source. Structurally empty, not missing at random.
 - `2026-09, 2026-10` — forward window beyond the tape end (last fill
   2026-10-05); they cannot be evaluated and are not part of the series.
+  `2026-09` is still an outcome month of the `2026-05` decision; an outcome
+  month is not a decision month.
 - `2025-05` gap-aware — only 4 A2 / 4 A3 members at the decision month.
   Reported descriptively, never in the verdict series.
 - `2024-10` — first partial month of the panel (tape starts 2024-10-08) and

@@ -57,6 +57,19 @@ V2_HOLDOUT = [
     "2026-08",
 ]
 
+# The v2 pre-registered exclusions: months ruled out by rule (off-season,
+# forward window, sensitivity-only), disjoint from the decision months above.
+V2_EXCLUDED = [
+    "2024-10",
+    "2025-05",
+    "2025-06",
+    "2025-07",
+    "2026-06",
+    "2026-07",
+    "2026-09",
+    "2026-10",
+]
+
 COHORTS = (
     "a2_scalable_sharp",
     "a3_whale_sharp",
@@ -614,6 +627,7 @@ def _spec_v2() -> dict:
             "holdout_month_ends": list(V2_HOLDOUT),
             "window_mode": "next_trading",
             "outcome_months": {"2026-05": ["2026-08", "2026-09"]},
+            "excluded_months": list(V2_EXCLUDED),
         },
         "multiplicity": {"family": "primary", "method": "holm", "alpha": 0.05},
         "overlap": {"method": "newey_west", "lag": 1},
@@ -745,3 +759,82 @@ def test_v2_optional_keys_are_part_of_the_hash() -> None:
     del contiguous["evaluation"]["outcome_months"]
 
     assert preregistration_hash(contiguous) != preregistration_hash(_spec_v2())
+
+
+# ---------------------------------------------------------------------------
+# pre-registered exclusion labels
+# ---------------------------------------------------------------------------
+
+
+def test_v2_document_registers_the_eight_exclusions() -> None:
+    spec = load_preregistration(SPEC_V2_PATH)
+
+    assert spec["evaluation"]["excluded_months"] == V2_EXCLUDED
+    _validated(spec)
+    # ascending, no duplicates, and disjoint from the decision months
+    assert spec["evaluation"]["excluded_months"] == sorted(
+        spec["evaluation"]["excluded_months"]
+    )
+    assert not set(V2_EXCLUDED) & set(holdout_month_ends(spec))
+    # one excluded label is also an outcome month of a decision month
+    assert "2026-09" in spec["evaluation"]["outcome_months"]["2026-05"]
+
+
+def test_excluded_months_are_optional() -> None:
+    """The v1 document predates the key and must keep validating unchanged."""
+
+    assert "excluded_months" not in load_preregistration(SPEC_PATH)["evaluation"]
+
+    spec = _spec_v2()
+    del spec["evaluation"]["excluded_months"]
+    _validated(spec)
+
+
+def test_empty_excluded_months_list_is_accepted() -> None:
+    spec = _spec_v2()
+    spec["evaluation"]["excluded_months"] = []
+    _validated(spec)
+
+
+def test_excluded_months_must_be_a_list() -> None:
+    spec = _spec_v2()
+    spec["evaluation"]["excluded_months"] = "2024-10"
+    _rejects(spec, "evaluation.excluded_months")
+
+
+def test_non_string_excluded_month_is_rejected() -> None:
+    spec = _spec_v2()
+    spec["evaluation"]["excluded_months"][0] = 202410
+    _rejects(spec, "evaluation.excluded_months[0]")
+
+
+@pytest.mark.parametrize("bad", ["2026-13", "2026-00", "2026/01", "26-01", "2026-1", ""])
+def test_malformed_excluded_month_is_rejected(bad: str) -> None:
+    spec = _spec_v2()
+    spec["evaluation"]["excluded_months"][0] = bad
+    _rejects(spec, "evaluation.excluded_months[0]")
+
+
+def test_unsorted_excluded_months_are_rejected() -> None:
+    spec = _spec_v2()
+    spec["evaluation"]["excluded_months"] = ["2025-06", "2024-10"]
+    _rejects(spec, "evaluation.excluded_months[1]")
+
+
+def test_duplicate_excluded_month_is_rejected() -> None:
+    spec = _spec_v2()
+    spec["evaluation"]["excluded_months"] = ["2024-10", "2024-10"]
+    _rejects(spec, "evaluation.excluded_months[1]")
+
+
+def test_excluded_month_may_not_be_a_holdout_month_end() -> None:
+    spec = _spec_v2()
+    spec["evaluation"]["excluded_months"] = ["2024-11"]
+    _rejects(spec, "evaluation.excluded_months[0]")
+
+
+def test_excluded_labels_are_part_of_the_hash() -> None:
+    dropped = _spec_v2()
+    del dropped["evaluation"]["excluded_months"]
+
+    assert preregistration_hash(dropped) != preregistration_hash(_spec_v2())

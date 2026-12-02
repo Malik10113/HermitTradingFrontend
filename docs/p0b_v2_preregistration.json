@@ -47,7 +47,17 @@
     "window_mode": "next_trading",
     "outcome_months": {
       "2026-05": ["2026-08", "2026-09"]
-    }
+    },
+    "excluded_months": [
+      "2024-10",
+      "2025-05",
+      "2025-06",
+      "2025-07",
+      "2026-06",
+      "2026-07",
+      "2026-09",
+      "2026-10"
+    ]
   },
   "multiplicity": {"family": "primary", "method": "holm", "alpha": 0.05},
   "overlap": {"method": "newey_west", "lag": 1},

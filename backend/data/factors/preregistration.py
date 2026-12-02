@@ -29,6 +29,13 @@ Conventions
   mode, which is what the first registration used; ``next_trading`` names the
   outcome months of a decision month whose calendar window spans a structural
   gap.
+* ``excluded_months`` is the optional machine-readable list of months ruled
+  out by rule: off-season, forward-window or sensitivity-only months that are
+  absent from ``holdout_month_ends`` on purpose.  Writing them in the document
+  keeps "excluded by rule" distinguishable from "missing", and lets the
+  artifact print the exact labels it dropped.  An excluded label may also name
+  an outcome month (an outcome month is not a decision month) but never a
+  holdout decision month.
 * The ``reference`` block is registered too: the null distribution the verdict
   reads its p-values from (Student-t, ``df = n_minus_1``) is part of the frozen
   contract, because switching the tail after seeing a t-statistic is a
@@ -87,7 +94,7 @@ _HYPOTHESIS_KEYS = (
 _EVALUATION_KEYS = ("holdout_month_ends",)
 # Optional evaluation keys: a v2 document written before the gap-aware window
 # existed carries neither, and must keep validating unchanged.
-_EVALUATION_OPTIONAL_KEYS = ("window_mode", "outcome_months")
+_EVALUATION_OPTIONAL_KEYS = ("window_mode", "outcome_months", "excluded_months")
 _WINDOW_MODES = frozenset({"contiguous", "next_trading"})
 _MULTIPLICITY_KEYS = ("family", "method", "alpha")
 _OVERLAP_KEYS = ("method", "lag")
@@ -369,6 +376,7 @@ def _validate_evaluation(value: Any, hypotheses: Sequence[Any]) -> None:
     _validate_outcome_months(
         value.get("outcome_months"), window_mode, tuple(months), hypotheses
     )
+    _validate_excluded_months(value.get("excluded_months"), tuple(months))
 
 
 def _primary_horizon(hypotheses: Sequence[Any]) -> int:
@@ -470,6 +478,47 @@ def _validate_outcome_months(
                     f"outcome month {label!r} does not follow the previous label",
                 )
             previous = label_key
+
+
+def _validate_excluded_months(raw: Any, holdout: Sequence[str]) -> None:
+    """The pre-registered exclusions: months ruled out by rule, not by outcome.
+
+    The labels are written down instead of being inferred from the gap they
+    leave in ``holdout_month_ends``, so a later reader can tell "excluded by
+    rule" from "missing".  A label may name an outcome month (an outcome month
+    is not a decision month), but a registered holdout decision month can never
+    be excluded: the series and the exclusion list would then disagree.
+    """
+
+    path = "evaluation.excluded_months"
+    if raw is None:
+        return
+    if not isinstance(raw, (list, tuple)):
+        raise _error(path, f"expected a list, got {type(raw).__name__}")
+
+    registered = frozenset(holdout)
+    seen: set[str] = set()
+    previous: tuple[int, int] | None = None
+    for index, label in enumerate(raw):
+        item_path = f"{path}[{index}]"
+        if not isinstance(label, str):
+            raise _error(
+                item_path, f"expected a YYYY-MM string, got {type(label).__name__}"
+            )
+        if not _MONTH_RE.match(label):
+            raise _error(item_path, f"expected YYYY-MM, got {label!r}")
+        if label in seen:
+            raise _error(item_path, f"duplicate month {label!r}")
+        seen.add(label)
+        key = _month_key(label)
+        if previous is not None and key <= previous:
+            raise _error(item_path, "months must be strictly increasing")
+        previous = key
+        if label in registered:
+            raise _error(
+                item_path,
+                f"excluded month {label!r} is a registered holdout month end",
+            )
 
 
 def _validate_multiplicity(value: Any, family_names: set[str]) -> None:

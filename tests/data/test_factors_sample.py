@@ -20,6 +20,7 @@ Everything runs on the checked-in synthetic ``wallet_factor_fixture``.
 from __future__ import annotations
 
 import json
+import runpy
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +38,8 @@ from tests.data.conftest import WALLET_FACTOR_BUILD_PARAMS
 #: The whole synthetic fixture spans 2025-02-28 .. 2025-03-09.
 FULL_WINDOW_FROM = "2025-02-01T00:00:00Z"
 FULL_WINDOW_TO = "2025-04-01T00:00:00Z"
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _build(**overrides):
@@ -215,3 +218,75 @@ def test_a_window_on_an_in_memory_tape_is_rejected(
             tape_path=tape,
             timestamp_from=FULL_WINDOW_FROM,
         )
+
+
+def _canonical_var(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point ``ROOT``/``VAR_DIR`` at an untouched tree's canonical ``var/``."""
+    root = tmp_path / "repo"
+    var = root / "var"
+    var.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(config, "ROOT", root)
+    monkeypatch.setattr(config, "VAR_DIR", var)
+    return var
+
+
+def test_the_cli_refuses_to_sample_into_the_canonical_var(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    _canonical_var(monkeypatch, tmp_path)
+    module = runpy.run_path(str(REPO_ROOT / "scripts/build_trader_factors.py"))
+
+    with pytest.raises(SystemExit) as raised:
+        module["main"](
+            [
+                "--sample-from",
+                "2025-03-01T00:00:00Z",
+                "--sample-to",
+                "2025-03-05T00:00:00Z",
+            ]
+        )
+
+    # argparse's error path is exit code 2; the message names the fix.
+    assert raised.value.code == 2
+    assert "HTF_VAR=var/dev" in capsys.readouterr().err
+
+
+def test_the_library_guard_refuses_to_sample_into_the_canonical_var(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    var = _canonical_var(monkeypatch, tmp_path)
+
+    with pytest.raises(ValueError, match="HTF_VAR=var/dev"):
+        store_module._ensure_events_cache(
+            sample_from="2025-03-01T00:00:00Z",
+            sample_to="2025-03-05T00:00:00Z",
+        )
+    # Refused before any work: nothing was written into the canonical tree.
+    assert list(var.iterdir()) == []
+
+
+def test_a_redirected_var_still_samples_and_a_full_build_is_allowed(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The fixture's own var is already a redirect, so sampling works there.
+    assert Path(config.VAR_DIR) != Path(config.ROOT) / "var"
+
+    window_from, window_to = "2025-03-01T00:00:00Z", "2025-03-05T00:00:00Z"
+    sampled = _build(
+        sample_from=window_from, sample_to=window_to, stages=["events"]
+    )
+    sidecar = json.loads(
+        store_module._events_meta_path(Path(sampled["events_path"])).read_text()
+    )
+    assert sidecar["sample"] == {
+        "timestamp_from": _epoch(window_from),
+        "timestamp_to": _epoch(window_to),
+    }
+
+    # The guard is sample-only: an unsampled build may use the canonical var.
+    _canonical_var(monkeypatch, tmp_path)
+    full = _build(stages=["events"])
+    payload = json.loads(
+        store_module._events_meta_path(Path(full["events_path"])).read_text()
+    )
+    assert "sample" not in payload

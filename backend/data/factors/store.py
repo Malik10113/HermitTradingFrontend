@@ -89,6 +89,22 @@ RECENT_MARKET_LIMIT = 20
 SMALL_SPAN_DAYS = 90
 SMALL_GRID_POINTS = 4
 
+#: At most this many ``observations-<panel_hash>`` plans live in
+#: ``<VAR_DIR>/cache/factors``; the oldest by mtime are evicted after a write.
+MAX_OBSERVATIONS_PLANS = 8
+
+#: One message for both guards: a sampled run rewrites the shared event cache
+#: and its sidecar, so it may only ever target a redirected ``HTF_VAR``.
+SAMPLE_VAR_MESSAGE = (
+    "sample builds must write to a dev var: set HTF_VAR=var/dev "
+    "(refusing to sample into var/)"
+)
+
+
+class SampleIntoCanonicalVarError(ValueError):
+    """A sample build asked to write the events cache under the canonical var."""
+
+
 #: Event columns the panel builder never reads.  Projects them away on the one
 #: full-table read so a 15.5M-row table keeps a smaller footprint; every value
 #: the panel, ranking and factor model consume survives.
@@ -278,6 +294,23 @@ def _load_events(*, write_cache: bool = True) -> pl.DataFrame:
         return pl.read_parquet(scratch)
 
 
+def canonical_var_dir() -> Path:
+    """The repo's production ``var/`` -- the tree a sample build must not touch."""
+    return Path(config.ROOT) / "var"
+
+
+def is_canonical_var_dir() -> bool:
+    """Whether ``config.VAR_DIR`` resolves to the canonical repo ``var/``.
+
+    ``HTF_VAR`` may be relative (``var/dev``), so both sides are resolved; an
+    unresolvable path is treated as redirected, where the guard is moot.
+    """
+    try:
+        return Path(config.VAR_DIR).resolve() == canonical_var_dir().resolve()
+    except OSError:
+        return False
+
+
 def _sample_block(
     sample_from: str | int | float | datetime | None,
     sample_to: str | int | float | datetime | None,
@@ -339,6 +372,11 @@ def _ensure_events_cache(
     path = Path(config.TRADER_TAPE_EVENTS_PATH)
     resolved_version = factor_data_version()
     expected_sample = _sample_block(sample_from, sample_to)
+    if expected_sample is not None and is_canonical_var_dir():
+        # The sample sidecar describes a windowed slice of the shared cache, so
+        # writing one under the canonical ``var/`` would silently replace the
+        # production provenance every other reader trusts.
+        raise SampleIntoCanonicalVarError(SAMPLE_VAR_MESSAGE)
     row_count: int | None = None
     if path.exists() and path.stat().st_size > 0:
         try:
@@ -1647,6 +1685,51 @@ def _read_observations_cache(
     return frame
 
 
+def _unlink_quiet(path: Path) -> None:
+    """Best-effort unlink: a cache eviction never fails the build."""
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
+def _evict_observations_cache(
+    *, keep: int = MAX_OBSERVATIONS_PLANS, protect: Sequence[Path] = ()
+) -> list[Path]:
+    """Drop the oldest ``observations-*`` plans so at most ``keep`` remain.
+
+    ``protect`` names the plan just written, which must survive even when the
+    filesystem clock ties it with an older plan.  Both the Parquet frame and its
+    ``.meta.json`` sibling are removed; a failed unlink is ignored because the
+    next write evicts again.
+    """
+    if keep < 0:
+        return []
+    cache_dir = _factors_cache_dir()
+    try:
+        frames = [
+            path for path in cache_dir.glob("observations-*.parquet") if path.is_file()
+        ]
+    except OSError:
+        return []
+    if len(frames) <= keep:
+        return []
+    protected = {Path(path) for path in protect}
+
+    def order(path: Path) -> tuple[int, int, str]:
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        return (1 if path in protected else 0, mtime, path.name)
+
+    evicted = sorted(frames, key=order)[: len(frames) - keep]
+    for frame in evicted:
+        _unlink_quiet(frame)
+        _unlink_quiet(frame.with_name(frame.name.replace(".parquet", ".meta.json")))
+    return evicted
+
+
 def _write_observations_cache(
     observations: pl.DataFrame,
     *,
@@ -1675,6 +1758,7 @@ def _write_observations_cache(
             "moments": [_iso(moment) for moment in moments],
         },
     )
+    _evict_observations_cache(protect=(frame_path,))
     return frame_path, meta_path
 
 

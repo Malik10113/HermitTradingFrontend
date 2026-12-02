@@ -10,23 +10,33 @@ repository:
 
 - producer: `scripts/build_trader_walkforward.py`
 - artifact: `var/factors/trader_walkforward.json` (disposable, gitignored)
-- data version: `sha256:69ddb21627a3eb85be982017255321ab444536a60af3c598e497dc38df8c2c06`
-- builder/library version: `walk_forward_cohorts_v2`
+- data version: `sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`
+- builder/library version: `walk_forward_cohorts_v3`
 - code version (`artifact.code_version`, the tree the run was made from):
-  `02554d57a8c4d8ff27840cb511e79604f3e65e11`
-- pre-registration: `docs/p0b_preregistration.json`, id `p0b-2026-12-02`,
-  registration hash `sha256:0262a30190704bbbdc1f158df0fd9de22a6d4e7e361125f5a3b45e4286f9c5c0`
+  `6ea56daec2aa3de4afadfcc6a857bf9527144405`
+- pre-registration: `docs/p0b_v2_preregistration.json`, id `p0b-v2-2026-12-02`,
+  registration hash `sha256:a0fa58c9b90fd227ee8b14b401e58d1c93d170a661633d480f36247b756994c8`
   (`artifact.preregistration.sha256`). This is the **canonical-form** hash —
   `preregistration_hash` over the JSON's semantic content (sorted keys, compact
   separators) — not the SHA-256 of the file's bytes, so it is invariant to
   whitespace and key order; the file-bytes digest is a different value and is
   not the one printed here.
 - registered design: `horizon_months = 2`, `decision_delay_days = 7`,
-  family `primary` = the two hypotheses `p0b-a2` and `p0b-a3`
+  `window_mode = "next_trading"` with `2026-05 → [2026-08, 2026-09]`, 17
+  decision months (2024-11 … 2026-08), family `primary` = the two hypotheses
+  `p0b-a2` and `p0b-a3`, Holm α = 0.05, Student-t `df = n − 1`,
+  Newey–West lag 1.
 
 No figure in this document is typed from memory, from an earlier report or from
 the research spec. Where a statistic could not be computed it says "not
 available" and gives the module's reason.
+
+> **Revision note (2026-12-02).** §4.2 is the **v2 pre-registered verdict** and
+> is the result of this report. The descriptive tables in §2–§7 were generated
+> from the v1 artifact (data version `sha256:69ddb216…`, code `02554d5…`) and are
+> retained for audit; they are not the v2 registered test. The v2 artifact's
+> `cohorts`, `paired`, `ablations`, `concentration`, `per_month` and
+> `seasonal_windows` blocks are the source for a full descriptive refresh.
 
 ---
 
@@ -253,7 +263,63 @@ they are not the pre-registered test and cannot be read as its result.
 forward frame has 21 months, A2 appears in 20, and only 17 months carry both A2
 and baseline observations.
 
-### 4.2 Pre-registered verdict
+### 4.2 Pre-registered verdict (v2, 2026-12-02)
+
+Source: `artifact.verdict` (spec `artifact.preregistration.spec`). The family is
+exactly the two registered hypotheses; the decision rule is **Holm-adjusted
+two-sided p ≤ 0.05**, with the raw tail from Student-t `df = n_months − 1` and
+the standard error from Newey–West lag 1. `family_size = 2`,
+`n_evaluable = 2`, `window_mode = "next_trading"`, `missing_forward_month_ends
+= []`.
+
+| Hypothesis | Cohort | `n_months` | `mean_diff_pp` | `t_stat` | `p_raw` | `p_adjusted` | `reject` | `outcome` | `power` | `mde_pp` |
+|---|---|---:|---:|---:|---:|---:|---|---|---:|---:|
+| `p0b-a2` | `a2_scalable_sharp` | 17 | **+53.410 pp** | 2.2496 | 0.03891 | **0.03891** | true | `reject_null` | 0.4117 | **79.24 pp** |
+| `p0b-a3` | `a3_whale_sharp` | 16 | **+70.809 pp** | 2.6202 | 0.01931 | **0.03861** | true | `reject_null` | 0.5518 | **90.70 pp** |
+
+The verdict summary is `rejected = 2`, `failed = 0`, `not_evaluable = 0`. Both
+registered hypotheses reject the null of no paired monthly difference at the
+Holm threshold. The A3 paired sample is 16 months because 2024-11 has only one
+A3 member and no paired baseline mean; the A2 sample is all 17 registered
+months.
+
+What entered and what did not:
+
+- `trading_months` has 17 labels; `missing_forward_month_ends` is empty.
+- A2's paired months: **2024-11, 2024-12, 2025-01…04, 2025-08…12,
+  2026-01…05, 2026-08**. A3's is the same list without 2024-11.
+- `partial_window_months` is **`["2026-08"]`**: its contiguous two-month window
+  ends 2026-10-31 while the tape's last fill is 2026-10-05, so the month mixes
+  five days of October into its ROI. The month is flagged and kept; it is not
+  dropped.
+- 2025-04's window covers May plus the structurally empty June; `seasonal_windows`
+  shows June empty for every cohort. Its measured ROI therefore comes from one
+  trading month, not two.
+- The 2026-05 decision uses August and September as outcome months; June and
+  July are skipped by rule, not imputed.
+- The 2024-08/09 extension is outside the registered holdout: both primary
+  cohorts have **0** members at those month ends. It changes the panel's
+  trailing history at 2024-11 but not the holdout definition.
+
+**Sensitivity to the 2024 tape fix.** The same v2 registration run on the
+pre-extension tape (7,763,815 fills, panel 127,290 rows / 13,965 wallets / 25
+months, months 2024-10…2026-10) also rejects both hypotheses: A2
+`n = 17`, `p_adjusted = 0.03456`; A3 `n = 17`, `p_adjusted = 0.02702`. The v2
+conclusion is therefore not an artefact of adding the 2024 August–September
+markets.
+
+**Interpretation.** Both hypotheses reject the null under the registered
+family. That is evidence against the "no difference" null for this design; it is
+not a claim that the rule is profitable, tradeable, or that the effect will
+persist. The power at the realized sample is 0.41 (A2) and 0.55 (A3), still
+below the 0.80 target, and the MDE is 79 / 91 pp. The result is a
+pre-registered temporal replication on a later data version, not a true
+out-of-sample test of the thresholds.
+
+### 4.2b v1 result (historical)
+
+Recorded before the v2 holdout and kept for audit. The v1 registration
+(2026-01 … 2026-10) produced five paired months and no evaluable hypothesis.
 
 Source: `artifact.verdict` (spec `artifact.preregistration.spec`). The family is
 exactly the two registered hypotheses; the decision rule is **Holm-adjusted
@@ -422,25 +488,44 @@ cp -p <canonical-var>/factors/trader_tape_events.parquet{,.meta.json} var/factor
 cp -p <canonical-var>/lifecycle/match_lifecycle.parquet var/lifecycle/
 cp -p <canonical-var>/settlement/settlement.parquet var/settlement/
 
-# phase 1 — panel, 3m32s, peak RSS 3,753 MiB
+# phase 1 — panel, 6m52s, peak RSS 6,130 MiB (129,546 rows / 27 months)
 uv run python scripts/build_trader_walkforward.py --panel-only
 
-# phase 2 — forward returns + statistics + artifact, 56s, peak RSS 6,388 MiB
+# phase 2 — forward returns + statistics + artifact, 69s, peak RSS 7,196 MiB
 uv run python scripts/build_trader_walkforward.py --from-panel \
   --horizon-months 2 --decision-delay-days 7 \
-  --preregistration docs/p0b_preregistration.json
+  --preregistration docs/p0b_v2_preregistration.json \
+  --max-rss-mb 7168
 ```
 
 The two phases are separate processes because `forward_returns` loads and
 replays the full event cache in one Polars frame; the panel build peaked at
-3,753 MiB and the forward phase at 6,388 MiB, so one process would add the two
-peaks. The forward phase's peak exceeded the builder's 6,144 MiB budget and the
-run logged `WARNING peak RSS 6388 MiB exceeds the 6144 MiB budget`; the artifact
-was still written and every figure above comes from it. `--panel-only` writes
-`var/cache/walkforward/panel.parquet`; `--from-panel` reads it and verifies the
-recorded data version before and after the forward step. The DuckDB ceiling is
-set to 1 GiB (`--duckdb-memory-limit`) so the shared aggregation spills into
-`var/cache/walkforward` rather than growing the process.
+6,130 MiB and the forward phase at 7,196 MiB, so one process would add the two
+peaks. `--max-rss-mb 7168` is the measured envelope for the extended tape.
+`--panel-only` writes `var/cache/walkforward/panel.parquet`; `--from-panel`
+reads it and verifies the recorded data version before and after the forward
+step. The DuckDB ceiling is set to 1 GiB (`--duckdb-memory-limit`) so the shared
+aggregation spills into `var/cache/walkforward` rather than growing the process.
+
+The 2024 August–September markets come from the sibling fix described in
+[`P0B_V2_DATA_BOUNDARY.md`](P0B_V2_DATA_BOUNDARY.md); the settlement index is
+rebuilt with `backend.data.settlement.build_settlement()` after the sibling
+`build_market_results()`.
+
+Sensitivity (pre-extension tape: filter to `timestamp >= 1728402743`, then
+build a separate panel and artifact):
+
+```bash
+uv run python scripts/build_trader_walkforward.py --panel-only \
+  --tape /tmp/opencode/tape_pre_extension.parquet \
+  --panel-cache /tmp/opencode/panel_pre_extension.parquet
+uv run python scripts/build_trader_walkforward.py --from-panel \
+  --tape /tmp/opencode/tape_pre_extension.parquet \
+  --panel-cache /tmp/opencode/panel_pre_extension.parquet \
+  --horizon-months 2 --decision-delay-days 7 \
+  --preregistration docs/p0b_v2_preregistration.json \
+  --output /tmp/opencode/artifact_pre_extension.json --max-rss-mb 7168
+```
 
 The forward phase replays the clamped ledger one hash bucket of tokens at a
 time (`FORWARD_LEDGER_BUCKETS`), keeping every `(wallet, token)` position whole

@@ -16,6 +16,44 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-02  P0-b v2: 2024 EPL undated markets, 17-month gap-aware holdout, HAC power
+
+- **Changed:** the sibling builder (`/root/FundedBetBacktesting`, branch
+  `fix/epl-undated-2024`, commit `66970bd`) resolves the 69 legacy
+  `epl-<home>-vs-<away>` events (207 markets, 27,640 fills) to dated match keys
+  from `big4_matches`, moves `EPL_START` to 2024-08-01, and adds the markets to
+  the tape and `polymarket_markets.parquet` (414 selection rows, all
+  `settlement_match = true`; 0 mismatches). The tape now starts 2024-08-16 and
+  the panel has 129,546 rows / 14,051 wallets / 27 months (2024-08…2026-10).
+  In this repo, power/MDE now use the same Newey–West lag-1 standard error as
+  the verdict; `partial_window_months` flags a window that outruns the tape; the
+  contiguous forward path has a frozen golden fixture; the data register is
+  re-measured and `verify` is clean (14 OK, 0 drift).
+- **Why:** the handoff asked for one upstream 2024 check and the v2 holdout.
+  The check found the August–September markets were excluded by an undated-slug
+  bug, not absent; the May→August pair is still impossible (0 May 2024
+  markets). The v2 registration freezes 17 decision months and a gap-aware
+  2026-05 → 2026-08/09 window.
+- **Measured:** artifact data version
+  `sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`,
+  code `6ea56da`, builder `walk_forward_cohorts_v3`, canonical registration
+  `sha256:a0fa58c9b90fd227ee8b14b401e58d1c93d170a661633d480f36247b756994c8`.
+  Verdict: `rejected = 2`, `failed = 0`, `not_evaluable = 0`; A2 `n = 17`,
+  `mean_diff_pp = 53.410`, `p_adjusted = 0.03891`, `power = 0.4117`,
+  `mde_pp = 79.24`; A3 `n = 16`, `mean_diff_pp = 70.809`,
+  `p_adjusted = 0.03861`, `power = 0.5518`, `mde_pp = 90.70`. A3's 2024-11 is
+  dropped (one member, no paired mean); `partial_window_months = ["2026-08"]`.
+  Sensitivity on the pre-extension tape (7,763,815 fills, panel 127,290 rows)
+  also rejects: A2 `p_adjusted = 0.03456`, A3 `0.02702`. Panel 6m52s at
+  6,130 MiB; forward 69s at 7,196 MiB.
+- **Notes:** 2024-08/09 are in the panel but both primary cohorts are empty
+  there (0 A2/A3), so the v2 holdout stays 2024-11…2026-08. Both rejections are
+  evidence against the null for this design, not a profitability claim; the
+  power is still below 0.80 and the test is a pre-registered temporal
+  replication, not a true out-of-sample test of the thresholds. The 2025-04
+  window covers May plus the empty June, so its ROI uses one trading month.
+  The artifact is `var/factors/trader_walkforward.json`.
+
 ## 2026-12-02  Pre-registered P0-b walk-forward: decision delay, corrected verdict, seasonal windows
 
 - **Changed:** `scripts/build_trader_walkforward.py` accepts

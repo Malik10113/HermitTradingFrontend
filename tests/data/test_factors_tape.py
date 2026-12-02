@@ -1043,13 +1043,16 @@ def test_wallet_inventory_completeness_keeps_an_empty_contract() -> None:
 
 
 def test_event_cache_gate_rebuilds_when_the_markets_fingerprint_changes(
-    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch
+    wallet_factor_fixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A markets edit moves ``factor_data_version``, so the cache is rebuilt.
 
     ``resolved_ts`` reads ``config.MARKETS.end_date``; the on-disk event cache
     keys its reuse decision on ``factor_data_version`` (stored in the sidecar),
     so the markets input must invalidate a cache built from other markets.
+
+    The markets table is a shared session input, so the edit goes to a private
+    copy and the configuration is pointed at it.
     """
     from backend import config
     from backend.data.factors import store as store_module
@@ -1073,11 +1076,12 @@ def test_event_cache_gate_rebuilds_when_the_markets_fingerprint_changes(
     assert calls == []
 
     # A markets edit that only moves the published end_date later.
-    markets = Path(config.MARKETS)
-    later = pl.read_parquet(markets).with_columns(
+    markets = tmp_path / "markets_end_date_later.parquet"
+    later = pl.read_parquet(config.MARKETS).with_columns(
         (pl.col("end_date") + pl.duration(days=1)).alias("end_date")
     )
     later.write_parquet(markets)
+    monkeypatch.setattr(config, "MARKETS", markets)
     edited = factor_data_version()
     assert edited != baseline
 

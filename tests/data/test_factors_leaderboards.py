@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,20 +32,30 @@ from backend.data.factors import leaderboards as leaderboards_module
 from backend.data.factors.tape import extract_wallet_events_to_parquet
 from backend.data.sources import MissingDatasetError
 from backend.data.versions import factor_data_version
+from tests.data.conftest import (
+    WALLET_LEADERBOARD_BUILD_PARAMS,
+    _LEADERBOARD_FILES,
+    reuse_or_build,
+)
 
 
 MONTH_END = "2025-03-31T23:59:59.999999Z"
 
+#: The unpatched frame-path builder; a test that wraps it is asserting the
+#: frame path ran, so ``_build`` must not answer from the memo.
+_COMPACT_EVENTS = leaderboards_module._compact_events
+
 
 def _build(**overrides):
-    params = {
-        "min_resolved_markets": 1,
-        "min_notional_usd": 0.0,
-        "top_k": 50,
-        "write": True,
-    }
+    params = dict(WALLET_LEADERBOARD_BUILD_PARAMS)
     params.update(overrides)
-    return build_monthly_leaderboards(**params)
+    if leaderboards_module._compact_events is not _COMPACT_EVENTS:
+        # A wrapped ``_compact_events`` means the test inspects the path taken:
+        # run the real build instead of serving the stored payload.
+        return build_monthly_leaderboards(**params)
+    return reuse_or_build(
+        "leaderboards", build_monthly_leaderboards, params, _LEADERBOARD_FILES
+    )
 
 
 def _materialise_event_cache() -> Path:
@@ -205,13 +216,16 @@ def test_the_markets_fingerprint_is_recorded_and_stable(
 
 
 def test_a_changed_markets_input_rebuilds_the_artifact(
-    wallet_factor_fixture,
+    wallet_factor_fixture, tmp_path, monkeypatch
 ) -> None:
     payload = _build()
     assert query_top_traders_monthly()["source"] == "stored"
 
-    markets = Path(config.MARKETS)
-    pl.read_parquet(markets).write_parquet(markets)
+    # The markets table is a shared session input: edit a private copy and point
+    # the configuration at it instead of moving the shared file's mtime.
+    edited = tmp_path / "markets_reordered.parquet"
+    pl.read_parquet(wallet_factor_fixture.markets).write_parquet(edited)
+    monkeypatch.setattr(config, "MARKETS", edited)
 
     assert (
         leaderboards_module._markets_inputs()["markets_fingerprint"]
@@ -589,18 +603,23 @@ def test_invalid_cohort_is_rejected_before_any_read(wallet_factor_fixture) -> No
 
 
 def test_unknown_lifecycle_fills_are_excluded_from_both_timing_buckets(
-    wallet_factor_fixture,
+    wallet_factor_fixture, tmp_path, monkeypatch
 ) -> None:
     """A fill without a ``match_lifecycle`` row must not become in-play.
 
     ``pre_kickoff`` is NULL when the kickoff is unknown.  Neither the
     pre-kickoff nor the in-play bucket may claim those fills, so their ROIs stay
     ``None`` instead of a fabricated in-play number (AGENTS.md §5).
+
+    The lifecycle is a shared session input, so the projection is written to a
+    private copy and the configuration is pointed at it.
     """
     lifecycle = pl.read_parquet(wallet_factor_fixture.lifecycle)
     kept = lifecycle.filter(pl.col("match_key") == "epl-ars-che-2025-03-01")
     assert kept.height == 1
-    kept.write_parquet(wallet_factor_fixture.lifecycle)
+    projected = tmp_path / "kickoff_only_match_lifecycle.parquet"
+    kept.write_parquet(projected)
+    monkeypatch.setattr(config, "LIFECYCLE_PATH", projected)
 
     payload = _build()
     rows = _last_month_rows(payload)

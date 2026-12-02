@@ -1,15 +1,19 @@
 """Synthetic, offline fixtures for the data layer.
 
-Each test gets its own ``tmp_path`` data root and ``var/`` directory; the
-configuration paths are monkeypatched so nothing reads or writes the real
-sibling repository.  All timestamps are UTC.
+Each test gets its own ``tmp_path`` ``var/`` directory and the configuration
+paths are monkeypatched so nothing reads or writes the real sibling repository.
+The wallet-level inputs are written once per session and shared read-only (the
+data version hashes their mtimes), while every test keeps a private ``var/``.
+All timestamps are UTC.
 """
 
 from __future__ import annotations
 
+import copy
 import gzip
 import json
-from dataclasses import dataclass
+import shutil
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -595,17 +599,16 @@ class WalletFactorDataset:
     fills: list[dict]
 
 
-@pytest.fixture()
-def wallet_factor_fixture(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> WalletFactorDataset:
-    """Synthetic wallet-level football tape, results, lifecycle and settlement.
+def _write_wallet_factor_dataset(root: Path, var: Path) -> WalletFactorDataset:
+    """Write the wallet-level inputs once, under ``root`` and ``var``.
 
     Every price, timestamp and settlement value is written here explicitly;
-    nothing is random and nothing reaches the network or the sibling repo.
+    nothing is random and nothing reaches the network or the sibling repo.  The
+    caller owns ``root``/``var`` and decides their lifetime: the session fixture
+    below writes them once per session and every test points its configuration
+    at them instead of copying the inputs, because the data version hashes the
+    input ``(path, size, mtime_ns)`` and a per-test copy would go stale.
     """
-    root = tmp_path / "wallet_data"
-    var = tmp_path / "wallet_var"
     tape = root / "polymarket/football/football_moneyline_tape.parquet"
     epl_tape = root / "polymarket/epl/epl_moneyline_tape.parquet"
     results = root / "results/polymarket_markets.parquet"
@@ -851,41 +854,6 @@ def wallet_factor_fixture(
         ),
     )
 
-    monkeypatch.setattr(config, "DATA_ROOT", root)
-    monkeypatch.setattr(config, "VAR_DIR", var)
-    monkeypatch.setattr(config, "FOOTBALL_TAPE", tape)
-    monkeypatch.setattr(config, "EPL_TAPE", epl_tape)
-    monkeypatch.setattr(config, "MARKETS", markets)
-    monkeypatch.setattr(config, "MARKETS_RESULTS", results)
-    monkeypatch.setattr(config, "POLYMARKET_MARKETS", results)
-    monkeypatch.setattr(config, "POLYMARKET_EVENTS", root / "results/polymarket_events.parquet")
-    monkeypatch.setattr(config, "FIXTURE_MAP", root / "events/fixture_map.parquet")
-    monkeypatch.setattr(config, "MATCH_EVENTS", root / "events/match_events.parquet")
-    monkeypatch.setattr(config, "BOOKS_DIR", root / "cache/orderbooks_compact")
-    monkeypatch.setattr(config, "LIFECYCLE_PATH", lifecycle)
-    monkeypatch.setattr(config, "SETTLEMENT_PATH", settlement)
-    monkeypatch.setattr(config, "INDEX_PATH", var / "instruments/instruments.parquet")
-    monkeypatch.setattr(config, "BARS_DIR", var / "bars")
-    monkeypatch.setattr(config, "CATALOG_DIR", var / "catalog")
-    monkeypatch.setattr(config, "FACTORS_DIR", var / "factors")
-    monkeypatch.setattr(
-        config, "TRADER_TAPE_EVENTS_PATH", var / "factors/trader_tape_events.parquet"
-    )
-    monkeypatch.setattr(
-        config, "TRADER_FACTOR_PANEL_PATH", var / "factors/trader_factor_panel.parquet"
-    )
-    monkeypatch.setattr(config, "TRADER_MODEL_FIT_PATH", var / "factors/trader_model_fit.json")
-    monkeypatch.setattr(
-        config,
-        "TRADER_MONTHLY_LEADERBOARDS_PATH",
-        var / "factors/trader_monthly_leaderboards.json",
-    )
-    monkeypatch.setattr(config, "DATA_VERSIONS_PATH", var / "data_versions.json")
-    monkeypatch.setattr(config, "RUNS_DIR", var / "runs")
-    monkeypatch.setattr(config, "APP_DB", var / "app.db")
-    monkeypatch.setattr(config, "SIGNAL_CACHE_DIR", var / "cache/signals")
-    monkeypatch.setattr(config, "LOGS_DIR", var / "logs")
-
     return WalletFactorDataset(
         root=root,
         var=var,
@@ -898,3 +866,248 @@ def wallet_factor_fixture(
         matches=matches,
         fills=fills,
     )
+
+
+def _patch_wallet_config(patch, dataset: WalletFactorDataset) -> None:
+    """Point every configuration path at ``dataset``.
+
+    ``patch`` is a :class:`pytest.MonkeyPatch` or a ``MonkeyPatch.context()``
+    manager, so the same mapping serves a test (automatic undo) and a session
+    fixture (cannot use the ``monkeypatch`` fixture itself).
+    """
+    root = dataset.root
+    var = dataset.var
+    patch.setattr(config, "DATA_ROOT", root)
+    patch.setattr(config, "VAR_DIR", var)
+    patch.setattr(config, "FOOTBALL_TAPE", dataset.tape)
+    # The EPL tape is a separate file in the real tree; an empty table with the
+    # same schema keeps every path inside the fixture and version-stable.
+    patch.setattr(config, "EPL_TAPE", root / "polymarket/epl/epl_moneyline_tape.parquet")
+    patch.setattr(config, "MARKETS", dataset.markets)
+    patch.setattr(config, "MARKETS_RESULTS", dataset.results)
+    patch.setattr(config, "POLYMARKET_MARKETS", dataset.results)
+    patch.setattr(config, "POLYMARKET_EVENTS", root / "results/polymarket_events.parquet")
+    patch.setattr(config, "FIXTURE_MAP", root / "events/fixture_map.parquet")
+    patch.setattr(config, "MATCH_EVENTS", root / "events/match_events.parquet")
+    patch.setattr(config, "BOOKS_DIR", root / "cache/orderbooks_compact")
+    patch.setattr(config, "LIFECYCLE_PATH", dataset.lifecycle)
+    patch.setattr(config, "SETTLEMENT_PATH", dataset.settlement)
+    patch.setattr(config, "INDEX_PATH", var / "instruments/instruments.parquet")
+    patch.setattr(config, "BARS_DIR", var / "bars")
+    patch.setattr(config, "CATALOG_DIR", var / "catalog")
+    patch.setattr(config, "FACTORS_DIR", var / "factors")
+    patch.setattr(
+        config, "TRADER_TAPE_EVENTS_PATH", var / "factors/trader_tape_events.parquet"
+    )
+    patch.setattr(
+        config, "TRADER_FACTOR_PANEL_PATH", var / "factors/trader_factor_panel.parquet"
+    )
+    patch.setattr(
+        config, "TRADER_MODEL_FIT_PATH", var / "factors/trader_model_fit.json"
+    )
+    patch.setattr(
+        config,
+        "TRADER_MONTHLY_LEADERBOARDS_PATH",
+        var / "factors/trader_monthly_leaderboards.json",
+    )
+    patch.setattr(config, "DATA_VERSIONS_PATH", var / "data_versions.json")
+    patch.setattr(config, "RUNS_DIR", var / "runs")
+    patch.setattr(config, "APP_DB", var / "app.db")
+    patch.setattr(config, "SIGNAL_CACHE_DIR", var / "cache/signals")
+    patch.setattr(config, "LOGS_DIR", var / "logs")
+
+
+#: The default parameters of the factor build, shared by the session build and
+#: every ``_build()`` helper so one memo key covers them all.
+WALLET_FACTOR_BUILD_PARAMS: dict[str, object] = {
+    "min_resolved_markets": 1,
+    "min_notional_usd": 0.0,
+    "target": "composite",
+    "l2_alpha": 10.0,
+    "l1_ratio": 0.0,
+}
+
+#: The default parameters of the monthly-leaderboard build.
+WALLET_LEADERBOARD_BUILD_PARAMS: dict[str, object] = {
+    "min_resolved_markets": 1,
+    "min_notional_usd": 0.0,
+    "top_k": 50,
+    "write": True,
+}
+
+#: Payload keys that name a file the builder writes, and the config attribute
+#: that resolves the same file under the current ``var/``.
+_FACTOR_PATH_ATTRS: dict[str, str] = {
+    "events_path": "TRADER_TAPE_EVENTS_PATH",
+    "panel_path": "TRADER_FACTOR_PANEL_PATH",
+    "model_fit_path": "TRADER_MODEL_FIT_PATH",
+}
+
+_FACTOR_FILES: tuple[str, ...] = tuple(_FACTOR_PATH_ATTRS.values())
+_LEADERBOARD_FILES: tuple[str, ...] = ("TRADER_MONTHLY_LEADERBOARDS_PATH",)
+
+
+@dataclass
+class WalletFactorArtifacts:
+    """The session's wallet inputs plus the artifacts built from them once."""
+
+    dataset: WalletFactorDataset
+    factor: dict
+    leaderboards: dict
+    leaderboards_path: Path
+
+
+def _canonical_params(params: dict) -> str:
+    return json.dumps(
+        {
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in params.items()
+        },
+        sort_keys=True,
+    )
+
+
+#: Completed builds, keyed by builder name, canonical parameters and the input
+#: data version.  A hit returns the stored payload and re-materialises its files
+#: under the requesting test's ``var/`` instead of rebuilding them.
+_WALLET_BUILDS: dict[str, dict] = {}
+
+
+def _build_key(name: str, params: dict) -> str:
+    from backend.data.versions import factor_data_version
+
+    return f"{name}|{factor_data_version()}|{_canonical_params(params)}"
+
+
+def _events_meta_path(path: Path) -> Path:
+    return Path(path).with_name(Path(path).name.replace(".parquet", ".meta.json"))
+
+
+def _copy_files(sources: dict[str, Path]) -> dict[str, Path]:
+    """Copy every ``attr -> source`` file to that attribute's current path."""
+    destinations: dict[str, Path] = {}
+    for attr, source in sources.items():
+        destination = Path(getattr(config, attr))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if Path(source).resolve() == destination.resolve():
+            # Already materialised here (a build repeated inside one test).
+            destinations[attr] = destination
+            continue
+        shutil.copy2(source, destination)
+        destinations[attr] = destination
+        if attr == "TRADER_TAPE_EVENTS_PATH":
+            meta = _events_meta_path(source)
+            if meta.exists():
+                shutil.copy2(meta, _events_meta_path(destination))
+    return destinations
+
+
+def _materialise(entry: dict) -> dict | None:
+    """Copy a memoised build's files here; ``None`` when a source has vanished."""
+    sources = entry["files"]
+    if any(not Path(source).exists() for source in sources.values()):
+        return None
+    destinations = _copy_files(sources)
+    payload = copy.deepcopy(entry["payload"])
+    for key, attr in _FACTOR_PATH_ATTRS.items():
+        if key in payload and attr in destinations:
+            payload[key] = str(destinations[attr])
+    return payload
+
+
+def reuse_or_build(name: str, builder, params: dict, files: tuple[str, ...]) -> dict:
+    """Run ``builder`` once per (parameters, data version) and reuse its output.
+
+    The first call is a real build, exactly as before; later calls with the same
+    parameters and the same input data version copy the stored artifacts into
+    the caller's ``var/`` and return the stored payload.  A different data
+    version (a test that rewrote an input) or a vanished artifact source misses
+    the memo and rebuilds, so the version gate keeps its meaning.
+    """
+    key = _build_key(name, params)
+    entry = _WALLET_BUILDS.get(key)
+    if entry is not None:
+        payload = _materialise(entry)
+        if payload is not None:
+            return payload
+    payload = builder(**params)
+    entry = {
+        "payload": copy.deepcopy(payload),
+        "files": {}
+        if params.get("write") is False
+        else {attr: Path(getattr(config, attr)) for attr in files},
+    }
+    _WALLET_BUILDS[key] = entry
+    return payload
+
+
+def materialize_factor_artifacts(payload: dict) -> None:
+    """Materialise a stored factor build under the current configuration."""
+    _copy_files(
+        {
+            attr: Path(payload[key])
+            for key, attr in _FACTOR_PATH_ATTRS.items()
+            if key in payload
+        }
+    )
+
+
+def materialize_monthly_leaderboards(source: Path) -> None:
+    """Materialise the stored monthly leaderboards under the current config."""
+    _copy_files({"TRADER_MONTHLY_LEADERBOARDS_PATH": Path(source)})
+
+
+@pytest.fixture(scope="session")
+def wallet_factor_artifacts(tmp_path_factory) -> WalletFactorArtifacts:
+    """Write the wallet inputs once and build both artifacts once.
+
+    Session fixtures cannot use the ``monkeypatch`` fixture, so the build runs
+    inside a ``pytest.MonkeyPatch.context()`` and the inputs stay on disk for
+    the whole session: they are the one copy every test's configuration points
+    at, which keeps the stored ``data_version`` valid.
+    """
+    from backend.data.factors import build_factor_artifacts, build_monthly_leaderboards
+
+    base = tmp_path_factory.mktemp("wallet_session")
+    dataset = _write_wallet_factor_dataset(base / "wallet_data", base / "wallet_var")
+    with pytest.MonkeyPatch.context() as patch:
+        _patch_wallet_config(patch, dataset)
+        factor = reuse_or_build(
+            "factor",
+            build_factor_artifacts,
+            dict(WALLET_FACTOR_BUILD_PARAMS),
+            _FACTOR_FILES,
+        )
+        leaderboards = reuse_or_build(
+            "leaderboards",
+            build_monthly_leaderboards,
+            dict(WALLET_LEADERBOARD_BUILD_PARAMS),
+            _LEADERBOARD_FILES,
+        )
+        leaderboards_path = Path(config.TRADER_MONTHLY_LEADERBOARDS_PATH)
+    return WalletFactorArtifacts(
+        dataset=dataset,
+        factor=factor,
+        leaderboards=leaderboards,
+        leaderboards_path=leaderboards_path,
+    )
+
+
+@pytest.fixture()
+def wallet_factor_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    wallet_factor_artifacts: WalletFactorArtifacts,
+) -> WalletFactorDataset:
+    """A private ``var/`` over the session's wallet inputs.
+
+    The inputs are shared (the data version hashes their mtimes, so a per-test
+    copy would go stale) while ``var/`` is per-test: a test that rewrites the
+    event cache, the panel or a generated artifact must not be visible to the
+    next one.  Nothing is built here; a test that needs artifacts asks for them.
+    """
+    var = tmp_path / "wallet_var"
+    var.mkdir(parents=True, exist_ok=True)
+    dataset = replace(wallet_factor_artifacts.dataset, var=var)
+    _patch_wallet_config(monkeypatch, dataset)
+    return dataset

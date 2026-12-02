@@ -32,6 +32,7 @@ from backend.data.factors import (  # noqa: E402
     DEFAULT_TOP_K,
     build_factor_artifacts,
 )
+from backend.data.factors.store import STAGE_ORDER  # noqa: E402
 from backend.data.factors.regression import TARGET_CHOICES  # noqa: E402
 
 
@@ -44,9 +45,30 @@ def _iso_as_of(value: str) -> str:
         ) from exc
     if parsed.tzinfo is None:
         raise argparse.ArgumentTypeError(
-            "as-of must be timezone-aware UTC (for example 2026-06-01T00:00:00Z)"
+            "timestamps must be timezone-aware UTC (for example 2026-06-01T00:00:00Z)"
         )
     return value
+
+
+def _parse_utc(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _parse_stages(parser: argparse.ArgumentParser, value: str | None) -> list[str] | None:
+    """``--stages events,panel`` -> the named stages, validated up front."""
+    if value is None:
+        return None
+    names = [name.strip().lower() for name in value.split(",")]
+    names = [name for name in names if name]
+    if not names:
+        parser.error(f"--stages needs at least one of {', '.join(STAGE_ORDER)}")
+    unknown = [name for name in names if name not in STAGE_ORDER]
+    if unknown:
+        parser.error(
+            f"unknown stage(s) {', '.join(sorted(set(unknown)))}; "
+            f"choose from {', '.join(STAGE_ORDER)}"
+        )
+    return names
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -99,6 +121,40 @@ def main(argv: list[str] | None = None) -> int:
         default=0.0,
         help="elastic-net L1 share in [0, 1] (default 0.0, ridge)",
     )
+    parser.add_argument(
+        "--sample-from",
+        type=_iso_as_of,
+        default=None,
+        help=(
+            "first tape timestamp (inclusive) of a development window; the "
+            "lookups still read the whole tape (default: no sampling)"
+        ),
+    )
+    parser.add_argument(
+        "--sample-to",
+        type=_iso_as_of,
+        default=None,
+        help="end of the development window, exclusive (default: no sampling)",
+    )
+    parser.add_argument(
+        "--max-wallets",
+        type=int,
+        default=None,
+        help="cap each checkpoint's ranked cohort (default: no cap)",
+    )
+    parser.add_argument(
+        "--timings",
+        action="store_true",
+        help="print one line per executed stage with wall_s= and rss_mb=",
+    )
+    parser.add_argument(
+        "--stages",
+        default=None,
+        help=(
+            "run up to this stage: a comma-separated subset of "
+            f"{','.join(STAGE_ORDER)} (default: all)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if args.top_k < 0:
@@ -113,6 +169,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--l2-alpha must be >= 0")
     if not 0.0 <= args.l1_ratio <= 1.0:
         parser.error("--l1-ratio must lie in [0, 1]")
+    if args.max_wallets is not None and args.max_wallets < 0:
+        parser.error("--max-wallets must be >= 0")
+    if (
+        args.sample_from is not None
+        and args.sample_to is not None
+        and _parse_utc(args.sample_from) >= _parse_utc(args.sample_to)
+    ):
+        parser.error("--sample-from must be before --sample-to")
+    stages = _parse_stages(parser, args.stages)
 
     ensure_dirs()
     result = build_factor_artifacts(
@@ -124,21 +189,43 @@ def main(argv: list[str] | None = None) -> int:
         target=args.target,
         l2_alpha=args.l2_alpha,
         l1_ratio=args.l1_ratio,
+        sample_from=args.sample_from,
+        sample_to=args.sample_to,
+        max_wallets=args.max_wallets,
+        stages=stages,
     )
-    print(f"events_path={result['events_path']}")
-    print(f"panel_path={result['panel_path']}")
-    print(f"model_fit_path={result['model_fit_path']}")
-    print(
-        f"snapshots={result['snapshot_count']} traders={result['trader_count']} "
-        f"observations={result['observation_count']}"
-    )
-    train = result["train_metrics"]
-    holdout = result["holdout_metrics"]
-    print(
-        f"train_obs={train.get('n_obs')} train_r2={train.get('r2')} "
-        f"holdout_obs={holdout.get('n_obs')} holdout_r2={holdout.get('r2')}"
-    )
+    for key in ("events_path", "panel_path", "model_fit_path"):
+        if result.get(key):
+            print(f"{key}={result[key]}")
+    if result.get("panel_hash"):
+        print(f"panel_hash={result['panel_hash']}")
+    if result.get("observations_path"):
+        print(
+            f"observations_path={result['observations_path']} "
+            f"cached={result['observations_cached']}"
+        )
+    if result["completed_stage"] in {"panel", "observations", "fit"}:
+        counts = (
+            f"snapshots={result['snapshot_count']} "
+            f"traders={result['trader_count']}"
+        )
+        if result["completed_stage"] in {"observations", "fit"}:
+            counts += f" observations={result['observation_count']}"
+        print(counts)
+    if result["completed_stage"] == "fit":
+        train = result["train_metrics"]
+        holdout = result["holdout_metrics"]
+        print(
+            f"train_obs={train.get('n_obs')} train_r2={train.get('r2')} "
+            f"holdout_obs={holdout.get('n_obs')} holdout_r2={holdout.get('r2')}"
+        )
     print(f"data_version={result['data_version']}")
+    if args.timings:
+        for item in result["stage_timings"]:
+            print(
+                f"stage={item['stage']} wall_s={item['wall_s']:.3f} "
+                f"rss_mb={item['rss_mb']:.0f}"
+            )
     return 0
 
 

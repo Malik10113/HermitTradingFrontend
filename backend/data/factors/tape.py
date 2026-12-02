@@ -144,7 +144,7 @@ def _fingerprint_expr(column: str = "transaction_hash") -> pl.Expr:
 
     Polymarket hashes are 66-char lowercase ``0x`` + 64 hex, so the first 16 hex
     digits are the top 64 bits of the hash and lexicographic hash order equals
-    numeric fingerprint order.  Two hashes colliding on those bits would still
+    numeric fingerprint order.  A hash pair colliding on those bits would still
     tie on the full string, so the sort key is the same partition either way; at
     15.5M rows the expected collision count is ~1e-5.
 
@@ -1013,7 +1013,7 @@ def normalise_event_frame(frame: pl.DataFrame) -> pl.DataFrame:
     ``from_epoch(timestamp, seconds).replace_time_zone("UTC")`` semantics, so a
     chart, a ranking and a backtest see the same instant.  Any column the frame
     does not carry (the pruned ``transaction_hash``, for one) stays absent
-    instead of being fabricated; ``tx_fingerprint`` is kept as an extra
+    rather than invented; ``tx_fingerprint`` is kept as an extra
     ordering key at the end.  The only dtype it restores is the cache's
     ``log_index`` narrowing; a column the caller already typed (a Categorical
     ``wallet``, for one) keeps that encoding.

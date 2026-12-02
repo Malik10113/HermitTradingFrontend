@@ -120,5 +120,8 @@ empty for all six cohorts; A2/A3 are also empty at 2026-10.
 P0-b's machinery is delivered, but the **registered test itself is not evaluable**. Start a fresh
 session with a new pre-registration whose holdout is long enough for the paired sample it implies
 (2-month horizon + 7-day delay + the four empty summer month-ends + the 6-month floor); do not lower
-the floor post hoc and do not re-use the 2026-01…10 window as if it had produced a result. P0-c
-(maker/queue simulator) remains the other open P0 item.
+the floor post hoc and do not re-use the 2026-01…10 window as if it had produced a result. The
+concrete handoff — holdout 2024-11…2026-08 (17 paired months maximum), the gap-aware May→Aug/Sep
+months for 2025/2026, the 27–39-month power requirement that this tape cannot meet, and the exact
+engine/registration changes — is `docs/P0B_V2_HANDOFF.md`. P0-c (maker/queue simulator) remains the
+other open P0 item.

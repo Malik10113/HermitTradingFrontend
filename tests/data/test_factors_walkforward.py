@@ -636,7 +636,13 @@ def test_random_and_exclusion_ablations_are_deterministic(
 def test_contiguous_forward_matches_the_frozen_base_fixture(
     forward_fixture: dict,
 ) -> None:
-    """The contiguous path stays byte-identical to the pre-gap-aware build."""
+    """The contiguous path stays byte-identical to the pre-gap-aware build.
+
+    The fixture was generated from commit ``00e046f`` (the build before the
+    gap-aware window landed) and compared exactly on every data column before
+    it was committed; the two provenance path columns and ``data_version`` are
+    excluded because they encode the temporary fixture paths.
+    """
     panel = _panel(forward_fixture)
     forward = _forward(forward_fixture, panel)
     expected = pl.read_parquet(

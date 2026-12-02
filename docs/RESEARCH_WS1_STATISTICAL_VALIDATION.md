@@ -249,10 +249,12 @@ reported for completeness.
 
 ### 4.1 Full panel (descriptive, outside the pre-registered family)
 
-Source: `var/factors/trader_walkforward.json` → `paired`. `mean_diff_pp` is
-`100 × mean over shared months of (cohort mean ROI − baseline mean ROI)`. These
-numbers use the whole panel, not the registered holdout, and are **descriptive**:
-they are not the pre-registered test and cannot be read as its result.
+Source: the v1 artifact's `paired` block (historical; the current v2 artifact's
+`paired` block is A2 **+51.281 pp**, t = 2.116, n = 18 and A3 **+70.809 pp**,
+t = 2.481, n = 16). `mean_diff_pp` is `100 × mean over shared months of (cohort
+mean ROI − baseline mean ROI)`. These numbers use the whole panel, not the
+registered holdout, and are **descriptive**: they are not the pre-registered
+test and cannot be read as its result.
 
 | Comparison | mean diff | t-stat | shared months | positive-month hit rate | p (normal approx.) |
 |---|---|---|---|---|---|
@@ -279,9 +281,10 @@ the standard error from Newey–West lag 1. `family_size = 2`,
 
 The verdict summary is `rejected = 2`, `failed = 0`, `not_evaluable = 0`. Both
 registered hypotheses reject the null of no paired monthly difference at the
-Holm threshold. The A3 paired sample is 16 months because 2024-11 has only one
-A3 member and no paired baseline mean; the A2 sample is all 17 registered
-months.
+Holm threshold. The A3 paired sample is 16 months because its single 2024-11
+member has no realised forward fill, so that month's A3 mean is null; the
+baseline has 75 members and a mean, but a one-sided month is not a paired
+observation. The A2 sample is all 17 registered months.
 
 What entered and what did not:
 
@@ -289,9 +292,9 @@ What entered and what did not:
 - A2's paired months: **2024-11, 2024-12, 2025-01…04, 2025-08…12,
   2026-01…05, 2026-08**. A3's is the same list without 2024-11.
 - `partial_window_months` is **`["2026-08"]`**: its contiguous two-month window
-  ends 2026-10-31 while the tape's last fill is 2026-10-05, so the month mixes
-  five days of October into its ROI. The month is flagged and kept; it is not
-  dropped.
+  ends 2026-10-31 while the tape's last UTC fill is 2026-10-04T23:59Z, so the
+  month mixes four UTC days of October (Oct 1–4) into its ROI. The month is
+  flagged and kept; it is not dropped.
 - 2025-04's window covers May plus the structurally empty June; `seasonal_windows`
   shows June empty for every cohort. Its measured ROI therefore comes from one
   trading month, not two.
@@ -492,16 +495,19 @@ cp -p <canonical-var>/settlement/settlement.parquet var/settlement/
 uv run python scripts/build_trader_walkforward.py --panel-only
 
 # phase 2 — forward returns + statistics + artifact, 69s, peak RSS 7,196 MiB
+# use 8192 so the reproduction does not log the over-budget warning the
+# original 7168 run emitted at 7,196 MiB
 uv run python scripts/build_trader_walkforward.py --from-panel \
   --horizon-months 2 --decision-delay-days 7 \
   --preregistration docs/p0b_v2_preregistration.json \
-  --max-rss-mb 7168
+  --max-rss-mb 8192
 ```
 
 The two phases are separate processes because `forward_returns` loads and
 replays the full event cache in one Polars frame; the panel build peaked at
 6,130 MiB and the forward phase at 7,196 MiB, so one process would add the two
-peaks. `--max-rss-mb 7168` is the measured envelope for the extended tape.
+peaks. The timings and peaks are operator-measured on this host, not stored in
+the artifact; `--max-rss-mb 8192` is the safe reproduction envelope.
 `--panel-only` writes `var/cache/walkforward/panel.parquet`; `--from-panel`
 reads it and verifies the recorded data version before and after the forward
 step. The DuckDB ceiling is set to 1 GiB (`--duckdb-memory-limit`) so the shared

@@ -133,8 +133,10 @@ scripts/build_dev_artifacts.sh --sample-from 2025-01-01 --sample-to 2025-02-01 -
 scripts/build_dev_artifacts.sh --check
 ```
 
-- **`var/dev` boundary.** The script exports `HTF_VAR=var/dev` and refuses a
-  pre-set `HTF_VAR` that is not `var/dev*`. The sample factor build and the
+- **`var/dev` boundary.** The script exports `HTF_VAR=var/dev` and accepts a
+  pre-set `HTF_VAR` only when it is unset, empty, or exactly `var/dev`; a
+  subdirectory such as `var/dev/alt` is refused with exit 2 naming
+  `HTF_VAR=var/dev`. The sample factor build and the
   monthly leaderboards write only under `var/dev/`; `var/dev/{lifecycle,
   settlement,instruments,raw}` are copied from the canonical `var/` once, when
   absent, and never written back. The canonical `var/` and the sibling data
@@ -150,11 +152,20 @@ scripts/build_dev_artifacts.sh --check
   `/api/factors/model`, `/api/factors/consensus`, and
   `/api/factors/traders/<top trader>`, plus `index.json`
   (`generated_at_utc`, `data_version`, `paths`). The server is killed on any
-  exit (process group, including failures).
-- **`--check`** starts the same server on 8799 and asserts `/api/meta` is 200
-  and `/api/factors/top-traders` returns at least one trader. `--check` alone
-  verifies the artifacts already under `var/dev`; pass `--record` to build and
-  record first.
+  exit (process group, including failures), and the run's single `mktemp`
+  directory is removed on every exit path.
+- **`--check`** first verifies the artifacts already under `var/dev` and only
+  then starts the same server on 8799 to assert `/api/meta` is 200 and
+  `/api/factors/top-traders` returns at least one trader. The artifact
+  preflight requires `var/dev/snapshots/index.json` with at least six
+  `/api/...` keys, each mapped file present and parsing as a non-empty JSON
+  object or array; a missing index or file fails (exit 1) with a message naming
+  `var/dev/snapshots` and the offending file, before the backend starts.
+  `--check` alone verifies what already exists; pass `--record` to build and
+  record first, in which case the freshly recorded tree is verified too.
+  `HTF_REPO_ROOT` relocates the checkout the script operates on, and
+  `HTF_DEV_CHECK_PREFLIGHT_ONLY=1` stops after the snapshot preflight without
+  starting the server (the tooling tests use both against `tmp_path` trees).
 
 ### Snapshot mode in the dashboard
 
@@ -170,7 +181,9 @@ only; the production FastAPI server does not serve `/dev-snapshot/`):
 - `frontend/dev/snapshotServerPlugin.ts` serves `/dev-snapshot/<file>` from
   `<repo>/var/dev/snapshots/` in both `vite` and `vite preview`, rejecting
   traversal and 404ing with JSON that names the recorder command. The recording
-  lives under gitignored `var/`, never under `frontend/`.
+  lives under gitignored `var/`, never under `frontend/`. The dev server's
+  `fs.allow` lists the frontend root plus `<repo>/var/dev/snapshots` only; the
+  plugin resolves the recording itself and does not depend on `fs.allow`.
 - `FactorsPage` shows a "Recorded snapshot" badge and disables the controls
   that would otherwise re-query (as-of, custom as-of, Apply, Refresh, metric,
   league, monthly cohort/active-only). Rendering is otherwise unchanged, and a

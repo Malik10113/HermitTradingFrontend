@@ -6,14 +6,21 @@
 #       [--max-wallets N] [--record]
 #   scripts/build_dev_artifacts.sh --check
 #
-# The build writes only under var/dev (HTF_VAR=var/dev); the sibling data tree
-# and the canonical var/ are read-only. --check verifies the artifacts already
-# produced, without rebuilding. Run --record to build, record and verify.
+# The build writes only under var/dev: HTF_VAR must be unset (or empty) or
+# exactly var/dev. The sibling data tree and the canonical var/ are read-only.
+# --check verifies the artifacts already produced -- the factor cache and the
+# whole var/dev/snapshots tree -- without rebuilding. Run --record to build,
+# record and verify.
 #
 # Exit: 0 success; 1 build, record or check failed; 2 bad usage or HTF_VAR guard.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
+REPO_ROOT="${HTF_REPO_ROOT:-$(dirname "$0")/..}"
+[[ -d "$REPO_ROOT" ]] || {
+  echo "no repository root at ${REPO_ROOT} (HTF_REPO_ROOT)" >&2
+  exit 2
+}
+cd "$REPO_ROOT"
 
 SAMPLE_FROM=""
 SAMPLE_TO=""
@@ -24,7 +31,7 @@ WORK_TMP=""
 SERVER_PID=""
 
 usage() {
-  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+  awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
 }
 
 die_usage() {
@@ -101,16 +108,12 @@ if [[ -n "$MAX_WALLETS" ]]; then
 fi
 
 # Mirror the builder guard: a sample build rewrites the shared factor cache, so
-# it must never point at the canonical var/. Only var/dev* is accepted.
-if [[ -n "${HTF_VAR:-}" ]]; then
-  case "${HTF_VAR%/}" in
-    var/dev|var/dev/*) ;;
-    *)
-      echo "refusing HTF_VAR=${HTF_VAR}: development artifacts are written under var/dev" >&2
-      echo "unset HTF_VAR or set it to HTF_VAR=var/dev" >&2
-      exit 2
-      ;;
-  esac
+# it must never point at the canonical var/. Only exactly var/dev is accepted;
+# an unset or empty HTF_VAR is fine because the script exports var/dev below.
+if [[ -n "${HTF_VAR:-}" && "${HTF_VAR%/}" != "var/dev" ]]; then
+  echo "refusing HTF_VAR=${HTF_VAR}: development artifacts are written under var/dev" >&2
+  echo "unset HTF_VAR or set it to exactly HTF_VAR=var/dev" >&2
+  exit 2
 fi
 export HTF_VAR=var/dev
 export HTF_PORT=8799
@@ -159,18 +162,19 @@ stop_server() {
 
 record_snapshot() {
   local snapshots="var/dev/snapshots"
-  WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/htf-snapshot.XXXXXX")"
-  local out="$WORK_TMP/snapshot"
+  # One temp dir per run, created by the caller and removed by the EXIT trap.
+  local out="$WORK_TMP/record"
+  mkdir -p "$out"
 
-  curl -fsS "http://127.0.0.1:8799/api/meta" -o "$WORK_TMP/meta.json"
-  curl -fsS "http://127.0.0.1:8799/api/factors/top-traders" -o "$WORK_TMP/top-traders.json"
+  curl -fsS "http://127.0.0.1:8799/api/meta" -o "$out/meta.json"
+  curl -fsS "http://127.0.0.1:8799/api/factors/top-traders" -o "$out/top-traders.json"
   curl -fsS "http://127.0.0.1:8799/api/factors/top-traders/monthly" \
-    -o "$WORK_TMP/top-traders-monthly.json"
-  curl -fsS "http://127.0.0.1:8799/api/factors/model" -o "$WORK_TMP/model.json"
-  curl -fsS "http://127.0.0.1:8799/api/factors/consensus" -o "$WORK_TMP/consensus.json"
+    -o "$out/top-traders-monthly.json"
+  curl -fsS "http://127.0.0.1:8799/api/factors/model" -o "$out/model.json"
+  curl -fsS "http://127.0.0.1:8799/api/factors/consensus" -o "$out/consensus.json"
 
   local wallet
-  wallet="$(uv run python - "$WORK_TMP/top-traders.json" <<'PY'
+  wallet="$(uv run python - "$out/top-traders.json" <<'PY'
 import json
 import sys
 
@@ -184,12 +188,7 @@ if not wallet:
 print(wallet)
 PY
 )"
-  curl -fsS "http://127.0.0.1:8799/api/factors/traders/${wallet}" -o "$WORK_TMP/trader.json"
-
-  mkdir -p "$out"
-  for file in meta top-traders top-traders-monthly model consensus trader; do
-    mv "$WORK_TMP/${file}.json" "$out/${file}.json"
-  done
+  curl -fsS "http://127.0.0.1:8799/api/factors/traders/${wallet}" -o "$out/trader.json"
 
   uv run python - "$out" "$wallet" <<'PY'
 import datetime
@@ -231,8 +230,10 @@ PY
 }
 
 check_server() {
-  local meta_body="$WORK_TMP/meta.json"
-  local traders_body="$WORK_TMP/check-top-traders.json"
+  local check_dir="$WORK_TMP/check"
+  local meta_body="$check_dir/meta.json"
+  local traders_body="$check_dir/top-traders.json"
+  mkdir -p "$check_dir"
 
   if ! curl -fsS "http://127.0.0.1:8799/api/meta" -o "$meta_body"; then
     echo "check failed: /api/meta is not 200" >&2
@@ -259,6 +260,77 @@ if not traders:
 PY
 }
 
+verify_snapshots() {
+  # Validate the recording the dashboard replays: index.json must map at least
+  # six /api/... paths and every mapped file must exist and hold a non-empty
+  # JSON object or array. This runs before the server is started, so a bad
+  # snapshot tree fails without touching the backend. It uses the system
+  # interpreter on purpose: the preflight must not assume a resolved project
+  # environment (the tooling tests point HTF_REPO_ROOT at a bare tmp tree).
+  local py
+  py="$(command -v python3 || command -v python)" || {
+    echo "check failed: python3 is required to verify var/dev/snapshots" >&2
+    return 1
+  }
+  "$py" - "var/dev/snapshots" <<'PY'
+import json
+import pathlib
+import sys
+
+
+def fail(message: str) -> None:
+    raise SystemExit(f"check failed: {message}")
+
+
+root = pathlib.Path(sys.argv[1])
+index_path = root / "index.json"
+if not index_path.is_file():
+    fail(
+        f"no snapshot index at {index_path}; "
+        "record one with scripts/build_dev_artifacts.sh --record"
+    )
+try:
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+except (OSError, ValueError) as exc:
+    fail(f"{index_path} is not readable JSON: {exc}")
+if not isinstance(index, dict):
+    fail(f"{index_path} is not a JSON object")
+paths = index.get("paths")
+if not isinstance(paths, dict) or not paths:
+    fail(f"{index_path} has no paths mapping")
+api_paths = {
+    str(key): value
+    for key, value in paths.items()
+    if isinstance(key, str) and key.startswith("/api/")
+}
+if len(api_paths) < 6:
+    fail(
+        f"{index_path} maps {len(api_paths)} /api/... paths, need at least 6; "
+        "record one with scripts/build_dev_artifacts.sh --record"
+    )
+for key in sorted(api_paths):
+    name = api_paths[key]
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in {".", ".."}
+        or "/" in name
+        or "\\" in name
+    ):
+        fail(f"{index_path} maps {key} to an unusable file name: {name!r}")
+    target = root / name
+    if not target.is_file():
+        fail(f"snapshot file {target} for {key} is missing")
+    try:
+        body = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        fail(f"snapshot file {target} for {key} is not readable JSON: {exc}")
+    if not isinstance(body, (dict, list)) or not body:
+        fail(f"snapshot file {target} for {key} is an empty JSON object/array")
+print(f"check: {len(api_paths)} recorded /api paths under {root}", file=sys.stderr)
+PY
+}
+
 if ((BUILD == 1)); then
   echo "== building sample factor artifacts under var/dev (${SAMPLE_FROM} .. ${SAMPLE_TO})" >&2
   uv run python scripts/build_trader_factors.py \
@@ -275,7 +347,16 @@ if ((CHECK == 1 || RECORD == 1)); then
     echo "no dev factor cache under var/dev/factors; run the build (with --record) first" >&2
     exit 1
   fi
-  WORK_TMP="${WORK_TMP:-$(mktemp -d "${TMPDIR:-/tmp}/htf-snapshot.XXXXXX")}"
+  if ((CHECK == 1 && RECORD == 0)); then
+    # A bad snapshot tree must fail before the backend is started.
+    verify_snapshots || exit 1
+    if [[ -n "${HTF_DEV_CHECK_PREFLIGHT_ONLY:-}" ]]; then
+      echo "check: snapshot preflight only; the server was not started" >&2
+      exit 0
+    fi
+  fi
+  # One temp dir for the whole run; the EXIT trap removes it on every path.
+  WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/htf-snapshot.XXXXXX")"
   start_server || exit 1
 fi
 
@@ -285,6 +366,10 @@ if ((RECORD == 1)); then
 fi
 
 if ((CHECK == 1)); then
+  if ((RECORD == 1)); then
+    echo "== checking the snapshot tree just recorded under var/dev/snapshots" >&2
+    verify_snapshots || exit 1
+  fi
   echo "== checking http://127.0.0.1:8799 against var/dev" >&2
   check_server || exit 1
 fi

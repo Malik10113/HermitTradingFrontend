@@ -5,8 +5,10 @@ import { snapshotServerPlugin } from "./dev/snapshotServerPlugin";
 
 const frontendRoot = fileURLToPath(new URL(".", import.meta.url));
 // Recorded dev snapshots live under `<repo>/var/dev/snapshots/`, outside the
-// Vite workspace, so the dev server's file allow-list must include the repo.
-const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+// Vite workspace, so the dev server's file allow-list includes exactly that
+// directory. The snapshot plugin resolves the recording itself and never
+// depends on `fs.allow`.
+const snapshotsRoot = fileURLToPath(new URL("../var/dev/snapshots/", import.meta.url));
 
 // The frontend is served by FastAPI at / in production, so all API calls are
 // same-origin. In development Vite proxies /api to the local backend.
@@ -16,7 +18,7 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5173,
     fs: {
-      allow: [frontendRoot, repoRoot],
+      allow: [frontendRoot, snapshotsRoot],
     },
     proxy: {
       "/api": {

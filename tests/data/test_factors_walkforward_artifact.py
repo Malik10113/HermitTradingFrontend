@@ -40,6 +40,7 @@ HYPOTHESIS_KEYS = {
     "horizon_months",
     "decision_delay_days",
     "n_months",
+    "paired_month_ends",
     "mean_diff_pp",
     "t_stat",
     "p_raw",
@@ -53,9 +54,11 @@ VERDICT_KEYS = {
     "mode",
     "method",
     "alpha",
+    "p_method",
     "overlap",
     "family",
     "family_size",
+    "n_evaluable",
     "holdout_month_ends",
     "evaluated_month_ends",
     "hypotheses",
@@ -330,23 +333,35 @@ def test_verdict_tests_a_family_once_six_months_are_shared(script, spec) -> None
 
     a2 = verdict["hypotheses"][0]
     assert a2["n_months"] == 7
+    assert a2["paired_month_ends"] == months
     assert a2["mean_diff_pp"] == pytest.approx(8.0)
     assert a2["t_stat"] is not None
     assert 0.0 <= a2["p_raw"] <= 1.0
     assert 0.0 <= a2["p_adjusted"] <= 1.0
     assert a2["p_adjusted"] >= a2["p_raw"]
+    # The registered family has two hypotheses: the correction keeps that size
+    # even though only one of them produced a p-value, so the adjusted value is
+    # the per-look p-value multiplied by two.
+    assert a2["p_adjusted"] == pytest.approx(min(1.0, 2.0 * a2["p_raw"]), abs=1e-12)
     assert a2["outcome"] in {"reject_null", "fail_to_reject"}
     assert isinstance(a2["reject"], bool)
     assert a2["reason"] is None
 
-    # A3 has no row in this frame: its hypothesis is not evaluable, is excluded
-    # from the correction, and does not stop the A2 verdict.
+    # A3 has no row in this frame: its hypothesis is not evaluable, reports no
+    # inference at all, and still occupies its registered slot in the family
+    # correction so the A2 p-value is not read as an uncorrected single look.
     a3 = verdict["hypotheses"][1]
     assert a3["id"] == "p0b-a3"
     assert a3["n_months"] == 0
+    assert a3["paired_month_ends"] == []
+    assert a3["p_adjusted"] is None
+    assert a3["reject"] is None
     assert a3["outcome"] == "not_evaluable"
     assert "a3_whale_sharp" in a3["reason"]
 
+    assert verdict["family_size"] == 2
+    assert verdict["n_evaluable"] == 1
+    assert verdict["p_method"] == "student_t_df_n_minus_1"
     assert verdict["summary"]["not_evaluable"] == 1
     assert verdict["summary"]["rejected"] + verdict["summary"]["failed"] == 1
 
@@ -354,6 +369,110 @@ def test_verdict_tests_a_family_once_six_months_are_shared(script, spec) -> None
     assert json.loads(text) == verdict
     for word in ("works", "profitable", "tradeable", "should be traded"):
         assert word not in text.lower()
+
+
+def test_verdict_doubles_a_small_p_value_over_the_registered_family(script, spec) -> None:
+    """The one-of-two regression: m must stay 2, so p = 0.03 becomes 0.06."""
+
+    months = [f"2026-0{index}" for index in range(1, 8)]
+    # Chosen so the Newey-West paired t (lag 1) has a Student-t tail of 0.03 at
+    # df = 6; doubling it crosses alpha = 0.05 while the raw value does not.
+    differences = [0.15, -0.11, 0.25, -0.07, 0.13, -0.09, 0.23]
+    frame = _forward_frame(
+        {
+            "a2_scalable_sharp": differences,
+            "active_10k": [0.0] * len(months),
+        },
+        months,
+    )
+    verdict = script.verdict_block(spec, frame)
+
+    a2 = verdict["hypotheses"][0]
+    assert a2["p_raw"] == pytest.approx(0.03, abs=5e-4)
+    assert a2["p_adjusted"] == pytest.approx(0.06, abs=1e-3)
+    # Exact wiring: the corrected value is the full-family Holm value, never
+    # the uncorrected raw one.
+    assert a2["p_adjusted"] == pytest.approx(2.0 * a2["p_raw"], abs=1e-12)
+    assert a2["p_adjusted"] > spec["multiplicity"]["alpha"]
+    assert a2["reject"] is False
+    assert a2["outcome"] == "fail_to_reject"
+
+    a3 = verdict["hypotheses"][1]
+    assert a3["outcome"] == "not_evaluable"
+    assert a3["p_raw"] is None
+    assert a3["p_adjusted"] is None
+    assert a3["reject"] is None
+    assert a3["reason"]
+
+    assert verdict["family_size"] == 2
+    assert verdict["n_evaluable"] == 1
+    json.dumps(verdict, allow_nan=False)
+
+
+def _holm(values: Sequence[float]) -> list[float]:
+    """Holm step-down adjusted values, written out so the test does not borrow
+    the implementation it is checking."""
+
+    order = sorted(range(len(values)), key=lambda index: (values[index], index))
+    size = len(order)
+    adjusted = [0.0] * size
+    running = 0.0
+    for rank, index in enumerate(order, start=1):
+        running = max(running, (size - rank + 1) * values[index])
+        adjusted[index] = min(1.0, running)
+    return adjusted
+
+
+def test_verdict_corrects_both_evaluable_hypotheses_with_holm(script, spec) -> None:
+    months = [f"2026-0{index}" for index in range(1, 8)]
+    frame = _forward_frame(
+        {
+            "a2_scalable_sharp": [0.15, -0.11, 0.25, -0.07, 0.13, -0.09, 0.23],
+            "a3_whale_sharp": [0.45, -0.33, 0.75, -0.21, 0.39, -0.27, 0.69],
+            "active_10k": [0.0] * len(months),
+        },
+        months,
+    )
+    verdict = script.verdict_block(spec, frame)
+
+    a2, a3 = verdict["hypotheses"]
+    assert verdict["n_evaluable"] == 2
+    assert verdict["family_size"] == 2
+    assert a2["paired_month_ends"] == months
+    assert a3["paired_month_ends"] == months
+
+    expected = _holm([a2["p_raw"], a3["p_raw"]])
+    assert [a2["p_adjusted"], a3["p_adjusted"]] == pytest.approx(
+        expected, abs=1e-12
+    )
+    for entry in (a2, a3):
+        assert entry["p_adjusted"] >= entry["p_raw"]
+        assert isinstance(entry["reject"], bool)
+        assert entry["outcome"] in {"reject_null", "fail_to_reject"}
+
+    text = json.dumps(verdict, allow_nan=False)
+    assert json.loads(text) == verdict
+
+
+def test_paired_month_ends_names_only_the_shared_non_null_months(script, spec) -> None:
+    months = ["2026-01", "2026-02", "2026-03", "2026-04"]
+    frame = _forward_frame(
+        {
+            "a2_scalable_sharp": [0.10, 0.12, 0.14, 0.16],
+            "active_10k": [0.05, None, 0.05, 0.05],
+        },
+        months,
+    )
+    verdict = script.verdict_block(spec, frame)
+
+    a2 = verdict["hypotheses"][0]
+    # 2026-02 has no realised baseline mean, so it cannot enter a difference
+    # even though the frame carries it.
+    assert a2["paired_month_ends"] == ["2026-01", "2026-03", "2026-04"]
+    assert a2["n_months"] == 3
+    assert "2026-02" not in a2["paired_month_ends"]
+    # The verdict-level view is every label the holdout frame carries.
+    assert verdict["evaluated_month_ends"] == months
 
 
 # ---------------------------------------------------------------------------
@@ -554,6 +673,61 @@ def test_main_refuses_a_panel_whose_months_do_not_end_with_the_holdout(
     assert code == 2
     assert "not a suffix" in capsys.readouterr().err
     assert not output.exists()
+
+
+def test_main_refuses_a_forward_frame_missing_a_registered_month(
+    script, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    months = ["2026-05", "2026-06"]
+    document = _spec_document(list(months))
+    spec_path = tmp_path / "preregistration.json"
+    spec_path.write_text(json.dumps(document))
+
+    # The panel ends with the registered block, so the suffix guard passes; the
+    # forward frame then loses the last registered month, which only the
+    # holdout filter can see.
+    panel = pl.DataFrame(
+        {
+            "wallet": ["W001", "W002"],
+            "month": list(months),
+            "data_version": ["sha256:fixture"] * 2,
+        }
+    )
+    forward = _artifact_forward_frame(["2026-05"])
+    monkeypatch.setattr(script, "build_wallet_month_panel", lambda **kw: panel)
+    monkeypatch.setattr(script, "forward_returns", lambda *args, **kwargs: forward)
+
+    output = tmp_path / "trader_walkforward.json"
+    code = script.main(
+        [
+            "--preregistration",
+            str(spec_path),
+            "--horizon-months",
+            "1",
+            "--decision-delay-days",
+            "0",
+            "--n-boot",
+            "20",
+            "--output",
+            str(output),
+            "--panel-cache",
+            str(tmp_path / "panel.parquet"),
+        ]
+    )
+
+    assert code == 2
+    message = capsys.readouterr().err
+    assert "preregistration holdout:" in message
+    assert "2026-06" in message
+    assert not output.exists()
+
+
+def test_write_artifact_refuses_a_non_finite_value(script, tmp_path: Path) -> None:
+    output = tmp_path / "trader_walkforward.json"
+    with pytest.raises(ValueError):
+        script.write_artifact({"value": float("nan")}, output)
+    assert not output.exists()
+    assert list(tmp_path.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------

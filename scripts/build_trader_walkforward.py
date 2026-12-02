@@ -91,6 +91,7 @@ from backend.data.factors.walkforward_stats import (  # noqa: E402
     concentration_stats,
     newey_west_paired_t,
     paired_month_uplift,
+    student_t_two_sided_p,
 )
 
 #: The cohort every selection rule is measured against: an active wallet that
@@ -550,23 +551,25 @@ def holdout_frame(
 
 def _paired_differences(
     forward: pl.DataFrame, cohort: str, baseline: str
-) -> tuple[list[float], str | None]:
+) -> tuple[list[float], list[str], str | None]:
     """Within-month mean-ROI differences (cohort minus baseline), one per month.
 
     The mean is formed per cohort inside each month and only months where both
     sides have a non-null realised mean enter, so a month where one cohort is
-    dormant is not a transition.  Returns the differences in month order and a
-    short reason when they cannot be formed.
+    dormant is not a transition.  Returns the differences in month order, the
+    ``YYYY-MM`` labels of exactly the months that produced them (ascending, the
+    per-hypothesis paired sample), and a short reason when they cannot be
+    formed.
     """
 
     if forward.height == 0 or "month_end" not in forward.columns:
-        return [], "the holdout frame has no row"
+        return [], [], "the holdout frame has no row"
     if "forward_roi" not in forward.columns:
-        return [], "the forward frame has no forward_roi column"
+        return [], [], "the forward frame has no forward_roi column"
     wide = paired_input(forward)
     for name in (cohort, baseline):
         if name not in wide.columns:
-            return [], f"cohort {name!r} is not a forward-frame cohort"
+            return [], [], f"cohort {name!r} is not a forward-frame cohort"
     per_month = (
         wide.group_by("month")
         .agg(
@@ -579,17 +582,18 @@ def _paired_differences(
         .drop_nulls(["mean_cohort", "mean_baseline"])
         .sort("month")
     )
+    rows = list(per_month.iter_rows(named=True))
     differences = [
-        float(row["mean_cohort"]) - float(row["mean_baseline"])
-        for row in per_month.iter_rows(named=True)
+        float(row["mean_cohort"]) - float(row["mean_baseline"]) for row in rows
     ]
+    months = [str(row["month"]) for row in rows]
     if not all(math.isfinite(value) for value in differences):
-        return [], "a paired month difference was not finite"
+        return [], [], "a paired month difference was not finite"
     if not differences:
-        return [], (
+        return [], [], (
             f"no holdout month carries rows for both {cohort!r} and {baseline!r}"
         )
-    return differences, None
+    return differences, months, None
 
 
 def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
@@ -597,12 +601,25 @@ def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
 
     Each hypothesis compares its cohort with its baseline month by month inside
     the registered months, tests the paired mean difference with a Newey-West
-    HAC standard error at the registered lag, and is then corrected across the
-    whole family with the registered multiplicity method.  ``reject`` follows
-    the adjusted p-value.  A hypothesis with fewer than
-    :data:`MIN_PAIRED_MONTHS` shared months, or one whose paired sample has no
-    finite standard error, is ``not_evaluable`` with a reason and null
-    inference fields — never a zero, and never a number read as a result.
+    HAC standard error at the registered lag, and reads the two-sided p-value
+    from the registered reference distribution — Student-t with
+    ``df = n_months - 1``, not the normal approximation.  The registered family
+    is corrected as a whole: every registered hypothesis enters
+    :func:`adjust_p_values`, an unevaluable one at the neutral placeholder
+    ``1.0``, so the surviving p-values are multiplied by the full number of
+    registered looks.  ``reject`` follows the adjusted p-value.
+
+    ``evaluated_month_ends`` is the verdict-level view: the sorted labels the
+    holdout-filtered forward frame carries.  Which of those months actually
+    enters a hypothesis's paired sample is reported per hypothesis in
+    ``paired_month_ends``, because a month where one side has no realised mean
+    is present in the frame but not in the difference.
+
+    A hypothesis with fewer than :data:`MIN_PAIRED_MONTHS` shared months, or one
+    whose paired sample has no finite standard error, is ``not_evaluable`` with
+    a reason and null inference fields — never a zero, and never a number read
+    as a result.  ``family_size`` stays the registered count; ``n_evaluable``
+    says how many of them produced a p-value.
     """
 
     family = spec["multiplicity"]["family"]
@@ -617,11 +634,14 @@ def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
     )
 
     entries: list[dict[str, Any]] = []
-    raw_p_values: list[float | None] = []
+    correction_input: list[float] = []
+    n_evaluable = 0
     for hypothesis in hypotheses:
         cohort = hypothesis["cohort"]
         baseline = hypothesis["baseline"]
-        differences, reason = _paired_differences(forward, cohort, baseline)
+        differences, paired_months, reason = _paired_differences(
+            forward, cohort, baseline
+        )
         entry: dict[str, Any] = {
             "id": hypothesis["id"],
             "cohort": cohort,
@@ -629,6 +649,7 @@ def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
             "horizon_months": int(hypothesis["horizon_months"]),
             "decision_delay_days": int(hypothesis["decision_delay_days"]),
             "n_months": len(differences),
+            "paired_month_ends": paired_months,
             "mean_diff_pp": None,
             "t_stat": None,
             "p_raw": None,
@@ -648,36 +669,60 @@ def verdict_block(spec: dict, forward: pl.DataFrame) -> dict:
                 except WalkforwardStatsError as exc:
                     entry["reason"] = f"paired test not computable ({exc})"
                 else:
-                    p_raw = _finite(test["p_two_sided"])
-                    if p_raw is None:
+                    t_stat = _finite(test["t_stat"])
+                    if t_stat is None:
                         entry["reason"] = (
                             "paired differences have no finite standard error"
                         )
                     else:
-                        entry["mean_diff_pp"] = _finite(100.0 * float(test["mean"]))
-                        entry["t_stat"] = _finite(test["t_stat"])
-                        entry["p_raw"] = p_raw
+                        # The registered reference: Student-t with one
+                        # observation per shared month, so df = n_months - 1.
+                        p_raw = _finite(
+                            student_t_two_sided_p(t_stat, len(differences) - 1)
+                        )
+                        if p_raw is None:
+                            entry["reason"] = (
+                                "the registered Student-t tail returned no "
+                                "finite p-value"
+                            )
+                        else:
+                            entry["mean_diff_pp"] = _finite(
+                                100.0 * float(test["mean"])
+                            )
+                            entry["t_stat"] = t_stat
+                            entry["p_raw"] = p_raw
+        if entry["p_raw"] is None:
+            # Not evaluable still occupies its slot in the registered family:
+            # the neutral placeholder keeps the other p-values multiplied by
+            # the registered number of looks instead of silently shrinking m.
+            correction_input.append(1.0)
+        else:
+            n_evaluable += 1
+            correction_input.append(float(entry["p_raw"]))
         entries.append(entry)
-        raw_p_values.append(entry["p_raw"])
 
-    adjusted = adjust_p_values(raw_p_values, method=method, alpha=alpha)
+    adjusted = adjust_p_values(correction_input, method=method, alpha=alpha)
     for entry, test in zip(entries, adjusted["tests"]):
+        if entry["p_raw"] is None:
+            # The placeholder was a correction input only; a hypothesis with no
+            # p-value reports no inference at all.
+            continue
         entry["p_adjusted"] = test["p_adjusted"]
         entry["reject"] = test["reject"]
         if entry["reject"] is True:
             entry["outcome"] = "reject_null"
         elif entry["reject"] is False:
             entry["outcome"] = "fail_to_reject"
-        else:
-            entry["outcome"] = "not_evaluable"
 
     return {
         "mode": "preregistered",
         "method": method,
         "alpha": alpha,
+        "p_method": "student_t_df_n_minus_1",
         "overlap": {"method": spec["overlap"]["method"], "lag": lag},
         "family": family,
         "family_size": len(hypotheses),
+        "n_evaluable": n_evaluable,
         "holdout_month_ends": registered,
         "evaluated_month_ends": evaluated,
         "hypotheses": entries,
@@ -907,6 +952,15 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
     if spec is not None:
         progress("verdict", last="seasonal coverage", next_="registered verdict")
         holdout = holdout_month_ends(spec)
+        try:
+            verdict = verdict_block(spec, holdout_frame(forward, holdout))
+        except ValueError as exc:
+            # A forward frame that cannot produce every registered month is a
+            # registration failure, not a crash: the run is refused and no
+            # artifact is written under the registered name.
+            raise PreregistrationGuardError(
+                f"preregistration holdout: {exc}"
+            ) from exc
         registered = {
             "preregistration": {
                 "id": spec["id"],
@@ -917,7 +971,7 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any] | None:
             # The verdict reads the registered holdout months only; every block
             # above keeps the full panel, and the verdict is the only
             # pre-registered inference in the artifact.
-            "verdict": verdict_block(spec, holdout_frame(forward, holdout)),
+            "verdict": verdict,
         }
 
     artifact: dict[str, Any] = {
@@ -962,7 +1016,12 @@ def write_artifact(artifact: dict[str, Any], output: Path) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     temp = output.with_name(f".{output.name}.{os.getpid()}.tmp")
     try:
-        temp.write_text(json.dumps(artifact, indent=2, sort_keys=True) + "\n")
+        # ``allow_nan=False`` turns a non-finite value into a raise instead of
+        # writing ``NaN``/``Infinity``, which are not JSON and which a reader
+        # would otherwise have to guess about.
+        temp.write_text(
+            json.dumps(artifact, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        )
         os.replace(temp, output)
     except BaseException:
         temp.unlink(missing_ok=True)
@@ -1190,6 +1249,13 @@ def main(argv: list[str] | None = None) -> int:
         artifact = build_artifact(args)
     except PreregistrationGuardError as exc:
         print(str(exc), file=sys.stderr, flush=True)
+        return 2
+    except ValueError as exc:
+        # The holdout filter raises ``ValueError`` when the forward frame cannot
+        # honour the registered months.  That is the same guard failure as the
+        # suffix check, so it leaves the same way: message on stderr, exit 2,
+        # no artifact.
+        print(f"preregistration holdout: {exc}", file=sys.stderr, flush=True)
         return 2
     if artifact is None:
         # --panel-only: the panel is written and the forward phase is a separate

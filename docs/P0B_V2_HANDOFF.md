@@ -3,6 +3,10 @@
 > Written 2026-12-02 at the end of run `1202-1229` (P0-b v1). Start a **fresh session** for this
 > work; do not reuse the v1 registration. Read `.trail/learnings/2026-12-02-p0-b-pre-registered-walk-forward-malik10113.md`
 > first.
+>
+> Two experiments: **A** keeps the fixed A2/A3 rule and extends the holdout with gap-aware months
+> (§1–§7); **B** derives a rolling cohort rule and tests the procedure out-of-sample (§8). Run A
+> first as the benchmark; B is the higher-power route if the pilot supports it.
 
 ## 1. What this run must implement
 
@@ -117,3 +121,70 @@ Do **not** lower the 6-month floor, change α, or pick a metric after seeing the
 - Do not lower the 6-month floor or α, or choose the metric after seeing the result.
 - Do not claim a verdict from 17 months at the observed effect; report the power ceiling.
 - Do not touch `/root/FundedBetBacktesting/`; read-only.
+
+## 8. Experiment B — rolling cohort rule (pilot → freeze → verdict)
+
+Experiment A tests a fixed rule on more months; it does not remove the threshold-discovery bias and
+its A3 cohort is tiny (1–17 wallets per month). Experiment B tests a **rule-construction procedure**
+that is re-derived point-in-time, which is genuinely out-of-sample for the rule and can keep the
+monthly cohort large enough to be stable.
+
+### What is already rolling vs what is fixed
+
+The trailing features are already point-in-time: 31-day activity, cumulative resolved
+markets/notional, raw ROI/CLV, and the shrinkage population mean recomputed per month. Fixed are the
+cutoffs (`10k`/`50k` notional, shrunk ROI `> 0.10`, CLV `> 0`, `20` resolved markets). Experiment B
+replaces those cutoffs with a **rolling quantile selection**.
+
+### Procedure (freeze before the pilot is evaluated)
+
+- At month end *t*, take eligible wallets: active within 31 days, ≥ 20 resolved markets, ≥ $1,000
+  resolved notional (the existing floor).
+- Rank by **shrunk ROI** using only data through *t* (optionally ROI + CLV; choose one and freeze).
+- Cohort = the top **q %** of the eligible pool with a minimum `$10k` notional floor. `q` is the only
+  new free parameter; the cohort size should stay roughly constant across months.
+- Baseline = `active_10k` selected at the **same** *t*. Control = a deterministic random top-*q %*
+  sample of the same eligible pool (`RANDOM_SEED` as today).
+- Window = next **2 trading months**, 7-day delay, gap-aware (same rule as §1).
+- If the rolling cohort does not beat the random top-*q %* control, the rule is selecting variance,
+  not skill.
+
+### Pilot (descriptive, no verdict)
+
+On the existing tape, for `q ∈ {5 %, 10 %, 20 %}` with an expanding window:
+
+- monthly cohort size, monthly mean forward ROI, sd of the monthly difference vs baseline, wallet
+  turnover between consecutive months, and the implied power/MDE;
+- the same for the random control;
+- design-only burn-in: use the earliest months only to choose the window/quantile, and **exclude
+  them from the verdict run**. With a panel starting 2024-10, a 12-month history leaves ~13
+  evaluation months; the broader cohort may offset the shorter series, but measure it, do not assume
+  it.
+
+Stop at the pilot: it is a scoping result, not a pre-registered verdict, and no p-value from it may
+be quoted as a result.
+
+### Freeze and verdict
+
+- Freeze one specification: `q`, the window length, ROI-only vs ROI+CLV, and the evaluation window.
+- Register two hypotheses: rolling top-*q* vs `active_10k`; rolling top-*q* vs random top-*q*
+  (declare the family and the Holm correction). The fixed A2/A3 rule is a **secondary benchmark**,
+  not the primary.
+- If the evaluation must be truly OOS for the procedure, use **future months (2026-11 onward)**;
+  otherwise use a pre-committed window that the pilot did not tune against and say so explicitly.
+- Report `power`, `mde`, monthly turnover, and the random-control contrast. A non-rejection is
+  inconclusive, not “no skill”.
+
+### Guardrails
+
+- Do not try many `q`/windows and pick the best for the verdict; the pilot/freeze split exists to
+  prevent that. Any grid tried in the pilot belongs in the multiplicity story.
+- Do not drop the 6-month floor or α to force significance.
+- Monthly observations share wallets and overlapping windows: use wallet-clustered uncertainty and
+  Newey–West; consider a wallet-level within-month estimator (month fixed effects, wallet-clustered
+  SEs, winsorized ROI) as the primary if it materially improves power.
+- Minimum history: the first evaluation month needs a full ranking window; document the exact
+  burn-in months and never include them in the verdict.
+- Keep the fixed `classify_sharp_cohorts` path unchanged for the secondary benchmark; the rolling
+  selector is a new module/parameter with its own tests (constant cohort size, point-in-time
+  ranking, no outcome leakage, random-control determinism).

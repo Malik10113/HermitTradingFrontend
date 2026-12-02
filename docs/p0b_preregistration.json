@@ -1,0 +1,33 @@
+{
+  "schema_version": "walkforward_preregistration_v1",
+  "id": "p0b-2026-12-02",
+  "registered_utc": "2026-12-02",
+  "hypotheses": [
+    {
+      "id": "p0b-a2",
+      "cohort": "a2_scalable_sharp",
+      "baseline": "active_10k",
+      "metric": "paired_month_mean_roi_diff",
+      "direction": "two_sided",
+      "horizon_months": 2,
+      "decision_delay_days": 7,
+      "family": "primary"
+    },
+    {
+      "id": "p0b-a3",
+      "cohort": "a3_whale_sharp",
+      "baseline": "active_10k",
+      "metric": "paired_month_mean_roi_diff",
+      "direction": "two_sided",
+      "horizon_months": 2,
+      "decision_delay_days": 7,
+      "family": "primary"
+    }
+  ],
+  "evaluation": {
+    "holdout_month_ends": ["2026-01", "2026-02", "2026-03", "2026-04", "2026-05",
+                           "2026-06", "2026-07", "2026-08", "2026-09", "2026-10"]
+  },
+  "multiplicity": { "family": "primary", "method": "holm", "alpha": 0.05 },
+  "overlap": { "method": "newey_west", "lag": 1 }
+}

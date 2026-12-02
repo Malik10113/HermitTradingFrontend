@@ -1,0 +1,104 @@
+# P0-b pre-registration — 2026-12-02
+
+This document is frozen **before** the pre-registered walk-forward run is
+executed. The machine contract it describes is
+[`docs/p0b_preregistration.json`](p0b_preregistration.json); where this prose and
+that file disagree, the file is the contract and this prose is corrected.
+
+## Registered hypotheses
+
+Both hypotheses are **two-sided** and share one baseline, one metric and one
+horizon:
+
+| Id | Cohort | Baseline | Metric |
+|---|---|---|---|
+| `p0b-a2` | `a2_scalable_sharp` | `active_10k` | `paired_month_mean_roi_diff` |
+| `p0b-a3` | `a3_whale_sharp` | `active_10k` | `paired_month_mean_roi_diff` |
+
+Registered parameters, identical for both:
+
+- horizon: **2 months** forward return per observation;
+- decision delay: **7 days** between the signal month end and the position;
+- family: `primary`.
+
+`paired_month_mean_roi_diff` is the mean, across shared months, of the
+within-month difference in mean forward ROI between the cohort and the
+baseline. The month is the observation, not the row.
+
+## Evaluation window
+
+Holdout month ends, in order:
+
+`2026-01, 2026-02, 2026-03, 2026-04, 2026-05, 2026-06, 2026-07, 2026-08,
+2026-09, 2026-10`
+
+## Multiplicity and overlap
+
+- Multiplicity: **Holm–Bonferroni**, family `primary`, **α = 0.05**. The family
+  contains exactly the two hypotheses above.
+- Overlap: **Newey–West HAC**, **lag 1**, because consecutive 2-month forward
+  windows share a month.
+
+## Decision rule
+
+For each hypothesis in the primary family:
+
+- **Reject the null** only when its Holm-adjusted two-sided p-value is
+  ≤ 0.05.
+- Otherwise the outcome is **`fail_to_reject`**. This is not evidence that the
+  cohorts are equivalent; it is the absence of evidence at this sample size.
+- Fewer than the statistics module's `min_months` (6) shared holdout months
+  makes the hypothesis **`not_evaluable`**. That outcome is never recorded as a
+  zero, and never silently dropped from the family.
+
+No other rule may be substituted after the fact. Adding a cohort, dropping a
+month, widening α or shortening the horizon would be a different registration
+with a different hash.
+
+## Evaluability and honesty limits
+
+- The holdout is a **pre-committed evaluation window**, not data the cohort
+  thresholds never saw. Those thresholds were developed on the same tape, so a
+  positive result here is compatible with the selection rule having overfit the
+  development months.
+- A genuine out-of-sample test needs months **after 2026-10**, which do not
+  exist in this dataset at registration time.
+- The ten months above are the only evidence admitted to the decision. Any
+  visualisation over other months is descriptive.
+
+## What is not in the family
+
+No ablation (horizon, delay or threshold variants), no secondary cohort and no
+component/feature test enters the pre-registered family. They may be reported,
+but they stay **descriptive** and cannot reject a hypothesis or change the
+registered verdict.
+
+## Canonical hash
+
+The registration hash covers the canonical JSON form (sorted keys, no
+whitespace, UTF-8, `NaN`/`Infinity` forbidden), so key order and file
+formatting do not change it while any semantic edit does.
+
+```
+sha256:23a993cd986b1a3f2b76b7db791638d031d8cbbb7ada6fd87fd5bce6b131ca8f
+```
+
+Recompute it from the repository root:
+
+```bash
+uv run python -c "
+from backend.data.factors.preregistration import load_preregistration, preregistration_hash
+spec = load_preregistration('docs/p0b_preregistration.json')
+print('sha256:' + preregistration_hash(spec))
+"
+```
+
+`load_preregistration` shape-checks the document; the runner supplies the cohort
+vocabulary to `validate_preregistration(spec, allowed_cohorts=...)`.
+
+## Not a claim
+
+Nothing in this document or in the resulting run says that either cohort
+"works", is skill-based, or is tradeable. It reports a historical paired
+difference and how confidently the pre-registered procedure can rule out
+chance, over a window that is fixed in advance.

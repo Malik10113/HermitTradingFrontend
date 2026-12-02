@@ -43,8 +43,8 @@ import {
   normaliseTopTraders,
   normaliseTraderProfile,
 } from "./normalise";
+import { API_BASE, maybeSnapshot } from "./snapshot";
 
-const API_BASE = "/api";
 const APP_TOKEN_STORAGE_KEY = "htf.app_token";
 
 /**
@@ -153,6 +153,12 @@ interface RequestOptions {
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  // Recorded-snapshot mode is answered here, the single fetch chokepoint. When
+  // the `snapshot=1` flag is absent `maybeSnapshot` returns null and the normal
+  // request below is untouched.
+  const recorded = await maybeSnapshot<T>(path);
+  if (recorded !== null) return recorded;
+
   const { method = "GET", body, signal, headers } = options;
   const token = getAppToken();
   const init: RequestInit = {

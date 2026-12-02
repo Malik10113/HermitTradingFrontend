@@ -21,9 +21,37 @@ remember it.
 ```bash
 scripts/test_domains.sh --changed
 scripts/test_domains.sh --changed --fast
+scripts/test_domains.sh --changed --since origin/master
+scripts/test_domains.sh --module backend/data/factors/tape.py
 scripts/test_domains.sh --domain engine
+scripts/test_domains.sh --domain data --jobs auto
 scripts/test_domains.sh --all
 ```
+
+`--changed` diffs the merge-base of `--since` (default `origin/master`) and
+`HEAD`, plus untracked files, so a change committed on a topic branch still
+counts until it is pushed/merged. An unresolvable `--since` is a bad usage and
+exits `2` (`cannot resolve --since ref: <ref>`); it is never reported as an
+empty selection.
+
+`--module <path>` selects the domains whose tests import that module (the path
+becomes a dotted module name, e.g. `backend/data/factors/tape.py` →
+`backend.data.factors.tape`, and `tests/` is scanned for it), then adds the
+dependents. The output names the rule that fired: `module-import` when a test
+imports the module, `domain-fallback` when none does and the owning glob
+decides instead.
+
+`--jobs N|auto` forwards `-n N` / `-n auto` to pytest-xdist. With no `--jobs`,
+**no `-n` flag is passed at all** — the default is the historical serial
+behaviour, and `--jobs` never changes which tests are selected.
+
+Both `--changed` and `--module` print the paths (or module) that drove the
+selection and the resulting domains, and `nothing to run` is spelled out when
+the selection is empty; an empty selection is never silently a pass.
+
+`HTF_REPO_ROOT` overrides the checkout the runner maps and tests (default: the
+script's own parent). It is test-only, so the harness tests can drive a
+throwaway git repo; production runs do not set it.
 
 `--changed` prints the mapping it used, so a surprising selection is visible
 before the tests start. Exit codes are 0 (selected checks passed, only operator
@@ -52,6 +80,13 @@ Rules for the runner:
 - A selected domain with no tests is blocked; it cannot count as a passing check.
 - An operator skip (e2e without `HTF_E2E=1`) is reported `skipped`; it is
   neither a pass nor a failure and leaves the exit code at 0.
+- Parallelism is opt-in. `--jobs N|auto` adds `-n N` / `-n auto`; without it the
+  runner passes no `-n` flag, so the serial contract is unchanged. Artifact-
+  writing domains (the ones that build a shared `var/` path or a checked-in
+  golden file) default to serial: a test that writes a shared path must be
+  marked to run in one worker, and such a domain is not run with `--jobs` until
+  every one of its writers is isolated. `--jobs` changes scheduling only, never
+  the selected domains.
 
 ## Conventions
 

@@ -86,6 +86,7 @@ def _spec() -> dict:
         },
         "multiplicity": {"family": "primary", "method": "holm", "alpha": 0.05},
         "overlap": {"method": "newey_west", "lag": 1},
+        "reference": {"distribution": "student_t", "df": "n_minus_1"},
     }
 
 
@@ -107,9 +108,12 @@ def _rejects(spec: dict, path: str) -> None:
 def test_checked_in_spec_loads_and_validates() -> None:
     spec = load_preregistration(SPEC_PATH)
 
-    assert spec["schema_version"] == SCHEMA_VERSION
+    assert spec["schema_version"] == SCHEMA_VERSION == "walkforward_preregistration_v2"
     assert spec["id"] == "p0b-2026-12-02"
     assert spec["registered_utc"] == "2026-12-02"
+    assert spec["reference"] == {"distribution": "student_t", "df": "n_minus_1"}
+    assert spec["multiplicity"] == {"family": "primary", "method": "holm", "alpha": 0.05}
+    assert spec["overlap"] == {"method": "newey_west", "lag": 1}
     _validated(spec)
     assert [h["cohort"] for h in spec["hypotheses"]] == [
         "a2_scalable_sharp",
@@ -184,7 +188,16 @@ def test_unknown_top_level_key_is_rejected() -> None:
 
 @pytest.mark.parametrize(
     "key",
-    ["schema_version", "id", "registered_utc", "hypotheses", "evaluation", "multiplicity", "overlap"],
+    [
+        "schema_version",
+        "id",
+        "registered_utc",
+        "hypotheses",
+        "evaluation",
+        "multiplicity",
+        "overlap",
+        "reference",
+    ],
 )
 def test_missing_top_level_key_is_rejected(key: str) -> None:
     spec = _spec()
@@ -194,11 +207,20 @@ def test_missing_top_level_key_is_rejected(key: str) -> None:
 
 def test_wrong_schema_version_is_rejected() -> None:
     spec = _spec()
-    spec["schema_version"] = "walkforward_preregistration_v2"
+    spec["schema_version"] = "walkforward_preregistration_v1"
     _rejects(spec, "schema_version")
 
 
-@pytest.mark.parametrize("bad", ["", "not-a-date", "2026-1-1", "20261202"])
+def test_schema_version_v2_is_required_by_name() -> None:
+    spec = _spec()
+    spec["schema_version"] = "walkforward_preregistration_v3"
+    _rejects(spec, "schema_version")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "not-a-date", "2026-1-1", "20261202", "2026-13-45", "2026-02-30", "2026-00-10", "2026-04-31"],
+)
 def test_bad_registered_utc_is_rejected(bad: str) -> None:
     spec = _spec()
     spec["registered_utc"] = bad
@@ -396,6 +418,57 @@ def test_unknown_overlap_field_is_rejected() -> None:
     spec = _spec()
     spec["overlap"]["kernel"] = "bartlett"
     _rejects(spec, "overlap.kernel")
+
+
+# ---------------------------------------------------------------------------
+# reference distribution
+# ---------------------------------------------------------------------------
+
+
+def test_missing_reference_block_is_rejected() -> None:
+    spec = _spec()
+    del spec["reference"]
+    _rejects(spec, "reference")
+
+
+@pytest.mark.parametrize("key", ["distribution", "df"])
+def test_missing_reference_key_is_rejected(key: str) -> None:
+    spec = _spec()
+    del spec["reference"][key]
+    _rejects(spec, f"reference.{key}")
+
+
+def test_unknown_reference_key_is_rejected() -> None:
+    spec = _spec()
+    spec["reference"]["scale"] = 1.0
+    _rejects(spec, "reference.scale")
+
+
+@pytest.mark.parametrize("bad", ["normal", "student-t", "Student_t", ""])
+def test_non_student_t_reference_is_rejected(bad: str) -> None:
+    spec = _spec()
+    spec["reference"]["distribution"] = bad
+    _rejects(spec, "reference.distribution")
+
+
+@pytest.mark.parametrize("bad", ["n", "n-1", "n_minus_2", 9, "", None])
+def test_non_registered_reference_df_is_rejected(bad: object) -> None:
+    spec = _spec()
+    spec["reference"]["df"] = bad
+    _rejects(spec, "reference.df")
+
+
+def test_reference_block_is_not_a_free_object() -> None:
+    spec = _spec()
+    spec["reference"] = ["student_t", "n_minus_1"]
+    _rejects(spec, "reference")
+
+
+def test_reference_choice_is_part_of_the_hash() -> None:
+    spec = _spec()
+    assert preregistration_hash({**spec, "reference": {"distribution": "student_t", "df": "n"}}) != (
+        preregistration_hash(spec)
+    )
 
 
 # ---------------------------------------------------------------------------

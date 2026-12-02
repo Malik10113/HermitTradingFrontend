@@ -24,6 +24,10 @@ Conventions
 * The hash is taken over the canonical form (:func:`canonicalise_preregistration`)
   so key order and whitespace in the file do not change the identity of the
   registration, but any semantic edit does.
+* The ``reference`` block is registered too: the null distribution the verdict
+  reads its p-values from (Student-t, ``df = n_minus_1``) is part of the frozen
+  contract, because switching the tail after seeing a t-statistic is a
+  different test.
 
 Nothing here claims a cohort is profitable or tradeable.  It records what will
 be measured and how the decision will be made.
@@ -31,6 +35,7 @@ be measured and how the decision will be made.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import math
@@ -50,7 +55,7 @@ __all__ = [
 ]
 
 
-SCHEMA_VERSION = "walkforward_preregistration_v1"
+SCHEMA_VERSION = "walkforward_preregistration_v2"
 
 _TOP_LEVEL_KEYS = (
     "schema_version",
@@ -60,6 +65,7 @@ _TOP_LEVEL_KEYS = (
     "evaluation",
     "multiplicity",
     "overlap",
+    "reference",
 )
 
 _HYPOTHESIS_KEYS = (
@@ -76,11 +82,14 @@ _HYPOTHESIS_KEYS = (
 _EVALUATION_KEYS = ("holdout_month_ends",)
 _MULTIPLICITY_KEYS = ("family", "method", "alpha")
 _OVERLAP_KEYS = ("method", "lag")
+_REFERENCE_KEYS = ("distribution", "df")
 
 _METRIC = "paired_month_mean_roi_diff"
 _DIRECTION = "two_sided"
 _MULTIPLICITY_METHODS = frozenset({"holm", "bh"})
 _OVERLAP_METHOD = "newey_west"
+_REFERENCE_DISTRIBUTION = "student_t"
+_REFERENCE_DF = "n_minus_1"
 
 _REGISTERED_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -196,6 +205,12 @@ def validate_preregistration(
     registered = _require_str(spec["registered_utc"], "registered_utc")
     if not _REGISTERED_UTC_RE.match(registered):
         raise _error("registered_utc", "expected YYYY-MM-DD")
+    # The shape check alone accepts impossible days (``2026-13-45``) and, on
+    # 3.11+, the basic ``20261202`` form; the calendar itself decides.
+    try:
+        datetime.date.fromisoformat(registered)
+    except ValueError:
+        raise _error("registered_utc", f"{registered!r} is not a calendar date") from None
 
     allowed = None if allowed_cohorts is None else frozenset(allowed_cohorts)
 
@@ -205,6 +220,7 @@ def validate_preregistration(
     _validate_evaluation(spec["evaluation"])
     _validate_multiplicity(spec["multiplicity"], family_names)
     _validate_overlap(spec["overlap"])
+    _validate_reference(spec["reference"])
 
 
 def _validate_hypotheses(value: Any, allowed: frozenset[str] | None) -> None:
@@ -325,6 +341,31 @@ def _validate_overlap(value: Any) -> None:
     lag = _require_int(value["lag"], "overlap.lag")
     if not 0 <= lag <= 12:
         raise _error("overlap.lag", "must be in [0, 12]")
+
+
+def _validate_reference(value: Any) -> None:
+    """The null distribution the verdict's p-values are read from.
+
+    Fixing it here is the point: a procedure that switches from a normal
+    approximation to a Student-t tail after seeing the numbers is a different
+    test with a different error rate.
+    """
+
+    value = _require_mapping(value, "reference")
+    _check_keys(value, _REFERENCE_KEYS, "reference")
+
+    distribution = _require_str(value["distribution"], "reference.distribution")
+    if distribution != _REFERENCE_DISTRIBUTION:
+        raise _error(
+            "reference.distribution",
+            f"expected {_REFERENCE_DISTRIBUTION!r}, got {distribution!r}",
+        )
+
+    degrees_of_freedom = _require_str(value["df"], "reference.df")
+    if degrees_of_freedom != _REFERENCE_DF:
+        raise _error(
+            "reference.df", f"expected {_REFERENCE_DF!r}, got {degrees_of_freedom!r}"
+        )
 
 
 def canonicalise_preregistration(spec: Mapping[str, Any]) -> str:

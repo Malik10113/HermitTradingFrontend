@@ -290,3 +290,126 @@ def test_a_redirected_var_still_samples_and_a_full_build_is_allowed(
         store_module._events_meta_path(Path(full["events_path"])).read_text()
     )
     assert "sample" not in payload
+
+
+def _redirect_factor_targets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Path:
+    """Point ``VAR_DIR`` and every factor artifact at a dev ``var/`` tree."""
+    var = tmp_path / "dev" / "var"
+    monkeypatch.setattr(config, "FACTORS_DIR", var / "factors")
+    monkeypatch.setattr(
+        config, "TRADER_TAPE_EVENTS_PATH", var / "factors/trader_tape_events.parquet"
+    )
+    monkeypatch.setattr(
+        config, "TRADER_FACTOR_PANEL_PATH", var / "factors/trader_factor_panel.parquet"
+    )
+    monkeypatch.setattr(
+        config, "TRADER_MODEL_FIT_PATH", var / "factors/trader_model_fit.json"
+    )
+    monkeypatch.setattr(config, "VAR_DIR", var)
+    return var
+
+
+def _canonical_targets(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point ``ROOT`` and every factor artifact at a fresh canonical ``var/``."""
+    root = tmp_path / "repo"
+    var = root / "var"
+    monkeypatch.setattr(config, "ROOT", root)
+    monkeypatch.setattr(config, "FACTORS_DIR", var / "factors")
+    monkeypatch.setattr(
+        config, "TRADER_TAPE_EVENTS_PATH", var / "factors/trader_tape_events.parquet"
+    )
+    monkeypatch.setattr(
+        config, "TRADER_FACTOR_PANEL_PATH", var / "factors/trader_factor_panel.parquet"
+    )
+    monkeypatch.setattr(
+        config, "TRADER_MODEL_FIT_PATH", var / "factors/trader_model_fit.json"
+    )
+    monkeypatch.setattr(config, "VAR_DIR", var)
+    return var
+
+
+def test_redirecting_only_var_dir_refuses_a_canonical_events_target(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The guard follows the events file, not the ``VAR_DIR`` it does not use."""
+    canonical_events = _canonical_targets(
+        monkeypatch, tmp_path
+    ) / "factors/trader_tape_events.parquet"
+    dev_var = _redirect_factor_targets(monkeypatch, tmp_path)
+    monkeypatch.setattr(config, "TRADER_TAPE_EVENTS_PATH", canonical_events)
+    assert Path(config.VAR_DIR) == dev_var
+
+    with pytest.raises(
+        store_module.SampleIntoCanonicalVarError, match="HTF_VAR=var/dev"
+    ):
+        store_module._ensure_events_cache(
+            sample_from="2025-03-01T00:00:00Z",
+            sample_to="2025-03-05T00:00:00Z",
+        )
+    # Nothing reached either tree.
+    assert not canonical_events.exists()
+    assert not (dev_var / "factors").exists()
+
+
+def test_max_wallets_alone_is_a_sample_and_refuses_a_canonical_panel(
+    wallet_factor_fixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys,
+) -> None:
+    dev_var = _redirect_factor_targets(monkeypatch, tmp_path)
+    monkeypatch.setattr(config, "ROOT", tmp_path / "repo")
+    canonical_panel = tmp_path / "repo/var/factors/trader_factor_panel.parquet"
+    monkeypatch.setattr(config, "TRADER_FACTOR_PANEL_PATH", canonical_panel)
+
+    with pytest.raises(
+        store_module.SampleIntoCanonicalVarError, match="HTF_VAR=var/dev"
+    ):
+        _build(max_wallets=2, stages=["panel"])
+
+    module = runpy.run_path(str(REPO_ROOT / "scripts/build_trader_factors.py"))
+    with pytest.raises(SystemExit) as raised:
+        module["main"](["--max-wallets", "2", "--stages", "panel"])
+
+    assert raised.value.code == 2
+    assert "HTF_VAR=var/dev" in capsys.readouterr().err
+    assert not canonical_panel.exists()
+    assert not (dev_var / "factors").exists()
+
+
+def test_a_fully_redirected_tree_samples_and_caps(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dev_var = _redirect_factor_targets(monkeypatch, tmp_path)
+    window_from, window_to = "2025-03-01T00:00:00Z", "2025-03-05T00:00:00Z"
+
+    sampled = _build(
+        sample_from=window_from, sample_to=window_to, stages=["events"]
+    )
+    assert Path(sampled["events_path"]).is_relative_to(dev_var)
+    sidecar = json.loads(
+        store_module._events_meta_path(Path(sampled["events_path"])).read_text()
+    )
+    assert sidecar["sample"] == {
+        "timestamp_from": _epoch(window_from),
+        "timestamp_to": _epoch(window_to),
+    }
+
+    capped = _build(max_wallets=2, stages=["panel"])
+    assert Path(capped["panel_path"]).is_relative_to(dev_var)
+    assert pl.read_parquet(capped["panel_path"]).height > 0
+
+
+def test_a_full_build_may_still_write_the_canonical_var(
+    wallet_factor_fixture, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    var = _canonical_targets(monkeypatch, tmp_path)
+
+    full = _build(stages=["panel"])
+
+    assert Path(full["events_path"]).is_relative_to(var)
+    assert Path(full["panel_path"]).is_relative_to(var)
+    assert Path(full["events_path"]).exists()
+    assert pl.read_parquet(full["panel_path"]).height > 0

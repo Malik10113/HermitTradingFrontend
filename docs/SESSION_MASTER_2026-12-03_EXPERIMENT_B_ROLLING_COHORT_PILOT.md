@@ -91,6 +91,10 @@ cohort roughly half (~0.5). Full monthly tables are in the results note.
 
 ## Open work / next steps
 
+0. **Next spec is written:** [`EXPERIMENT_B_ADAPTIVE_Q_HANDOFF_2026-12-03.md`](EXPERIMENT_B_ADAPTIVE_Q_HANDOFF_2026-12-03.md)
+   defines the adaptive-q test (q chosen per month from closed forward windows, 12-month
+   warm-up, ≥ 6 closed months). The pilot is a comparator only there. Its trail learning is
+   `.trail/learnings/2026-12-03-adaptive-q-test-choose-q-only-malik10113.md`.
 1. **Freeze a verdict specification** (one q, metric, evaluation window) as a
    new pre-registered JSON + note with one hash — only when a genuine
    future-month out-of-sample window exists (2026-11 onward). Do not reuse this

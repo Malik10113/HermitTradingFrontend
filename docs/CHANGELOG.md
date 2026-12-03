@@ -16,6 +16,33 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-03  Experiment B adaptive-q: exploratory 1/3/5 results
+
+- **Changed:** ran the frozen exploratory 1/3/5 adaptive-q variant and added
+  `docs/EXPERIMENT_B_ADAPTIVE_Q_135_RESULTS_2026-12-03.md` with the q path,
+  full monthly table, paired summary, data-coverage caveats and a post-hoc
+  sensitivity excluding the partial `2026-08` window. Documentation only; no
+  code, script or registration changed.
+- **Why:** the exploratory registration
+  (`sha256:64260c61…1581c3`) must be executed once as frozen and its output
+  recorded descriptively, after the 1/3/5 grid and 6-month warm-up were chosen
+  from earlier results on the same panel.
+- **Measured:** `uv run python scripts/rolling_cohort_adaptive.py --q 0.01 0.03
+  0.05 --metric shrunk_roi --min-notional-usd 10000 --min-resolved-markets 20
+  --horizon-months 2 --decision-delay-days 7 --warmup-months 6
+  --min-closed-months 6` on the reused panel (129,546 rows / 14,051 wallets /
+  27 months), data version
+  `sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`,
+  code `6effdca`. Wall clock 222.2 s, peak RSS 7.34 GiB. 18 evaluation months,
+  q path `{0.01: 11, 0.03: 0, 0.05: 7}`; 12 months with a non-null paired
+  difference: mean `32.20` pp, sd `60.50` pp, Newey–West lag-1 t `1.98`,
+  power `0.36`, MDE `53.73` pp at α = 0.05. Artifact
+  `var/factors/rolling_cohort_adaptive_q_135.json` (gitignored).
+- **Notes:** exploratory only; no verdict, p-value or recommendation is added
+  and the sensitivity replaces nothing. Six months are gaps/not-yet-realised
+  and stay `null`; `2026-08` is a partial window and the 1% cohorts are tiny
+  (11–24 members). Comparators are descriptive-only, not independent evidence.
+
 ## 2026-12-03  Experiment B adaptive-q: data-coverage disclosure, comparator identity, pinned window boundaries
 
 - **Changed:** `scripts/rolling_cohort_adaptive.py` now records the resolved

@@ -15,7 +15,7 @@ uv run python scripts/rolling_cohort_pilot.py --q 0.05 0.10 0.20 --metric shrunk
 
 | field | value |
 |---|---|
-| `code_version` | `7e587fc35d426a31614bca4250fabbee2e28b643` |
+| `code_version` | `a4c6903a560ce60733ad7e91ad631802ab689ee8` |
 | `data_version` | `sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a` |
 | `builder_version` | `rolling_cohort_pilot_v1` |
 | panel `rows` | 129,546 |
@@ -23,6 +23,10 @@ uv run python scripts/rolling_cohort_pilot.py --q 0.05 0.10 0.20 --metric shrunk
 | panel `months` | 27 |
 | panel `first_month` | `2024-08` |
 | panel `last_month` | `2026-10` |
+
+The artifact was regenerated after the source-provenance correction
+(`a4c6903`); every reported figure is unchanged at the displayed precision
+(the largest series difference before rounding was below 1e-12 pp).
 
 Artifact: `var/factors/rolling_cohort_pilot.json`. The artifact is gitignored
 under `var/factors/`, as is the panel cache

@@ -4,10 +4,16 @@
 
 Read-only recon for a future strategy backtest: not a backtest, not a result,
 and no claim about profitability, significance or tradeability. Counts were
-measured with read-only DuckDB scans of the files in §8.
+measured with read-only DuckDB/Polars scans of the files named in §4
+(measurement provenance).
 
-- **Tape data version** (`versions.py:162-173`, in memory):
+- **Data version (tape + markets bundle)** (`tape_data_version`,
+  `versions.py:162-173`, in memory):
   `sha256:26bcb9ebca0fbd8fcda3b56ba8955c423bfa9e0eb96ad37fe3c962638e024b9e`.
+  It hashes `EPL_TAPE` (`timestamp`), `FOOTBALL_TAPE` (`timestamp`),
+  `MARKETS` and the builder version, so it covers the tape + markets bundle,
+  not the football tape alone. A football-tape-only fingerprint is **not
+  separately recorded** in scope.
 - **Tape max timestamp:** `1791158368` = **2026-10-04T23:59:28Z** (min
   `1723576740` = 2024-08-13T19:19:00Z). 7,791,455 fills; 5,988 conditions.
 - **Event-cache meta:** `sha256:88d9143…`, 15,527,630 rows — **stale**, §6(a).
@@ -22,7 +28,7 @@ Contract `_EVENT_COLUMNS` (`tape.py:96-139`), dtypes `_empty_event_schema`
 |---|---|---|---|
 | `wallet` | Utf8 | maker or taker address for this role event | `tape.py:334` |
 | `condition_id` | Utf8 | Polymarket condition (= market) id | `tape.py:336` |
-| `token_symbol` | Utf8 | `YES`/`NO`, derived from `nonusdc_side` | `tape.py:47-53,313-318` |
+| `token_symbol` | Utf8 | `YES`/`NO`, derived from `nonusdc_side` | `tape.py:47-52,313-318` |
 | `side` | Utf8 | `BUY`/`SELL` for this wallet role | `tape.py:343` |
 | `exec_price` | Float64 | token price: `price_yes` for YES, `1-price_yes` for NO | `tape.py:348-351` |
 | `signed_tokens` | Float64 | `+token_amount` on BUY, `-token_amount` on SELL | `tape.py:352-355` |
@@ -40,9 +46,10 @@ former and stores `tx_fingerprint` for the latter (`tape.py:1038-1065`).
 ## 3. Token and settlement mapping
 
 **Token identity** is `(condition_id, token_symbol)`. `token_symbol` is a side
-label, not an ERC-1155 id, derived deterministically (`tape.py:47-53,313-318`)
+label, not an ERC-1155 id, derived by a fixed map (`tape.py:47-52,313-318`)
 from `_TOKEN_FROM_VENUE_SIDE = {"token1": "YES", "token2": "NO", "yes": "YES",
-"no": "NO"}`. The ledger keys on `condition_id|token_symbol`
+"no": "NO"}`. That `token1` corresponds to YES is an **assumption**, not a
+proof here (§6d). The ledger keys on `condition_id|token_symbol`
 (`targets.py:442-449`); returns group on `(wallet, condition_id, token_symbol)`
 (`returns.py:201,232`).
 
@@ -65,6 +72,22 @@ rule (`targets.py:463-487`); `returns._condition_pnl` reads `token_settlement`
 directly and nulls a whole condition if any leg is unsettled (`returns.py:226-251`).
 
 ## 4. Joins and cardinality (measured)
+
+### Measurement provenance
+
+Every count in §4–§6 comes from read-only DuckDB/Polars scans run for this
+note over: the football tape
+`polymarket/football/football_moneyline_tape.parquet`, the markets table
+`polymarket/sii/markets.parquet`, the derived settlement index
+`var/settlement/settlement.parquet`, the lifecycle table
+`var/lifecycle/match_lifecycle.parquet`, and the event cache
+`var/factors/trader_tape_events.parquet` with its `.meta.json`. Nothing was
+written to those files, to `var/`, or to the sibling repository.
+
+These are recon measurements, not a pinned fixture: no query is committed and
+the numbers are not a reproducible artifact. A future strategy spec that
+depends on any count here must re-measure it or commit the query that produces
+it.
 
 | join | key | measured cardinality | direction |
 |---|---|---|---|
@@ -133,7 +156,7 @@ rebuild, pin the tape `data_version`, fail on mismatch.
 
 **(b) No authoritative settlement timestamp.** `settled_ts_utc` is
 `markets.updated_at` when `closed`, "not a verified settlement timestamp"
-(`settlement.py:9-11,105`), and `resolved_ts` never reads it
+(`settlement.py:9-12,105`), and `resolved_ts` never reads it
 (`tape.py:1267-1366`). Of 5,865 known conditions, **5,405 `settled_ts` after the
 derived `resolved_ts`, 458 before, 2 equal**; median lag +121.0 d, p90 +463.4,
 max +607.0. *Impact:* the clock is a lower bound that can fire early — a
@@ -147,7 +170,7 @@ instead (`runner.py:106-114`). *Freeze:* assert the file exists, is non-empty,
 and `settlement_known` covers the expected count; fail closed.
 
 **(d) YES/NO orientation is an assumption.** `token_symbol` is a label derived
-from `nonusdc_side` (`tape.py:47-53`); the only independent authority is
+from `nonusdc_side` (`tape.py:47-52`); the only independent authority is
 `selection_index` (0 = YES, 1 = NO) in the results table (`settlement.py:3-5`),
 which the tape does not carry (`markets.token1/token2` are ids and
 `outcome_prices` is a last price, not a settlement). Nothing in scope proves
@@ -181,13 +204,14 @@ conditions have no row, so `resolved_ts` falls back and `phase` is `unknown`.
    (`targets.py:533-545`); 2026-10 is unrealised, 2026-09 partial.
 5. **Position arithmetic:** clamped ledger, a sell only reduces held tokens, no
    naked short (`targets.py:548-655`, `returns.py:194-223`).
-6. **Sources/versions:** tape `sha256:26bcb9eb…`, `settlement.parquet` (17,239
-   rows), lifecycle, `markets.parquet`; no fallback to another source.
+6. **Sources/versions:** data version (tape + markets bundle)
+   `sha256:26bcb9eb…` (not a football-tape-only hash, §1), `settlement.parquet`
+   (17,239 rows), lifecycle, `markets.parquet`; no fallback to another source.
 
 ## 8. References
 
 ```
-tape.py:47-53,313-318   token1→YES/token2→NO; token_symbol derivation
+tape.py:47-52,313-318   token1→YES/token2→NO; token_symbol derivation
 tape.py:96-139,195-221,945-982  _EVENT_COLUMNS; _as_frame empty; event dtypes
 tape.py:324-384         _role_events (exec_price/signed_tokens); _explode_roles
 tape.py:455-463,477-480 settlement_known = both sides; token_settlement = yes | 1-yes
@@ -199,6 +223,6 @@ targets.py:463-487,533-545  settlement column; censoring bound
 targets.py:548-655,615-626  position ledger; _eligible at 653; cash at exec_price
 targets.py:739-749,776-781  settled mark; n_unresolved / has_outcome
 returns.py:194-251,311-344  clamped flows (cost_usd); condition PnL; booking month
-settlement.py:1-11,69-133,105  provenance; build_settlement; settled_ts is metadata
+settlement.py:1-12,69-133,105  provenance; build_settlement; settled_ts is metadata
 runner.py:106-114; versions.py:162-173,204-210  rebuild; version inputs
 ```

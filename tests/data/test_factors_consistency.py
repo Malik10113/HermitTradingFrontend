@@ -13,6 +13,7 @@ import polars as pl
 import pytest
 
 from backend.data.factors.consistency import (
+    BASELINE_COHORT,
     DEFAULT_MIN_ACTIVE_MONTHS,
     DEFAULT_MIN_POSITIVE_SHARE,
     DEFAULT_RANDOM_SEED,
@@ -21,6 +22,8 @@ from backend.data.factors.consistency import (
     add_membership_column,
     build_consistency_table,
     consistency_statistics,
+    monthly_metrics,
+    placebo_summary,
     select_consistency_members,
     summarise_differences,
 )
@@ -291,6 +294,56 @@ def test_summary_reuses_the_shared_aggregator_and_skips_null_months():
     summary = summarise_differences([2.0, None, 4.0])
     assert summary["n_months"] == 2
     assert summary["mean_diff_pp"] == pytest.approx(3.0)
+
+
+def test_placebo_aggregate_is_in_the_same_unit_as_the_monthly_rows():
+    rows: list[dict] = []
+    for position, label in enumerate(("2025-04", "2025-05", "2025-08")):
+        index = 2025 * 12 + int(label[5:7]) - 1
+        for wallet, value in (("a", 0.10), ("b", 0.20), ("c", 0.30)):
+            rows.append(
+                {
+                    "month_index": index,
+                    "month": label,
+                    "cohort": BASELINE_COHORT,
+                    "wallet": wallet,
+                    "forward_roi": value,
+                    "forward_notional_usd": 100.0,
+                    "forward_pnl_usd": 10.0,
+                }
+            )
+        for wallet, value in (("a", 0.10), ("b", 0.20)):
+            rows.append(
+                {
+                    "month_index": index,
+                    "month": label,
+                    "cohort": "consistency_primary",
+                    "wallet": wallet,
+                    "forward_roi": value,
+                    "forward_notional_usd": 100.0,
+                    "forward_pnl_usd": 12.0,
+                }
+            )
+    forward = pl.DataFrame(rows)
+    months = monthly_metrics(
+        forward,
+        cohort="consistency_primary",
+        months=["2025-04", "2025-05", "2025-08"],
+    )
+    assert [row["paired_difference_pp"] for row in months] == pytest.approx(
+        [-5.0, -5.0, -5.0]
+    )
+    placebo = placebo_summary(
+        forward,
+        cohort="consistency_primary",
+        months=months,
+        seed=7,
+        draws=50,
+    )
+    # 0.15 - 0.20 = -0.05 fraction = -5 pp, never -500 pp.
+    assert placebo["aggregate_observed_pp"] == pytest.approx(-5.0)
+    assert placebo["placebo"]["mean_pp"] == pytest.approx(0.0, abs=0.05)
+    assert 0.0 <= placebo["placebo"]["p_two_sided"] <= 1.0
 
 
 def test_default_decision_months_are_the_frozen_order():

@@ -1,0 +1,44 @@
+{
+  "schema_version": "adaptive_q_preregistration_v1",
+  "id": "experiment-b-adaptive-q-135-2026-12-03",
+  "registered_utc": "2026-12-03",
+  "mode": "exploratory",
+  "procedure": {
+    "name": "adaptive_q_rolling_cohort",
+    "q_grid": [0.01, 0.03, 0.05],
+    "selection_criterion": "highest_mean_past_paired_diff",
+    "tie_break": "smallest_q",
+    "warmup_months": 6,
+    "min_closed_months": 6,
+    "window": "next_trading_2",
+    "decision_delay_days": 7,
+    "eligibility": {
+      "activity_days": 31,
+      "min_resolved_markets": 20,
+      "min_notional_usd": 10000
+    },
+    "ranking_metric": "shrunk_roi",
+    "baseline": "active_10k",
+    "gap_rule": "may_to_same_year_aug_sep"
+  },
+  "test": {
+    "metric": "paired_month_mean_roi_diff",
+    "sided": "two_sided",
+    "df": "n_minus_1",
+    "alpha": 0.05
+  },
+  "multiplicity": {
+    "family": "primary",
+    "method": "none",
+    "family_size": 1
+  },
+  "overlap": {
+    "method": "newey_west",
+    "lag": 1
+  },
+  "reference": {
+    "distribution": "student_t",
+    "df": "n_minus_1"
+  },
+  "comparators": "fixed_q_pilot_and_first_adaptive_run_descriptive_only"
+}

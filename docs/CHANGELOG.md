@@ -36,7 +36,7 @@ measured. Keep entries short enough to scan; link the commit or PR.
   signals, `net_excl_fees` −$6,151.00, ROI −0.0615, max DD $7,916.52; the delay
   ladder is non-monotonic (1 h positive, 30 s and next bar strongly negative).
   Cohort B (hindsight, not a selector): 1,558 filled of 60,177, `net_excl_fees`
-  −$126.61, ROI −0.00127; the 0 s and 1 h cuts are positive while 30 s and next
+  −$126.61, ROI −0.00127; the 0 s, 30 s and 1 h cuts are positive while 5 min and next
   bar are negative. Fees are not
   available in the tape and are never assumed zero; every net figure is
   `net_excl_fees`.

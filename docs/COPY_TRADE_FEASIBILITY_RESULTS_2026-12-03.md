@@ -23,7 +23,7 @@ Event frame: 15,582,910 rows = 2 × 7,791,455 tape fills. Settlement: `/root/Her
 
 - Unusable BUY prints dropped: 10,698
 - Unusable copied-wallet SELL legs dropped: 162
-- Unusable means a price outside `(0, 1)`, a non-positive notional, or a token outside `{YES, NO}`. A dropped fill is never a zero-price fill.
+- Unusable means a price outside `(0, 1)`, a zero notional, or a token outside `{YES, NO}`. A dropped fill is never a zero-price fill.
 
 ## What was simulated
 
@@ -32,7 +32,7 @@ Event frame: 15,582,910 rows = 2 × 7,791,455 tape fills. Settlement: `/root/Her
 - Signals are BUY fills. One copy position per `(wallet, market, token)`; later buys are skipped. A copied SELL closes the position; a sell with no copy position is a missed close, never a short.
 - Delay ladder: 0 s (upper bound only), 30 s, 5 min, 1 h, next 1-minute bar open. The gate uses 5 min.
 - Copy target = min($1,000, 5% × signal notional), reduced by remaining token/market/total caps and cash. Prints are walked up to 10 fills inside a 60-minute window.
-- Fees: **not available** (the tape has no fee/rebate column). Book has no L2 coverage and resolves to Conservative with `reason: no_book_coverage`.
+- Fees: **not available** (the tape has no fee/rebate column). Book has no L2 coverage and resolves to Conservative with `reason: no_book_coverage`; every Book row carries `effective_profile=Conservative`, `fallback_reason=no_book_coverage` and `fallback_rate=1.0`.
 
 ## Gate
 

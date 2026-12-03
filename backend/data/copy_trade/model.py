@@ -444,7 +444,7 @@ class PrintIndex:
         first_price = float("nan")
         first_ts = 0
         last_ts = 0
-        while index < end and used <= MAX_WALK_PRINTS and consumed < target_usd - 1e-9:
+        while index < end and used < MAX_WALK_PRINTS and consumed < target_usd - 1e-9:
             stamp = int(times[index])
             if stamp > window_end:
                 break
@@ -495,7 +495,7 @@ class PrintIndex:
         used = 0
         first_ts = 0
         last_ts = 0
-        while index < end and used <= MAX_WALK_PRINTS and remaining > 1e-9:
+        while index < end and used < MAX_WALK_PRINTS and remaining > 1e-9:
             stamp = int(self.times[index])
             if stamp > window_end:
                 break
@@ -557,13 +557,17 @@ class SellIndex:
             return None
         return stamp, float(prices[position])
 
-    def missed_close_count(self, seen: set[tuple[str, int]]) -> int:
-        """Sells in tokens the copy never held: missed closes, never shorts."""
+    def missed_close_count(
+        self,
+        seen: set[tuple[str, int]],
+        signal_keys: set[tuple[str, int]] | None = None,
+    ) -> int:
+        """Sells in tokens the copy signalled but never held: missed closes."""
 
         return sum(
             len(times)
             for key, (times, _prices) in self._groups.items()
-            if key not in seen
+            if key not in seen and (signal_keys is None or key in signal_keys)
         )
 
 
@@ -607,6 +611,9 @@ def simulate_fills(
 
     if signals.height == 0:
         return []
+    signal_keys = set(
+        zip(signals["wallet"].to_list(), signals["token_id"].to_list())
+    )
     rows = signals.iter_rows(named=True)
     seen: set[tuple[str, int]] = set()
     trades: list[dict[str, Any]] = []
@@ -659,7 +666,10 @@ def simulate_fills(
         remaining_token = TOKEN_CAP_USD - token_used.get(key, 0.0)
         remaining_market = MARKET_CAP_USD - market_used.get(int(row["condition_code"]), 0.0)
         remaining_total = TOTAL_OPEN_COST_CAP_USD - open_cost
-        target = min(target, remaining_token, remaining_market, remaining_total)
+        if cash <= 0.01:
+            counters["cash"] += 1
+            continue
+        target = min(target, remaining_token, remaining_market, remaining_total, cash)
         if target <= 0.01:
             if remaining_token <= 0.01:
                 counters["token_cap"] += 1
@@ -681,12 +691,9 @@ def simulate_fills(
         if walked is None:
             counters["missed"] += 1
             continue
-        raw_entry, filled_usd, shares, used, first_price, first_ts, last_ts = walked
+        raw_entry, filled_usd, shares, used, first_price, _first_ts, last_ts = walked
         entry_fill_ts = int(last_ts)
         entry_cost = filled_usd
-        if entry_cost > cash + 1e-9:
-            counters["cash"] += 1
-            continue
         partial = filled_usd < target - 0.01
         if partial:
             counters["partial"] += 1
@@ -769,7 +776,7 @@ def simulate_fills(
         trade.pop("_index", None)
         trade.pop("_proceeds", None)
         trade.pop("_net", None)
-    counters["missed_close"] = sells.missed_close_count(seen)
+    counters["missed_close"] = sells.missed_close_count(seen, signal_keys)
     trades.append({"__counters__": counters})  # type: ignore[arg-type]
     return trades
 
@@ -814,8 +821,8 @@ def _resolve_exit(
             signal_ts=sell_ts,
         )
         if walked is not None:
-            raw_exit, sold_shares, _used, _first_ts, _last_ts = walked
-            return sell_ts, "sell", float(raw_exit), sell_ts, float(sold_shares), False
+            raw_exit, sold_shares, _used, _first_ts, last_ts = walked
+            return int(last_ts), "sell", float(raw_exit), int(last_ts), float(sold_shares), False
         # A sell that cannot be filled is recorded as a missed exit and the
         # position is held to settlement, never priced at a fabricated print.
         sell_missed = True
@@ -1026,6 +1033,7 @@ def summarise_run(
         "profile": profile,
         "effective_profile": "Conservative" if profile == "Book" else profile,
         "fallback_reason": "no_book_coverage" if profile == "Book" else None,
+        "fallback_rate": 1.0 if profile == "Book" else 0.0,
         "fee_status": "not available",
         "signals": int(counters.get("signals", 0)),
         "filled_signals": filled,

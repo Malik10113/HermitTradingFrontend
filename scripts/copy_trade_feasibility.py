@@ -34,7 +34,7 @@ from backend.data.factors.preregistration import preregistration_hash
 from backend.data.versions import factor_data_version
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_PREREGISTRATION = ROOT / "docs" / "copy_trade_feasibility_preregistration_2026-12-03.json"
+DEFAULT_PREREGISTRATION = ROOT / "docs" / "copy_trade_feasibility_preregistration_v2_2026-12-03.json"
 DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_feasibility.json"
 DEFAULT_NOTE = ROOT / "docs" / "COPY_TRADE_FEASIBILITY_RESULTS_2026-12-03.md"
 DEFAULT_MEMBERSHIP = ROOT / "var" / "factors" / "walkforward_consistency.json"
@@ -94,15 +94,18 @@ def load_preregistration(path: Path) -> tuple[dict[str, Any], str]:
     if spec["cohorts"]["B"]["entry_window"]["end_utc"] != model.COHORT_B_END_UTC:
         raise ValueError("preregistration Cohort B end changed")
 
-    exits = spec["exits"]
-    if exits["no_sell"] != "hold to settlement":
-        raise ValueError("preregistration no-sell policy changed")
-    if "missed close" not in exits["missed_close"].lower():
-        raise ValueError("preregistration missed-close policy changed")
-    if "missed exit" not in exits["unfillable_sell"].lower():
-        raise ValueError("preregistration unfillable-sell policy changed")
-    if "copy entry time" not in exits["mirror_sell"]:
-        raise ValueError("preregistration mirrored-sell timing changed")
+    try:
+        exits = spec["exits"]
+        if exits["no_sell"] != "hold to settlement":
+            raise ValueError("preregistration no-sell policy changed")
+        if "missed close" not in exits["missed_close"].lower():
+            raise ValueError("preregistration missed-close policy changed")
+        if "missed exit" not in exits["unfillable_sell"].lower():
+            raise ValueError("preregistration unfillable-sell policy changed")
+        if "copy entry time" not in exits["mirror_sell"]:
+            raise ValueError("preregistration mirrored-sell timing changed")
+    except KeyError as error:
+        raise ValueError(f"preregistration: missing field {error}") from error
 
     gate = spec["gate"]
     if gate["primary_delay_seconds"] != model.PRIMARY_DELAY_SECONDS:
@@ -231,7 +234,7 @@ def load_events(
     *,
     event_frame: Path,
     wallets: list[str],
-) -> tuple[pl.DataFrame, pl.DataFrame, int]:
+) -> tuple[pl.DataFrame, pl.DataFrame, int, int, int]:
     """Load BUY prints and the copied wallets' SELL legs, with token ids."""
 
     columns = list(model.EVENT_COLUMNS)
@@ -415,7 +418,7 @@ def assemble_artifact(
         "schema": ARTIFACT_SCHEMA,
         "preregistration": {
             "id": spec["id"],
-            "path": "docs/copy_trade_feasibility_preregistration_2026-12-03.json",
+            "path": "docs/copy_trade_feasibility_preregistration_v2_2026-12-03.json",
             "hash": f"sha256:{preregistration}",
         },
         "data": data,
@@ -482,6 +485,19 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
     lines.append(
         f"Event frame: {a['data']['event_frame_row_count']:,} rows = 2 × "
         f"{a['data']['tape_rows']:,} tape fills. Settlement: `{a['data']['settlement_path']}`."
+    )
+    lines.append("")
+    lines.append("## Data diagnostics")
+    lines.append("")
+    lines.append(
+        f"- Unusable BUY prints dropped: {a['diagnostics']['unusable_buy_prints']:,}"
+    )
+    lines.append(
+        f"- Unusable copied-wallet SELL legs dropped: {a['diagnostics']['unusable_copied_wallet_sells']:,}"
+    )
+    lines.append(
+        "- Unusable means a price outside `(0, 1)`, a non-positive notional, or a "
+        "token outside `{YES, NO}`. A dropped fill is never a zero-price fill."
     )
     lines.append("")
     lines.append("## What was simulated")
@@ -559,7 +575,7 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
         lines.append(f"| Skipped: cash | {run['cash_skips']:,} |")
         lines.append(f"| Skipped: max concurrent positions | {run['max_position_skips']:,} |")
         lines.append(f"| Skipped: copy target below $0.01 | {run['below_minimum_skips']:,} |")
-        lines.append(f"| Missed closes (sell with no position) | {run['missed_closes']:,} |")
+        lines.append(f"| Missed closes (sell in a signalled token with no position) | {run['missed_closes']:,} |")
         lines.append(f"| Unresolved / unpriced | {run['unresolved_positions']:,} |")
         lines.append(f"| Capacity-capped fills | {run['capacity_capped_signals']:,} |")
         lines.append("")

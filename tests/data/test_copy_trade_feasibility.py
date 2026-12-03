@@ -326,6 +326,7 @@ def test_mirrored_sell_is_the_exit_and_a_sell_without_a_position_is_not_a_short(
     assert counters["filled"] == 1
     assert trades[0]["exit_kind"] == "sell"
     assert trades[0]["raw_exit"] == pytest.approx(0.7)
+    assert trades[0]["exit_ts"] == sell_ts + 1
 
 
 def test_only_sells_never_open_a_position() -> None:
@@ -402,17 +403,43 @@ def test_sell_between_signal_and_delayed_entry_does_not_close_first() -> None:
     signal_ts = _epoch("2025-06-01T12:00:00Z")
     sell_ts = signal_ts + 100
     entry_print_ts = signal_ts + 3_601
+    early_exit_ts = sell_ts + 10
     trades, counters = _run(
         [
             _event(wallet=wallet, timestamp=signal_ts, cost=50_000.0),
             _event(wallet=OTHER, timestamp=entry_print_ts, price=0.5, cost=2_000.0),
             _event(wallet=wallet, side="SELL", timestamp=sell_ts, price=0.8, cost=2_000.0),
+            _event(wallet=OTHER, timestamp=early_exit_ts, price=0.9, cost=2_000.0),
         ],
         delay=3_600,
     )
     assert counters["filled"] == 1
     assert trades[0]["entry_ts"] >= entry_print_ts
+    assert trades[0]["entry_ts"] > early_exit_ts
     assert trades[0]["exit_kind"] == "settlement"
+
+
+def test_print_pool_depletes_and_resets() -> None:
+    timestamp = _epoch("2025-06-01T12:00:00Z")
+    prepared = _prepared(
+        [_event(wallet=OTHER, condition="pool", timestamp=timestamp, price=0.5, cost=1_000.0)]
+    )
+    index = model.PrintIndex(prepared)
+    token_id = int(prepared["token_id"][0])
+    first = index.walk(token_id, start_ts=timestamp, target_usd=600.0, signal_ts=timestamp - 1)
+    assert first is not None
+    assert first[1] == pytest.approx(600.0)
+    assert index.remaining[0] == pytest.approx(400.0)
+    second = index.walk(token_id, start_ts=timestamp, target_usd=600.0, signal_ts=timestamp - 1)
+    assert second is not None
+    assert second[1] == pytest.approx(400.0)
+    assert index.walk(token_id, start_ts=timestamp, target_usd=600.0, signal_ts=timestamp - 1) is None
+    index.reset()
+    assert index.remaining[0] == pytest.approx(1_000.0)
+    sold = index.walk_shares(token_id, start_ts=timestamp, shares=1_000.0, signal_ts=timestamp - 1)
+    assert sold is not None
+    assert sold[1] == pytest.approx(1_000.0)
+    assert index.remaining[0] == pytest.approx(500.0)
 
 
 def test_one_print_cannot_fill_two_signals() -> None:
@@ -579,20 +606,20 @@ def test_gate_labels() -> None:
 
 
 def test_preregistration_schema_and_hash(script) -> None:
-    path = Path(config.ROOT) / "docs" / "copy_trade_feasibility_preregistration_2026-12-03.json"
+    path = Path(config.ROOT) / "docs" / "copy_trade_feasibility_preregistration_v2_2026-12-03.json"
     spec, digest = script.load_preregistration(path)
     assert spec["schema"] == "copy_trade_feasibility_preregistration_v1"
-    assert spec["id"] == "copy-trade-feasibility-2026-12-03"
+    assert spec["id"] == "copy-trade-feasibility-2026-12-03-v2"
     assert spec["data"]["event_frame_expected_row_count"] == 15_582_910
     assert tuple(spec["cohorts"]["B"]["wallets"]) == model.COHORT_B_WALLETS
     assert len(digest) == 64
 
 
 def test_note_carries_exactly_one_canonical_hash(script) -> None:
-    path = Path(config.ROOT) / "docs" / "copy_trade_feasibility_preregistration_2026-12-03.json"
+    path = Path(config.ROOT) / "docs" / "copy_trade_feasibility_preregistration_v2_2026-12-03.json"
     _spec, digest = script.load_preregistration(path)
     note = (
-        Path(config.ROOT) / "docs" / "COPY_TRADE_FEASIBILITY_PREREGISTRATION_2026-12-03.md"
+        Path(config.ROOT) / "docs" / "COPY_TRADE_FEASIBILITY_PREREGISTRATION_V2_2026-12-03.md"
     ).read_text(encoding="utf-8")
     hashes = HASH_PATTERN.findall(note)
     assert hashes == [f"sha256:{digest}"]
@@ -600,7 +627,7 @@ def test_note_carries_exactly_one_canonical_hash(script) -> None:
 
 
 def test_registration_has_no_verdict_shaped_keys(script) -> None:
-    path = Path(config.ROOT) / "docs" / "copy_trade_feasibility_preregistration_2026-12-03.json"
+    path = Path(config.ROOT) / "docs" / "copy_trade_feasibility_preregistration_v2_2026-12-03.json"
     spec, _digest = script.load_preregistration(path)
 
     def keys(value: Any):
@@ -634,7 +661,7 @@ def _version_fixture(tmp_path: Path, script):
     settlement = tmp_path / "settlement.parquet"
     settlement.write_bytes(b"x")
     base, _ = script.load_preregistration(
-        Path(config.ROOT) / "docs" / "copy_trade_feasibility_preregistration_2026-12-03.json"
+        Path(config.ROOT) / "docs" / "copy_trade_feasibility_preregistration_v2_2026-12-03.json"
     )
     spec = copy.deepcopy(base)
     spec["data"]["event_frame_expected_data_version"] = "sha256:new"

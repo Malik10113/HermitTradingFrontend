@@ -31,18 +31,20 @@ measured. Keep entries short enough to scan; link the commit or PR.
   caps and capacity, and to report the answer honestly when it is not feasible.
 - **Measured:** `uv run python scripts/copy_trade_feasibility.py` on the
   rebuilt event frame (`15,582,910` rows, current `factor_data_version`), exit
-  0, deterministic artifact across two runs. Cohort A fails the pre-declared
-  5-minute gate under Conservative/Stress: 10,634 filled of 284,938 signals,
-  `net_excl_fees` −$6,013.30, ROI −0.0601, max DD $7,774.40; the delay ladder is
-  non-monotonic (1 h positive, 30 s and next bar strongly negative). Cohort B
-  (hindsight, not a selector) is `inconclusive`: Conservative is +$218.87 but
-  Stress is negative; dropping the largest month flips it negative, next bar is
-  −$3,617.96, and one wallet carries more than the total net. Fees are not
+  0, deterministic artifact across two runs. Both cohorts fail the pre-declared
+  5-minute gate under Conservative/Stress. Cohort A: 10,636 filled of 284,938
+  signals, `net_excl_fees` −$6,151.00, ROI −0.0615, max DD $7,916.52; the delay
+  ladder is non-monotonic (1 h positive, 30 s and next bar strongly negative).
+  Cohort B (hindsight, not a selector): 1,558 filled of 60,177, `net_excl_fees`
+  −$126.61, ROI −0.00127; the 0 s and 1 h cuts are positive while 30 s and next
+  bar are negative. Fees are not
   available in the tape and are never assumed zero; every net figure is
   `net_excl_fees`.
 - **Notes:** prints are a shared pool depleted by every copy fill and exit;
   a wallet sell at or before the copy's own delayed entry is not an exit;
-  missed closes and unfillable sells are counted. The existing event cache was
+  missed closes and unfillable sells are counted. v2 of the registration
+  (`sha256:f748…`) supersedes the v1 draft after the shared-liquidity and
+  exit-timing review fixes; v1 remains in the tree as history. The existing event cache was
   stale (`88d9…`, 15,527,630 rows); the run rebuilds it to `73c7…`,
   15,582,910 rows. The membership panel is frozen at `044734…` and is not
   recomputed; that version difference is recorded in the artifact and note. The

@@ -16,6 +16,29 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-03  Experiment B adaptive-q: post-hoc 1/3/5 fragility check
+
+- **Changed:** added `scripts/adaptive_q_fragility.py` (with
+  `tests/data/test_adaptive_q_fragility.py`) implementing the frozen
+  `docs/EXPERIMENT_B_ADAPTIVE_Q_135_FRAGILITY_SPEC_2026-12-03.md` §3–§10, and
+  wrote `docs/EXPERIMENT_B_ADAPTIVE_Q_135_FRAGILITY_2026-12-03.md` from the
+  resulting `var/factors/adaptive_q_fragility_135.json` (gitignored).
+  `scripts/test_domains.sh` now owns the new script under the `data` domain.
+- **Why:** the 1/3/5 adaptive-q headline (mean `32.20` pp over 12 months) was
+  reported without a check of how much of it sits in one month or in small
+  cohorts; the spec fixed the cuts, bounds and tolerances before the numbers
+  were produced.
+- **Measured:** `timeout 900 uv run python scripts/adaptive_q_fragility.py` on
+  data version
+  `sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`
+  — exit 0, 101.6 s wall, 7.64 GiB peak RSS, 18 reproduced membership sizes,
+  reproduction gate passed (mean/sd/t within `0.10` pp / `0.10` pp / `0.05`).
+  Raw mean `32.20` pp; winsorized `18.04` pp; `cohort_size >= 20` `9.02` pp
+  over 6 months; dropping `2026-01` (`214.31` pp) leaves `15.65` pp.
+- **Notes:** post-hoc, in-sample arithmetic on existing data; no p-value or
+  recommendation, and no change to the frozen registrations, runner, panel or
+  cache. `scripts/test_domains.sh --domain data` and `--domain tooling` pass.
+
 ## 2026-12-03  Experiment B adaptive-q: exploratory 1/3/5 results
 
 - **Changed:** ran the frozen exploratory 1/3/5 adaptive-q variant and added

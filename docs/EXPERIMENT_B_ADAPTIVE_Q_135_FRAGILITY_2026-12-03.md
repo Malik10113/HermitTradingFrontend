@@ -11,8 +11,9 @@ existing realised forward windows. Nothing here states that a cohort, a cut or
 a strategy is usable, profitable or better in any general sense.
 
 - Data version: `sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`
-- Code: first analysis `29483eb`; hardened review-fix run `6e932d4`; canonical
-  checkout rerun `11f056a`. All three produced the same numbers.
+- Code: first analysis `29483eb`; hardened code landed as `f7020a8` (the
+  review-fix worktree run stamped `edb4cb6` because it preceded the commit);
+  canonical checkout rerun `11f056a`. All three produced the same numbers.
 - Script: `scripts/adaptive_q_fragility.py`; artifact
   `var/factors/adaptive_q_fragility_135.json` (gitignored, not committed)
 - Run: `timeout 900 uv run python scripts/adaptive_q_fragility.py`, exit 0,

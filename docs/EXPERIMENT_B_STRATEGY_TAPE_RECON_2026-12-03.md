@@ -150,9 +150,12 @@ The 4,698 unknown-settlement fills are all in 2026-09 (2,976) and 2026-10
 
 **(a) Stale event cache.** Cache 15,527,630 rows / 7,763,815 fills / 5,781
 conditions vs tape 7,791,455 fills / 5,988 conditions: **27,640 fills and 207
-conditions absent**; mtime 2026-12-02T10:38Z vs 21:53Z, meta `sha256:88d9143…`
-vs tape `sha256:26bcb9eb…`. *Impact:* reads truncate ~11 h of tape. *Freeze:*
-rebuild, pin the tape `data_version`, fail on mismatch.
+conditions absent**; mtime 2026-12-02T10:38Z vs 21:53Z. The meta carries
+`factor_data_version` `sha256:88d9143…`, while `sha256:26bcb9eb…` is the
+tape + markets bundle version (§1); the two are not a like-for-like hash pair.
+The row-count and mtime evidence, not the hash pair, is what shows staleness.
+*Impact:* reads truncate ~11 h of tape. *Freeze:* rebuild with a cache keyed on
+the bundle data version and its row count, and fail on mismatch.
 
 **(b) No authoritative settlement timestamp.** `settled_ts_utc` is
 `markets.updated_at` when `closed`, "not a verified settlement timestamp"

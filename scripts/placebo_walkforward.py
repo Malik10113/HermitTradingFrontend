@@ -230,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         outcome_months=outcome_months,
         settlement_path=config.SETTLEMENT_PATH,
         lifecycle_path=config.LIFECYCLE_PATH,
-        markets_path=config.MARKETS_RESULTS,
+        markets_path=config.MARKETS,
     )
     wide = _wide(forward)
     data_versions = sorted(

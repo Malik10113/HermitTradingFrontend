@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 
 from backend.data.factors.rolling import (
+    ADAPTIVE_MEMBER_COLUMN,
     DEFAULT_RANDOM_SEED,
     RANDOM_MEMBER_COLUMN,
     ROLLING_MEMBER_COLUMN,
@@ -19,6 +20,7 @@ from backend.data.factors.rolling import (
     monthly_turnover,
     select_random_cohort,
     select_rolling_cohort,
+    select_rolling_cohort_by_month,
 )
 
 
@@ -349,3 +351,184 @@ def test_missing_required_column_raises_naming_it() -> None:
 
     with pytest.raises(ValueError, match="cum_notional_usd"):
         select_rolling_cohort(panel, q=0.5)
+
+
+def test_adaptive_per_month_q_yields_different_sizes() -> None:
+    rows = _rows_for_month(1, [f"a{position:02d}" for position in range(10)])
+    rows += _rows_for_month(2, [f"b{position:02d}" for position in range(20)])
+    panel = _make_panel(rows)
+
+    result = select_rolling_cohort_by_month(panel, q_by_month={1: 0.3, 2: 0.5})
+
+    assert result.filter(pl.col("month_index") == 1)[
+        ADAPTIVE_MEMBER_COLUMN
+    ].sum() == 3
+    assert result.filter(pl.col("month_index") == 2)[
+        ADAPTIVE_MEMBER_COLUMN
+    ].sum() == 10
+
+
+def test_adaptive_each_month_matches_the_fixed_q_selector() -> None:
+    rows = _rows_for_month(1, [f"a{position:02d}" for position in range(10)])
+    rows += _rows_for_month(2, [f"b{position:02d}" for position in range(10)])
+    panel = _make_panel(rows)
+
+    adaptive = select_rolling_cohort_by_month(panel, q_by_month={1: 0.2, 2: 0.8})
+    month_one = select_rolling_cohort(
+        panel.filter(pl.col("month_index") == 1), q=0.2
+    )
+    month_two = select_rolling_cohort(
+        panel.filter(pl.col("month_index") == 2), q=0.8
+    )
+
+    assert _members(adaptive, ADAPTIVE_MEMBER_COLUMN) == _members(
+        month_one, ROLLING_MEMBER_COLUMN
+    ) | _members(month_two, ROLLING_MEMBER_COLUMN)
+
+
+def test_adaptive_month_absent_from_mapping_gets_no_members() -> None:
+    rows = _rows_for_month(1, [f"a{position:02d}" for position in range(6)])
+    rows += _rows_for_month(2, [f"b{position:02d}" for position in range(6)])
+    panel = _make_panel(rows)
+
+    result = select_rolling_cohort_by_month(panel, q_by_month={1: 0.5})
+
+    assert result.filter(pl.col("month_index") == 1)[
+        ADAPTIVE_MEMBER_COLUMN
+    ].sum() == 3
+    assert result.filter(pl.col("month_index") == 2)[
+        ADAPTIVE_MEMBER_COLUMN
+    ].sum() == 0
+
+
+def test_adaptive_floors_each_month_at_one_member() -> None:
+    rows = _rows_for_month(1, [f"a{position:02d}" for position in range(5)])
+    rows += _rows_for_month(2, [f"b{position:02d}" for position in range(5)])
+    panel = _make_panel(rows)
+
+    result = select_rolling_cohort_by_month(panel, q_by_month={1: 0.001, 2: 0.2})
+
+    assert result.filter(pl.col("month_index") == 1)[
+        ADAPTIVE_MEMBER_COLUMN
+    ].sum() == 1
+    assert result.filter(pl.col("month_index") == 2)[
+        ADAPTIVE_MEMBER_COLUMN
+    ].sum() == 1
+
+
+def test_adaptive_ranking_uses_metric_desc_wallet_asc_tie_break() -> None:
+    rows = [
+        {"wallet": "w_a", "month_index": 1, "shrunk_roi": 0.20},
+        {"wallet": "w_b", "month_index": 1, "shrunk_roi": 0.20},
+        {"wallet": "w_c", "month_index": 1, "shrunk_roi": 0.30},
+        {"wallet": "w_d", "month_index": 1, "shrunk_roi": 0.10},
+    ]
+    panel = _make_panel(rows)
+
+    result = select_rolling_cohort_by_month(panel, q_by_month={1: 0.5})
+
+    assert _members(result, ADAPTIVE_MEMBER_COLUMN) == {
+        (1, "w_c"),
+        (1, "w_a"),
+    }
+
+
+def test_adaptive_ignores_ineligible_rows_and_forward_columns() -> None:
+    rows = _rows_for_month(1, [f"w{position:02d}" for position in range(8)])
+    rows.append(
+        {
+            "wallet": "zzz_ineligible",
+            "month_index": 1,
+            "shrunk_roi": 999.0,
+            "active": False,
+        }
+    )
+    panel = _make_panel(rows)
+    before = select_rolling_cohort_by_month(panel, q_by_month={1: 0.5})
+
+    enriched = panel.with_columns(
+        pl.Series(
+            "forward_roi",
+            [float(-position) for position in range(panel.height)],
+            dtype=pl.Float64,
+        )
+    )
+    after = select_rolling_cohort_by_month(enriched, q_by_month={1: 0.5})
+
+    assert _members(before, ADAPTIVE_MEMBER_COLUMN) == _members(
+        after, ADAPTIVE_MEMBER_COLUMN
+    )
+    assert "zzz_ineligible" not in {
+        wallet for _, wallet in _members(after, ADAPTIVE_MEMBER_COLUMN)
+    }
+
+
+def test_adaptive_is_deterministic_under_reversed_row_order() -> None:
+    rows = _rows_for_month(1, [f"a{position:02d}" for position in range(12)])
+    rows += _rows_for_month(2, [f"b{position:02d}" for position in range(12)])
+    panel = _make_panel(rows)
+
+    forward = select_rolling_cohort_by_month(
+        panel, q_by_month={1: 0.25, 2: 0.75}
+    )
+    backward = select_rolling_cohort_by_month(
+        panel.reverse(), q_by_month={1: 0.25, 2: 0.75}
+    )
+
+    assert _members(forward, ADAPTIVE_MEMBER_COLUMN) == _members(
+        backward, ADAPTIVE_MEMBER_COLUMN
+    )
+
+
+def test_adaptive_does_not_mutate_input_and_preserves_row_order() -> None:
+    panel = _make_panel(_rows_for_month(1, ["a", "b", "c"]))
+    wallets_before = panel["wallet"].to_list()
+
+    result = select_rolling_cohort_by_month(panel, q_by_month={1: 0.5})
+
+    assert ADAPTIVE_MEMBER_COLUMN not in panel.columns
+    assert result.columns == [*panel.columns, ADAPTIVE_MEMBER_COLUMN]
+    assert result["wallet"].to_list() == wallets_before
+    assert result.schema[ADAPTIVE_MEMBER_COLUMN] == pl.Boolean
+
+
+def test_adaptive_empty_panel_returns_typed_empty_frame() -> None:
+    panel = _make_panel([])
+
+    result = select_rolling_cohort_by_month(panel, q_by_month={})
+
+    assert result.height == 0
+    assert result.schema[ADAPTIVE_MEMBER_COLUMN] == pl.Boolean
+
+
+@pytest.mark.parametrize("month_index", [9, "1", True, 1.0])
+def test_adaptive_key_must_be_a_present_panel_int(month_index) -> None:
+    panel = _make_panel(_rows_for_month(1, ["a", "b"]))
+
+    with pytest.raises(ValueError, match="q_by_month"):
+        select_rolling_cohort_by_month(panel, q_by_month={month_index: 0.5})
+
+
+@pytest.mark.parametrize("q", [0, 0.0, 1.5, -0.1, True, False, float("nan")])
+def test_adaptive_invalid_q_raises_naming_q_by_month(q) -> None:
+    panel = _make_panel(_rows_for_month(1, ["a", "b"]))
+
+    with pytest.raises(ValueError, match="q"):
+        select_rolling_cohort_by_month(panel, q_by_month={1: q})
+
+
+def test_adaptive_reuses_out_column_and_metric_validation() -> None:
+    panel = _make_panel(_rows_for_month(1, ["a", "b"]))
+
+    with pytest.raises(ValueError, match="out_column"):
+        select_rolling_cohort_by_month(
+            panel, q_by_month={1: 0.5}, out_column="wallet"
+        )
+    with pytest.raises(ValueError, match="metric"):
+        select_rolling_cohort_by_month(
+            panel, q_by_month={1: 0.5}, metric="raw_roi"
+        )
+    custom = select_rolling_cohort_by_month(
+        panel, q_by_month={1: 0.5}, out_column="chosen"
+    )
+    assert "chosen" in custom.columns

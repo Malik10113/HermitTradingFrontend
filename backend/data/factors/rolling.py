@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping
 from typing import Final
 
 import polars as pl
@@ -38,6 +39,7 @@ DEFAULT_MIN_RESOLVED_MARKETS: Final[int] = 20
 DEFAULT_RANDOM_SEED: Final[int] = 20261201
 ROLLING_MEMBER_COLUMN: Final[str] = "rolling_member"
 RANDOM_MEMBER_COLUMN: Final[str] = "random_member"
+ADAPTIVE_MEMBER_COLUMN: Final[str] = "adaptive_member"
 
 #: Metrics the rolling selector may rank by.  Both are backward-looking and
 #: present on the point-in-time panel.
@@ -206,6 +208,124 @@ def select_rolling_cohort(
         min_resolved_markets=min_resolved_markets,
         out_column=out_column,
         rank_key=lambda _month, wallet, value: (-float(value), wallet),
+    )
+
+
+def _validate_q_by_month(
+    panel: pl.DataFrame, q_by_month: Mapping[int, float]
+) -> dict[int, float]:
+    """Return ``q_by_month`` as floats, or raise naming ``q_by_month``.
+
+    Every key must be a plain ``int`` (``bool`` is rejected even though it
+    subclasses ``int``) and must occur in the panel's ``month_index``; every
+    value must pass :func:`_validate_q`.  A month that is absent from the
+    mapping is simply never selected — no other ``q`` is substituted.
+    """
+    if not isinstance(q_by_month, Mapping):
+        raise ValueError("q_by_month must be a mapping of month_index to q")
+    months = set(panel.get_column("month_index").to_list())
+    validated: dict[int, float] = {}
+    for month_index, q in q_by_month.items():
+        if isinstance(month_index, bool) or not isinstance(month_index, int):
+            raise ValueError(
+                "q_by_month keys must be integers (month_index); "
+                f"got {month_index!r}"
+            )
+        if month_index not in months:
+            raise ValueError(
+                f"q_by_month key {month_index} is not present in month_index"
+            )
+        try:
+            validated[month_index] = _validate_q(q)
+        except ValueError as error:
+            raise ValueError(f"q_by_month[{month_index}]: {error}") from None
+    return validated
+
+
+def _select_by_month(
+    panel: pl.DataFrame,
+    *,
+    q_by_month: Mapping[int, float],
+    metric: str,
+    min_notional_usd: float,
+    min_resolved_markets: int,
+    out_column: str,
+) -> pl.DataFrame:
+    """Per-month ``q`` selection core, sharing the fixed-``q`` ranking."""
+    _validate_metric(metric)
+    _validate_out_column(panel, out_column)
+    _require_columns(panel, ("wallet", "month_index", metric, *_ELIGIBILITY_COLUMNS))
+    sizes = _validate_q_by_month(panel, q_by_month)
+
+    columns = ["month_index", "wallet", metric]
+    if panel.height:
+        pool = panel.filter(
+            _eligible_mask(
+                min_notional_usd=min_notional_usd,
+                min_resolved_markets=min_resolved_markets,
+            )
+            & pl.col(metric).is_not_null()
+            # A NaN metric cannot be ranked; treat it like a missing value.
+            & ~pl.col(metric).is_nan()
+        ).select(columns)
+    else:
+        pool = panel.select(columns)
+
+    selected: set[tuple[int, str]] = set()
+    grouped = (
+        pool.group_by("month_index").all().sort("month_index")
+        if pool.height
+        else None
+    )
+    for group in grouped.iter_rows(named=True) if grouped is not None else ():
+        month_index = int(group["month_index"])
+        if month_index not in sizes:
+            # A month absent from the mapping contributes no members and never
+            # borrows another month's q.
+            continue
+        rows = list(zip(group["wallet"], group[metric]))
+        size = _cohort_size(sizes[month_index], len(rows))
+        if size == 0:
+            continue
+        ranked = sorted(rows, key=lambda row: (-float(row[1]), row[0]))
+        for wallet, _ in ranked[:size]:
+            selected.add((month_index, wallet))
+
+    keys = list(zip(panel.get_column("month_index").to_list(), panel.get_column("wallet").to_list()))
+    flags = [key in selected for key in keys]
+    return panel.with_columns(pl.Series(name=out_column, values=flags, dtype=pl.Boolean))
+
+
+def select_rolling_cohort_by_month(
+    panel: pl.DataFrame,
+    *,
+    q_by_month: Mapping[int, float],
+    metric: str = "shrunk_roi",
+    min_notional_usd: float = DEFAULT_MIN_NOTIONAL_USD,
+    min_resolved_markets: int = DEFAULT_MIN_RESOLVED_MARKETS,
+    out_column: str = ADAPTIVE_MEMBER_COLUMN,
+) -> pl.DataFrame:
+    """Flag the top ``q`` fraction of eligible wallets, with a per-month ``q``.
+
+    At every ``month_index`` present in ``q_by_month`` the eligible rows with a
+    non-null, non-NaN ``metric`` form a pool of size ``n``; the cohort is the
+    first ``max(1, int(round(q * n)))`` wallets when ranked by ``metric``
+    descending and ``wallet`` ascending.  A month absent from the mapping gets
+    no members at all — its ``q`` is not borrowed from a neighbouring month.
+    Every ineligible row, and every row of an unmapped month, is false.
+
+    Keys of ``q_by_month`` must be plain integers (never ``bool``) that occur
+    in the panel, and values must be real numbers in ``(0, 1]``; any violation
+    raises ``ValueError`` naming the field.  The input frame is returned with
+    one boolean column appended, in the same row order, unmodified.
+    """
+    return _select_by_month(
+        panel,
+        q_by_month=q_by_month,
+        metric=metric,
+        min_notional_usd=min_notional_usd,
+        min_resolved_markets=min_resolved_markets,
+        out_column=out_column,
     )
 
 

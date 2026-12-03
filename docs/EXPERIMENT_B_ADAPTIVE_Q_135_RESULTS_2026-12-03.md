@@ -112,12 +112,21 @@ as `null` — a gap, never a zero.
 | `2026-09` | `0.01` | 18 | null | null | 0.6428571428571428 |
 | `2026-10` | `0.01` | 1 | null | null | 0.9444444444444444 |
 
-`turnover` is `1 − retained / previous` between consecutive monthly cohorts.
-The first evaluation month (`2025-05`), `2025-08` (previous month admitted no
-members) and `2026-08` (previous month admitted no members) have no defined
-turnover. The `0.01` cohorts are **tiny**: 11–24 members across the realised
-months, and 1 member in the partial `2026-10` pool. Paired differences from
-cohorts that small are correspondingly noisy; this is disclosed, not corrected.
+`turnover` is `1 − retained / previous` between consecutive monthly cohorts,
+where `previous` is the prior month's cohort. It is undefined (`null`) in five
+months, from two causes. `2025-05`, the first evaluation month, has no
+predecessor. `2025-07`, `2025-08`, `2026-07` and `2026-08` each follow a month
+that admitted no members (`2025-06`, `2025-07`, `2026-06`, `2026-07`
+respectively), so there is no denominator. A zero-cohort month itself still has
+a defined turnover (`1.0`: none of the prior members retained), which is why the
+`null` appears in the month after it. The `0.01` cohorts are **tiny**: 11–24
+members across the realised months, and 1 member in the partial `2026-10` pool.
+Paired differences from cohorts that small are correspondingly noisy; this is
+disclosed, not corrected. The `q`-selection history itself also rested on `0.01`
+cohorts of 1–2 wallets in the earliest months (the registration discloses that
+top-1% cohorts are roughly 1–24 wallets per month, median ~3, at
+[`…_PREREGISTRATION_2026-12-03.md:84-85`](EXPERIMENT_B_ADAPTIVE_Q_135_PREREGISTRATION_2026-12-03.md#L84-L85)),
+so the path itself is noisy, not just the evaluated cohorts.
 
 ## Summary
 

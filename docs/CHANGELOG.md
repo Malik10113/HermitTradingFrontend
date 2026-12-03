@@ -16,6 +16,31 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-03  Experiment B adaptive-q: registered procedure run, descriptive results note
+
+- **Changed:** ran the frozen adaptive-q procedure and added
+  `docs/EXPERIMENT_B_ADAPTIVE_Q_RESULTS_2026-12-03.md`, which transcribes the
+  artifact (q path, monthly table, paired summary) plus a labelled fixed-q pilot
+  comparator. Documentation only; no code, script or registration changed.
+- **Why:** the adaptive-q registration
+  (`sha256:4a20f387…b51a211`) must be executed once as frozen and its output
+  recorded descriptively, before anything is said about the procedure.
+- **Measured:** `uv run python scripts/rolling_cohort_adaptive.py --q 0.05 0.10
+  0.20 --metric shrunk_roi --min-notional-usd 10000 --min-resolved-markets 20
+  --horizon-months 2 --decision-delay-days 7 --warmup-months 12
+  --min-closed-months 6` on the reused panel (129,546 rows / 14,051 wallets / 27
+  months), data version
+  `sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`,
+  code `c43dead`. Wall clock 276.7 s, peak RSS 7.51 GiB. 15 evaluation months,
+  q path `{0.05: 15, 0.10: 0, 0.20: 0}`; 11 months with a non-null paired
+  difference: mean `26.30` pp, sd `56.72` pp, Newey–West lag-1 t `1.71`,
+  power `0.25`, MDE `53.14` pp at α = 0.05. Artifact
+  `var/factors/rolling_cohort_adaptive_q.json` (gitignored).
+- **Notes:** descriptive only, no verdict; no p-value, rejection or significance
+  is reported, and no q is promoted. Four months are gaps/not-yet-realised and
+  stay `null`. The pilot comparator rows are a fixed-q descriptive benchmark
+  that informed no frozen parameter.
+
 ## 2026-12-03  Experiment B rolling-cohort pilot: runner, selector, frozen protocol, descriptive results
 
 - **Changed:** the rolling top-q% cohort selector

@@ -794,7 +794,13 @@ def placebo_summary(
         for value in per_month_observed.values()
         if value is not None
     ]
-    observed_aggregate = _mean(observed_values)
+    observed_aggregate_pp = _mean(observed_values)
+    # The monthly rows carry percentage points; the placebo draws are ROI
+    # fractions.  Compare like with like, and report the observed aggregate in
+    # the same unit the draws are converted to below.
+    observed_aggregate = (
+        None if observed_aggregate_pp is None else observed_aggregate_pp / 100.0
+    )
     ordered = sorted(aggregates)
     if observed_aggregate is None:
         p_left = None
@@ -842,7 +848,7 @@ def placebo_summary(
         "seed": int(seed),
         "months_used": len(usable),
         "aggregate_observed_pp": (
-            None if observed_aggregate is None else 100.0 * observed_aggregate
+            None if observed_aggregate_pp is None else observed_aggregate_pp
         ),
         "placebo": {
             "mean_pp": None if mean_placebo is None else 100.0 * mean_placebo,

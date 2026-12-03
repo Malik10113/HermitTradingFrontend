@@ -258,6 +258,10 @@ def test_assemble_artifact_schema_and_null_month(script):
     assert artifact["months"][-1]["cohort_size"] == 0
     assert artifact["months"][-1]["paired_difference_pp"] is None
     assert artifact["summary"]["n_months"] == len(EVALUATION_MONTHS) - 1
+    # The placebo aggregate and the summary are both in percentage points.
+    assert artifact["placebo"]["aggregate_observed_pp"] == pytest.approx(
+        artifact["summary"]["mean_diff_pp"]
+    )
     assert artifact["gate"]["result"] in (
         "meets_scoping_gate",
         "inconclusive",

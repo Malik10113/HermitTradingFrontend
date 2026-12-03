@@ -1804,6 +1804,7 @@ def forward_returns(
     settlement_path: Path | str | pl.DataFrame | None = None,
     lifecycle_path: Path | str | pl.DataFrame | None = None,
     markets_path: Path | str | pl.DataFrame | None = None,
+    cohort_names: Sequence[str] | None = None,
 ) -> pl.DataFrame:
     """Realised forward PnL, ROI and CLV for every cohort member per month end.
 
@@ -1850,7 +1851,50 @@ def forward_returns(
     with these resolved sources — including a ``data_version`` that no longer
     matches the content behind the same paths — the call raises instead of
     mixing two sources into one forward frame.
+
+    ``cohort_names`` selects which membership columns the frame is split by:
+    ``None`` keeps the module's ``COHORT_NAMES`` exactly as before, and a
+    supplied sequence replaces them for the required-column check and the
+    unpivot only.  Every supplied name must be a non-empty, unique string that
+    names a boolean column of ``panel``; anything else raises ``ValueError``
+    naming the offending entry.  The rolling cohort pilot uses this to score
+    its own membership column without widening the frozen cohort set.
     """
+    if cohort_names is None:
+        cohorts: tuple[str, ...] = COHORT_NAMES
+    else:
+        if isinstance(cohort_names, str):
+            raise ValueError(
+                "cohort_names must be a non-empty sequence of unique "
+                "non-empty strings, not a single string"
+            )
+        try:
+            cohorts = tuple(cohort_names)
+        except TypeError:
+            raise ValueError(
+                "cohort_names must be a non-empty sequence of unique "
+                "non-empty strings"
+            ) from None
+        if not cohorts:
+            raise ValueError("cohort_names must not be empty")
+        seen: set[str] = set()
+        for name in cohorts:
+            if not isinstance(name, str) or not name:
+                raise ValueError(
+                    f"cohort_names entry {name!r} must be a non-empty string"
+                )
+            if name in seen:
+                raise ValueError(f"cohort_names has a duplicate entry: {name!r}")
+            seen.add(name)
+        for name in cohorts:
+            if name not in panel.columns:
+                raise ValueError(
+                    f"cohort_names entry {name!r} is not a column of the panel"
+                )
+            if panel.schema[name] != pl.Boolean:
+                raise ValueError(
+                    f"cohort_names entry {name!r} is not a boolean panel column"
+                )
     if horizon_months < 1:
         raise ValueError("horizon_months must be at least 1")
     if (
@@ -1861,7 +1905,7 @@ def forward_returns(
         raise ValueError(
             "decision_delay_days must be an integer between 0 and 90"
         )
-    required = {"wallet", "month_end", "month_index", *COHORT_NAMES}
+    required = {"wallet", "month_end", "month_index", *cohorts}
     missing = sorted(required.difference(panel.columns))
     if missing:
         raise ValueError(f"panel is missing required columns: {missing}")
@@ -1903,11 +1947,11 @@ def forward_returns(
             pl.col("wallet"),
             pl.col("month_index").cast(pl.Int32),
             pl.col("month_end"),
-            *[pl.col(name) for name in COHORT_NAMES],
+            *[pl.col(name) for name in cohorts],
         )
         .unpivot(
             index=["wallet", "month_index", "month_end"],
-            on=list(COHORT_NAMES),
+            on=list(cohorts),
             variable_name="cohort",
             value_name="is_member",
         )

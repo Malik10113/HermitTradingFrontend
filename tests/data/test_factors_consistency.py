@@ -21,6 +21,7 @@ from backend.data.factors.consistency import (
     PRIMARY_SCORE,
     add_membership_column,
     build_consistency_table,
+    concentration,
     consistency_statistics,
     monthly_metrics,
     placebo_summary,
@@ -344,6 +345,28 @@ def test_placebo_aggregate_is_in_the_same_unit_as_the_monthly_rows():
     assert placebo["aggregate_observed_pp"] == pytest.approx(-5.0)
     assert placebo["placebo"]["mean_pp"] == pytest.approx(0.0, abs=0.05)
     assert 0.0 <= placebo["placebo"]["p_two_sided"] <= 1.0
+
+
+def test_concentration_shares_share_one_absolute_denominator():
+    forward = pl.DataFrame(
+        {
+            "month_index": [1, 1, 2, 2],
+            "cohort": ["c", "c", "c", "c"],
+            "wallet": ["a", "b", "a", "b"],
+            "forward_pnl_usd": [10.0, -5.0, 20.0, 30.0],
+        }
+    )
+    result = concentration(forward, cohort="c")
+    # Row-level |PnL| = 10 + 5 + 20 + 30 = 65.
+    assert result["total_abs_pnl_usd"] == pytest.approx(65.0)
+    assert result["top_wallet_share"] == pytest.approx(35.0 / 65.0)
+    assert result["top_month_share"] == pytest.approx(50.0 / 65.0)
+    assert result["wallet_hhi"] == pytest.approx(
+        (30.0 / 65.0) ** 2 + (35.0 / 65.0) ** 2
+    )
+    assert result["month_hhi"] == pytest.approx(
+        (15.0 / 65.0) ** 2 + (50.0 / 65.0) ** 2
+    )
 
 
 def test_default_decision_months_are_the_frozen_order():

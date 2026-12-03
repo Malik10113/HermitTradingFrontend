@@ -657,6 +657,16 @@ def assemble_artifact(
             "variants": variants,
         },
         "gate": gate,
+        "memberships": {
+            column: {
+                month: [
+                    str(wallet)
+                    for wallet in memberships[column].get(month, ())
+                ]
+                for month in months
+            }
+            for column in memberships
+        },
         "provenance": {
             "panel_cache": str(panel_path),
             "code_version": config.code_version(),
@@ -775,6 +785,12 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                 ),
             )
         )
+    lines.append("")
+    lines.append(
+        "The selected wallet list for every month and variant is recorded in "
+        "the artifact under `memberships`; the primary list is "
+        "`memberships.consistency_primary`."
+    )
     lines.append("")
 
     summary = artifact["summary"]

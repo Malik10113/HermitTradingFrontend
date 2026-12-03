@@ -180,9 +180,9 @@ def test_forward_returns_with_gaps_keeps_contiguous_without_outcomes(
     panel = pl.DataFrame(
         {
             "wallet": ["a"],
-            "month": ["2025-05"],
-            "month_index": [month_index("2025-05")],
-            "month_end": [datetime(2025, 5, 31, tzinfo=timezone.utc)],
+            "month": ["2025-04"],
+            "month_index": [month_index("2025-04")],
+            "month_end": [datetime(2025, 4, 30, tzinfo=timezone.utc)],
             "consistency_primary": [True],
         }
     )
@@ -194,6 +194,37 @@ def test_forward_returns_with_gaps_keeps_contiguous_without_outcomes(
     )
     assert calls == ["contiguous"]
     assert merged.height == 1
+
+
+def test_forward_returns_with_gaps_refuses_a_missing_outcome(
+    script, monkeypatch
+):
+    monkeypatch.setattr(
+        "backend.data.factors.walkforward.forward_returns",
+        lambda *args, **kwargs: pytest.fail("forward_returns must not be called"),
+    )
+    panel = pl.DataFrame(
+        {
+            "wallet": ["a", "a"],
+            "month": ["2025-05", "2025-08"],
+            "month_index": [
+                month_index("2025-05"),
+                month_index("2025-08"),
+            ],
+            "month_end": [
+                datetime(2025, 5, 31, tzinfo=timezone.utc),
+                datetime(2025, 8, 31, tzinfo=timezone.utc),
+            ],
+            "consistency_primary": [True, True],
+        }
+    )
+    with pytest.raises(ValueError, match="absent from the panel"):
+        script.forward_returns_with_gaps(
+            panel,
+            decision_months=EVALUATION_MONTHS,
+            cohort_names=("consistency_primary",),
+            gap_overrides=GAP_OVERRIDES,
+        )
 
 
 def _forward_frame() -> pl.DataFrame:
@@ -267,6 +298,13 @@ def test_assemble_artifact_schema_and_null_month(script):
         "inconclusive",
     )
     assert set(artifact["preregistration"]) == {"id", "path", "hash"}
+    assert set(artifact["memberships"]) == {
+        variant["column"] for variant in script.VARIANTS
+    }
+    assert artifact["memberships"][script.PRIMARY_COLUMN]["2025-04"] == [
+        "a",
+        "b",
+    ]
     # The artifact must survive a strict JSON round-trip.
     encoded = json.dumps(artifact, allow_nan=False, sort_keys=True)
     assert json.loads(encoded)["schema"] == artifact["schema"]

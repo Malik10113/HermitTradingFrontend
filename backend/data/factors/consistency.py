@@ -484,16 +484,33 @@ def _gap_mapping(
     panel_months: Sequence[str],
     overrides: Mapping[str, Sequence[str]],
 ) -> dict[str, list[str]]:
-    """Keep only gap overrides whose outcome months exist in the panel."""
+    """Resolve the frozen gap overrides against the panel.
+
+    An override whose decision month is absent from the panel is irrelevant:
+    that month has no members and no forward rows.  An override whose decision
+    month **is** in the panel but whose listed outcome month is missing is a
+    contract violation: falling back to the contiguous window would silently
+    score a different window than the frozen one, so it raises instead.
+    """
 
     present = set(panel_months)
     mapping: dict[str, list[str]] = {}
     for decision, outcomes in overrides.items():
+        if decision not in present:
+            continue
         ordered = [str(label) for label in outcomes]
-        if decision in present and ordered and all(
-            label in present for label in ordered
-        ):
-            mapping[decision] = ordered
+        if not ordered:
+            raise ValueError(
+                f"gap override for {decision} names no outcome months"
+            )
+        missing = [label for label in ordered if label not in present]
+        if missing:
+            raise ValueError(
+                f"gap override for {decision} names outcome month(s) absent from "
+                f"the panel: {missing}; refusing to fall back to the contiguous "
+                "window"
+            )
+        mapping[decision] = ordered
     return mapping
 
 
@@ -879,13 +896,24 @@ def placebo_summary(
 def concentration(
     forward: pl.DataFrame, *, cohort: str
 ) -> dict[str, Any]:
-    """Share of the cohort's total absolute forward PnL by wallet and month."""
+    """Share of the cohort's total absolute forward PnL by wallet and month.
+
+    Each row contributes ``|forward_pnl_usd|`` to one common denominator, so the
+    wallet shares and the month shares are normalised on the same total and each
+    set sums to 1.0.  Summing signed PnL inside a group before taking the
+    absolute value would let offsetting months shrink the denominator and make
+    the two share sets disagree.
+    """
 
     _require_columns(
         forward, ("month_index", "cohort", "wallet", "forward_pnl_usd"), "forward"
     )
     scoped = forward.filter(
         (pl.col("cohort") == cohort) & pl.col("forward_pnl_usd").is_not_null()
+    ).select(
+        pl.col("wallet"),
+        pl.col("month_index"),
+        pl.col("forward_pnl_usd").abs().alias("_abs_pnl"),
     )
     if scoped.height == 0:
         return {
@@ -895,15 +923,7 @@ def concentration(
             "wallet_hhi": None,
             "month_hhi": None,
         }
-    by_wallet = scoped.group_by("wallet").agg(
-        pl.col("forward_pnl_usd").sum().alias("_pnl")
-    )
-    by_month = scoped.group_by("month_index").agg(
-        pl.col("forward_pnl_usd").sum().alias("_pnl")
-    )
-    wallet_abs = [abs(float(value)) for value in by_wallet["_pnl"].to_list()]
-    month_abs = [abs(float(value)) for value in by_month["_pnl"].to_list()]
-    total = math.fsum(wallet_abs)
+    total = float(scoped["_abs_pnl"].sum())
     if total <= 0.0 or not math.isfinite(total):
         return {
             "total_abs_pnl_usd": 0.0,
@@ -912,8 +932,18 @@ def concentration(
             "wallet_hhi": None,
             "month_hhi": None,
         }
-    wallet_shares = [value / total for value in wallet_abs]
-    month_shares = [value / total for value in month_abs]
+    by_wallet = scoped.group_by("wallet").agg(
+        pl.col("_abs_pnl").sum().alias("_abs_pnl")
+    )
+    by_month = scoped.group_by("month_index").agg(
+        pl.col("_abs_pnl").sum().alias("_abs_pnl")
+    )
+    wallet_shares = [
+        float(value) / total for value in by_wallet["_abs_pnl"].to_list()
+    ]
+    month_shares = [
+        float(value) / total for value in by_month["_abs_pnl"].to_list()
+    ]
     return {
         "total_abs_pnl_usd": total,
         "top_wallet_share": max(wallet_shares),

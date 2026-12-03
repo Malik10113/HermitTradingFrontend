@@ -129,6 +129,14 @@ Data version
   orders.
 - No data-register change was needed; no sibling-repo file was written.
 
+## Next session
+
+The copy-trader feasibility handoff is
+[`COPY_TRADE_FEASIBILITY_HANDOFF_2026-12-03.md`](COPY_TRADE_FEASIBILITY_HANDOFF_2026-12-03.md).
+Start there, not here. It covers both the Experiment C consistency cohort and
+the original top-five wallets by forward PnL, and it carries the stale
+event-cache warning and the exact wallet addresses.
+
 ## Session boundary
 
 This objective is complete. Start a **fresh session** before any unrelated

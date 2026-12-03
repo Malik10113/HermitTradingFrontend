@@ -16,6 +16,38 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-03  Copy-trader feasibility for the consistency cohort and the hindsight top five
+
+- **Changed:** added the frozen copy-trade registration
+  (`docs/copy_trade_feasibility_preregistration_2026-12-03.json` plus the
+  human note), `backend/data/copy_trade/` (delay ladder, next-print fill walk,
+  caps, mirrored exits, settlement, five execution profiles, monthly/gate
+  metrics), `scripts/copy_trade_feasibility.py`, and
+  `tests/data/test_copy_trade_feasibility.py`; mapped the runner and test to the
+  `data` domain. The result note is rendered from
+  `var/factors/copy_trade_feasibility.json` (gitignored).
+- **Why:** the Experiment C handoff asks whether either the consistency cohort
+  or the five hindsight wallets can be copied at all after realistic delay,
+  caps and capacity, and to report the answer honestly when it is not feasible.
+- **Measured:** `uv run python scripts/copy_trade_feasibility.py` on the
+  rebuilt event frame (`15,582,910` rows, current `factor_data_version`), exit
+  0, deterministic artifact across two runs. Both cohorts fail the pre-declared
+  5-minute gate under Conservative/Stress. Cohort A: 10,813 filled of 284,938
+  signals, `net_excl_fees` −$7,145.99, ROI −0.0715, max DD $8,530.57; the delay
+  ladder is non-monotonic (1 h positive, 30 s and next bar strongly negative).
+  Cohort B (hindsight, not a selector): 1,558 filled of 60,177, `net_excl_fees`
+  −$1,366.83, ROI −0.0137; the 0 s and 1 h cuts are positive while 30 s and next
+  bar are negative. Fees are not available in the tape and are never assumed
+  zero; every net figure is `net_excl_fees`.
+- **Notes:** the existing event cache was stale (`88d9…`, 15,527,630 rows); the
+  run rebuilds it to `73c7…`, 15,582,910 rows. The membership panel is frozen at
+  `044734…` and is not recomputed; that version difference is recorded in the
+  artifact and note. The first registration draft was superseded before the
+  reported run by a frozen same-timestamp tie-break (new hash) needed for
+  byte-identical reruns.
+
+---
+
 ## 2026-12-03  Experiment B adaptive-q: post-hoc 1/3/5 fragility check
 
 - **Changed:** added `scripts/adaptive_q_fragility.py` (with

@@ -1,0 +1,1123 @@
+"""Copy-trade feasibility simulation.
+
+Pure functions only: no I/O, no clock, no randomness.  The runner feeds these
+functions a wallet-event frame built from the current tape, the frozen
+Experiment C membership artifact and the frozen preregistration.
+
+The simulation is deliberately conservative and simple to audit:
+
+* a signal is one BUY leg of a copied wallet;
+* a copy fill is the first eligible market print after the frozen delay,
+  walking at most a bounded number of further prints inside the frozen search
+  window;
+* caps, cash and one-position-per-token are applied in signal-time order;
+* a copied SELL closes the copy position; a sell with no copy position is a
+  missed close, never a short;
+* no fee is invented: the tape has no fee column, so fee fields stay null.
+
+Nothing here reads a venue, places an order or evaluates arbitrary code.
+"""
+
+from __future__ import annotations
+
+import heapq
+import math
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Final
+
+import numpy as np
+import polars as pl
+
+# ---------------------------------------------------------------------------
+# Frozen defaults (mirrored by docs/copy_trade_feasibility_preregistration_2026-12-03.json)
+# ---------------------------------------------------------------------------
+
+SCHEMA: Final[str] = "copy_trade_feasibility_v1"
+PREREGISTRATION_SCHEMA: Final[str] = "copy_trade_feasibility_preregistration_v1"
+
+#: Delay ladder, in seconds.  ``None`` is the next 1-minute bar open.
+DELAYS: Final[tuple[int | None, ...]] = (0, 30, 300, 3600, None)
+DELAY_LABELS: Final[dict[int | None, str]] = {
+    0: "0s",
+    30: "30s",
+    300: "5min",
+    3600: "1h",
+    None: "next_bar",
+}
+PRIMARY_DELAY_SECONDS: Final[int] = 300
+SEARCH_WINDOW_SECONDS: Final[int] = 3600
+MAX_WALK_PRINTS: Final[int] = 10
+
+TICK: Final[float] = 0.001
+
+PAPER_BANKROLL_USD: Final[float] = 100_000.0
+FIXED_STAKE_USD: Final[float] = 1_000.0
+CAP_FRACTION: Final[float] = 0.05
+TOKEN_CAP_USD: Final[float] = 5_000.0
+MARKET_CAP_USD: Final[float] = 10_000.0
+TOTAL_OPEN_COST_CAP_USD: Final[float] = 50_000.0
+MAX_CONCURRENT_POSITIONS: Final[int] = 100
+
+GAP_OVERRIDES: Final[dict[str, tuple[str, str]]] = {
+    "2025-05": ("2025-08", "2025-09"),
+    "2026-05": ("2026-08", "2026-09"),
+}
+FORWARD_HORIZON_MONTHS: Final[int] = 2
+DECISION_DELAY_DAYS: Final[int] = 7
+
+COHORT_B_WALLETS: Final[tuple[str, ...]] = (
+    "0xdc876e6873772d38716fda7f2452a78d426d7ab6",
+    "0x37e053beabee77acc15e641dfe8e395b2b2d024e",
+    "0x8b3234f9027f4e994e949df4b48b90ab79015950",
+    "0x2c335066fe58fe9237c3d3dc7b275c2a034a0563",
+    "0x71cd52a9bf9121cf8376ba13999468f5d659912d",
+)
+COHORT_B_START_UTC: Final[str] = "2025-04-01T00:00:00Z"
+COHORT_B_END_UTC: Final[str] = "2026-09-01T00:00:00Z"
+
+#: The five user-facing profiles copied verbatim from backend/engine/execution.py.
+#: ``fee_bps=None`` means "venue fee", which the tape cannot supply; fees stay
+#: null rather than becoming zero.
+PROFILE_TABLE: Final[dict[str, dict[str, Any]]] = {
+    "Frictionless": {"slippage_bps": 0.0, "min_abs_slippage": 0.0},
+    "Optimistic": {"slippage_bps": 0.0, "min_abs_slippage": 0.0},
+    "Conservative": {"slippage_bps": 10.0, "min_abs_slippage": 0.001},
+    "Stress": {"slippage_bps": 25.0, "min_abs_slippage": 0.002},
+    "Book": {"slippage_bps": 10.0, "min_abs_slippage": 0.001, "fallback": "Conservative", "reason": "no_book_coverage"},
+}
+PROFILES: Final[tuple[str, ...]] = tuple(PROFILE_TABLE)
+
+GATE_MIN_MONTHS: Final[int] = 6
+GATE_MIN_SIGNALS: Final[int] = 30
+GATE_MAX_CAPACITY_FRACTION: Final[float] = 0.25
+GATE_MAX_CONCENTRATION: Final[float] = 0.50
+GATE_ALPHA: Final[float] = 0.05
+
+
+# ---------------------------------------------------------------------------
+# Calendar helpers
+# ---------------------------------------------------------------------------
+
+
+def month_end_epoch(month: str) -> int:
+    """First instant of the following UTC month, as epoch seconds."""
+
+    year, number = (int(part) for part in month.split("-"))
+    if number == 12:
+        year, number = year + 1, 1
+    else:
+        number += 1
+    return int(datetime(year, number, 1, tzinfo=timezone.utc).timestamp())
+
+
+def month_label(epoch_seconds: int) -> str:
+    """UTC calendar month of an epoch-second timestamp."""
+
+    return datetime.fromtimestamp(int(epoch_seconds), tz=timezone.utc).strftime("%Y-%m")
+
+
+def decision_windows(
+    decision_months: Iterable[str],
+    *,
+    gap_overrides: Mapping[str, Sequence[str]] = GAP_OVERRIDES,
+    horizon_months: int = FORWARD_HORIZON_MONTHS,
+    delay_days: int = DECISION_DELAY_DAYS,
+) -> dict[str, tuple[int, int]]:
+    """Decision month -> ``[start, end)`` epoch-second window.
+
+    Same rule as Experiment C: start at the decision month end plus the frozen
+    delay, end at the month end of the *last* outcome month.  A gap override
+    names the exact outcome months; an absent decision month is irrelevant.
+    """
+
+    windows: dict[str, tuple[int, int]] = {}
+    for month in decision_months:
+        outcomes = gap_overrides.get(month)
+        if outcomes is None:
+            outcomes = tuple(
+                _shift_month(month, step) for step in range(1, horizon_months + 1)
+            )
+        else:
+            outcomes = tuple(str(item) for item in outcomes)
+        if not outcomes:
+            raise ValueError(f"no outcome months for {month!r}")
+        windows[month] = (
+            month_end_epoch(month) + int(delay_days) * 86_400,
+            month_end_epoch(outcomes[-1]),
+        )
+    return windows
+
+
+def _shift_month(month: str, step: int) -> str:
+    year, number = (int(part) for part in month.split("-"))
+    index = year * 12 + (number - 1) + step
+    return f"{index // 12:04d}-{index % 12 + 1:02d}"
+
+
+# ---------------------------------------------------------------------------
+# Event-frame preparation
+# ---------------------------------------------------------------------------
+
+
+EVENT_COLUMNS: Final[tuple[str, ...]] = (
+    "wallet",
+    "condition_id",
+    "token_symbol",
+    "side",
+    "timestamp",
+    "exec_price",
+    "cost_usd",
+    "yes_settlement",
+    "token_settlement",
+    "settlement_known",
+    "resolved_ts",
+)
+
+
+def prepare_events(events: pl.DataFrame) -> pl.DataFrame:
+    """Validate and normalise the event frame used by the simulator.
+
+    Only BUY and SELL legs with a positive notional and a price strictly inside
+    ``(0, 1)`` are admitted.  A fill with no usable price is not a zero-price
+    fill: it is dropped and counted by the runner as unusable.
+    """
+
+    required = set(EVENT_COLUMNS)
+    missing = sorted(required - set(events.columns))
+    if missing:
+        raise ValueError(f"event frame is missing columns: {missing}")
+
+    frame = events.select(list(EVENT_COLUMNS)).with_columns(
+        pl.col("timestamp").cast(pl.Int64),
+        pl.col("exec_price").cast(pl.Float64),
+        pl.col("cost_usd").cast(pl.Float64),
+        pl.col("token_symbol").cast(pl.String),
+        pl.col("side").cast(pl.String),
+        pl.col("wallet").cast(pl.String),
+        pl.col("condition_id").cast(pl.String),
+    ).with_row_index("fill_uid")
+    return frame.filter(
+        (pl.col("side").is_in(["BUY", "SELL"]))
+        & (pl.col("cost_usd").abs() > 0)
+        & (pl.col("exec_price") > 0)
+        & (pl.col("exec_price") < 1)
+    )
+
+
+def add_token_ids(
+    frame: pl.DataFrame, *, condition_ids: Sequence[str]
+) -> pl.DataFrame:
+    """Append an integer ``token_id`` and ``condition_code`` to a frame.
+
+    ``token_id = condition_code * 2 + (token_symbol == "NO")``.  Integer keys
+    keep the print index compact; the mapping is returned by the caller when it
+    needs to report a condition id.
+    """
+
+    ordered = sorted(set(str(item) for item in condition_ids))
+    mapping = {value: index for index, value in enumerate(ordered)}
+    return frame.with_columns(
+        pl.col("condition_id")
+        .replace_strict(mapping, default=-1, return_dtype=pl.Int32)
+        .alias("condition_code"),
+        pl.when(pl.col("token_symbol") == "NO").then(1).otherwise(0).cast(pl.Int32).alias("token_side"),
+    ).with_columns(
+        (pl.col("condition_code") * 2 + pl.col("token_side")).cast(pl.Int32).alias("token_id")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Signal construction
+# ---------------------------------------------------------------------------
+
+
+def build_cohort_a_signals(
+    events: pl.DataFrame,
+    *,
+    memberships: Mapping[str, Sequence[str]],
+    windows: Mapping[str, tuple[int, int]],
+) -> pl.DataFrame:
+    """Point-in-time consistency-cohort signals.
+
+    A fill that appears in two overlapping decision windows is copied once and
+    attributed to the earliest decision month.  The returned frame is sorted
+    by ``(timestamp, wallet, condition_id, token_symbol)``.
+    """
+
+    buys = events.filter(pl.col("side") == "BUY")
+    if buys.height == 0:
+        return _empty_signals()
+
+    rows: list[tuple[str, str]] = []
+    for month in sorted(memberships):
+        if month not in windows:
+            continue
+        for wallet in sorted(set(str(item) for item in memberships[month])):
+            rows.append((month, wallet))
+    if not rows:
+        return _empty_signals()
+
+    membership = pl.DataFrame(
+        {"decision_month": [row[0] for row in rows], "wallet": [row[1] for row in rows]},
+        schema={"decision_month": pl.String, "wallet": pl.String},
+    ).with_columns(
+        pl.col("decision_month")
+        .replace_strict(
+            {month: start for month, (start, _end) in windows.items()},
+            default=-1,
+            return_dtype=pl.Int64,
+        )
+        .alias("window_start"),
+        pl.col("decision_month")
+        .replace_strict(
+            {month: end for month, (_start, end) in windows.items()},
+            default=-1,
+            return_dtype=pl.Int64,
+        )
+        .alias("window_end"),
+    )
+
+    joined = (
+        buys.join(membership, on="wallet", how="inner")
+        .filter(
+            (pl.col("timestamp") >= pl.col("window_start"))
+            & (pl.col("timestamp") < pl.col("window_end"))
+        )
+        .sort(["decision_month", "timestamp", "wallet", "condition_id", "token_symbol", "fill_uid"])
+        .unique(subset=["fill_uid"], keep="first")
+    )
+    return _finalise_signals(joined)
+
+
+def build_cohort_b_signals(
+    events: pl.DataFrame,
+    *,
+    wallets: Sequence[str] = COHORT_B_WALLETS,
+    start_utc: str = COHORT_B_START_UTC,
+    end_utc: str = COHORT_B_END_UTC,
+) -> pl.DataFrame:
+    """Fixed hindsight-set signals over the declared entry window."""
+
+    start = _epoch(start_utc)
+    end = _epoch(end_utc)
+    buys = events.filter(
+        (pl.col("side") == "BUY")
+        & pl.col("wallet").is_in(list(wallets))
+        & (pl.col("timestamp") >= start)
+        & (pl.col("timestamp") < end)
+    ).with_columns(
+        pl.lit("all").alias("decision_month"),
+        pl.lit(end, dtype=pl.Int64).alias("window_end"),
+    )
+    return _finalise_signals(buys)
+
+
+def _finalise_signals(frame: pl.DataFrame) -> pl.DataFrame:
+    if frame.height == 0:
+        return _empty_signals()
+    return (
+        frame.select(
+            "decision_month",
+            "wallet",
+            "condition_id",
+            "token_symbol",
+            "condition_code",
+            "token_id",
+            "timestamp",
+            "exec_price",
+            "cost_usd",
+            "yes_settlement",
+            "token_settlement",
+            "settlement_known",
+            "resolved_ts",
+            "window_end",
+        )
+        .rename({"cost_usd": "signal_cost_usd", "exec_price": "signal_price"})
+        .sort(
+            [
+                "timestamp",
+                "wallet",
+                "condition_id",
+                "token_symbol",
+                "decision_month",
+                "signal_price",
+                "signal_cost_usd",
+                "window_end",
+            ]
+        )
+    )
+
+
+def _empty_signals() -> pl.DataFrame:
+    return pl.DataFrame(
+        schema={
+            "decision_month": pl.String,
+            "wallet": pl.String,
+            "condition_id": pl.String,
+            "token_symbol": pl.String,
+            "condition_code": pl.Int32,
+            "token_id": pl.Int32,
+            "timestamp": pl.Int64,
+            "signal_price": pl.Float64,
+            "signal_cost_usd": pl.Float64,
+            "yes_settlement": pl.Float64,
+            "token_settlement": pl.Float64,
+            "settlement_known": pl.Boolean,
+            "resolved_ts": pl.Int64,
+            "window_end": pl.Int64,
+        }
+    )
+
+
+def _epoch(value: str) -> int:
+    return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+
+
+# ---------------------------------------------------------------------------
+# Print and exit indexes
+# ---------------------------------------------------------------------------
+
+
+class PrintIndex:
+    """Sorted market prints keyed by integer token id.
+
+    Each print is a BUY leg, so every market fill appears exactly once with a
+    positive notional and the buyer's token price.
+    """
+
+    def __init__(self, prints: pl.DataFrame):
+        required = {"token_id", "timestamp", "exec_price", "cost_usd"}
+        missing = sorted(required - set(prints.columns))
+        if missing:
+            raise ValueError(f"prints are missing columns: {missing}")
+        ordered = prints.sort(["token_id", "timestamp", "exec_price", "cost_usd"])
+        token_ids = ordered["token_id"].to_numpy()
+        self.times = ordered["timestamp"].to_numpy().astype(np.int64)
+        self.prices = ordered["exec_price"].to_numpy().astype(np.float64)
+        self.notionals = ordered["cost_usd"].to_numpy().astype(np.float64)
+        if len(token_ids):
+            boundaries = np.flatnonzero(np.diff(token_ids)) + 1
+            starts = np.r_[0, boundaries]
+            ends = np.r_[boundaries, len(token_ids)]
+        else:
+            starts = ends = np.array([], dtype=np.int64)
+        self._slices: dict[int, tuple[int, int]] = {
+            int(token_id): (int(start), int(end))
+            for token_id, start, end in zip(token_ids[starts], starts, ends)
+        }
+
+    def walk(
+        self,
+        token_id: int,
+        *,
+        start_ts: int,
+        target_usd: float,
+        signal_ts: int,
+    ) -> tuple[float, float, int, int] | None:
+        """Consume prints until ``target_usd`` is filled.
+
+        Returns ``(raw_vwap, filled_usd, shares, prints_used)`` or ``None`` when
+        no eligible print exists inside the search window.
+        """
+
+        span = self._slices.get(int(token_id))
+        if span is None or target_usd <= 0:
+            return None
+        start, end = span
+        times = self.times
+        prices = self.prices
+        notionals = self.notionals
+        window_end = start_ts + SEARCH_WINDOW_SECONDS
+        index = int(np.searchsorted(times[start:end], start_ts, side="left")) + start
+        consumed = 0.0
+        shares = 0.0
+        used = 0
+        while index < end and used < MAX_WALK_PRINTS and consumed < target_usd - 1e-9:
+            stamp = int(times[index])
+            if stamp > window_end:
+                break
+            if stamp <= signal_ts:
+                index += 1
+                continue
+            price = float(prices[index])
+            available = float(notionals[index])
+            if available <= 0:
+                index += 1
+                continue
+            take = min(available, target_usd - consumed)
+            consumed += take
+            shares += take / price
+            used += 1
+            index += 1
+        if used == 0 or shares <= 0 or consumed <= 0:
+            return None
+        return consumed / shares, consumed, shares, used
+
+    def walk_shares(
+        self,
+        token_id: int,
+        *,
+        start_ts: int,
+        shares: float,
+        signal_ts: int,
+    ) -> tuple[float, float, int] | None:
+        """Sell ``shares`` by consuming prints; returns ``(vwap, shares_sold, used)``."""
+
+        span = self._slices.get(int(token_id))
+        if span is None or shares <= 0:
+            return None
+        start, end = span
+        window_end = start_ts + SEARCH_WINDOW_SECONDS
+        index = int(np.searchsorted(self.times[start:end], start_ts, side="left")) + start
+        remaining = float(shares)
+        proceeds = 0.0
+        used = 0
+        while index < end and used < MAX_WALK_PRINTS and remaining > 1e-9:
+            stamp = int(self.times[index])
+            if stamp > window_end:
+                break
+            if stamp <= signal_ts:
+                index += 1
+                continue
+            price = float(self.prices[index])
+            available_shares = float(self.notionals[index]) / price
+            if available_shares <= 0:
+                index += 1
+                continue
+            take = min(available_shares, remaining)
+            proceeds += take * price
+            remaining -= take
+            used += 1
+            index += 1
+        sold = float(shares) - remaining
+        if used == 0 or sold <= 0:
+            return None
+        return proceeds / sold, sold, used
+
+    def first_price(
+        self, token_id: int, *, start_ts: int, signal_ts: int
+    ) -> float | None:
+        """Raw price of the first eligible print, for the delay-move metric."""
+
+        span = self._slices.get(int(token_id))
+        if span is None:
+            return None
+        start, end = span
+        index = int(np.searchsorted(self.times[start:end], start_ts, side="left")) + start
+        window_end = start_ts + SEARCH_WINDOW_SECONDS
+        while index < end:
+            stamp = int(self.times[index])
+            if stamp > window_end:
+                return None
+            if stamp > signal_ts:
+                return float(self.prices[index])
+            index += 1
+        return None
+
+
+class SellIndex:
+    """First sell by a copied wallet after an entry, keyed by (wallet, token)."""
+
+    def __init__(self, sells: pl.DataFrame):
+        self._groups: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
+        if sells.height == 0:
+            return
+        ordered = sells.sort(["wallet", "token_id", "timestamp", "exec_price", "cost_usd"])
+        keys = list(zip(ordered["wallet"].to_list(), ordered["token_id"].to_list()))
+        times = ordered["timestamp"].to_numpy().astype(np.int64)
+        prices = ordered["exec_price"].to_numpy().astype(np.float64)
+        if not keys:
+            return
+        start = 0
+        for index in range(1, len(keys) + 1):
+            if index == len(keys) or keys[index] != keys[start]:
+                key = (str(keys[start][0]), int(keys[start][1]))
+                self._groups[key] = (times[start:index], prices[start:index])
+                start = index
+
+    def first_after(
+        self, wallet: str, token_id: int, *, after_ts: int, before_ts: int
+    ) -> tuple[int, float] | None:
+        group = self._groups.get((str(wallet), int(token_id)))
+        if group is None:
+            return None
+        times, prices = group
+        position = int(np.searchsorted(times, after_ts, side="right"))
+        if position >= len(times):
+            return None
+        stamp = int(times[position])
+        if stamp >= before_ts:
+            return None
+        return stamp, float(prices[position])
+
+
+# ---------------------------------------------------------------------------
+# Simulation
+# ---------------------------------------------------------------------------
+
+
+def profiled_price(
+    reference: float, *, is_buy: bool, slippage_bps: float, min_abs_slippage: float
+) -> float:
+    """The frozen profile formula: slip, then clamp to ``[tick, 1 - tick]``."""
+
+    if not (0.0 < reference < 1.0):
+        raise ValueError(f"reference price must be inside (0, 1): {reference!r}")
+    slip = max(reference * float(slippage_bps) / 10_000.0, float(min_abs_slippage))
+    value = reference + slip if is_buy else reference - slip
+    return max(TICK, min(1.0 - TICK, value))
+
+
+@dataclass(frozen=True)
+class SimSettings:
+    delay_seconds: int | None
+    search_window_seconds: int = SEARCH_WINDOW_SECONDS
+    max_walk_prints: int = MAX_WALK_PRINTS
+    fixation: str = "copy"
+
+
+def delay_deadline(signal_ts: int, delay: int | None) -> int:
+    """Epoch second at which the copy may first trade."""
+
+    if delay is None:
+        return (int(signal_ts) // 60) * 60 + 60
+    return int(signal_ts) + int(delay)
+
+
+def simulate_fills(
+    signals: pl.DataFrame,
+    *,
+    prints: PrintIndex,
+    sells: SellIndex,
+    delay: int | None,
+) -> list[dict[str, Any]]:
+    """Run one delay level, returns one row per opened copy position.
+
+    The simulation carries the raw (unslipped) entry and exit prices.  Profiles
+    are applied afterwards, so one fill simulation serves every profile.
+    """
+
+    if signals.height == 0:
+        return []
+    rows = signals.iter_rows(named=True)
+    seen: set[tuple[str, int]] = set()
+    trades: list[dict[str, Any]] = []
+    open_heap: list[tuple[int, float, int]] = []
+    open_cost = 0.0
+    open_positions = 0
+    cash = PAPER_BANKROLL_USD
+    market_used: dict[int, float] = {}
+    token_used: dict[tuple[str, int], float] = {}
+    counters: dict[str, int] = {
+        "signals": 0,
+        "filled": 0,
+        "missed": 0,
+        "duplicate_position": 0,
+        "token_cap": 0,
+        "market_cap": 0,
+        "total_exposure_cap": 0,
+        "cash": 0,
+        "unresolved": 0,
+        "capacity_capped": 0,
+        "partial": 0,
+        "exit_missed": 0,
+        "exit_partial": 0,
+        "max_positions": 0,
+        "below_minimum": 0,
+    }
+
+    for row in rows:
+        timestamp = int(row["timestamp"])
+        while open_heap and open_heap[0][0] <= timestamp:
+            _exit_ts, cost, index = heapq.heappop(open_heap)
+            open_cost -= cost
+            open_positions -= 1
+            if index < len(trades):
+                cash += float(trades[index]["_proceeds"])
+        counters["signals"] += 1
+        key = (str(row["wallet"]), int(row["token_id"]))
+        if key in seen:
+            counters["duplicate_position"] += 1
+            continue
+        if open_positions >= MAX_CONCURRENT_POSITIONS:
+            counters["max_positions"] += 1
+            continue
+
+        target = min(
+            FIXED_STAKE_USD,
+            CAP_FRACTION * float(row["signal_cost_usd"]),
+        )
+        remaining_token = TOKEN_CAP_USD - token_used.get(key, 0.0)
+        remaining_market = MARKET_CAP_USD - market_used.get(int(row["condition_code"]), 0.0)
+        remaining_total = TOTAL_OPEN_COST_CAP_USD - open_cost
+        target = min(target, remaining_token, remaining_market, remaining_total)
+        if target <= 0.01:
+            if remaining_token <= 0.01:
+                counters["token_cap"] += 1
+            elif remaining_market <= 0.01:
+                counters["market_cap"] += 1
+            elif remaining_total <= 0.01:
+                counters["total_exposure_cap"] += 1
+            else:
+                counters["below_minimum"] += 1
+            continue
+
+        deadline = delay_deadline(timestamp, delay)
+        walked = prints.walk(
+            int(row["token_id"]),
+            start_ts=deadline,
+            target_usd=target,
+            signal_ts=timestamp,
+        )
+        if walked is None:
+            counters["missed"] += 1
+            continue
+        raw_entry, filled_usd, shares, used = walked
+        entry_cost = filled_usd
+        if entry_cost > cash + 1e-9:
+            counters["cash"] += 1
+            continue
+        partial = filled_usd < target - 0.01
+        if partial:
+            counters["partial"] += 1
+            counters["capacity_capped"] += 1
+
+        _exit_ts, _exit_kind, raw_exit, exit_ts, exit_fill_used = _resolve_exit(
+            row,
+            shares=shares,
+            sells=sells,
+            prints=prints,
+            delay=delay,
+        )
+        if _exit_kind == "unresolved":
+            counters["unresolved"] += 1
+        elif exit_fill_used < 0:
+            counters["exit_missed"] += 1
+        elif exit_fill_used < shares - 1e-9:
+            counters["exit_partial"] += 1
+            # A partial exit cannot be priced honestly for the unsold remainder.
+            # Exclude the whole trade rather than inventing a blend.
+            _exit_kind = "unresolved"
+            raw_exit = float("nan")
+            counters["unresolved"] += 1
+
+        first_price = prints.first_price(
+            int(row["token_id"]), start_ts=deadline, signal_ts=timestamp
+        )
+        delay_bps = None
+        if first_price is not None and float(row["signal_price"]) > 0:
+            delay_bps = 10_000.0 * (first_price - float(row["signal_price"])) / float(row["signal_price"])
+
+        trade = {
+            "wallet": str(row["wallet"]),
+            "condition_id": str(row["condition_id"]),
+            "condition_code": int(row["condition_code"]),
+            "token_symbol": str(row["token_symbol"]),
+            "token_id": int(row["token_id"]),
+            "decision_month": str(row["decision_month"]),
+            "signal_ts": timestamp,
+            "signal_month": month_label(timestamp),
+            "entry_ts": int(deadline),
+            "raw_entry": float(raw_entry),
+            "shares": float(shares),
+            "entry_cost_usd": float(entry_cost),
+            "exit_kind": _exit_kind,
+            "exit_ts": int(exit_ts),
+            "raw_exit": float(raw_exit),
+            "capacity_capped": partial,
+            "walk_prints": int(used),
+            "delay_move_bps": delay_bps,
+        }
+        if _exit_kind == "unresolved":
+            trade["_proceeds"] = 0.0
+            trade["_net"] = 0.0
+        elif _exit_kind == "settlement":
+            trade["_proceeds"] = float(shares) * float(raw_exit)
+            trade["_net"] = trade["_proceeds"] - entry_cost
+        else:
+            trade["_proceeds"] = float(shares) * float(raw_exit)
+            trade["_net"] = trade["_proceeds"] - entry_cost
+        trade["_index"] = len(trades)
+        trades.append(trade)
+        seen.add(key)
+        counters["filled"] += 1
+        market_used[int(row["condition_code"])] = (
+            market_used.get(int(row["condition_code"]), 0.0) + entry_cost
+        )
+        token_used[key] = token_used.get(key, 0.0) + entry_cost
+        open_cost += entry_cost
+        open_positions += 1
+        cash -= entry_cost
+        heapq.heappush(open_heap, (int(exit_ts), entry_cost, len(trades) - 1))
+
+    for trade in trades:
+        trade.pop("_index", None)
+        trade.pop("_proceeds", None)
+        trade.pop("_net", None)
+    trades.append({"__counters__": counters})  # type: ignore[arg-type]
+    return trades
+
+
+def _resolve_exit(
+    row: Mapping[str, Any],
+    *,
+    shares: float,
+    sells: SellIndex,
+    prints: PrintIndex,
+    delay: int | None,
+) -> tuple[int, str, float, int, float]:
+    """Return ``(exit_ts, kind, raw_exit_price, exit_ts_epoch, shares_sold)``."""
+
+    wallet = str(row["wallet"])
+    token_id = int(row["token_id"])
+    entry_ts = int(row["timestamp"])
+    resolution = row.get("resolved_ts")
+    settlement = row.get("token_settlement")
+    known = bool(row.get("settlement_known"))
+    window_end = int(row["window_end"]) if row.get("window_end") is not None else entry_ts
+    if window_end <= entry_ts:
+        window_end = entry_ts + 1
+
+    sell = sells.first_after(wallet, token_id, after_ts=entry_ts, before_ts=window_end)
+    if sell is not None:
+        sell_ts, _sell_price = sell
+        deadline = delay_deadline(sell_ts, delay)
+        walked = prints.walk_shares(
+            token_id,
+            start_ts=deadline,
+            shares=float(shares),
+            signal_ts=sell_ts,
+        )
+        if walked is not None:
+            raw_exit, sold_shares, _used = walked
+            return sell_ts, "sell", float(raw_exit), sell_ts, float(sold_shares)
+        # A sell that cannot be filled falls through to settlement, not to a
+        # fabricated price.
+    if known and settlement is not None and math.isfinite(float(settlement)):
+        stamp = int(resolution) if resolution is not None else window_end
+        return stamp, "settlement", float(settlement), stamp, float(shares)
+    stamp = int(resolution) if resolution is not None else window_end
+    return stamp, "unresolved", float("nan"), stamp, 0.0
+
+
+def apply_profile(
+    trades: Sequence[Mapping[str, Any]], profile: str
+) -> tuple[list[dict[str, Any]], float, float]:
+    """Apply one execution profile to raw fill rows.
+
+    Returns ``(rows, total_slippage_usd, total_entry_cost_usd)``.  Fees are
+    null: the tape has no fee column.
+    """
+
+    if profile not in PROFILE_TABLE:
+        raise ValueError(f"unknown profile: {profile!r}")
+    spec = PROFILE_TABLE[profile]
+    slippage_bps = float(spec["slippage_bps"])
+    min_abs = float(spec["min_abs_slippage"])
+    rows: list[dict[str, Any]] = []
+    total_slip = 0.0
+    total_entry = 0.0
+    for trade in trades:
+        if "__counters__" in trade:
+            continue
+        raw_entry = float(trade["raw_entry"])
+        shares = float(trade["shares"])
+        fill_entry = profiled_price(
+            raw_entry, is_buy=True, slippage_bps=slippage_bps, min_abs_slippage=min_abs
+        )
+        entry_cost = shares * fill_entry
+        entry_slip = shares * (fill_entry - raw_entry)
+        kind = str(trade["exit_kind"])
+        if kind == "unresolved":
+            rows.append(
+                {
+                    **{k: v for k, v in trade.items() if not k.startswith("_")},
+                    "profile": profile,
+                    "fill_entry": fill_entry,
+                    "entry_cost_usd_profiled": entry_cost,
+                    "gross_pnl_usd": None,
+                    "slippage_cost_usd": None,
+                    "net_pnl_excl_fees_usd": None,
+                    "fees_usd": None,
+                    "exit_fill": None,
+                    "proceeds_usd": None,
+                }
+            )
+            continue
+        raw_exit = float(trade["raw_exit"])
+        if kind == "sell":
+            fill_exit = profiled_price(
+                raw_exit, is_buy=False, slippage_bps=slippage_bps, min_abs_slippage=min_abs
+            )
+            exit_slip = shares * (raw_exit - fill_exit)
+            gross = shares * (raw_exit - raw_entry)
+            proceeds = shares * fill_exit
+        else:
+            fill_exit = raw_exit
+            exit_slip = 0.0
+            gross = shares * (raw_exit - raw_entry)
+            proceeds = shares * raw_exit
+        slip = entry_slip + exit_slip
+        rows.append(
+            {
+                **{k: v for k, v in trade.items() if not k.startswith("_")},
+                "profile": profile,
+                "fill_entry": fill_entry,
+                "entry_cost_usd_profiled": entry_cost,
+                "exit_fill": fill_exit,
+                "proceeds_usd": proceeds,
+                "gross_pnl_usd": gross,
+                "slippage_cost_usd": slip,
+                "net_pnl_excl_fees_usd": gross - slip,
+                "fees_usd": None,
+            }
+        )
+        total_slip += slip
+        total_entry += entry_cost
+    return rows, total_slip, total_entry
+
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
+
+
+def monthly_table(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Net PnL by exit month; unresolved rows are excluded, not zeroed."""
+
+    buckets: dict[str, dict[str, float]] = {}
+    for row in rows:
+        net = row.get("net_pnl_excl_fees_usd")
+        if net is None:
+            continue
+        month = month_label(int(row["exit_ts"]))
+        bucket = buckets.setdefault(
+            month,
+            {"gross_pnl_usd": 0.0, "slippage_cost_usd": 0.0, "net_pnl_excl_fees_usd": 0.0, "trades_closed": 0.0},
+        )
+        bucket["gross_pnl_usd"] += float(row["gross_pnl_usd"])
+        bucket["slippage_cost_usd"] += float(row["slippage_cost_usd"])
+        bucket["net_pnl_excl_fees_usd"] += float(net)
+        bucket["trades_closed"] += 1.0
+    result: list[dict[str, Any]] = []
+    for month in sorted(buckets):
+        bucket = buckets[month]
+        result.append(
+            {
+                "month": month,
+                "trades_closed": int(bucket["trades_closed"]),
+                "gross_pnl_usd": _round(bucket["gross_pnl_usd"]),
+                "slippage_cost_usd": _round(bucket["slippage_cost_usd"]),
+                "net_pnl_excl_fees_usd": _round(bucket["net_pnl_excl_fees_usd"]),
+                "net_roi_on_bankroll": _round(bucket["net_pnl_excl_fees_usd"] / PAPER_BANKROLL_USD),
+            }
+        )
+    return result
+
+
+def concentration(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Top-wallet and top-month share of total absolute net PnL."""
+
+    wallets: dict[str, float] = {}
+    signed: dict[str, float] = {}
+    months: dict[str, float] = {}
+    for row in rows:
+        net = row.get("net_pnl_excl_fees_usd")
+        if net is None:
+            continue
+        value = abs(float(net))
+        wallet = str(row["wallet"])
+        wallets[wallet] = wallets.get(wallet, 0.0) + value
+        signed[wallet] = signed.get(wallet, 0.0) + float(net)
+        month = month_label(int(row["exit_ts"]))
+        months[month] = months.get(month, 0.0) + value
+    total_wallet = math.fsum(wallets.values())
+    total_month = math.fsum(months.values())
+    return {
+        "total_abs_pnl_usd": _round(total_wallet),
+        "top_wallet_abs_share": None if total_wallet <= 0 else _round(max(wallets.values()) / total_wallet),
+        "top_month_abs_share": None if total_month <= 0 else _round(max(months.values()) / total_month),
+        "wallet_contributions": [
+            {
+                "wallet": wallet,
+                "net_pnl_excl_fees_usd": _round(signed.get(wallet, 0.0)),
+                "abs_pnl_usd": _round(value),
+                "abs_share": None if total_wallet <= 0 else _round(value / total_wallet),
+            }
+            for wallet, value in sorted(wallets.items(), key=lambda item: (-item[1], item[0]))
+        ],
+        "month_contributions": [
+            {"month": month, "abs_net_pnl_usd": _round(value), "abs_share": None if total_month <= 0 else _round(value / total_month)}
+            for month, value in sorted(months.items())
+        ],
+    }
+
+
+def drawdown(rows: Sequence[Mapping[str, Any]]) -> dict[str, float | None]:
+    """Max drawdown of the cumulative net PnL curve, ordered by exit time."""
+
+    closed = [row for row in rows if row.get("net_pnl_excl_fees_usd") is not None]
+    closed.sort(key=lambda row: (int(row["exit_ts"]), str(row["wallet"])))
+    cumulative = 0.0
+    peak = 0.0
+    worst = 0.0
+    for row in closed:
+        cumulative += float(row["net_pnl_excl_fees_usd"])
+        peak = max(peak, cumulative)
+        worst = min(worst, cumulative - peak)
+    return {
+        "max_drawdown_usd": _round(worst),
+        "max_drawdown_pct_bankroll": _round(worst / PAPER_BANKROLL_USD),
+    }
+
+
+def summarise_run(
+    rows: Sequence[Mapping[str, Any]],
+    counters: Mapping[str, int],
+    *,
+    delay: int | None,
+    profile: str,
+    total_slippage_usd: float,
+    total_entry_cost_usd: float,
+) -> dict[str, Any]:
+    """One cohort x delay x profile summary."""
+
+    filled = int(counters.get("filled", 0))
+    capacity_capped = int(counters.get("capacity_capped", 0))
+    net_values = [float(row["net_pnl_excl_fees_usd"]) for row in rows if row.get("net_pnl_excl_fees_usd") is not None]
+    gross_values = [float(row["gross_pnl_usd"]) for row in rows if row.get("gross_pnl_usd") is not None]
+    net = math.fsum(net_values)
+    gross = math.fsum(gross_values)
+    delay_moves = [float(row["delay_move_bps"]) for row in rows if row.get("delay_move_bps") is not None]
+    monthly = monthly_table(rows)
+    conc = concentration(rows)
+    dd = drawdown(rows)
+    return {
+        "delay": DELAY_LABELS.get(delay, str(delay)),
+        "delay_seconds": delay,
+        "profile": profile,
+        "fee_status": "not available",
+        "signals": int(counters.get("signals", 0)),
+        "filled_signals": filled,
+        "missed_signals": int(counters.get("missed", 0)),
+        "filled_fraction": None if counters.get("signals", 0) == 0 else _round(filled / counters["signals"]),
+        "partial_fills": int(counters.get("partial", 0)),
+        "capacity_capped_signals": capacity_capped,
+        "capacity_capped_fraction": None if filled == 0 else _round(capacity_capped / filled),
+        "duplicate_position_skips": int(counters.get("duplicate_position", 0)),
+        "token_cap_skips": int(counters.get("token_cap", 0)),
+        "market_cap_skips": int(counters.get("market_cap", 0)),
+        "total_exposure_cap_skips": int(counters.get("total_exposure_cap", 0)),
+        "cash_skips": int(counters.get("cash", 0)),
+        "max_position_skips": int(counters.get("max_positions", 0)),
+        "below_minimum_skips": int(counters.get("below_minimum", 0)),
+        "unresolved_positions": int(counters.get("unresolved", 0)),
+        "exit_missed": int(counters.get("exit_missed", 0)),
+        "exit_partial": int(counters.get("exit_partial", 0)),
+        "gross_pnl_usd": _round(gross),
+        "slippage_cost_usd": _round(total_slippage_usd),
+        "net_pnl_excl_fees_usd": _round(net),
+        "fees_usd": None,
+        "net_roi_on_bankroll": _round(net / PAPER_BANKROLL_USD),
+        "cost_bps": None if total_entry_cost_usd <= 0 else _round(10_000.0 * total_slippage_usd / total_entry_cost_usd),
+        "turnover_x": _round(total_entry_cost_usd / PAPER_BANKROLL_USD),
+        "trades_closed": len(net_values),
+        "max_drawdown_usd": dd["max_drawdown_usd"],
+        "max_drawdown_pct_bankroll": dd["max_drawdown_pct_bankroll"],
+        "top_wallet_abs_share": conc["top_wallet_abs_share"],
+        "top_month_abs_share": conc["top_month_abs_share"],
+        "mean_delay_move_bps": None if not delay_moves else _round(math.fsum(delay_moves) / len(delay_moves)),
+        "median_delay_move_bps": None if not delay_moves else _round(float(np.median(delay_moves))),
+        "monthly": monthly,
+        "wallet_contributions": conc["wallet_contributions"],
+        "month_contributions": conc["month_contributions"],
+    }
+
+
+def aggregate_monthly(monthly: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Mean/sd/NW t/power/MDE of the monthly net ROI series.
+
+    Reuses the Experiment C aggregate so the arithmetic is identical.  Values
+    are ROI fractions; the helper reports percentage points.
+    """
+
+    from backend.data.factors.adaptive import summarise_adaptive
+
+    values = [
+        float(row["net_pnl_excl_fees_usd"]) / PAPER_BANKROLL_USD
+        for row in monthly
+        if row.get("net_pnl_excl_fees_usd") is not None
+    ]
+    return summarise_adaptive(values, alpha=GATE_ALPHA)
+
+
+def robustness_cuts(monthly: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Drop-largest and two pre-declared exclusion cuts on the monthly path."""
+
+    def mean_without(predicate) -> float | None:
+        values = [
+            float(row["net_roi_on_bankroll"])
+            for row in monthly
+            if row.get("net_roi_on_bankroll") is not None and predicate(row)
+        ]
+        if not values:
+            return None
+        return _round(math.fsum(values) / len(values))
+
+    largest = None
+    if monthly:
+        largest = max(monthly, key=lambda row: abs(float(row.get("net_pnl_excl_fees_usd") or 0.0)))
+    return {
+        "drop_largest_month": None if largest is None else mean_without(lambda row: row is not largest),
+        "exclude_2026_01": mean_without(lambda row: row["month"] != "2026-01"),
+        "exclude_2026_08": mean_without(lambda row: row["month"] != "2026-08"),
+        "largest_month": None if largest is None else largest["month"],
+    }
+
+
+def gate_for(
+    *,
+    conservative: Mapping[str, Any],
+    stress: Mapping[str, Any],
+    primary_delay_seconds: int = PRIMARY_DELAY_SECONDS,
+) -> dict[str, Any]:
+    """The pre-declared scoping gate.  Not a verdict."""
+
+    checks = {
+        "net_positive_conservative": float(conservative.get("net_pnl_excl_fees_usd") or 0.0) > 0,
+        "net_positive_stress": float(stress.get("net_pnl_excl_fees_usd") or 0.0) > 0,
+        "capacity": _at_most(conservative.get("capacity_capped_fraction"), GATE_MAX_CAPACITY_FRACTION),
+        "wallet_concentration": _at_most(conservative.get("top_wallet_abs_share"), GATE_MAX_CONCENTRATION),
+        "month_concentration": _at_most(conservative.get("top_month_abs_share"), GATE_MAX_CONCENTRATION),
+        "enough_months": len(conservative.get("monthly") or []) >= GATE_MIN_MONTHS,
+        "enough_signals": int(conservative.get("filled_signals") or 0) >= GATE_MIN_SIGNALS,
+    }
+    if not checks["enough_signals"]:
+        label = "inconclusive_insufficient_signals"
+    elif not checks["net_positive_conservative"]:
+        label = "not_feasible_under_assumptions"
+    elif all(checks.values()):
+        label = "feasible_under_assumptions"
+    else:
+        label = "inconclusive"
+    return {
+        "primary_delay_seconds": primary_delay_seconds,
+        "checks": checks,
+        "result": label,
+        "scope": "scoping gate, not a verdict",
+    }
+
+
+def _round(value: float) -> float:
+    if not math.isfinite(float(value)):
+        return value  # type: ignore[return-value]
+    rounded = round(float(value), 6)
+    return 0.0 if rounded == 0 else rounded
+
+
+def _at_most(value: Any, threshold: float) -> bool:
+    if value is None:
+        return False
+    return float(value) <= float(threshold)

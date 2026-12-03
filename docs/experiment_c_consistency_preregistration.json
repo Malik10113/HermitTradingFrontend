@@ -1,0 +1,173 @@
+{
+  "schema": "experiment_c_consistency_preregistration_v1",
+  "id": "experiment-c-consistent-wallet-2026-12-03",
+  "registered_utc": "2026-12-03",
+  "question": "Does a consistency-first selector of active_10k wallets beat the active_10k baseline over an expanding-window walk-forward from 2025-04 through 2026-08?",
+  "universe": {
+    "cohort": "active_10k",
+    "panel": "var/cache/walkforward/panel.parquet",
+    "floors": {
+      "active_within_31d": true,
+      "min_cum_notional_usd": 10000.0,
+      "min_resolved_markets": 20
+    }
+  },
+  "monthly_return": {
+    "source": "panel cumulative deltas in var/cache/walkforward/panel.parquet (cum_pnl_usd, cum_notional_usd)",
+    "definition": "roi(t) = (cum_pnl_usd(t) - cum_pnl_usd(t-1)) / (cum_notional_usd(t) - cum_notional_usd(t-1)) when month_index(t) = month_index(t-1) + 1 and delta_notional > 0",
+    "prior_month_provenance": "the t-1 cumulative is known before t; it never carries data from t or later",
+    "unit": "fraction",
+    "history_start": "2024-10",
+    "first_observed_month": "skip (no prior observed cumulative)",
+    "non_consecutive_month": "skip (one month cannot be isolated)",
+    "null_roi": "skip",
+    "zero_fill": "forbidden"
+  },
+  "statistics": {
+    "active_month": "a calendar month with a non-null roi for the wallet",
+    "active_months": "count of active months in history_start..t inclusive",
+    "positive_months": "count of active months with roi > 0",
+    "positive_share": "positive_months / active_months",
+    "median_monthly_roi": "median of the active months' roi",
+    "mean_monthly_roi": "arithmetic mean of the active months' roi",
+    "sd_monthly_roi": "sample standard deviation (ddof=1); null when active_months < 2",
+    "downside_deviation": "sqrt(mean(min(roi, 0)^2)) over all active months",
+    "downside_floor": 0.01
+  },
+  "eligibility": {
+    "min_active_months": 4,
+    "min_positive_share": 0.6,
+    "min_median_monthly_roi_exclusive": 0.0
+  },
+  "primary": {
+    "score": "median_monthly_roi / max(downside_deviation, downside_floor)",
+    "cohort_size": 20,
+    "tie_break": "wallet ascending"
+  },
+  "secondary": {
+    "min_active_months": 6,
+    "scores": [
+      "median_monthly_roi",
+      "mean_monthly_roi - 0.5 * sd_monthly_roi"
+    ],
+    "cohort_sizes": [
+      10,
+      50
+    ],
+    "role": "descriptive only; never used to choose the primary after seeing the output"
+  },
+  "forward": {
+    "horizon_months": 2,
+    "decision_delay_days": 7,
+    "window_mode": "contiguous_with_gap_overrides",
+    "gap_overrides": {
+      "2025-05": [
+        "2025-08",
+        "2025-09"
+      ],
+      "2026-05": [
+        "2026-08",
+        "2026-09"
+      ]
+    },
+    "implementation": "the same contiguous + next_trading merge the adaptive runner uses via _forward_with_gaps"
+  },
+  "baseline": {
+    "cohort": "active_10k",
+    "window": "same decision month and same forward window as the selected cohort"
+  },
+  "control": {
+    "method": "matched random subset of active_10k without replacement",
+    "seed": 20261203,
+    "draws": 1000,
+    "size": "the number of selected wallets with a measured (non-null) forward roi in that month",
+    "comparison": "mean(subset forward roi) - mean(active_10k forward roi) for the same month"
+  },
+  "evaluation": {
+    "startup_months": [
+      "2024-10",
+      "2024-11",
+      "2024-12",
+      "2025-01",
+      "2025-02",
+      "2025-03"
+    ],
+    "decision_months": [
+      "2025-04",
+      "2025-05",
+      "2025-08",
+      "2025-09",
+      "2025-10",
+      "2025-11",
+      "2025-12",
+      "2026-01",
+      "2026-02",
+      "2026-03",
+      "2026-04",
+      "2026-05",
+      "2026-08"
+    ],
+    "excluded_months": [
+      "2025-06",
+      "2025-07",
+      "2026-06",
+      "2026-07",
+      "2026-09",
+      "2026-10"
+    ],
+    "excluded_reason": "2025-06/2025-07/2026-06/2026-07 have no forward rows; 2026-09/2026-10 are outside the realised tape",
+    "partial_month": "2026-08",
+    "partial_month_sensitivity": "primary summary without 2026-08 is reported"
+  },
+  "metrics": {
+    "per_month": [
+      "cohort_size",
+      "measured_count",
+      "cohort_mean_forward_roi",
+      "baseline_mean_forward_roi",
+      "paired_difference_pp",
+      "random_control_mean_pp",
+      "random_control_q025_pp",
+      "random_control_q975_pp",
+      "observed_percentile"
+    ],
+    "aggregate": [
+      "n_months",
+      "mean_diff_pp",
+      "sd_diff_pp",
+      "newey_west_lag1_t",
+      "power_alpha_0_05",
+      "mde_pp"
+    ],
+    "aggregation": "backend.data.factors.adaptive.summarise_adaptive on the paired differences in fraction units"
+  },
+  "robustness": {
+    "drop_largest_month": true,
+    "top_wallet_concentration": true,
+    "top_month_concentration": true,
+    "equal_vs_notional_weighted": true,
+    "cohort_sizes": [
+      10,
+      50
+    ],
+    "secondary_scores": [
+      "median_monthly_roi",
+      "mean_minus_half_sd"
+    ],
+    "min_active_months_sensitivity": 6,
+    "exclude_2026_08": true,
+    "turnover": true
+  },
+  "holds_gate": {
+    "positive_primary_mean": "mean paired difference > 0",
+    "survives_drop_largest_month": "mean after dropping the largest-difference month > 0",
+    "beyond_matched_random_control": "two-sided placebo share <= 0.05",
+    "not_concentrated": "top wallet share <= 0.5 and top month share <= 0.5 of the cohort's total absolute forward PnL",
+    "enough_months": "at least 6 evaluated months",
+    "result_values": [
+      "meets_scoping_gate",
+      "inconclusive"
+    ],
+    "forbidden_claims": "effective, profitable, working, tradeable, significant"
+  }
+}

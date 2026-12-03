@@ -85,14 +85,25 @@ FORBIDDEN_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _q_cents(q: float) -> int:
+    """One rounding for both the cohort label and the ``q_counts`` key.
+
+    Rounding the raw fraction and the label separately let two off-grid values
+    land on the same ``rolling_qNN`` column while keeping distinct count keys;
+    both are now derived from this integer, so a label collision is always a
+    key collision and the duplicate-label guard rejects it.
+    """
+    return int(round(float(q) * 100))
+
+
 def _q_label(q: float) -> str:
     """The frozen column label of one ``q``: ``rolling_q05`` for ``0.05``."""
-    return f"rolling_q{int(round(float(q) * 100)):02d}"
+    return f"rolling_q{_q_cents(q):02d}"
 
 
 def _q_key(q: float) -> str:
     """The ``q_counts`` key of one ``q``: ``0.05`` for ``0.05``."""
-    return f"{float(q):.2f}"
+    return f"{_q_cents(q) / 100:.2f}"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -328,7 +339,15 @@ def _window_ends(
     gap_mapping: Mapping[str, Sequence[str]],
     horizon_months: int,
 ) -> dict[str, str]:
-    """The month in which each decision month's forward window closes."""
+    """The month in which each decision month's forward window nominally closes.
+
+    Closure is nominal, not realised.  A gap month closes at the last outcome
+    month of its mapped pair, and a decision month with no full horizon left in
+    the panel is omitted entirely.  Data coverage is a documented caveat in the
+    results note, not a closure rule: a window whose nominal end lies past the
+    last tape event is reported as realised for its covered part, never
+    silently dropped or shortened here.
+    """
     ends: dict[str, str] = {}
     for index in indexes:
         label = labels[index]
@@ -339,6 +358,15 @@ def _window_ends(
         if target is not None:
             ends[label] = target
     return ends
+
+
+def _assert_unique_forward_rows(frame: pl.DataFrame) -> None:
+    """Refuse a forward frame with duplicate ``(wallet, month, cohort)`` rows."""
+    duplicates = frame.select("wallet", "month_index", "cohort").is_duplicated()
+    if bool(duplicates.any()):
+        raise RuntimeError(
+            "forward frame has duplicate (wallet, month_index, cohort) rows"
+        )
 
 
 def _monthly_means(
@@ -360,24 +388,55 @@ def _monthly_means(
     }
 
 
+def _resolved_sources(args: argparse.Namespace) -> dict[str, Path]:
+    """The four source paths with the config defaults resolved (never ``None``).
+
+    The same resolved paths are handed to :func:`forward_returns` and written
+    to ``provenance``, so the artifact names the files actually read even when
+    the CLI left a source at its default.
+    """
+    return {
+        "tape": (
+            Path(args.tape)
+            if args.tape is not None
+            else Path(config.FOOTBALL_TAPE)
+        ),
+        "settlement": (
+            Path(args.settlement)
+            if args.settlement is not None
+            else Path(config.SETTLEMENT_PATH)
+        ),
+        "lifecycle": (
+            Path(args.lifecycle)
+            if args.lifecycle is not None
+            else Path(config.LIFECYCLE_PATH)
+        ),
+        "markets": Path(args.markets),
+    }
+
+
 def _forward_with_gaps(
     panel: pl.DataFrame,
     args: argparse.Namespace,
     labels: Mapping[int, str],
     gap_mapping: Mapping[str, Sequence[str]],
     cohort_names: Sequence[str],
+    sources: Mapping[str, Path],
 ) -> pl.DataFrame:
     """Contiguous forward call, with the ``-05`` months swapped for the gap."""
     common = dict(
         horizon_months=args.horizon_months,
         decision_delay_days=args.decision_delay_days,
-        settlement_path=args.settlement,
-        lifecycle_path=args.lifecycle,
-        markets_path=args.markets,
+        settlement_path=sources["settlement"],
+        lifecycle_path=sources["lifecycle"],
+        markets_path=sources["markets"],
         cohort_names=tuple(cohort_names),
     )
     contiguous = forward_returns(
-        panel, tape_path=args.tape, window_mode="contiguous", **common
+        panel,
+        tape_path=sources["tape"],
+        window_mode="contiguous",
+        **common,
     )
     if not gap_mapping:
         return contiguous
@@ -386,7 +445,7 @@ def _forward_with_gaps(
     ]
     next_trading = forward_returns(
         panel,
-        tape_path=args.tape,
+        tape_path=sources["tape"],
         window_mode="next_trading",
         outcome_months=gap_mapping,
         **common,
@@ -440,6 +499,7 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any]:
 
     month_indexes, month_labels = _month_maps(panel)
     gap_mapping = _gap_mapping(month_labels)
+    sources = _resolved_sources(args)
 
     flagged = panel
     for q, label in zip(qs, labels):
@@ -458,14 +518,9 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any]:
         month_labels,
         gap_mapping,
         (BASELINE_COHORT, *labels),
+        sources,
     )
-    duplicates = fixed_forward.select(
-        "wallet", "month_index", "cohort"
-    ).is_duplicated()
-    if bool(duplicates.any()):
-        raise RuntimeError(
-            "forward frame has duplicate (wallet, month_index, cohort) rows"
-        )
+    _assert_unique_forward_rows(fixed_forward)
 
     baseline_means = _monthly_means(fixed_forward, BASELINE_COHORT)
     monthly_by_q: dict[float, dict[str, float | None]] = {}
@@ -519,7 +574,9 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any]:
         month_labels,
         gap_mapping,
         (BASELINE_COHORT, ADAPTIVE_MEMBER_COLUMN),
+        sources,
     )
+    _assert_unique_forward_rows(adaptive_forward)
 
     adaptive_means = _monthly_means(adaptive_forward, ADAPTIVE_MEMBER_COLUMN)
     sizes = {
@@ -596,16 +653,10 @@ def build_artifact(args: argparse.Namespace) -> dict[str, Any]:
         "months": rows,
         "summary": summary,
         "provenance": {
-            "tape": str(
-                args.tape if args.tape is not None else config.FOOTBALL_TAPE
-            ),
-            "settlement": (
-                None if args.settlement is None else str(args.settlement)
-            ),
-            "lifecycle": (
-                None if args.lifecycle is None else str(args.lifecycle)
-            ),
-            "markets": str(args.markets),
+            "tape": str(sources["tape"]),
+            "settlement": str(sources["settlement"]),
+            "lifecycle": str(sources["lifecycle"]),
+            "markets": str(sources["markets"]),
             "code_version": config.code_version(),
             "panel_cache": str(args.panel_cache),
         },

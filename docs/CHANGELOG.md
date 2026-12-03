@@ -16,6 +16,41 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-03  Experiment B adaptive-q: data-coverage disclosure, comparator identity, pinned window boundaries
+
+- **Changed:** `scripts/rolling_cohort_adaptive.py` now records the resolved
+  settlement/lifecycle paths in `provenance` (the same paths it hands to
+  `forward_returns`), derives the cohort label and the `q_counts` key from one
+  rounding, and applies the duplicate `(wallet, month_index, cohort)` guard to
+  the adaptive forward frame as well as the fixed-cohort one; `_window_ends`
+  states that closure is nominal, not a coverage rule. The results note gains a
+  **Data coverage** section (tape max `2026-10-04T23:59:28Z`; `2026-08` marked
+  partial), a post-hoc descriptive sensitivity over the ten complete windows,
+  and an explicit statement that the adaptive series is the same cohort as the
+  pilot's fixed `q = 0.05` series, not independent corroboration. Tests pin the
+  gap-month/nominal-omission closure, the single-rounding labels, the resolved
+  provenance and the adaptive duplicate guard.
+- **Why:** wave review found the note presented the partially realised `2026-08`
+  window as realised without naming the tape cutoff, implied independence from
+  the pilot comparator, and contradicted itself on which month was the last
+  non-null one.
+- **Measured:** re-ran the frozen command (panel reused, data version
+  `sha256:044734f0…808c5a`). Primary `summary` unchanged: `n_months` 11, mean
+  `26.304485650162412` pp, sd `56.72315732081679`, Newey–West lag-1 t
+  `1.7143020631048829`, power `0.24514681491856843`, MDE `53.14137633214931` pp;
+  `q_counts` `{0.05: 15, 0.10: 0, 0.20: 0}`. Wall clock 201.7 s, peak RSS
+  7.24 GiB. Descriptive sensitivity excluding `2026-08`: n 10, mean `29.47` pp,
+  sd `58.76` pp, t `1.81`, power `0.25`, MDE `58.45` pp.
+  `scripts/test_domains.sh --domain data` green.
+- **Notes:** descriptive only; no verdict, p-value or significance is added and
+  the sensitivity replaces nothing. Accepted risks, unchanged: the tests' fake
+  `forward_returns` does not exercise `outcome_months` numerics; `_gap_mapping`
+  falls back to a contiguous window when a year lacks Aug/Sep (inherited from
+  the frozen pilot); `_monthly_means` excludes null-ROI members from its
+  denominator (pilot behaviour). Monthly means come from a parallel
+  aggregation, so regeneration can shift float last bits; the note reports
+  values, not a bit-identical artifact.
+
 ## 2026-12-03  Experiment B adaptive-q: registered procedure run, descriptive results note
 
 - **Changed:** ran the frozen adaptive-q procedure and added

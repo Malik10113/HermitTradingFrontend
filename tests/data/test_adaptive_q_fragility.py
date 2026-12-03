@@ -196,9 +196,11 @@ def test_build_fragility_raw_row_values_and_cuts(fragility):
     assert document["summary"]["mean_diff_pp"] == pytest.approx(14.0 / 3.0)
 
     # >= 10 keeps months 1 and 2; >= 20 keeps only month 1.
-    assert document["cuts"]["gte_10"]["n_months"] == 2
-    assert document["cuts"]["gte_10"]["mean_diff_pp"] == pytest.approx(6.0)
-    assert document["cuts"]["gte_20"]["n_months"] == 1
+    assert document["cuts"]["gte_10"]["raw"]["n_months"] == 2
+    assert document["cuts"]["gte_10"]["raw"]["mean_diff_pp"] == pytest.approx(6.0)
+    assert document["cuts"]["gte_10"]["winsorized"]["n_months"] == 2
+    assert document["cuts"]["gte_20"]["raw"]["n_months"] == 1
+    assert document["cuts"]["gte_20"]["winsorized"]["n_months"] == 1
 
     # Largest absolute difference is month 1; dropping it leaves 4 and 2.
     assert document["dropped_month"]["month"] == "2025-01"
@@ -220,10 +222,11 @@ def test_build_fragility_raw_row_values_and_cuts(fragility):
 def test_undefined_cut_statistics_are_null_never_zero(fragility):
     panel, artifact, forward = _four_month_fixture()
     document = fragility.build_fragility(panel, artifact, forward)
-    single = document["cuts"]["gte_20"]
+    single = document["cuts"]["gte_20"]["raw"]
     assert single["n_months"] == 1
     for key in ("mean_diff_pp", "sd_diff_pp", "t_stat", "power", "mde_pp"):
         assert single[key] is None, key
+    assert document["cuts"]["gte_20"]["winsorized"]["n_months"] == 1
 
 
 def test_winsor_bounds_nearest_rank_and_clipping(fragility):
@@ -320,3 +323,286 @@ def test_resolve_sources_rebases_an_identical_mirror(fragility, tmp_path):
     rebased_panel = fragility._rebase_panel_paths(panel, recorded, resolved, rebased)
     assert rebased_panel["settlement_path"].to_list() == [str(mirror)]
     assert rebased_panel["tape_path"].to_list() == [str(other)]
+
+
+def _labels(start_year: int, start_month: int, count: int) -> list[str]:
+    labels: list[str] = []
+    year, month = start_year, start_month
+    for _ in range(count):
+        labels.append(f"{year:04d}-{month:02d}")
+        month += 1
+        if month > 12:
+            year, month = year + 1, 1
+    return labels
+
+
+def _frozen_settings() -> dict:
+    return {
+        "metric": "shrunk_roi",
+        "min_notional_usd": 10000.0,
+        "min_resolved_markets": 20,
+        "delay_days": 7,
+        "window": "next_trading_2",
+        "q_grid": [0.01, 0.03, 0.05],
+        "warmup_months": 6,
+        "min_closed_months": 6,
+        "alpha": 0.05,
+    }
+
+
+def _eighteen_month_fixture(tmp_path: Path):
+    """A self-consistent 18-month fake: panel, artifact, forward, sources."""
+    labels = _labels(2025, 5, 18)
+    panel = _panel(labels, wallets=40)
+    artifact = {
+        "schema": "rolling_cohort_adaptive_q_v1",
+        "data_version": "sha256:fixture",
+        "settings": _frozen_settings(),
+        "q_path": [{"month": label, "q": 0.5} for label in labels],
+        "months": [
+            {"month": label, "cohort_size": 20, "mean_diff_vs_baseline_pp": None}
+            for label in labels
+        ],
+        "summary": {},
+        "provenance": {
+            key: str(tmp_path / f"{key}.parquet")
+            for key in ("tape", "settlement", "lifecycle", "markets")
+        },
+    }
+    primary = labels[:12]
+    rows: list[tuple[str, str, str, float | None]] = []
+    for position, label in enumerate(primary):
+        scale = 1.0 + 0.1 * position
+        for member in range(4):
+            rows.append(
+                (
+                    f"A{position:02d}{member}",
+                    label,
+                    "adaptive_member",
+                    0.02 * (member + 1) * scale,
+                )
+            )
+        rows.append((f"B{position:02d}", label, "active_10k", 0.01 * scale))
+    forward = _forward(rows)
+    return panel, artifact, forward
+
+
+def test_gap_mapping_is_restricted_to_the_two_frozen_months(fragility):
+    labels = _panel(
+        [
+            "2024-05",
+            "2024-08",
+            "2024-09",
+            "2025-05",
+            "2025-08",
+            "2025-09",
+            "2026-05",
+            "2026-08",
+            "2026-09",
+        ],
+        wallets=2,
+    )
+    mapping = fragility.gap_mapping(fragility.month_labels(labels))
+    assert mapping == {
+        "2025-05": ["2025-08", "2025-09"],
+        "2026-05": ["2026-08", "2026-09"],
+    }
+
+
+def test_forward_frame_calls_the_runner_gap_helper_once(fragility, monkeypatch):
+    labels = _panel(
+        ["2025-05", "2025-08", "2025-09", "2026-05", "2026-08", "2026-09"],
+        wallets=4,
+    )
+    artifact = {"q_path": []}
+    sources = {
+        "tape": Path("/tmp/tape.parquet"),
+        "settlement": Path("/tmp/settlement.parquet"),
+        "lifecycle": Path("/tmp/lifecycle.parquet"),
+        "markets": Path("/tmp/markets.parquet"),
+    }
+    calls: list[dict] = []
+
+    def recorder(panel, args, month_labels, gap, cohort_names, forwarded_sources):
+        calls.append(
+            {
+                "args": args,
+                "labels": month_labels,
+                "gap": gap,
+                "cohort_names": cohort_names,
+                "sources": forwarded_sources,
+            }
+        )
+        return pl.DataFrame(
+            {
+                "wallet": ["w0"],
+                "month_index": [0],
+                "cohort": ["active_10k"],
+                "forward_roi": [0.0],
+            }
+        )
+
+    monkeypatch.setattr(fragility._RUNNER, "_forward_with_gaps", recorder)
+    frame = fragility.forward_frame(labels, artifact, sources)
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["cohort_names"] == ("active_10k", "adaptive_member")
+    assert call["args"].horizon_months == 2
+    assert call["args"].decision_delay_days == 7
+    assert call["gap"] == {
+        "2025-05": ["2025-08", "2025-09"],
+        "2026-05": ["2026-08", "2026-09"],
+    }
+    assert call["sources"] == sources
+    assert frame.height == 1
+
+
+def test_winsorized_cuts_use_pooled_bounds_not_extremes(fragility):
+    labels = ["2025-01", "2025-02", "2025-03", "2025-04"]
+    sizes = [60, 30, 30, 15]
+    rows: list[tuple[str, str, str, float | None]] = []
+    for label, size in zip(labels, sizes):
+        for position in range(size):
+            rows.append(
+                (f"A{label}{position:02d}", label, "adaptive_member", 0.01 + position / 100000.0)
+            )
+        rows.append((f"B{label}", label, "active_10k", 0.005))
+    # Asymmetric outliers: both bounds sit inside the sample extremes.
+    rows.append(("AOUT_UP", labels[0], "adaptive_member", 5.0))
+    rows.append(("AOUT_DOWN", labels[0], "adaptive_member", -1.0))
+    forward = _forward(rows)
+    panel = _panel(labels, wallets=2)
+    artifact = {
+        "q_path": [{"month": label, "q": 1.0} for label in labels],
+        "months": [
+            {"month": label, "cohort_size": size}
+            for label, size in zip(labels, sizes)
+        ],
+    }
+
+    document = fragility.build_fragility(panel, artifact, forward)
+    bounds = document["bounds"]["adaptive_member"]
+    assert bounds["lower"] > -1.0
+    assert bounds["upper"] < 5.0
+
+    assert document["cuts"]["gte_10"]["raw"]["n_months"] == 4
+    assert document["cuts"]["gte_20"]["raw"]["n_months"] == 3
+    assert document["cuts"]["gte_20"]["winsorized"]["n_months"] == 3
+    # The pooled bounds clip the first month's tail, so the winsorized cut
+    # means differ from the raw ones used to reproduce the stored artifact.
+    assert (
+        document["cuts"]["gte_20"]["raw"]["mean_diff_pp"]
+        > document["cuts"]["gte_20"]["winsorized"]["mean_diff_pp"]
+    )
+    assert (
+        document["cuts"]["gte_10"]["raw"]["mean_diff_pp"]
+        > document["cuts"]["gte_10"]["winsorized"]["mean_diff_pp"]
+    )
+    assert document["cuts"]["gte_10"]["winsorized"] == document["summary"][
+        "winsorized_summary"
+    ]
+
+
+def test_reproduces_rejects_a_wrong_month_and_a_wrong_aggregate(fragility):
+    panel, artifact, forward = _eighteen_month_fixture(Path("/tmp"))
+    document = fragility.build_fragility(panel, artifact, forward)
+    stored = {
+        "months": [
+            {
+                "month": row["month"],
+                "cohort_size": row["cohort_size"],
+                "mean_diff_vs_baseline_pp": row["mean_diff_vs_baseline_pp"],
+            }
+            for row in document["months"]
+        ],
+        "summary": {
+            key: document["summary"][key]
+            for key in ("n_months", "mean_diff_pp", "sd_diff_pp", "t_stat")
+        },
+    }
+    assert fragility._reproduces(document, stored)
+
+    wrong_month = json.loads(json.dumps(stored))
+    for index, row in enumerate(wrong_month["months"]):
+        if row["mean_diff_vs_baseline_pp"] is not None:
+            row["mean_diff_vs_baseline_pp"] += 0.5
+            break
+    assert not fragility._reproduces(document, wrong_month)
+
+    wrong_aggregate = json.loads(json.dumps(stored))
+    wrong_aggregate["summary"]["mean_diff_pp"] += 0.5
+    assert not fragility._reproduces(document, wrong_aggregate)
+
+
+def test_main_happy_path_writes_schema_and_rows(fragility, monkeypatch, tmp_path):
+    panel, artifact, forward = _eighteen_month_fixture(tmp_path)
+    document = fragility.build_fragility(panel, artifact, forward)
+    artifact["months"] = [
+        {
+            "month": row["month"],
+            "cohort_size": row["cohort_size"],
+            "mean_diff_vs_baseline_pp": row["mean_diff_vs_baseline_pp"],
+        }
+        for row in document["months"]
+    ]
+    artifact["summary"] = {
+        key: document["summary"][key]
+        for key in ("n_months", "mean_diff_pp", "sd_diff_pp", "t_stat", "power", "mde_pp")
+    }
+    artifact_path = tmp_path / "artifact.json"
+    artifact_path.write_text(json.dumps(artifact))
+    panel_path = tmp_path / "panel.parquet"
+    panel.write_parquet(panel_path)
+    out = tmp_path / "out.json"
+
+    monkeypatch.setattr(
+        fragility._RUNNER, "_forward_with_gaps", lambda *args, **kwargs: forward
+    )
+    rc = fragility.main(
+        ["--artifact", str(artifact_path), "--panel", str(panel_path), "--out", str(out)]
+    )
+    assert rc == 0
+    written = json.loads(out.read_text())
+    assert written["schema"] == "adaptive_q_fragility_v1"
+    assert len(written["months"]) == 18
+    assert written["summary"]["n_months"] == 12
+    fragility.assert_no_forbidden_keys(written)
+    assert "forward_cache" not in written["provenance"]
+
+
+def test_main_aborts_before_writing_on_a_month_mismatch(
+    fragility, monkeypatch, tmp_path
+):
+    panel, artifact, forward = _eighteen_month_fixture(tmp_path)
+    document = fragility.build_fragility(panel, artifact, forward)
+    artifact["months"] = [
+        {
+            "month": row["month"],
+            "cohort_size": row["cohort_size"],
+            "mean_diff_vs_baseline_pp": row["mean_diff_vs_baseline_pp"],
+        }
+        for row in document["months"]
+    ]
+    artifact["summary"] = {
+        key: document["summary"][key]
+        for key in ("n_months", "mean_diff_pp", "sd_diff_pp", "t_stat", "power", "mde_pp")
+    }
+    for row in artifact["months"]:
+        if row["mean_diff_vs_baseline_pp"] is not None:
+            row["mean_diff_vs_baseline_pp"] += 1.0
+            break
+    artifact_path = tmp_path / "artifact.json"
+    artifact_path.write_text(json.dumps(artifact))
+    panel_path = tmp_path / "panel.parquet"
+    panel.write_parquet(panel_path)
+    out = tmp_path / "out.json"
+
+    monkeypatch.setattr(
+        fragility._RUNNER, "_forward_with_gaps", lambda *args, **kwargs: forward
+    )
+    rc = fragility.main(
+        ["--artifact", str(artifact_path), "--panel", str(panel_path), "--out", str(out)]
+    )
+    assert rc != 0
+    assert not out.exists()

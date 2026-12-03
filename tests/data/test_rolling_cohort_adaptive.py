@@ -283,6 +283,13 @@ def test_main_writes_the_adaptive_artifact(
     assert summary["q_counts"] == {"0.05": len(q_path), "0.10": 0, "0.20": 0}
     assert sum(summary["q_counts"].values()) == len(q_path)
 
+    # Provenance names the files actually read, defaults included.
+    provenance = artifact["provenance"]
+    assert provenance["tape"] == str(config.FOOTBALL_TAPE)
+    assert provenance["settlement"] == str(config.SETTLEMENT_PATH)
+    assert provenance["lifecycle"] == str(config.LIFECYCLE_PATH)
+    assert provenance["markets"] == str(config.MARKETS)
+
     # Two fixed-cohort calls, then two adaptive-cohort calls; both keep the
     # contiguous/two-trading-month gap shape.
     assert [call["window_mode"] for call in calls] == [
@@ -321,6 +328,75 @@ def test_writer_refuses_a_verdict_key(
     with pytest.raises(ValueError, match="verdict"):
         script._atomic_write_json({"summary": {"p_value": 0.5}}, target)
     assert not target.exists()
+
+
+def test_window_ends_pin_nominal_closure(script) -> None:
+    """Nominal closure: gap month -> last outcome month; no horizon -> omitted.
+
+    Data coverage is a documented caveat in the results note, not a closure
+    rule, so a window is never shortened or dropped because the tape ends
+    inside it.
+    """
+    labels = {
+        _month_index(label): label
+        for label in ("2025-04", "2025-05", "2025-08", "2025-09", "2025-10")
+    }
+    ends = script._window_ends(
+        sorted(labels), labels, {"2025-05": ["2025-08", "2025-09"]}, 2
+    )
+    assert ends["2025-05"] == "2025-09"  # the last outcome month, not the first
+    assert ends["2025-08"] == "2025-10"
+    # No full horizon left in the panel: omitted, never shortened.
+    assert "2025-09" not in ends
+    assert "2025-10" not in ends
+    assert "2025-04" not in ends
+
+
+def test_q_label_and_key_share_one_rounding(script) -> None:
+    for q in (0.05, 0.10, 0.20, 0.055, 0.995):
+        cents = script._q_cents(q)
+        assert script._q_label(q) == f"rolling_q{cents:02d}"
+        assert script._q_key(q) == f"{cents / 100:.2f}"
+    # Values that collide on the label now collide on the key too, so the
+    # duplicate-label guard is the only collision path.
+    assert script._q_label(0.05) == script._q_label(0.0500001)
+    assert script._q_key(0.05) == script._q_key(0.0500001)
+
+
+def test_adaptive_duplicate_rows_are_refused(
+    script, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    calls: list[dict[str, Any]] = []
+    base = _fake_forward(calls)
+
+    def forward(frame: pl.DataFrame, tape_path=None, **kwargs) -> pl.DataFrame:
+        result = base(frame, tape_path, **kwargs)
+        adaptive = result.filter(pl.col("cohort") == "adaptive_member")
+        if adaptive.height == 0:
+            return result
+        doubled = adaptive.head(1).vstack(adaptive)
+        return result.filter(pl.col("cohort") != "adaptive_member").vstack(
+            doubled
+        )
+
+    monkeypatch.setattr(
+        script, "build_wallet_month_panel", lambda **kwargs: _panel()
+    )
+    monkeypatch.setattr(script, "forward_returns", forward)
+    output = tmp_path / "adaptive.json"
+    code = script.main(
+        [
+            "--warmup-months",
+            str(WARMUP),
+            "--output",
+            str(output),
+            "--panel-cache",
+            str(tmp_path / "p.parquet"),
+        ]
+    )
+    assert code == 2
+    assert not output.exists()
+    assert "duplicate" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

@@ -161,8 +161,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--markets",
-        default=None,
-        help="Polymarket results/markets table (default: config)",
+        default=config.MARKETS,
+        help="Polymarket SII markets table (default: config)",
     )
     return parser
 
@@ -523,11 +523,8 @@ def build_pilot(args: argparse.Namespace) -> dict[str, Any]:
                 if args.lifecycle is not None
                 else config.LIFECYCLE_PATH
             ),
-            "markets": str(
-                args.markets
-                if args.markets is not None
-                else config.MARKETS_RESULTS
-            ),
+            "markets": str(args.markets),
+            "results": str(config.MARKETS_RESULTS),
             "panel_cache": str(args.panel_cache),
             "output": str(args.output),
         },

@@ -194,6 +194,10 @@ def test_main_writes_the_descriptive_artifact(
     assert artifact["schema"] == script.PILOT_SCHEMA
     assert artifact["builder_version"] == script.PILOT_BUILDER_VERSION
     assert artifact["data_version"] == "sha256:fixture"
+    # Source provenance: the panel reads SII markets; results are the
+    # settlement basis, recorded as its own key.
+    assert artifact["sources"]["markets"] == str(config.MARKETS)
+    assert artifact["sources"]["results"] == str(config.MARKETS_RESULTS)
     assert artifact["settings"]["alpha"] == script.ALPHA == 0.05
     assert artifact["settings"]["qs"] == [0.05, 0.10, 0.20]
     assert artifact["settings"]["horizon_months"] == 2

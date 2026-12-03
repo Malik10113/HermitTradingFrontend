@@ -19,14 +19,19 @@ measure?
   lifecycle table; all read-only, as registered in
   [`docs/DATA_REGISTER.md`](DATA_REGISTER.md).
 - Panel: built by
-  `backend/data/factors/walkforward.py#build_wallet_month_panel`, point-in-time
-  through the decision month — no field used for a decision may come from the
-  decision month or later.
+  `backend/data/factors/walkforward.py#build_wallet_month_panel`. The panel is
+  point-in-time at month granularity: every feature column sums only fills and
+  market resolutions dated at or before the decision month end. The forward
+  window starts 7 days after that month end, so no fill admitted to an outcome
+  window can enter the ranking.
 - Data version: recorded by the run in its own manifest/artifact. This protocol
   does not fix a data version; the reproduction below records whichever one the
   panel was built from.
 - Coverage limits, stated up front so they are not later mistaken for findings:
-  - **2024 is unavailable in the tape** and contributes no panel month-ends.
+  - **The panel starts at 2024-08**, the earliest month with a stored
+    market/tape row. There is no 2024 May→August pair: EPL Polymarket markets
+    begin in 2024-08 and the other three Big-4 league prefixes have no
+    pre-2025 rows; 2023 has no data.
   - **June and July are structurally empty** for football because the Big-4
     season is off; those months carry no usable forward window and are not
     treated as missing data.

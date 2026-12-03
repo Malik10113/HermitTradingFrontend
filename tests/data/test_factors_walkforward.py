@@ -2057,3 +2057,116 @@ def test_next_trading_rejects_bad_arguments(forward_fixture: dict) -> None:
                 GAP_DECISION_LABEL: ["2026-05", "2026-09"]
             },
         )
+
+
+# ---------------------------------------------------------------------------
+# Custom cohort names (rolling cohort pilot)
+# ---------------------------------------------------------------------------
+
+
+def _gap_panel_with_rolling_member() -> pl.DataFrame:
+    """Two members at the gap decision month plus a ``rolling_member`` flag.
+
+    ``G1`` owns every fill on the gap tape; ``G2`` has no fill at all, so its
+    forward window is empty and must stay null rather than scoring a zero.
+    """
+    return pl.DataFrame(
+        {
+            "wallet": ["G1", "G2"],
+            "month_index": pl.Series(
+                [GAP_DECISION_INDEX, GAP_DECISION_INDEX], dtype=pl.Int32
+            ),
+            "month_end": [GAP_DECISION_MONTH_END, GAP_DECISION_MONTH_END],
+            **{name: [True, True] for name in COHORT_NAMES},
+            "rolling_member": [True, True],
+        }
+    )
+
+
+def _gap_sources(fixture: dict, name: str) -> tuple[pl.DataFrame, Path]:
+    tape, settlements = _gap_tape()
+    settlement_path = fixture["tmp"] / name
+    settlements.write_parquet(settlement_path)
+    return tape, settlement_path
+
+
+def test_forward_returns_accepts_a_custom_cohort(
+    forward_fixture: dict,
+) -> None:
+    """A supplied cohort name is unpivoted and a fillless member stays null."""
+    tape, settlement_path = _gap_sources(
+        forward_fixture, "gap_custom_cohort_settlement.parquet"
+    )
+    frame = forward_returns(
+        _gap_panel_with_rolling_member(),
+        tape,
+        settlement_path=settlement_path,
+        horizon_months=2,
+        window_mode="next_trading",
+        outcome_months={GAP_DECISION_LABEL: ["2026-08", "2026-09"]},
+        cohort_names=("active_10k", "rolling_member"),
+    )
+    assert sorted(frame.get_column("cohort").unique().to_list()) == [
+        "active_10k",
+        "rolling_member",
+    ]
+    assert frame.height == 4
+    g1 = frame.filter(
+        (pl.col("wallet") == "G1") & (pl.col("cohort") == "rolling_member")
+    ).to_dicts()
+    assert len(g1) == 1, g1
+    assert g1[0]["forward_fills"] == 2
+    assert g1[0]["forward_roi"] == pytest.approx(1.0)
+    g2 = frame.filter(
+        (pl.col("wallet") == "G2") & (pl.col("cohort") == "rolling_member")
+    ).to_dicts()
+    assert len(g2) == 1, g2
+    assert g2[0]["forward_fills"] == 0
+    assert g2[0]["forward_roi"] is None
+    assert g2[0]["forward_pnl_usd"] is None
+
+
+def test_forward_returns_default_cohorts_are_unchanged(
+    forward_fixture: dict,
+) -> None:
+    """An extra panel column changes nothing when ``cohort_names`` is omitted."""
+    tape, settlement_path = _gap_sources(
+        forward_fixture, "gap_default_cohort_settlement.parquet"
+    )
+    kwargs = {
+        "settlement_path": settlement_path,
+        "horizon_months": 2,
+        "window_mode": "next_trading",
+        "outcome_months": {GAP_DECISION_LABEL: ["2026-08", "2026-09"]},
+    }
+    panel = _gap_panel_with_rolling_member()
+    assert_frame_equal(
+        forward_returns(panel, tape, **kwargs),
+        forward_returns(panel.drop("rolling_member"), tape, **kwargs),
+    )
+
+
+def test_forward_returns_rejects_bad_cohort_names(
+    forward_fixture: dict,
+) -> None:
+    """Unknown and duplicated cohort names are refused before any load."""
+    tape, settlement_path = _gap_sources(
+        forward_fixture, "gap_bad_cohort_settlement.parquet"
+    )
+    panel = _gap_panel_with_rolling_member()
+
+    def call(**kwargs) -> pl.DataFrame:
+        return forward_returns(
+            panel,
+            tape,
+            settlement_path=settlement_path,
+            horizon_months=2,
+            window_mode="next_trading",
+            outcome_months={GAP_DECISION_LABEL: ["2026-08", "2026-09"]},
+            **kwargs,
+        )
+
+    with pytest.raises(ValueError, match="not_a_cohort"):
+        call(cohort_names=("active_10k", "not_a_cohort"))
+    with pytest.raises(ValueError, match="duplicate"):
+        call(cohort_names=("active_10k", "active_10k"))

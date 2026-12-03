@@ -1,11 +1,12 @@
 # Copy-trade feasibility — frozen preregistration v2 (2026-12-03)
 
-> **Status: frozen before the run.** This is a feasibility scoping test, not a
+> **Status: frozen before the reported run.** v2 was written after the v1 review;
+> it is the registration for the final run and supersedes v1. This is a feasibility scoping test, not a
 > verdict, a significance claim, a profitability claim or a tradeable strategy.
 > A change to any value below is a **new registration with a new canonical
 > hash**, never an edit to this one.
 
-- Canonical JSON: [`docs/copy_trade_feasibility_preregistration_v2_2026-12-03.json`](copy_trade_feasibility_preregistration_2026-12-03.json)
+- Canonical JSON: [`docs/copy_trade_feasibility_preregistration_v2_2026-12-03.json`](copy_trade_feasibility_preregistration_v2_2026-12-03.json)
 - Canonical hash: `sha256:f748187a3d97d6d6f50ea26caf667b4e0adc92e0803268be4da151c3235a4808`
 - Machine-readable schema: `copy_trade_feasibility_preregistration_v1`
 - **Supersedes:** `copy-trade-feasibility-2026-12-03` (`353546a8…5741aeae366f`). The v1 fill model did not conserve print liquidity or time exits after the delayed entry; v2 does, and is the registration for the reported run.
@@ -78,7 +79,8 @@ window, up to **10 prints**, until the copy target is filled.
   tie-break. This is frozen to make reruns byte-identical.
 - Prints are a shared pool: consumed notional is removed so a later signal or
   the same position's exit cannot reuse it. Every delay run resets the pool to
-  the full print set.
+  the full print set. Liquidity is allocated in signal order: a position's exit
+  prints are reserved when its entry is processed, before later signals.
 - The copy entry time is the timestamp of the **last** print consumed by the
   entry walk; a wallet sell at or before that time is not an exit.
 - The copied wallet's own signal price is **not** used as the copy price.

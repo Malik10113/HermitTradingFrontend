@@ -496,7 +496,7 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
         f"- Unusable copied-wallet SELL legs dropped: {a['diagnostics']['unusable_copied_wallet_sells']:,}"
     )
     lines.append(
-        "- Unusable means a price outside `(0, 1)`, a non-positive notional, or a "
+        "- Unusable means a price outside `(0, 1)`, a zero notional, or a "
         "token outside `{YES, NO}`. A dropped fill is never a zero-price fill."
     )
     lines.append("")
@@ -530,7 +530,9 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
     lines.append(
         "- Fees: **not available** (the tape has no fee/rebate column). Book has "
         "no L2 coverage and resolves to Conservative with "
-        "`reason: no_book_coverage`."
+        "`reason: no_book_coverage`; every Book row carries "
+        "`effective_profile=Conservative`, `fallback_reason=no_book_coverage` and "
+        "`fallback_rate=1.0`."
     )
     lines.append("")
     lines.append("## Gate")

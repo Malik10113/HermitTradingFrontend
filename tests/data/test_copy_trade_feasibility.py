@@ -403,7 +403,7 @@ def test_sell_between_signal_and_delayed_entry_does_not_close_first() -> None:
     signal_ts = _epoch("2025-06-01T12:00:00Z")
     sell_ts = signal_ts + 100
     entry_print_ts = signal_ts + 3_601
-    early_exit_ts = sell_ts + 10
+    early_exit_ts = sell_ts + 3_600 + 1
     trades, counters = _run(
         [
             _event(wallet=wallet, timestamp=signal_ts, cost=50_000.0),
@@ -415,7 +415,9 @@ def test_sell_between_signal_and_delayed_entry_does_not_close_first() -> None:
     )
     assert counters["filled"] == 1
     assert trades[0]["entry_ts"] >= entry_print_ts
-    assert trades[0]["entry_ts"] > early_exit_ts
+    assert trades[0]["entry_ts"] > sell_ts
+    assert trades[0]["entry_ts"] < early_exit_ts
+    assert counters["exit_missed"] == 0
     assert trades[0]["exit_kind"] == "settlement"
 
 
@@ -440,6 +442,58 @@ def test_print_pool_depletes_and_resets() -> None:
     assert sold is not None
     assert sold[1] == pytest.approx(1_000.0)
     assert index.remaining[0] == pytest.approx(500.0)
+
+
+def test_walk_caps_at_ten_prints() -> None:
+    timestamp = _epoch("2025-06-01T12:00:00Z")
+    rows = [
+        _event(
+            wallet=OTHER,
+            condition="many",
+            timestamp=timestamp + index,
+            price=0.5,
+            cost=100.0,
+        )
+        for index in range(15)
+    ]
+    prepared = _prepared(rows)
+    index = model.PrintIndex(prepared)
+    token_id = int(prepared["token_id"][0])
+    walked = index.walk(
+        token_id, start_ts=timestamp, target_usd=2_000.0, signal_ts=timestamp - 1
+    )
+    assert walked is not None
+    assert walked[3] == model.MAX_WALK_PRINTS == 10
+    assert walked[1] == pytest.approx(1_000.0)
+
+
+def test_run_cohort_resets_the_pool_between_delays(script, monkeypatch) -> None:
+    timestamp = _epoch("2025-06-01T12:00:00Z")
+    prepared = _prepared(
+        [_event(wallet=OTHER, condition="reset", timestamp=timestamp, price=0.5, cost=1_000.0)]
+    )
+    prints = model.PrintIndex(prepared)
+    captured: list[float] = []
+
+    def spy(signals, *, prints, sells, delay):
+        captured.append(float(prints.remaining[0]))
+        prints.remaining[:] = 0.0
+        return []
+
+    monkeypatch.setattr(script.model, "simulate_fills", spy)
+    signals = model.build_cohort_b_signals(
+        _prepared([_event(wallet=model.COHORT_B_WALLETS[0], condition="reset", timestamp=timestamp, cost=1_000.0)])
+    )
+    script.run_cohort(
+        cohort_id="B",
+        label="test",
+        hindsight=True,
+        signals=signals,
+        prints=prints,
+        sells=prepared,
+        wallets=[model.COHORT_B_WALLETS[0]],
+    )
+    assert captured == [1_000.0] * len(model.DELAYS)
 
 
 def test_one_print_cannot_fill_two_signals() -> None:
@@ -475,8 +529,11 @@ def test_sell_without_a_position_is_a_counted_missed_close() -> None:
         ]
     )
     index = model.SellIndex(prepared)
+    key = (wallet, int(prepared["token_id"][0]))
     assert index.missed_close_count(set()) == 2
-    assert index.missed_close_count({(wallet, int(prepared["token_id"][0]))}) == 0
+    assert index.missed_close_count(set(), {key}) == 2
+    assert index.missed_close_count({key}, {key}) == 0
+    assert index.missed_close_count(set(), set()) == 0
 
 
 def test_unfillable_mirrored_sell_is_recorded_and_held_to_settlement() -> None:

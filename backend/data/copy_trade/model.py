@@ -30,7 +30,7 @@ import numpy as np
 import polars as pl
 
 # ---------------------------------------------------------------------------
-# Frozen defaults (mirrored by docs/copy_trade_feasibility_preregistration_2026-12-03.json)
+# Frozen defaults (mirrored by docs/copy_trade_feasibility_preregistration_v2_2026-12-03.json)
 # ---------------------------------------------------------------------------
 
 SCHEMA: Final[str] = "copy_trade_feasibility_v1"

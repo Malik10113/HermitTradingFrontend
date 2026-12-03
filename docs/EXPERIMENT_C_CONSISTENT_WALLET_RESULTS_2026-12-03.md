@@ -29,6 +29,8 @@
 | 2026-05 | 20 | 10 | 41.34 pp | -6.64 pp | 47.98 pp | 0.40 pp | 96.7% |
 | 2026-08 | 20 | 11 | -17.13 pp | -8.33 pp | -8.79 pp | 0.16 pp | 31.7% |
 
+The selected wallet list for every month and variant is recorded in the artifact under `memberships`; the primary list is `memberships.consistency_primary`.
+
 ## 3. Aggregate
 
 | Statistic | Value |
@@ -68,8 +70,8 @@
 
 | Concentration | Value |
 |---|---:|
-| Top wallet share | 33.0% |
-| Top month share | 39.6% |
+| Top wallet share | 30.2% |
+| Top month share | 35.8% |
 
 ### Turnover
 

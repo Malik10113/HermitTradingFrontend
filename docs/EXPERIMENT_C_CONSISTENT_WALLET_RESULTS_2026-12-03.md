@@ -64,9 +64,9 @@ The selected wallet list for every month and variant is recorded in the artifact
 | Notional-weighted | 13 | 5.50 pp |
 | `consistency_k10` | 13 | 40.76 pp |
 | `consistency_k50` | 13 | 21.83 pp |
-| `consistency_min6` | 13 | 27.07 pp |
-| `consistency_median` | 13 | 30.95 pp |
 | `consistency_mean_minus_half_sd` | 13 | 27.83 pp |
+| `consistency_median` | 13 | 30.95 pp |
+| `consistency_min6` | 13 | 27.07 pp |
 
 | Concentration | Value |
 |---|---:|

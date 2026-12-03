@@ -844,7 +844,8 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         lines.append(
             f"| {label} | {block['n_months']} | {_pct(block['mean_diff_pp'])} |"
         )
-    for column, block in robustness["variants"].items():
+    for column in sorted(robustness["variants"]):
+        block = robustness["variants"][column]
         lines.append(
             f"| `{column}` | {block['summary']['n_months']} | "
             f"{_pct(block['summary']['mean_diff_pp'])} |"

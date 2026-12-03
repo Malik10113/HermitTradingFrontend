@@ -85,8 +85,24 @@ not folded into the frozen v2 holdout.
 - **Sibling merge** — `fix/epl-undated-2024` is pushed as a branch, not merged
   into the sibling's mainline.
 
+## Addendum — 2026-12-03 placebo
+
+- The sibling fix was merged into `feat/orderbook-execution-study` (fast-forward
+  to `96323c5`); `master` was not a valid target because it has removed the old
+  `polymarket_research` package.
+- The pre-registered matched-random placebo
+  ([`PLACEBO_PREREGISTRATION_2026-12-03.md`](PLACEBO_PREREGISTRATION_2026-12-03.md))
+  puts both A2 and A3 above the 95th percentile of random same-size
+  `active_10k` selections: A2 +53.41 pp vs q95 +45.34 pp (p_upper 0.009,
+  two-sided 0.018); A3 +70.81 pp vs q95 +49.77 pp (p_upper 0.006, two-sided
+  0.012). The placebo null is heavy-tailed, with a median of +34/+38 pp, so the
+  edge over a typical random subset is about +19/+33 pp, not +53/+71 pp over
+  zero. Details: [`PLACEBO_RESULTS_2026-12-03.md`](PLACEBO_RESULTS_2026-12-03.md).
+- This strengthens “not just size/activity” but does not remove threshold-
+  discovery bias or replace a future-month OOS test.
+
 ## Next step
 
-Open the sibling PR for `fix/epl-undated-2024`, then start experiment B in a
-fresh session: rolling top-q % cohort pilot only, no verdict until one
-specification is frozen.
+Do not run more variants of the fixed A2/A3 rule on this tape. The next primary
+work is experiment B (rolling top-q % cohort pilot) in a fresh session, or a
+true future-month replication once the tape extends past 2026-10.

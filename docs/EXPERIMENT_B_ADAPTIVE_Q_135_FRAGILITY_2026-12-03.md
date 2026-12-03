@@ -11,14 +11,15 @@ existing realised forward windows. Nothing here states that a cohort, a cut or
 a strategy is usable, profitable or better in any general sense.
 
 - Data version: `sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`
-- Code: run code `29483eb`; canonical rerun `edb4cb6` reproduced the same
-  numbers.
+- Code: first analysis `29483eb`; hardened review-fix run `6e932d4`; canonical
+  checkout rerun `11f056a`. All three produced the same numbers.
 - Script: `scripts/adaptive_q_fragility.py`; artifact
   `var/factors/adaptive_q_fragility_135.json` (gitignored, not committed)
 - Run: `timeout 900 uv run python scripts/adaptive_q_fragility.py`, exit 0,
-  144.9 s wall, 7.13 GiB peak RSS. The rerun's provenance records the
-  artifact's recorded sources and the resolved paths it actually read, plus
-  the `settlement`/`lifecycle` rebases forced by the checkout mirror.
+  144.9 s wall, 7.13 GiB peak RSS in the review-fix worktree; the canonical
+  rerun took 185.5 s and 7.61 GiB. The worktree run rebased the recorded
+  `settlement`/`lifecycle` paths onto its mirror; the canonical rerun read the
+  recorded paths directly and rebased nothing.
 
 ## Reproduction check
 

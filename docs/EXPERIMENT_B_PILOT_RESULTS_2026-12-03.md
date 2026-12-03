@@ -80,7 +80,8 @@ effect in percentage points.
   is -3.44 (`2026-08`) rolling and -7.74 (`2026-08`) random.
 - q = 0.20: the largest monthly `mean_diff_vs_baseline_pp` is 183.12 (`2026-01`)
   in the rolling series and 174.25 (`2026-01`) in the random series; the smallest
-  is -0.00 (`2026-05`) rolling and -4.85 (`2025-10`) random.
+  is -0.00 (`2026-05`, -0.00026 before rounding) rolling and -4.85 (`2025-10`)
+  random.
 
 4 of the 15 evaluation months carry a null monthly paired difference:
 `2026-06`, `2026-07`, `2026-09`, `2026-10`. In this sample `2026-06` and

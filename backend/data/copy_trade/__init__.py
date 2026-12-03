@@ -3,8 +3,8 @@
 from backend.data.copy_trade.model import (
     COHORT_B_WALLETS,
     DELAYS,
+    PROFILES,
     PROFILE_TABLE,
-    PROFILE_TABLE as PROFILES,
     aggregate_monthly,
     apply_profile,
     build_cohort_a_signals,

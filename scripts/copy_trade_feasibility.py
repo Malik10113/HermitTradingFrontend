@@ -15,6 +15,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -93,6 +94,16 @@ def load_preregistration(path: Path) -> tuple[dict[str, Any], str]:
     if spec["cohorts"]["B"]["entry_window"]["end_utc"] != model.COHORT_B_END_UTC:
         raise ValueError("preregistration Cohort B end changed")
 
+    exits = spec["exits"]
+    if exits["no_sell"] != "hold to settlement":
+        raise ValueError("preregistration no-sell policy changed")
+    if "missed close" not in exits["missed_close"].lower():
+        raise ValueError("preregistration missed-close policy changed")
+    if "missed exit" not in exits["unfillable_sell"].lower():
+        raise ValueError("preregistration unfillable-sell policy changed")
+    if "copy entry time" not in exits["mirror_sell"]:
+        raise ValueError("preregistration mirrored-sell timing changed")
+
     gate = spec["gate"]
     if gate["primary_delay_seconds"] != model.PRIMARY_DELAY_SECONDS:
         raise ValueError("preregistration primary delay changed")
@@ -122,6 +133,14 @@ def _tape_rows(path: Path) -> int:
         return int(pq.ParquetFile(path).metadata.num_rows)
     except OSError as error:
         raise ValueError(f"cannot read tape metadata {path}: {error}") from error
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return "sha256:" + digest.hexdigest()
 
 
 def validate_versions(
@@ -196,6 +215,7 @@ def validate_versions(
         "tape_vs_membership_versions_differ": current_factor != membership_version,
         "tape_path": str(tape_path),
         "settlement_path": str(settlement),
+        "settlement_sha256": _file_sha256(settlement),
         "panel_path": str(panel_path),
         "membership_path": str(membership_path),
         "event_frame_path": str(event_frame),
@@ -215,29 +235,33 @@ def load_events(
     """Load BUY prints and the copied wallets' SELL legs, with token ids."""
 
     columns = list(model.EVENT_COLUMNS)
-    buys = model.prepare_events(
+    raw_buys = (
         pl.scan_parquet(event_frame)
         .select(columns)
         .filter(pl.col("side") == "BUY")
         .collect()
     )
-    if buys.height == 0:
-        raise ValueError("event frame has no BUY rows")
-    condition_ids = sorted(buys["condition_id"].unique().to_list())
-    buys = model.add_token_ids(buys, condition_ids=condition_ids)
-
-    sells = model.prepare_events(
+    raw_sells = (
         pl.scan_parquet(event_frame)
         .select(columns)
         .filter((pl.col("side") == "SELL") & pl.col("wallet").is_in(wallets))
         .collect()
     )
-    sells = model.add_token_ids(sells, condition_ids=condition_ids)
+    if raw_buys.height == 0:
+        raise ValueError("event frame has no BUY rows")
+    condition_ids = sorted(
+        set(raw_buys["condition_id"].to_list())
+        | set(raw_sells["condition_id"].to_list())
+    )
+    buys = model.add_token_ids(model.prepare_events(raw_buys), condition_ids=condition_ids)
+    sells = model.add_token_ids(model.prepare_events(raw_sells), condition_ids=condition_ids)
+    unusable_buys = int(raw_buys.height - buys.height)
+    unusable_sells = int(raw_sells.height - sells.height)
     if buys.height and (buys["condition_code"] < 0).any():
         raise ValueError("a BUY print has a condition outside the token mapping")
     if sells.height and (sells["condition_code"] < 0).any():
         raise ValueError("a copied-wallet SELL has a condition outside the token mapping")
-    return buys, sells, len(condition_ids)
+    return buys, sells, len(condition_ids), unusable_buys, unusable_sells
 
 
 # ---------------------------------------------------------------------------
@@ -252,8 +276,12 @@ def run_cohort(
     hindsight: bool,
     signals: pl.DataFrame,
     prints: model.PrintIndex,
-    sells: model.SellIndex,
+    sells: pl.DataFrame,
+    wallets: list[str],
 ) -> dict[str, Any]:
+    sells_index = model.SellIndex(
+        sells.filter(pl.col("wallet").is_in(wallets)) if sells.height else sells
+    )
     by_month: dict[str, int] = {}
     if signals.height:
         counts = (
@@ -268,8 +296,9 @@ def run_cohort(
 
     runs: list[dict[str, Any]] = []
     for delay in model.DELAYS:
+        prints.reset()
         trades = model.simulate_fills(
-            signals, prints=prints, sells=sells, delay=delay
+            signals, prints=prints, sells=sells_index, delay=delay
         )
         counters = (
             trades.pop()["__counters__"]
@@ -365,6 +394,7 @@ def _empty_counters() -> dict[str, int]:
         "exit_partial": 0,
         "max_positions": 0,
         "below_minimum": 0,
+        "missed_close": 0,
     }
 
 
@@ -438,6 +468,7 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
     lines.append(f"| Tape event frame | `{_short_hash(a['data']['event_frame_data_version'])}` |")
     lines.append(f"| Membership panel | `{_short_hash(a['data']['panel_data_version'])}` |")
     lines.append(f"| Membership artifact | `{_short_hash(a['data']['membership_data_version'])}` |")
+    lines.append(f"| Settlement file | `{_short_hash(a['data']['settlement_sha256'])}` |")
     lines.append("")
     lines.append(
         "The membership panel and the current tape are different versions "
@@ -528,6 +559,7 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
         lines.append(f"| Skipped: cash | {run['cash_skips']:,} |")
         lines.append(f"| Skipped: max concurrent positions | {run['max_position_skips']:,} |")
         lines.append(f"| Skipped: copy target below $0.01 | {run['below_minimum_skips']:,} |")
+        lines.append(f"| Missed closes (sell with no position) | {run['missed_closes']:,} |")
         lines.append(f"| Unresolved / unpriced | {run['unresolved_positions']:,} |")
         lines.append(f"| Capacity-capped fills | {run['capacity_capped_signals']:,} |")
         lines.append("")
@@ -797,14 +829,17 @@ def main(argv: list[str] | None = None) -> int:
             {wallet for group in memberships.values() for wallet in group}
             | set(model.COHORT_B_WALLETS)
         )
-        buys, sells, condition_count = load_events(
+        buys, sells, condition_count, unusable_buys, unusable_sells = load_events(
             event_frame=args.event_frame, wallets=wallets
         )
         cohort_a = model.build_cohort_a_signals(
             buys, memberships=memberships, windows=windows
         )
         cohort_b = model.build_cohort_b_signals(buys)
-        sells_index = model.SellIndex(sells)
+        cohort_a_wallets = sorted(
+            {wallet for group in memberships.values() for wallet in group}
+        )
+        cohort_b_wallets = list(model.COHORT_B_WALLETS)
         prints = model.PrintIndex(buys)
         cohorts = {
             "A": run_cohort(
@@ -813,7 +848,8 @@ def main(argv: list[str] | None = None) -> int:
                 hindsight=False,
                 signals=cohort_a,
                 prints=prints,
-                sells=sells_index,
+                sells=sells,
+                wallets=cohort_a_wallets,
             ),
             "B": run_cohort(
                 cohort_id="B",
@@ -821,7 +857,8 @@ def main(argv: list[str] | None = None) -> int:
                 hindsight=True,
                 signals=cohort_b,
                 prints=prints,
-                sells=sells_index,
+                sells=sells,
+                wallets=cohort_b_wallets,
             ),
         }
         diagnostics = {
@@ -829,6 +866,8 @@ def main(argv: list[str] | None = None) -> int:
             "buy_prints": int(buys.height),
             "copied_wallet_sells": int(sells.height),
             "conditions": condition_count,
+            "unusable_buy_prints": unusable_buys,
+            "unusable_copied_wallet_sells": unusable_sells,
             "fees": "not available: the tape has no fee or rebate column",
             "book_coverage": "none: Book falls back to Conservative (no_book_coverage)",
             "unresolved_policy": "unresolved or partially-exited positions are excluded from PnL and counted",

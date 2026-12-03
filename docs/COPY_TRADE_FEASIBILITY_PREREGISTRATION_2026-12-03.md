@@ -6,7 +6,7 @@
 > hash**, never an edit to this one.
 
 - Canonical JSON: [`docs/copy_trade_feasibility_preregistration_2026-12-03.json`](copy_trade_feasibility_preregistration_2026-12-03.json)
-- Canonical hash: `sha256:353546a8bfef63323f8f85202d8500ed0bc65e04cdaa3c9f9a9a5741aeae366f`
+- Canonical hash: `sha256:587f773cb37c1e2d7514706d376b94718eeac07a29621fdb326e367c62769047`
 - Machine-readable schema: `copy_trade_feasibility_preregistration_v1`
 
 ## 1. Question
@@ -75,6 +75,11 @@ window, up to **10 prints**, until the copy target is filled.
   `condition_id`, `token_symbol`, decision month, signal price ascending, signal
   cost ascending and window end; the event-frame row order is the final
   tie-break. This is frozen to make reruns byte-identical.
+- Prints are a shared pool: consumed notional is removed so a later signal or
+  the same position's exit cannot reuse it. Every delay run resets the pool to
+  the full print set.
+- The copy entry time is the timestamp of the **last** print consumed by the
+  entry walk; a wallet sell at or before that time is not an exit.
 - The copied wallet's own signal price is **not** used as the copy price.
 - `delay_move_bps = (first eligible print price - signal price) / signal price ×
   10,000`, reported separately from profile slippage.
@@ -101,11 +106,16 @@ token); caps and cash are path-dependent. Skips are recorded by reason.
 
 ## 6. Exits
 
-- The first SELL by the same wallet in the same token after entry and before
-  the evaluation end closes the copy position in full, at that sell's next print
-  under the same delay ladder.
+- The first SELL by the same wallet in the same token strictly after the copy
+  entry time and before the evaluation end closes the copy position in full, at
+  that sell's next print under the same delay ladder.
 - A partial wallet sell still closes the copy position in full; this is a
   declared simplification.
+- A mirrored sell with no eligible print is a **missed exit**: the position is
+  held to settlement and counted as `exit_missed`, never priced at a fabricated
+  print.
+- A copied-wallet SELL in a token the copy never held is a **missed close**,
+  counted, and never treated as a short.
 - If the copied wallet never sells, the position is held to settlement and pays
   `token_settlement` per share. Settlement is used only when no mirrored sell
   exists.

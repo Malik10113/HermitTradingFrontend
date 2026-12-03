@@ -76,7 +76,9 @@
     "partial_fill": "filled_notional below the copy target by more than 0.01 USD is a partial fill",
     "capacity_capped": "a partial fill caused by print capacity is counted as capacity-capped",
     "delay_move_bps": "(first eligible print exec_price - signal exec_price) / signal exec_price * 10000, reported separately from profile slippage",
-    "same_timestamp_tie_break": "signals are ordered by timestamp, wallet, condition_id, token_symbol, decision_month, signal price ascending, signal cost ascending and window_end; the event-frame row order is the final tie-break for Cohort A overlap dedupe"
+    "same_timestamp_tie_break": "signals are ordered by timestamp, wallet, condition_id, token_symbol, decision_month, signal price ascending, signal cost ascending and window_end; the event-frame row order is the final tie-break for Cohort A overlap dedupe",
+    "shared_liquidity": "prints are a shared pool: consumed notional is removed so a later signal or the same position's exit cannot reuse it; every delay run resets the pool to the full print set",
+    "entry_time": "the copy entry time is the timestamp of the last print consumed by the entry walk; a wallet sell at or before that time is not an exit"
   },
   "sizing": {
     "paper_bankroll_usd": 100000,
@@ -93,8 +95,10 @@
     "skipped_reasons": ["duplicate_position", "token_cap", "market_cap", "total_exposure_cap", "cash"]
   },
   "exits": {
-    "mirror_sell": "the first SELL by the same wallet in the same condition_id and token_symbol after entry and before the evaluation end closes the copy position in full at that sell's next print under the same delay ladder",
+    "mirror_sell": "the first SELL by the same wallet in the same condition_id and token_symbol strictly after the copy entry time and before the evaluation end closes the copy position in full at that sell's next print under the same delay ladder",
     "partial_wallet_sell": "a partial sell by the copied wallet still closes the copy position in full; this is a declared simplification and is reported",
+    "unfillable_sell": "a mirrored sell with no eligible print is a missed exit: the position is held to settlement and counted as exit_missed, never priced at a fabricated print",
+    "missed_close": "a copied-wallet SELL in a token the copy never held is a missed close, counted and never treated as a short",
     "no_sell": "hold to settlement",
     "settlement": "entry shares pay token_settlement per share; settlement is used only when no mirrored sell exists; settlement_known must be true",
     "unresolved": "token_settlement null or settlement_known false -> position unresolved, excluded from PnL and counted in unresolved_positions",

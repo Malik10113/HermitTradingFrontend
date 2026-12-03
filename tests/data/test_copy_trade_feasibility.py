@@ -6,6 +6,7 @@ the sibling data repository.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import re
@@ -396,6 +397,102 @@ def test_unknown_settlement_is_unresolved_and_excluded_from_pnl() -> None:
     assert slip == 0.0
 
 
+def test_sell_between_signal_and_delayed_entry_does_not_close_first() -> None:
+    wallet = model.COHORT_B_WALLETS[0]
+    signal_ts = _epoch("2025-06-01T12:00:00Z")
+    sell_ts = signal_ts + 100
+    entry_print_ts = signal_ts + 3_601
+    trades, counters = _run(
+        [
+            _event(wallet=wallet, timestamp=signal_ts, cost=50_000.0),
+            _event(wallet=OTHER, timestamp=entry_print_ts, price=0.5, cost=2_000.0),
+            _event(wallet=wallet, side="SELL", timestamp=sell_ts, price=0.8, cost=2_000.0),
+        ],
+        delay=3_600,
+    )
+    assert counters["filled"] == 1
+    assert trades[0]["entry_ts"] >= entry_print_ts
+    assert trades[0]["exit_kind"] == "settlement"
+
+
+def test_one_print_cannot_fill_two_signals() -> None:
+    first = model.COHORT_B_WALLETS[0]
+    second = model.COHORT_B_WALLETS[1]
+    signal_ts = _epoch("2025-06-01T12:00:00Z")
+    trades, counters = _run(
+        [
+            _event(wallet=first, condition="shared", timestamp=signal_ts, cost=100_000.0),
+            _event(wallet=second, condition="shared", timestamp=signal_ts, cost=100_000.0),
+            _event(
+                wallet=OTHER,
+                condition="shared",
+                timestamp=signal_ts + 1,
+                price=0.5,
+                cost=600.0,
+            ),
+        ]
+    )
+    assert counters["filled"] == 1
+    assert counters["missed"] == 1
+    assert counters["capacity_capped"] == 1
+    assert trades[0]["entry_cost_usd"] == pytest.approx(600.0)
+
+
+def test_sell_without_a_position_is_a_counted_missed_close() -> None:
+    wallet = model.COHORT_B_WALLETS[0]
+    signal_ts = _epoch("2025-06-01T12:00:00Z")
+    prepared = _prepared(
+        [
+            _event(wallet=wallet, side="SELL", condition="never-held", timestamp=signal_ts, cost=10.0),
+            _event(wallet=wallet, side="SELL", condition="never-held", timestamp=signal_ts + 1, cost=10.0),
+        ]
+    )
+    index = model.SellIndex(prepared)
+    assert index.missed_close_count(set()) == 2
+    assert index.missed_close_count({(wallet, int(prepared["token_id"][0]))}) == 0
+
+
+def test_unfillable_mirrored_sell_is_recorded_and_held_to_settlement() -> None:
+    wallet = model.COHORT_B_WALLETS[0]
+    signal_ts = _epoch("2025-06-01T12:00:00Z")
+    trades, counters = _run(
+        [
+            _event(wallet=wallet, timestamp=signal_ts, cost=50_000.0, settlement=1.0),
+            _event(wallet=OTHER, timestamp=signal_ts + 1, price=0.5, cost=2_000.0),
+            _event(wallet=wallet, side="SELL", timestamp=signal_ts + 100, price=0.8, cost=2_000.0),
+        ]
+    )
+    assert counters["filled"] == 1
+    assert counters["exit_missed"] == 1
+    assert trades[0]["exit_kind"] == "settlement"
+
+
+def test_book_reports_its_conservative_fallback() -> None:
+    counters = {
+        "signals": 0,
+        "filled": 0,
+        "missed": 0,
+        "duplicate_position": 0,
+        "token_cap": 0,
+        "market_cap": 0,
+        "total_exposure_cap": 0,
+        "cash": 0,
+        "unresolved": 0,
+        "capacity_capped": 0,
+        "partial": 0,
+        "exit_missed": 0,
+        "exit_partial": 0,
+        "max_positions": 0,
+        "below_minimum": 0,
+        "missed_close": 0,
+    }
+    summary = model.summarise_run(
+        [], counters, delay=300, profile="Book", total_slippage_usd=0.0, total_entry_cost_usd=0.0
+    )
+    assert summary["effective_profile"] == "Conservative"
+    assert summary["fallback_reason"] == "no_book_coverage"
+
+
 def test_simulation_is_deterministic() -> None:
     wallet = model.COHORT_B_WALLETS[0]
     signal_ts = _epoch("2025-06-01T12:00:00Z")
@@ -517,3 +614,117 @@ def test_registration_has_no_verdict_shaped_keys(script) -> None:
 
     offending = sorted({key for key in keys(spec) if key.lower() in FORBIDDEN_KEYS})
     assert offending == []
+
+
+# ---------------------------------------------------------------------------
+# Data-version gates
+# ---------------------------------------------------------------------------
+
+
+def _version_fixture(tmp_path: Path, script):
+    event = tmp_path / "events.parquet"
+    pl.DataFrame({"x": [1]}).write_parquet(event)
+    sidecar = event.with_name("events.meta.json")
+    tape = tmp_path / "tape.parquet"
+    pl.DataFrame({"x": [1, 2]}).write_parquet(tape)
+    membership = tmp_path / "membership.json"
+    membership.write_text(json.dumps({"data_version": "sha256:m"}), encoding="utf-8")
+    panel = tmp_path / "panel.parquet"
+    pl.DataFrame({"data_version": ["sha256:m"]}).write_parquet(panel)
+    settlement = tmp_path / "settlement.parquet"
+    settlement.write_bytes(b"x")
+    base, _ = script.load_preregistration(
+        Path(config.ROOT) / "docs" / "copy_trade_feasibility_preregistration_2026-12-03.json"
+    )
+    spec = copy.deepcopy(base)
+    spec["data"]["event_frame_expected_data_version"] = "sha256:new"
+    spec["data"]["event_frame_expected_row_count"] = 4
+    spec["data"]["membership_artifact_data_version"] = "sha256:m"
+    spec["data"]["panel_data_version"] = "sha256:m"
+    return event, sidecar, tape, membership, panel, settlement, spec
+
+
+def test_version_gate_accepts_matching_versions(tmp_path, script, monkeypatch) -> None:
+    event, sidecar, tape, membership, panel, settlement, spec = _version_fixture(tmp_path, script)
+    sidecar.write_text(json.dumps({"data_version": "sha256:new", "row_count": 4}), encoding="utf-8")
+    monkeypatch.setattr(script, "factor_data_version", lambda: "sha256:new")
+    monkeypatch.setattr(script.config, "SETTLEMENT_PATH", str(settlement))
+    data = script.validate_versions(
+        spec=spec,
+        event_frame=event,
+        membership_path=membership,
+        panel_path=panel,
+        tape_path=tape,
+    )
+    assert data["event_frame_row_count"] == 4
+    assert data["membership_panel_match"] is True
+
+
+def test_version_gate_rejects_a_stale_sidecar(tmp_path, script, monkeypatch) -> None:
+    event, sidecar, tape, membership, panel, settlement, spec = _version_fixture(tmp_path, script)
+    sidecar.write_text(json.dumps({"data_version": "sha256:old", "row_count": 4}), encoding="utf-8")
+    monkeypatch.setattr(script, "factor_data_version", lambda: "sha256:new")
+    monkeypatch.setattr(script.config, "SETTLEMENT_PATH", str(settlement))
+    with pytest.raises(ValueError, match="stale"):
+        script.validate_versions(
+            spec=spec,
+            event_frame=event,
+            membership_path=membership,
+            panel_path=panel,
+            tape_path=tape,
+        )
+
+
+def test_version_gate_rejects_a_foreign_panel(tmp_path, script, monkeypatch) -> None:
+    event, sidecar, tape, membership, panel, settlement, spec = _version_fixture(tmp_path, script)
+    sidecar.write_text(json.dumps({"data_version": "sha256:new", "row_count": 4}), encoding="utf-8")
+    pl.DataFrame({"data_version": ["sha256:other"]}).write_parquet(panel)
+    monkeypatch.setattr(script, "factor_data_version", lambda: "sha256:new")
+    monkeypatch.setattr(script.config, "SETTLEMENT_PATH", str(settlement))
+    with pytest.raises(ValueError, match="panel data_version"):
+        script.validate_versions(
+            spec=spec,
+            event_frame=event,
+            membership_path=membership,
+            panel_path=panel,
+            tape_path=tape,
+        )
+
+
+def test_version_gate_rejects_missing_settlement(tmp_path, script, monkeypatch) -> None:
+    event, sidecar, tape, membership, panel, settlement, spec = _version_fixture(tmp_path, script)
+    sidecar.write_text(json.dumps({"data_version": "sha256:new", "row_count": 4}), encoding="utf-8")
+    settlement.unlink()
+    monkeypatch.setattr(script, "factor_data_version", lambda: "sha256:new")
+    monkeypatch.setattr(script.config, "SETTLEMENT_PATH", str(settlement))
+    with pytest.raises(ValueError, match="settlement dataset is missing"):
+        script.validate_versions(
+            spec=spec,
+            event_frame=event,
+            membership_path=membership,
+            panel_path=panel,
+            tape_path=tape,
+        )
+
+
+def test_load_events_counts_unusable_prints(tmp_path, script) -> None:
+    wallet = model.COHORT_B_WALLETS[0]
+    timestamp = _epoch("2025-06-01T12:00:00Z")
+    frame = _frame(
+        [
+            _event(wallet=OTHER, condition="c1", timestamp=timestamp, cost=100.0),
+            _event(wallet=OTHER, condition="c1", timestamp=timestamp + 1, price=0.0, cost=100.0),
+            _event(wallet=wallet, condition="c1", side="SELL", timestamp=timestamp + 2, cost=50.0),
+            _event(wallet=wallet, condition="c1", side="SELL", token="MAYBE", timestamp=timestamp + 3, cost=50.0),
+        ]
+    )
+    path = tmp_path / "events.parquet"
+    frame.write_parquet(path)
+    buys, sells, conditions, unusable_buys, unusable_sells = script.load_events(
+        event_frame=path, wallets=[wallet]
+    )
+    assert buys.height == 1
+    assert sells.height == 1
+    assert conditions == 1
+    assert unusable_buys == 1
+    assert unusable_sells == 1

@@ -23,7 +23,6 @@ from __future__ import annotations
 import heapq
 import math
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Final
 
@@ -200,6 +199,7 @@ def prepare_events(events: pl.DataFrame) -> pl.DataFrame:
     ).with_row_index("fill_uid")
     return frame.filter(
         (pl.col("side").is_in(["BUY", "SELL"]))
+        & (pl.col("token_symbol").is_in(["YES", "NO"]))
         & (pl.col("cost_usd").abs() > 0)
         & (pl.col("exec_price") > 0)
         & (pl.col("exec_price") < 1)
@@ -407,6 +407,12 @@ class PrintIndex:
             int(token_id): (int(start), int(end))
             for token_id, start, end in zip(token_ids[starts], starts, ends)
         }
+        self.remaining = self.notionals.copy()
+
+    def reset(self) -> None:
+        """Restore every print's full notional before a new delay run."""
+
+        np.copyto(self.remaining, self.notionals)
 
     def walk(
         self,
@@ -415,11 +421,13 @@ class PrintIndex:
         start_ts: int,
         target_usd: float,
         signal_ts: int,
-    ) -> tuple[float, float, int, int] | None:
+    ) -> tuple[float, float, float, int, float, int, int] | None:
         """Consume prints until ``target_usd`` is filled.
 
-        Returns ``(raw_vwap, filled_usd, shares, prints_used)`` or ``None`` when
-        no eligible print exists inside the search window.
+        Returns ``(raw_vwap, filled_usd, shares, prints_used, first_price,
+        first_ts, last_ts)`` or ``None`` when no eligible print exists inside
+        the search window.  Prints are a shared pool: every consumed dollar is
+        removed from ``remaining`` so a later signal cannot reuse it.
         """
 
         span = self._slices.get(int(token_id))
@@ -428,13 +436,15 @@ class PrintIndex:
         start, end = span
         times = self.times
         prices = self.prices
-        notionals = self.notionals
         window_end = start_ts + SEARCH_WINDOW_SECONDS
         index = int(np.searchsorted(times[start:end], start_ts, side="left")) + start
         consumed = 0.0
         shares = 0.0
         used = 0
-        while index < end and used < MAX_WALK_PRINTS and consumed < target_usd - 1e-9:
+        first_price = float("nan")
+        first_ts = 0
+        last_ts = 0
+        while index < end and used <= MAX_WALK_PRINTS and consumed < target_usd - 1e-9:
             stamp = int(times[index])
             if stamp > window_end:
                 break
@@ -442,18 +452,23 @@ class PrintIndex:
                 index += 1
                 continue
             price = float(prices[index])
-            available = float(notionals[index])
+            available = float(self.remaining[index])
             if available <= 0:
                 index += 1
                 continue
             take = min(available, target_usd - consumed)
+            self.remaining[index] -= take
+            if used == 0:
+                first_price = price
+                first_ts = stamp
+            last_ts = stamp
             consumed += take
             shares += take / price
             used += 1
             index += 1
         if used == 0 or shares <= 0 or consumed <= 0:
             return None
-        return consumed / shares, consumed, shares, used
+        return consumed / shares, consumed, shares, used, first_price, first_ts, last_ts
 
     def walk_shares(
         self,
@@ -462,8 +477,12 @@ class PrintIndex:
         start_ts: int,
         shares: float,
         signal_ts: int,
-    ) -> tuple[float, float, int] | None:
-        """Sell ``shares`` by consuming prints; returns ``(vwap, shares_sold, used)``."""
+    ) -> tuple[float, float, int, int, int] | None:
+        """Sell ``shares`` by consuming prints.
+
+        Returns ``(vwap, shares_sold, prints_used, first_ts, last_ts)``.
+        Consumption reduces the shared pool exactly like an entry.
+        """
 
         span = self._slices.get(int(token_id))
         if span is None or shares <= 0:
@@ -474,7 +493,9 @@ class PrintIndex:
         remaining = float(shares)
         proceeds = 0.0
         used = 0
-        while index < end and used < MAX_WALK_PRINTS and remaining > 1e-9:
+        first_ts = 0
+        last_ts = 0
+        while index < end and used <= MAX_WALK_PRINTS and remaining > 1e-9:
             stamp = int(self.times[index])
             if stamp > window_end:
                 break
@@ -482,11 +503,15 @@ class PrintIndex:
                 index += 1
                 continue
             price = float(self.prices[index])
-            available_shares = float(self.notionals[index]) / price
+            available_shares = float(self.remaining[index]) / price
             if available_shares <= 0:
                 index += 1
                 continue
             take = min(available_shares, remaining)
+            self.remaining[index] -= take * price
+            if used == 0:
+                first_ts = stamp
+            last_ts = stamp
             proceeds += take * price
             remaining -= take
             used += 1
@@ -494,27 +519,7 @@ class PrintIndex:
         sold = float(shares) - remaining
         if used == 0 or sold <= 0:
             return None
-        return proceeds / sold, sold, used
-
-    def first_price(
-        self, token_id: int, *, start_ts: int, signal_ts: int
-    ) -> float | None:
-        """Raw price of the first eligible print, for the delay-move metric."""
-
-        span = self._slices.get(int(token_id))
-        if span is None:
-            return None
-        start, end = span
-        index = int(np.searchsorted(self.times[start:end], start_ts, side="left")) + start
-        window_end = start_ts + SEARCH_WINDOW_SECONDS
-        while index < end:
-            stamp = int(self.times[index])
-            if stamp > window_end:
-                return None
-            if stamp > signal_ts:
-                return float(self.prices[index])
-            index += 1
-        return None
+        return proceeds / sold, sold, used, first_ts, last_ts
 
 
 class SellIndex:
@@ -552,6 +557,15 @@ class SellIndex:
             return None
         return stamp, float(prices[position])
 
+    def missed_close_count(self, seen: set[tuple[str, int]]) -> int:
+        """Sells in tokens the copy never held: missed closes, never shorts."""
+
+        return sum(
+            len(times)
+            for key, (times, _prices) in self._groups.items()
+            if key not in seen
+        )
+
 
 # ---------------------------------------------------------------------------
 # Simulation
@@ -568,14 +582,6 @@ def profiled_price(
     slip = max(reference * float(slippage_bps) / 10_000.0, float(min_abs_slippage))
     value = reference + slip if is_buy else reference - slip
     return max(TICK, min(1.0 - TICK, value))
-
-
-@dataclass(frozen=True)
-class SimSettings:
-    delay_seconds: int | None
-    search_window_seconds: int = SEARCH_WINDOW_SECONDS
-    max_walk_prints: int = MAX_WALK_PRINTS
-    fixation: str = "copy"
 
 
 def delay_deadline(signal_ts: int, delay: int | None) -> int:
@@ -626,6 +632,7 @@ def simulate_fills(
         "exit_partial": 0,
         "max_positions": 0,
         "below_minimum": 0,
+        "missed_close": 0,
     }
 
     for row in rows:
@@ -674,7 +681,8 @@ def simulate_fills(
         if walked is None:
             counters["missed"] += 1
             continue
-        raw_entry, filled_usd, shares, used = walked
+        raw_entry, filled_usd, shares, used, first_price, first_ts, last_ts = walked
+        entry_fill_ts = int(last_ts)
         entry_cost = filled_usd
         if entry_cost > cash + 1e-9:
             counters["cash"] += 1
@@ -684,17 +692,25 @@ def simulate_fills(
             counters["partial"] += 1
             counters["capacity_capped"] += 1
 
-        _exit_ts, _exit_kind, raw_exit, exit_ts, exit_fill_used = _resolve_exit(
+        (
+            _exit_ts,
+            _exit_kind,
+            raw_exit,
+            exit_ts,
+            exit_fill_used,
+            sell_missed,
+        ) = _resolve_exit(
             row,
             shares=shares,
+            entry_fill_ts=entry_fill_ts,
             sells=sells,
             prints=prints,
             delay=delay,
         )
+        if sell_missed:
+            counters["exit_missed"] += 1
         if _exit_kind == "unresolved":
             counters["unresolved"] += 1
-        elif exit_fill_used < 0:
-            counters["exit_missed"] += 1
         elif exit_fill_used < shares - 1e-9:
             counters["exit_partial"] += 1
             # A partial exit cannot be priced honestly for the unsold remainder.
@@ -703,11 +719,8 @@ def simulate_fills(
             raw_exit = float("nan")
             counters["unresolved"] += 1
 
-        first_price = prints.first_price(
-            int(row["token_id"]), start_ts=deadline, signal_ts=timestamp
-        )
         delay_bps = None
-        if first_price is not None and float(row["signal_price"]) > 0:
+        if math.isfinite(float(first_price)) and float(row["signal_price"]) > 0:
             delay_bps = 10_000.0 * (first_price - float(row["signal_price"])) / float(row["signal_price"])
 
         trade = {
@@ -719,7 +732,7 @@ def simulate_fills(
             "decision_month": str(row["decision_month"]),
             "signal_ts": timestamp,
             "signal_month": month_label(timestamp),
-            "entry_ts": int(deadline),
+            "entry_ts": entry_fill_ts,
             "raw_entry": float(raw_entry),
             "shares": float(shares),
             "entry_cost_usd": float(entry_cost),
@@ -756,6 +769,7 @@ def simulate_fills(
         trade.pop("_index", None)
         trade.pop("_proceeds", None)
         trade.pop("_net", None)
+    counters["missed_close"] = sells.missed_close_count(seen)
     trades.append({"__counters__": counters})  # type: ignore[arg-type]
     return trades
 
@@ -764,23 +778,32 @@ def _resolve_exit(
     row: Mapping[str, Any],
     *,
     shares: float,
+    entry_fill_ts: int,
     sells: SellIndex,
     prints: PrintIndex,
     delay: int | None,
-) -> tuple[int, str, float, int, float]:
-    """Return ``(exit_ts, kind, raw_exit_price, exit_ts_epoch, shares_sold)``."""
+) -> tuple[int, str, float, int, float, bool]:
+    """Return ``(exit_ts, kind, raw_exit_price, exit_ts_epoch, shares_sold,
+    sell_missed)``.
+
+    A wallet sell before the copy's own delayed entry is not an exit: the copy
+    did not hold the token yet.  The first eligible sell is strictly after
+    ``entry_fill_ts``.
+    """
 
     wallet = str(row["wallet"])
     token_id = int(row["token_id"])
-    entry_ts = int(row["timestamp"])
     resolution = row.get("resolved_ts")
     settlement = row.get("token_settlement")
     known = bool(row.get("settlement_known"))
-    window_end = int(row["window_end"]) if row.get("window_end") is not None else entry_ts
-    if window_end <= entry_ts:
-        window_end = entry_ts + 1
+    window_end = int(row["window_end"]) if row.get("window_end") is not None else entry_fill_ts
+    if window_end <= entry_fill_ts:
+        window_end = entry_fill_ts + 1
 
-    sell = sells.first_after(wallet, token_id, after_ts=entry_ts, before_ts=window_end)
+    sell_missed = False
+    sell = sells.first_after(
+        wallet, token_id, after_ts=entry_fill_ts, before_ts=window_end
+    )
     if sell is not None:
         sell_ts, _sell_price = sell
         deadline = delay_deadline(sell_ts, delay)
@@ -791,15 +814,18 @@ def _resolve_exit(
             signal_ts=sell_ts,
         )
         if walked is not None:
-            raw_exit, sold_shares, _used = walked
-            return sell_ts, "sell", float(raw_exit), sell_ts, float(sold_shares)
-        # A sell that cannot be filled falls through to settlement, not to a
-        # fabricated price.
+            raw_exit, sold_shares, _used, _first_ts, _last_ts = walked
+            return sell_ts, "sell", float(raw_exit), sell_ts, float(sold_shares), False
+        # A sell that cannot be filled is recorded as a missed exit and the
+        # position is held to settlement, never priced at a fabricated print.
+        sell_missed = True
     if known and settlement is not None and math.isfinite(float(settlement)):
         stamp = int(resolution) if resolution is not None else window_end
-        return stamp, "settlement", float(settlement), stamp, float(shares)
+        stamp = max(stamp, entry_fill_ts)
+        return stamp, "settlement", float(settlement), stamp, float(shares), sell_missed
     stamp = int(resolution) if resolution is not None else window_end
-    return stamp, "unresolved", float("nan"), stamp, 0.0
+    stamp = max(stamp, entry_fill_ts)
+    return stamp, "unresolved", float("nan"), stamp, 0.0, sell_missed
 
 
 def apply_profile(
@@ -998,6 +1024,8 @@ def summarise_run(
         "delay": DELAY_LABELS.get(delay, str(delay)),
         "delay_seconds": delay,
         "profile": profile,
+        "effective_profile": "Conservative" if profile == "Book" else profile,
+        "fallback_reason": "no_book_coverage" if profile == "Book" else None,
         "fee_status": "not available",
         "signals": int(counters.get("signals", 0)),
         "filled_signals": filled,
@@ -1013,6 +1041,7 @@ def summarise_run(
         "cash_skips": int(counters.get("cash", 0)),
         "max_position_skips": int(counters.get("max_positions", 0)),
         "below_minimum_skips": int(counters.get("below_minimum", 0)),
+        "missed_closes": int(counters.get("missed_close", 0)),
         "unresolved_positions": int(counters.get("unresolved", 0)),
         "exit_missed": int(counters.get("exit_missed", 0)),
         "exit_partial": int(counters.get("exit_partial", 0)),

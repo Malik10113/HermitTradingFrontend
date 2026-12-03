@@ -50,6 +50,26 @@ ALPHA = 0.05
 WINSOR_PERCENTILES: tuple[float, float] = (0.01, 0.99)
 SIZE_CUTS: tuple[int, int] = (10, 20)
 
+#: The only two decision months whose 2-month window skips a pool; every other
+#: ``-05`` label (if one ever appears in the panel) is left contiguous.
+FROZEN_GAP_MONTHS: dict[str, tuple[str, str]] = {
+    "2025-05": ("2025-08", "2025-09"),
+    "2026-05": ("2026-08", "2026-09"),
+}
+
+#: The artifact ``settings`` block this script is allowed to consume (spec §2).
+FROZEN_SETTINGS: dict[str, Any] = {
+    "metric": METRIC,
+    "min_notional_usd": MIN_NOTIONAL_USD,
+    "min_resolved_markets": MIN_RESOLVED_MARKETS,
+    "delay_days": DECISION_DELAY_DAYS,
+    "window": "next_trading_2",
+    "q_grid": [0.01, 0.03, 0.05],
+    "warmup_months": 6,
+    "min_closed_months": 6,
+    "alpha": ALPHA,
+}
+
 #: Reproduction-gate tolerances (frozen; never widened).
 MEAN_TOLERANCE_PP = 0.10
 SD_TOLERANCE_PP = 0.10
@@ -94,15 +114,16 @@ def month_labels(panel: pl.DataFrame) -> dict[int, str]:
 
 
 def gap_mapping(labels: Mapping[int, str]) -> dict[str, list[str]]:
-    """Decision months ending ``-05`` mapped to their next two trading months."""
+    """The two frozen gap months, when both outcomes are in the panel.
+
+    Only ``2025-05`` and ``2026-05`` are mapped; a different ``-05`` label is
+    never treated as a gap.
+    """
     present = set(labels.values())
     mapping: dict[str, list[str]] = {}
-    for index in sorted(labels):
-        label = labels[index]
-        if label.endswith("-05"):
-            outcomes = [f"{label[:4]}-08", f"{label[:4]}-09"]
-            if all(outcome in present for outcome in outcomes):
-                mapping[label] = outcomes
+    for label, outcomes in FROZEN_GAP_MONTHS.items():
+        if label in present and all(outcome in present for outcome in outcomes):
+            mapping[label] = list(outcomes)
     return mapping
 
 
@@ -148,7 +169,11 @@ def reproduce_membership(panel: pl.DataFrame, artifact: Mapping[str, Any]) -> pl
 
 
 def _identical(left: Path, right: Path) -> bool:
-    """Whether two files carry the same fingerprint inputs (size and mtime)."""
+    """Whether two files carry the same fingerprint inputs (size and mtime).
+
+    This is only a cheap mirror check: the content check is the panel's own
+    single ``data_version`` gate against the artifact, performed in ``main``.
+    """
     if not left.exists() or not right.exists():
         return False
     one, two = left.stat(), right.stat()
@@ -360,6 +385,8 @@ def build_fragility(
     artifact_path: str | Path = DEFAULT_ARTIFACT,
     panel_path: str | Path = DEFAULT_PANEL,
     sources: Mapping[str, Path] | None = None,
+    recorded_sources: Mapping[str, Any] | None = None,
+    sources_rebased: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Pure analysis of the frozen membership against the forward frame."""
     label_to_index = {label: index for index, label in month_labels(panel).items()}
@@ -386,13 +413,23 @@ def build_fragility(
         ]
     )
     cuts = {
-        f"gte_{cut}": _summary(
-            [
-                float(row["mean_diff_vs_baseline_pp"])
-                for row in primary
-                if int(row["cohort_size"]) >= cut
-            ]
-        )
+        f"gte_{cut}": {
+            "raw": _summary(
+                [
+                    float(row["mean_diff_vs_baseline_pp"])
+                    for row in primary
+                    if int(row["cohort_size"]) >= cut
+                ]
+            ),
+            "winsorized": _summary(
+                [
+                    float(row["winsorized_mean_diff_vs_baseline_pp"])
+                    for row in primary
+                    if int(row["cohort_size"]) >= cut
+                    and row["winsorized_mean_diff_vs_baseline_pp"] is not None
+                ]
+            ),
+        }
         for cut in SIZE_CUTS
     }
     largest = sorted(primary, key=lambda row: (-abs(row["mean_diff_vs_baseline_pp"]), row["month"]))[0]
@@ -438,12 +475,22 @@ def build_fragility(
                 "_forward_with_gaps",
                 "forward_returns",
             ],
-            "forward_cache": str(config.TRADER_TAPE_EVENTS_PATH),
-            "sources": (
+            "recorded_sources": {
+                key: str(recorded_sources[key])
+                for key in SOURCE_KEYS
+                if recorded_sources is not None and recorded_sources.get(key) is not None
+            } or {
+                key: (artifact.get("provenance") or {}).get(key) for key in SOURCE_KEYS
+            },
+            "resolved_sources": (
                 {key: str(sources[key]) for key in SOURCE_KEYS}
                 if sources is not None
-                else {key: (artifact.get("provenance") or {}).get(key) for key in SOURCE_KEYS}
+                else {
+                    key: (artifact.get("provenance") or {}).get(key)
+                    for key in SOURCE_KEYS
+                }
             ),
+            "sources_rebased": list(sources_rebased),
         },
     }
 
@@ -473,8 +520,54 @@ def _atomic_write_json(payload: Mapping[str, Any], path: Path) -> None:
         raise
 
 
-def _reproduces(summary: Mapping[str, Any], artifact: Mapping[str, Any]) -> bool:
-    """Exact n and the frozen mean/sd/t tolerances against the artifact."""
+def validate_artifact_settings(artifact: Mapping[str, Any]) -> None:
+    """Refuse an artifact whose stored settings are not the frozen constants."""
+    settings = artifact.get("settings")
+    if not isinstance(settings, Mapping):
+        raise ValueError("artifact has no settings block")
+    for key, expected in FROZEN_SETTINGS.items():
+        if key not in settings:
+            raise ValueError(f"artifact settings are missing {key!r}")
+        observed = settings[key]
+        if isinstance(expected, float):
+            matches = isinstance(observed, (int, float)) and float(observed) == expected
+        elif isinstance(expected, list):
+            matches = isinstance(observed, list) and [
+                float(value) for value in observed
+            ] == [float(value) for value in expected]
+        else:
+            matches = observed == expected
+        if not matches:
+            raise ValueError(
+                f"artifact setting {key!r} is {observed!r}, this script uses {expected!r}"
+            )
+
+
+def _months_reproduce(
+    months: Sequence[Mapping[str, Any]], artifact: Mapping[str, Any]
+) -> bool:
+    """Every per-month raw paired diff matches the artifact within ``0.10`` pp."""
+    stored = {str(row["month"]): row for row in artifact.get("months") or []}
+    for row in months:
+        reference = stored.get(str(row["month"]))
+        if reference is None:
+            return False
+        expected = reference.get("mean_diff_vs_baseline_pp")
+        observed = row.get("mean_diff_vs_baseline_pp")
+        if (expected is None) != (observed is None):
+            return False
+        if expected is not None and (
+            abs(float(observed) - float(expected)) > MEAN_TOLERANCE_PP
+        ):
+            return False
+    return True
+
+
+def _reproduces(document: Mapping[str, Any], artifact: Mapping[str, Any]) -> bool:
+    """Per-month equality plus the frozen n/mean/sd/t gate against the artifact."""
+    if not _months_reproduce(document.get("months") or [], artifact):
+        return False
+    summary = document.get("summary") or {}
     target = artifact.get("summary") or {}
     if int(summary.get("n_months") or 0) != 12 or int(target.get("n_months") or 0) != 12:
         return False
@@ -510,7 +603,14 @@ def main(argv: list[str] | None = None) -> int:
             return 1
     try:
         artifact = json.loads(artifact_path.read_text())
+        validate_artifact_settings(artifact)
         panel = pl.read_parquet(panel_path)
+        panel_version = _panel_data_version(panel)
+        if panel_version is None or panel_version != artifact.get("data_version"):
+            raise ValueError(
+                "panel data_version does not match the artifact: "
+                f"panel {panel_version!r}, artifact {artifact.get('data_version')!r}"
+            )
         provenance = artifact.get("provenance") or {}
         resolved, rebased = _resolve_sources(
             provenance,
@@ -527,12 +627,14 @@ def main(argv: list[str] | None = None) -> int:
         document = build_fragility(
             panel, artifact, forward,
             artifact_path=args.artifact, panel_path=args.panel, sources=resolved,
+            recorded_sources=provenance, sources_rebased=rebased,
         )
         assert_no_forbidden_keys(document)
-        if not _reproduces(document["summary"], artifact):
+        if not _reproduces(document, artifact):
             raise ValueError(
-                "reproduction gate failed: computed primary summary does not "
-                "match the artifact within the frozen tolerances"
+                "reproduction gate failed: a per-month raw paired difference or "
+                "the primary summary does not match the artifact within the "
+                "frozen tolerances"
             )
         _atomic_write_json({"schema": SCHEMA, **document}, Path(args.out))
     except Exception as error:  # noqa: BLE001 - one clean line, non-zero exit

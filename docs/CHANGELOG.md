@@ -16,6 +16,34 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-03  Experiment B rolling-cohort pilot: runner, selector, frozen protocol, descriptive results
+
+- **Changed:** the rolling top-q% cohort selector
+  (`backend/data/factors/rolling.py`, custom cohort names in
+  `backend/data/factors/walkforward.py`), the pilot CLI
+  (`scripts/rolling_cohort_pilot.py`) and the frozen protocol
+  (`docs/EXPERIMENT_B_PILOT_2026-12-03.md`) landed, and
+  `docs/EXPERIMENT_B_PILOT_RESULTS_2026-12-03.md` transcribes the pilot
+  artifact into tables. The note is descriptive only and carries no verdict.
+- **Why:** Experiment B needs a monthly re-derived cohort, a same-month
+  `active_10k` baseline and a matched hash-random control before any verdict
+  specification is worth freezing.
+- **Measured:** the frozen command in the protocol (q `0.05 0.10 0.20`,
+  `shrunk_roi`, 2-month horizon, 7-day delay, 12-month burn-in, seed
+  `20261201`) on panel `129,546` rows / `14,051` wallets / 27 months
+  (`2024-08`…`2026-10`), data version
+  `sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`,
+  code `7e587fc`. Over 11 months with a non-null paired difference the rolling
+  series' mean difference vs `active_10k` is `26.30` / `22.93` / `22.24` pp and
+  the random control's `11.98` / `13.74` / `16.46` pp at q `0.05` / `0.10` /
+  `0.20`; implied power `0.07`–`0.25`, MDE `49.22`–`53.14` pp; four evaluation
+  months have a null difference. Artifact `var/factors/rolling_cohort_pilot.json`
+  (gitignored).
+- **Notes:** the largest month is `2026-01` in all six series
+  (`174.25`–`188.36` pp), so the means rest on one month; the three `q` values
+  are a multiplicity statement, not three tests. No p-value is quoted and no
+  `q` is promoted.
+
 ## 2026-12-02  P0-b v2: 2024 EPL undated markets, 17-month gap-aware holdout, HAC power
 
 - **Changed:** the sibling builder (`/root/FundedBetBacktesting`, branch

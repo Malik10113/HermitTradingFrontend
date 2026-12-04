@@ -57,7 +57,7 @@ REGISTRATION_SCHEMA = "copy_trade_entry_attribution_preregistration_v1"
 ARTIFACT_SCHEMA = "copy_trade_entry_attribution_v1"
 #: Pinned canonical hash of the checked-in registration document.
 FROZEN_REGISTRATION_SHA256 = (
-    "sha256:ea6f2df25c19c881ea3340d5a7a20f787a5bc4018ee15e23bc8890e84378809a"
+    "sha256:c8190d4a3b76670aa5da68262bd3304f64a5f746a9efbc12f2c38fc735ff3206"
 )
 SCHEDULED_END_REASON = "no_scheduled_end_source"
 CANONICAL_EXIT_KINDS: tuple[str, ...] = (
@@ -84,6 +84,12 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "entry_ts",
     "exit_ts",
     "exit_kind",
+    "shares_sold",
+    "shares_settled",
+    "remainder_kind",
+    "partial_exit",
+    "wallet_leg_gross_usd",
+    "settlement_leg_gross_usd",
     "decision_month",
     "league",
     "signal_price",
@@ -129,6 +135,12 @@ TRADE_SCHEMA: dict[str, pl.DataType] = {
     "entry_ts": pl.Int64,
     "exit_ts": pl.Int64,
     "exit_kind": pl.String,
+    "shares_sold": pl.Float64,
+    "shares_settled": pl.Float64,
+    "remainder_kind": pl.String,
+    "partial_exit": pl.Boolean,
+    "wallet_leg_gross_usd": pl.Float64,
+    "settlement_leg_gross_usd": pl.Float64,
     "decision_month": pl.String,
     "league": pl.String,
     "signal_price": pl.Float64,
@@ -228,6 +240,8 @@ def validate_registration(spec: Mapping[str, Any]) -> None:
         _fail("registration wallet_history.min_settled_lots changed")
     if float(history.get("shrink_lots", -1.0)) != 20.0:
         _fail("registration wallet_history.shrink_lots changed")
+    if float(history.get("shrink_target", -1.0)) != 0.0:
+        _fail("registration wallet_history.shrink_target changed")
     if history.get("outcome_availability") != "resolved_ts <= signal_ts":
         _fail("registration wallet outcome availability changed")
     if tuple(spec.get("entry_price_bucket_edges", ())) != attribution.PRICE_BUCKET_EDGES:
@@ -506,7 +520,7 @@ def _wallet_roi_bucket(
 ) -> str:
     if history.insufficient_history:
         return insufficient
-    roi = history.settlement_roi
+    roi = history.settlement_roi_shrunk
     if roi is None or not math.isfinite(float(roi)):
         return "unknown"
     value = float(roi)
@@ -516,6 +530,47 @@ def _wallet_roi_bucket(
         if lo <= value < hi:
             return str(label)
     return "unknown"
+
+
+def _leg_gross_usd(
+    trade: Mapping[str, Any],
+    signal: Mapping[str, Any],
+    raw_entry: float,
+    pnl_row: Mapping[str, Any] | None,
+) -> tuple[float | None, float | None]:
+    """Raw gross wallet-sell and settlement legs, before profile slippage.
+
+    The engine exposes ``gross`` as raw gross (``raw_proceeds - shares *
+    raw_entry``), so ``wallet_leg_gross_usd = gross - settlement_leg_gross_usd``
+    with ``settlement_leg_gross_usd = shares_settled * (token_settlement -
+    raw_entry)``.  An unresolved exit has no decomposed leg: both stay ``None``
+    rather than guessing a value; a lot with no settled share has no settlement
+    leg (``None``, not a zero leg).
+    """
+
+    if _exit_kind(trade["exit_kind"]) == "unresolved":
+        return None, None
+    if pnl_row is None or not pnl_row.get("closed"):
+        return None, None
+    shares_sold = float(trade["shares_sold"])
+    shares_settled = float(trade["shares_settled"])
+    settlement = signal.get("token_settlement")
+    settlement_value: float | None = None
+    if settlement is not None:
+        candidate = float(settlement)
+        if math.isfinite(candidate):
+            settlement_value = candidate
+    if shares_settled > 0.0:
+        if settlement_value is None:
+            return None, None
+        settlement_leg = shares_settled * (settlement_value - raw_entry)
+    else:
+        # No settled share means no settlement leg at all, not a zero leg.
+        settlement_leg = None
+    wallet_leg = None
+    if shares_sold > 0.0:
+        wallet_leg = float(pnl_row["gross"]) - (settlement_leg or 0.0)
+    return wallet_leg, settlement_leg
 
 
 def build_trade_row(
@@ -548,6 +603,7 @@ def build_trade_row(
         slippage = None
         net = None
     volume = float(token_volume_60m_usd)
+    wallet_leg, settlement_leg = _leg_gross_usd(trade, signal, raw_entry, pnl_row)
     return {
         "cohort": str(cohort_id),
         "delay_seconds": int(delay_seconds),
@@ -558,6 +614,14 @@ def build_trade_row(
         "entry_ts": int(trade["entry_ts"]),
         "exit_ts": int(trade["exit_ts"]),
         "exit_kind": _exit_kind(trade["exit_kind"]),
+        "shares_sold": float(trade["shares_sold"]),
+        "shares_settled": float(trade["shares_settled"]),
+        "remainder_kind": (
+            None if trade.get("remainder_kind") is None else str(trade["remainder_kind"])
+        ),
+        "partial_exit": bool(trade.get("partial_exit", False)),
+        "wallet_leg_gross_usd": wallet_leg,
+        "settlement_leg_gross_usd": settlement_leg,
         "decision_month": str(signal["decision_month"]),
         "league": str(league) if league else "unknown",
         "signal_price": signal_price,
@@ -628,7 +692,6 @@ def join_signal_trades(
 
     rows = list(signals.iter_rows(named=True))
     pairs: list[tuple[int, int, Mapping[str, Any], Mapping[str, Any]]] = []
-    mismatches = 0
     cursor = 0
     for trade_index, trade in enumerate(trades):
         found: tuple[int, Mapping[str, Any]] | None = None
@@ -644,10 +707,13 @@ def join_signal_trades(
                 break
             cursor += 1
         if found is None:
-            mismatches += 1
-            continue
+            raise ValueError(
+                "signal/trade join mismatch: no signal for "
+                f"wallet={trade['wallet']!r} token_id={trade['token_id']!r} "
+                f"signal_ts={trade['signal_ts']!r}; failing closed"
+            )
         pairs.append((found[0], trade_index, found[1], trade))
-    return pairs, mismatches
+    return pairs, 0
 
 
 def _notional_sum(notionals: Any) -> float:
@@ -743,14 +809,34 @@ def _mean(values: Iterable[Any]) -> float | None:
     return None if not numbers else math.fsum(numbers) / len(numbers)
 
 
+def _median(values: Iterable[Any]) -> float | None:
+    numbers = sorted(_finite(values))
+    if not numbers:
+        return None
+    middle = len(numbers) // 2
+    if len(numbers) % 2:
+        return numbers[middle]
+    return (numbers[middle - 1] + numbers[middle]) / 2.0
+
+
 def _summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return attribution.summarise_rows(rows)
 
 
 def exit_mix(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Canonical exit kinds with counts and resolved net; unresolved has no PnL."""
+    """Primary exit kind counts and resolved net; unresolved has no PnL.
 
-    result: dict[str, Any] = {}
+    ``basis`` names the classification: a partial exit keeps its trigger kind
+    (for example ``wallet_sell``) even when its remainder settles.  The raw leg
+    split is reported separately by :func:`exit_legs`.
+    """
+
+    result: dict[str, Any] = {
+        "basis": "primary_exit_kind",
+        "partial_exit_trades": sum(
+            1 for row in rows if bool(row.get("partial_exit", False))
+        ),
+    }
     for kind in CANONICAL_EXIT_KINDS:
         subset = [row for row in rows if row["exit_kind"] == kind]
         nets = _finite(row["net_pnl_excl_fees_usd"] for row in subset)
@@ -761,6 +847,38 @@ def exit_mix(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             ),
         }
     return result
+
+
+def exit_legs(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Raw gross leg decomposition per delay, so partial exits are recoverable."""
+
+    wallet_rows = [
+        row for row in rows if row.get("wallet_leg_gross_usd") is not None
+    ]
+    settlement_rows = [
+        row for row in rows if row.get("settlement_leg_gross_usd") is not None
+    ]
+    return {
+        "basis": "raw gross leg decomposition",
+        "partial_exit_trades": sum(
+            1 for row in rows if bool(row.get("partial_exit", False))
+        ),
+        "wallet_sell_leg": {
+            "n_trades": len(wallet_rows),
+            "gross_usd": math.fsum(
+                _finite(row["wallet_leg_gross_usd"] for row in wallet_rows)
+            ),
+        },
+        "settlement_leg": {
+            "n_trades": len(settlement_rows),
+            "gross_usd": math.fsum(
+                _finite(row["settlement_leg_gross_usd"] for row in settlement_rows)
+            ),
+        },
+        "unresolved_trades": sum(
+            1 for row in rows if row["exit_kind"] == "unresolved"
+        ),
+    }
 
 
 def deterioration_deciles(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -776,6 +894,12 @@ def deterioration_deciles(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, A
                 "decile": decile,
                 "mean_logit_change": _mean(row["logit_change"] for row in subset),
                 "mean_deterioration_bps": _mean(
+                    row["deterioration_bps"] for row in subset
+                ),
+                "median_logit_change": _median(
+                    row["logit_change"] for row in subset
+                ),
+                "median_deterioration_bps": _median(
                     row["deterioration_bps"] for row in subset
                 ),
                 "distinct_conditions": len(
@@ -958,6 +1082,7 @@ def build_settings(
         ],
         "wallet_roi_bucket_edges": [float(value) for value in roi["edges"]],
         "wallet_roi_bucket_labels": list(roi["labels"]),
+        "wallet_roi_bucket_metric": "settlement_roi_shrunk",
         "deciles": dict(spec["deciles"]),
         "token_volume_window": "signal_ts-3600 <= t < signal_ts",
         "prior_buys_window": "timestamp < signal_ts (equal seconds excluded)",
@@ -985,6 +1110,7 @@ def _delay_block(
         "unusable_sells": int(unusable_sells),
         "join_mismatches": int(join_mismatches),
         "exit_mix": exit_mix(rows),
+        "exit_legs": exit_legs(rows),
         "deterioration_deciles": deterioration_deciles(rows),
         "entry_price_buckets": entry_price_buckets(
             rows, spec["entry_price_bucket_edges"]
@@ -1162,7 +1288,7 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "> credential was used and no fund moved.",
         "",
         f"- Registration: `{generated['registration_path']}`",
-        f"- Registration SHA-256: `{hash_token}`",
+        f"- Registration SHA-256 (canonical identity): `{hash_token}`",
         f"- Data version: `{str(generated['factor_data_version']).removeprefix('sha256:')}` (SHA-256)",
         f"- Data: `{generated['event_frame_path']}`",
         f"- Membership: `{generated['membership_path']}`",
@@ -1178,9 +1304,16 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "- Fees are unavailable in the tape, so every net figure excludes fees and",
         "  `fees_usd` stays `null`.",
         "- No scheduled match-end source exists, so `time_to_scheduled_end_s` stays",
-        "  `null` with reason `no_scheduled_end_source`; observed end times are",
-        "  labels only, never features.",
-        "- Unresolved positions are counted but never zeroed into net.",
+        "  `null` with reason `no_scheduled_end_source`. The current trade's",
+        "  observed end/resolution is never a feature; past lots are gated only by",
+        "  `resolved_ts <= signal_ts`; holding time uses the first strictly later",
+        "  sell and is `null` when no lot was sold.",
+        "- Unresolved positions keep a deterioration decile and contribute to counts",
+        "  and feature means, but are excluded from PnL and win rate; they are never",
+        "  zeroed into net.",
+        "- `exit_mix` groups by primary exit kind; `exit_legs` decomposes raw gross",
+        "  wallet-sell and settlement legs so partial exits are recoverable (before",
+        "  profile slippage).",
         "- Cohort B is a hindsight set, not a tradeable selector.",
         "- Deterioration is `10000 * (copy_entry_vwap - signal_price) / signal_price`;",
         "  positive means the copy paid more than the wallet's signal price.",
@@ -1442,11 +1575,17 @@ def run(args: argparse.Namespace) -> int:
         "Entry price is the Conservative profile fill (actual paid), compared with "
         "the wallet's signal price.",
         "Wallet history is expanding-window and point-in-time: "
-        "resolved_ts <= signal_ts, no fixed lookback.",
+        "resolved_ts <= signal_ts, no fixed lookback; holding uses the first "
+        "strictly later sell and is null when no lot was sold.",
         "Trailing 60-minute token volume uses signal_ts-3600 <= t < signal_ts.",
         "Fees are unavailable; net is gross minus slippage and excludes fees.",
         "Scheduled match end is unavailable; time_to_scheduled_end_s is null.",
-        "Unresolved positions are counted but never zeroed into net.",
+        "The current trade's observed end/resolution is never a feature; past lots "
+        "are gated only by resolved_ts <= signal_ts.",
+        "Unresolved positions keep a deterioration decile and contribute to counts "
+        "and feature means, but are excluded from PnL and win rate, never zeroed.",
+        "exit_mix groups by primary exit kind; exit_legs decomposes raw gross "
+        "wallet-sell and settlement legs before profile slippage.",
         "Cohort B is a hindsight set, not a tradeable selector.",
         "Deciles are per delay over finite logit change, ties by row index.",
         "League labels come from the tape: the `league` column when present, "

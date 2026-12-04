@@ -195,7 +195,7 @@ def test_invalid_rows_are_dropped_not_guessed() -> None:
     assert len(observations) == 1
 
 
-def test_holding_proxy_uses_first_strictly_later_sell_and_settlement_else() -> None:
+def test_holding_uses_first_strictly_later_sell_only() -> None:
     buys = [
         buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000),
         buy_row(wallet="w", token_id=2, condition_id="c1", timestamp=100, resolved_ts=1000),
@@ -219,7 +219,50 @@ def test_holding_proxy_uses_first_strictly_later_sell_and_settlement_else() -> N
     holding = {lot.token_id: lot.holding_seconds for lot in lots}
     assert holding[1] == 50
     assert holding[2] == 50
-    assert holding[3] == 1000 - 200  # sell at 150 precedes the buy -> settlement proxy
+    # No strictly later sell exists for token 3: unsold lots stay None, never a
+    # resolution-derived proxy.
+    assert holding[3] is None
+
+
+def test_unsold_lot_holding_is_none_not_resolution_derived() -> None:
+    early = buy_row(timestamp=100, resolved_ts=1_000)
+    late = buy_row(timestamp=100, resolved_ts=999_999)
+
+    early_lots, _ = build_lots(
+        buys=frame([early], BUY_COLUMNS), sells=frame([], SELL_COLUMNS)
+    )
+    late_lots, _ = build_lots(
+        buys=frame([late], BUY_COLUMNS), sells=frame([], SELL_COLUMNS)
+    )
+
+    assert early_lots[0].holding_seconds is None
+    assert late_lots[0].holding_seconds is None
+    # A different (future) resolution cannot change any history metric value.
+    assert early_lots[0].cost_usd == late_lots[0].cost_usd
+    assert early_lots[0].price == late_lots[0].price
+    assert early_lots[0].outcome == late_lots[0].outcome
+    assert early_lots[0].holding_seconds == late_lots[0].holding_seconds
+    # An unsold lot contributes no holding to the wallet average either.
+    assert ExpandingWalletLedger(lots=late_lots, sells=[]).history(
+        "w", 999_999
+    ).avg_holding_seconds is None
+
+
+def test_avg_holding_is_mean_first_sell_holding_over_sold_lots_only() -> None:
+    buys = [
+        buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100),
+        buy_row(wallet="w", token_id=2, condition_id="c1", timestamp=200),
+    ]
+    sells = [sell_row(wallet="w", condition_id="c1", timestamp=150)]
+    lots, _ = build_lots(
+        buys=frame(buys, BUY_COLUMNS), sells=frame(sells, SELL_COLUMNS)
+    )
+    history = ExpandingWalletLedger(lots=lots, sells=[]).history("w", 2_000)
+
+    assert history.settled_lots == 2
+    # Only the lot sold at 150 has a holding (50 s); the other stays None and
+    # is not counted in the mean.
+    assert history.avg_holding_seconds == pytest.approx(50.0)
 
 
 def test_holding_does_not_use_a_sell_after_resolution_only() -> None:

@@ -101,6 +101,7 @@ def test_tables_deciles_and_buckets_are_frozen():
     spec = _spec()
     assert spec["tables"] == [
         "exit_mix",
+        "exit_legs",
         "deterioration_deciles",
         "entry_price_buckets",
         "wallet_history_buckets",

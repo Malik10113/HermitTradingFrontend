@@ -1,0 +1,117 @@
+{
+  "schema": "copy_trade_sizing_sltp_preregistration_v1",
+  "created_utc": "2026-12-04T00:00:00Z",
+  "handoff": "docs/COPY_TRADE_SIZING_SLTP_HANDOFF_2026-12-04.md",
+  "objective": "point-in-time sizing plus stop-loss/take-profit exits for copy trades; limit-at-trigger versus first-fill-past",
+  "owner_defaults": {"13.1": "A", "13.2": "A", "13.3": "A", "13.4": "A", "13.5": "A"},
+  "cohorts": {
+    "A": {
+      "definition": "frozen Experiment C consistency_primary per decision month",
+      "decision_delay_days": 7,
+      "forward_horizon_months": 2,
+      "gap_overrides": {"2025-05": ["2025-08", "2025-09"], "2026-05": ["2026-08", "2026-09"]}
+    },
+    "B": {
+      "definition": "five fixed wallets, same window",
+      "label": "hindsight set, not a tradeable selector",
+      "wallets": [
+        "0xdc876e6873772d38716fda7f2452a78d426d7ab6",
+        "0x37e053beabee77acc15e641dfe8e395b2b2d024e",
+        "0x8b3234f9027f4e994e949df4b48b90ab79015950",
+        "0x2c335066fe58fe9237c3d3dc7b275c2a034a0563",
+        "0x71cd52a9bf9121cf8376ba13999468f5d659912d"
+      ]
+    }
+  },
+  "delays_seconds": [0, 1, 5, 10, 15, 20, 30],
+  "headline": {
+    "mode": "none",
+    "upper_bound_seconds": 0,
+    "conservative_reference_seconds": 30,
+    "note": "all seven delays reported; no delay selects another"
+  },
+  "sizing": {
+    "modes": ["fixed_stake", "fixed_fraction", "risk_to_stop"],
+    "fixed_stake_usd": 1000.0,
+    "fraction": 0.01,
+    "risk_fraction": 0.005,
+    "bankroll": {
+      "base_usd": 100000.0,
+      "basis": "closed_trade_realized_net_pnl_only",
+      "open_positions_marked": false
+    },
+    "caps": {
+      "max_position_fraction": 0.05,
+      "signal_notional_fraction": 0.05,
+      "token_usd": 5000.0,
+      "market_usd": 10000.0,
+      "total_open_cost_usd": 50000.0,
+      "max_concurrent_positions": 100,
+      "cash_floor_usd": 0.0
+    },
+    "entry_price_basis": {
+      "sizing_decision": "signal_price known at signal time",
+      "levels_and_recorded_risk": "realized entry VWAP"
+    },
+    "no_pyramiding": true,
+    "risk_without_stop": "invalid_risk"
+  },
+  "exits": {
+    "stop_bps_grid": [500, 1000, 2000, 3000],
+    "take_bps_grid": [500, 1000, 2000, 3000, 5000],
+    "tick": 0.001,
+    "levels": "fixed_at_entry_from_realized_entry_vwap",
+    "priority": ["stop_loss", "take_profit", "wallet_sell", "settlement"],
+    "same_print_tie": "stop_loss",
+    "trailing_stop": false,
+    "partial_take_profit": false,
+    "fill_models": ["trigger_limit", "first_fill_past"],
+    "max_walk_prints": 10,
+    "trigger_scan": "strictly_after_entry_fill_ts",
+    "trigger_limit_gap": "hold_to_settlement_record_limit_unfilled",
+    "first_fill_past": "fill_at_trigger_print_then_walk_up_to_10_prints"
+  },
+  "baseline": {
+    "fill_model": "wallet_only",
+    "stop_bps": null,
+    "take_bps": null,
+    "note": "wallet sell or settlement only; risk_to_stop is not applicable without a stop and records invalid_risk"
+  },
+  "selection": {
+    "methods": ["rolling_1m", "expanding", "full_sample"],
+    "metric": "conservative_net_usd",
+    "min_closed_trades": 10,
+    "prior_months_only": ["rolling_1m", "expanding"],
+    "tie_break": ["wider_stop", "wider_take", "no_sltp"],
+    "fallback": "no_sltp",
+    "full_sample_label": "in_sample_upper_bound_only"
+  },
+  "profiles": ["frictionless", "conservative", "stress"],
+  "band": {"primary": null, "secondary": null, "reason": "isolate the exit policy"},
+  "evaluation": {
+    "holdout": "none",
+    "label": "research comparison, not a tradeable selector"
+  },
+  "metrics": [
+    "net_usd", "gross_usd", "slippage_usd", "fees_usd", "roi", "cost_bps", "turnover_usd",
+    "exit_reason_counts", "stop_hit_rate", "take_hit_rate", "average_holding_seconds",
+    "mfe_usd", "mae_usd", "average_position_usd", "median_position_usd",
+    "position_fraction_of_bankroll", "risk_usd", "cap_reasons",
+    "max_drawdown_usd", "top_wallet_concentration", "top_month_concentration",
+    "monthly_path", "per_wallet_per_month"
+  ],
+  "no_leakage": [
+    "sizing uses only the signal, signal price, bankroll from closed trades, and prints strictly before the signal",
+    "stop and take levels are fixed at the entry fill; no future high/low, settlement, MFE or MAE in a decision",
+    "trigger scan starts strictly after the entry fill timestamp; the entry print and signal print are never triggers",
+    "parameter selection uses only months before the current month for rolling_1m and expanding",
+    "full_sample selection is an in-sample upper bound only and is never the headline",
+    "MFE and MAE are evaluation-only and never feed a sizing or exit decision"
+  ],
+  "determinism": {
+    "artifact": "var/factors/copy_trade_sizing_sltp.json",
+    "json": "sort_keys, indent 2, allow_nan false, trailing newline",
+    "wall_clock": "git_sha_only",
+    "random_seeds": "none"
+  }
+}

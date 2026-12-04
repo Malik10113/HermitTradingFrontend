@@ -491,6 +491,34 @@ class PrintIndex:
             return None
         return consumed / shares, consumed, shares, used, first_price, first_ts, last_ts
 
+    def window_before(
+        self,
+        token_id: int,
+        *,
+        since_ts: int,
+        until_ts: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return (times, prices, notionals) for prints with since_ts <= t < until_ts.
+
+        Read-only and independent of the shared ``remaining`` pool: the caller may
+        hold the returned views while other configurations consume prints.  Unknown
+        tokens and empty windows return three empty arrays.
+        """
+
+        span = self._slices.get(int(token_id))
+        if span is None:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        start, end = span
+        token_times = self.times[start:end]
+        left = int(np.searchsorted(token_times, since_ts, side="left")) + start
+        right = int(np.searchsorted(token_times, until_ts, side="left")) + start
+        return (
+            self.times[left:right],
+            self.prices[left:right],
+            self.notionals[left:right],
+        )
+
     def walk_shares(
         self,
         token_id: int,

@@ -1,4 +1,4 @@
-"""Volatility estimate for a binary contract, frozen as a contract only.
+"""Volatility estimate for a binary contract.
 
 Binary-contract variance is ``p(1-p)``: at 50c the remaining uncertainty is
 maximal and at 98c it is nearly spent, so a fixed-percentage stop is the wrong
@@ -13,14 +13,18 @@ or after ``signal_ts`` may enter an estimate. A missing ``tau`` or spread is
 reported explicitly through ``reason`` and is never invented, defaulted or
 interpolated.
 
-The body is implemented by a later atom; this module only fixes the public
-signature every consumer imports.
+The function is pure and deterministic: it reads no clock and draws no random
+number, so the same inputs always produce the same estimate.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Sequence
+
+_PRICE_FLOOR = 1e-6
+_PRICE_CEILING = 1.0 - 1e-6
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,19 @@ class VolatilityEstimate:
     reason: str | None  # missing_tau | missing_spread | insufficient_history
 
 
+def _logit(p: float) -> float:
+    """Clamp a probability off the logit poles, then take its log-odds."""
+
+    clamped = min(max(p, _PRICE_FLOOR), _PRICE_CEILING)
+    return math.log(clamped / (1.0 - clamped))
+
+
+def _variance_budget(price: float) -> float:
+    """``p(1-p)``, floored at zero for a price outside ``[0, 1]``."""
+
+    return max(price * (1.0 - price), 0.0)
+
+
 def estimate_volatility(
     *,
     times: Sequence[int],
@@ -54,4 +71,83 @@ def estimate_volatility(
     volume_usd: float | None,
     spec: VolatilitySpec,
 ) -> VolatilityEstimate:
-    raise NotImplementedError
+    window_start = signal_ts - spec.window_seconds
+    used = [
+        (t, p)
+        for t, p in zip(times, prices)
+        # Strictly before the signal: a print at ``signal_ts`` is not usable.
+        if window_start <= t < signal_ts
+    ]
+    observations = len(used)
+
+    var_per_min = 0.0
+    pair_weight = 0.0
+    if observations >= 2:
+        logits = [_logit(p) for _, p in used]
+        last_ts = used[-1][0]
+        weighted_sum = 0.0
+        for index in range(1, observations):
+            prev_ts = used[index - 1][0]
+            curr_ts = used[index][0]
+            d_logit = logits[index] - logits[index - 1]
+            dt_min = max((curr_ts - prev_ts) / 60.0, 1e-9)
+            variance = d_logit * d_logit / dt_min
+            weight = spec.ewma_lambda ** ((last_ts - curr_ts) / 60.0)
+            weighted_sum += weight * variance
+            pair_weight += weight
+        if pair_weight > 0.0:
+            var_per_min = weighted_sum / pair_weight
+
+    sigma_logit = math.sqrt(max(var_per_min, 0.0))
+    budget = _variance_budget(price)
+    realized = (
+        sigma_logit * math.sqrt(spec.horizon_seconds / 60.0) * budget
+    )
+
+    missing_tau = tau_seconds is None or tau_seconds <= 0
+    if missing_tau:
+        deadline = 0.0
+    else:
+        deadline = math.sqrt(
+            budget
+            * min(spec.horizon_seconds, tau_seconds)
+            / tau_seconds
+        )
+
+    order_flow: float | None = None
+    missing_spread = False
+    if spec.use_spread:
+        if spread is None:
+            missing_spread = True
+        elif spec.order_flow_k is not None and volume_usd is not None:
+            order_flow = math.sqrt(
+                spec.order_flow_k
+                * math.log1p(max(volume_usd, 0.0))
+                * spread**2
+                / 4.0
+                * spec.horizon_seconds
+                / 3600.0
+            )
+
+    sigma_price = math.sqrt(
+        realized**2 + deadline**2 + (order_flow or 0.0) ** 2
+    )
+
+    if observations < 2:
+        reason: str | None = "insufficient_history"
+    elif missing_tau:
+        reason = "missing_tau"
+    elif missing_spread:
+        reason = "missing_spread"
+    else:
+        reason = None
+
+    return VolatilityEstimate(
+        sigma_price=sigma_price,
+        sigma_logit=sigma_logit,
+        realized_component=realized,
+        deadline_component=deadline,
+        order_flow_component=order_flow,
+        observations=observations,
+        reason=reason,
+    )

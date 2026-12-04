@@ -11,15 +11,21 @@ regime). Those gates are entry filters: when one rejects the trade the levels
 are returned with ``skip_reason`` set instead of being widened or narrowed.
 A gate is never folded into the stop multiple.
 
-The body is implemented by a later atom; this module only fixes the public
-signature every consumer imports.
+The function is pure: it reads no clock, no settlement and no future print, and
+every returned level is a finite probability inside ``[TICK, 1 - TICK]``.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from .volatility import VolatilityEstimate
+
+TICK = 0.001
+
+_LEVEL_FLOOR = TICK
+_LEVEL_CEILING = 1.0 - TICK
 
 
 @dataclass(frozen=True)
@@ -44,6 +50,10 @@ class AdaptiveLevels:
     skip_reason: str | None  # chase | trend | vol_regime | invalid_levels
 
 
+def _clamp(value: float, low: float, high: float) -> float:
+    return min(max(value, low), high)
+
+
 def compute_levels(
     *,
     entry_price: float,
@@ -52,4 +62,68 @@ def compute_levels(
     chase_z: float,
     spec: AdaptiveSpec,
 ) -> AdaptiveLevels:
-    raise NotImplementedError
+    p = entry_price
+    sigma = estimate.sigma_price
+    budget = p * (1.0 - p) if math.isfinite(p) else 0.0
+    raw_stop = spec.stop_multiple * sigma
+    d_stop = min(max(raw_stop, TICK), spec.max_stop_fraction * budget)
+    invalid = (
+        not math.isfinite(p)
+        or not math.isfinite(sigma)
+        or budget <= 0.0
+        or sigma <= 0.0
+        or not math.isfinite(d_stop)
+        or d_stop <= 0.0
+    )
+
+    if invalid:
+        # Unusable estimate: report it through ``skip_reason`` but still
+        # return a finite, strictly positive bracket.
+        d_stop = TICK
+        d_take = TICK
+    else:
+        d_take = spec.reward_risk * d_stop
+
+    # Keep the bracket inside the tradable range even at extreme entries.
+    geometry_p = p if math.isfinite(p) else 0.5
+    geometry_p = _clamp(geometry_p, 2.0 * TICK, 1.0 - 2.0 * TICK)
+    stop_price = _clamp(geometry_p - d_stop, _LEVEL_FLOOR, _LEVEL_CEILING)
+    take_price = _clamp(geometry_p + d_take, _LEVEL_FLOOR, _LEVEL_CEILING)
+    stop_distance = geometry_p - stop_price
+    take_distance = take_price - geometry_p
+
+    if stop_distance <= 0.0 or take_distance <= 0.0:
+        # The clamps collapsed a bracket; fall back to the minimal geometry.
+        invalid = True
+        stop_price = _clamp(
+            geometry_p - TICK, _LEVEL_FLOOR, _LEVEL_CEILING
+        )
+        take_price = _clamp(
+            geometry_p + TICK, _LEVEL_FLOOR, _LEVEL_CEILING
+        )
+        stop_distance = geometry_p - stop_price
+        take_distance = take_price - geometry_p
+
+    skip_reason: str | None = None
+    if chase_z > spec.chase_threshold:
+        skip_reason = "chase"
+    elif trend_z < spec.trend_threshold:
+        skip_reason = "trend"
+    elif (
+        spec.vol_percentile is not None
+        and sigma > spec.vol_percentile
+    ):
+        skip_reason = "vol_regime"
+    elif invalid:
+        skip_reason = "invalid_levels"
+
+    return AdaptiveLevels(
+        stop_price=stop_price,
+        take_price=take_price,
+        stop_distance=stop_distance,
+        take_distance=take_distance,
+        sigma_price=sigma,
+        trend_z=trend_z,
+        chase_z=chase_z,
+        skip_reason=skip_reason,
+    )

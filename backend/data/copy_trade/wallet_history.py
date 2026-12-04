@@ -10,7 +10,10 @@ into a hold-to-settlement number.
 The tape index ``resolved_ts`` is future information for the trade it labels.
 It is allowed here only as a label-availability gate: a lot whose outcome was
 not yet available at ``t`` never contributes to any metric at ``t``, even when
-its trade timestamp is earlier.
+its trade timestamp is earlier.  No metric value is derived from ``resolved_ts``:
+``holding_seconds`` is ``first_sell_ts - buy_ts`` only, and is ``None`` for a
+lot with no strictly later sell.  ``avg_holding_seconds`` is therefore the mean
+first-sell holding over closed lots and ``None`` when no lot was sold.
 
 Research only: no orders, no venue credentials, no profitability claim.
 """
@@ -277,10 +280,12 @@ def build_lots(*, buys: Any, sells: Any) -> tuple[list[WalletLot], list[WalletSe
             position = bisect_right(candidate, buy_ts)
             if position < len(candidate):
                 sell_ts = candidate[position]
-        if sell_ts is not None:
-            holding: int | None = int(sell_ts) - int(buy_ts)
-        else:
-            holding = max(0, int(resolved_ts) - int(buy_ts))
+        # Only a strictly later sell defines a holding time.  An unsold lot has
+        # no observed exit, so its holding stays None: resolution is a label,
+        # never a feature value.
+        holding: int | None = (
+            int(sell_ts) - int(buy_ts) if sell_ts is not None else None
+        )
         lots.append(
             WalletLot(
                 wallet=wallet,

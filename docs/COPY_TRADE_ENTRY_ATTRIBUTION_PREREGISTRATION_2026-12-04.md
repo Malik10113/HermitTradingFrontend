@@ -6,7 +6,7 @@
 > no fund movement.
 
 - Canonical JSON: [`docs/copy_trade_entry_attribution_preregistration_2026-12-04.json`](copy_trade_entry_attribution_preregistration_2026-12-04.json)
-- Canonical hash: `sha256:ea6f2df25c19c881ea3340d5a7a20f787a5bc4018ee15e23bc8890e84378809a`
+- Canonical hash: `sha256:c8190d4a3b76670aa5da68262bd3304f64a5f746a9efbc12f2c38fc735ff3206`
 - Schema: `copy_trade_entry_attribution_preregistration_v1`
 - Relationship: a **new** registration. The volatility/trend and sizing/SLTP
   registrations are not edited and remain authoritative for their own studies.
@@ -48,7 +48,9 @@ expanding from the wallet's first resolved lot, with no fixed lookback. Minimum
 `shrink_lots = 20.0`, target `0.0`. `settled_lots < min_settled_lots` yields
 `insufficient_history`. Metrics frozen in the JSON: `settlement_roi`,
 `settlement_roi_shrunk`, `brier`, `calibration_error` (buckets 0.0–1.0 in 0.2
-steps), `avg_holding_seconds`, `sell_edge_per_share`.
+steps), `avg_holding_seconds`, `sell_edge_per_share`. `avg_holding_seconds` is
+the mean `first_sell_ts - buy_ts` over lots with a strictly later sell and
+`null` when no lot was sold; no holding value is derived from `resolved_ts`.
 
 ## 5. Scheduled match end — explicitly unavailable
 
@@ -62,14 +64,16 @@ substituted. Observed end timestamps are labels only and never feature values.
 
 - [x] Wallet history uses only `resolved_ts <= signal_ts`; expanding window.
 - [x] Trailing volume stops before `signal_ts` (`t < signal_ts`).
-- [x] `actual_end_utc` and `resolved_ts` are labels, never features.
+- [x] `actual_end_utc` and `resolved_ts` are labels, never features: the current
+      trade's observed end/resolution is never a feature, past lots are gated
+      only by `resolved_ts <= signal_ts`, and holding uses the first sell only.
 - [x] `time_to_scheduled_end_s` is `null`; no invented duration.
 - [x] Fees stay `null`; unresolved positions are counted and excluded, never zeroed.
 - [x] No ML model; descriptive tables only.
 
 ## 7. Tables
 
-`exit_mix`, `deterioration_deciles`, `entry_price_buckets`,
+`exit_mix`, `exit_legs`, `deterioration_deciles`, `entry_price_buckets`,
 `wallet_history_buckets`, `by_league`, `by_wallet`, `by_delay`,
 `market_concentration`, `feature_availability`, `time_to_scheduled_end`.
 
@@ -86,7 +90,10 @@ substituted. Observed end timestamps are labels only and never feature values.
 
 Scheduled match end: not available (`time_to_scheduled_end_s` stays null).
 Fees: not available (`fees_usd` stays null). Unresolved positions: counted,
-excluded from PnL, never zeroed.
+excluded from PnL and win rate, never zeroed. They keep a deterioration decile
+and contribute to counts and feature means. `exit_mix` is by primary exit kind;
+`exit_legs` decomposes raw gross wallet-sell and settlement legs so a partial
+exit's settlement remainder is recoverable.
 
 ## 10. Determinism
 

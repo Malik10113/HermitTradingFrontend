@@ -59,7 +59,7 @@
       "settlement_roi_shrunk": "n*roi/(n+shrink_lots)",
       "brier": "mean((price-outcome)^2)",
       "calibration_error": "count-weighted mean |mean(price)-mean(outcome)| per bucket",
-      "avg_holding_seconds": "mean first-sell-after-buy else resolved_ts-buy_ts",
+      "avg_holding_seconds": "mean(first_sell_ts-buy_ts) over lots with a strictly later sell; null when no lot was sold (never derived from resolved_ts)",
       "sell_edge_per_share": "sum(shares*(price-outcome))/sum(shares) over resolved sells"
     },
     "insufficient_history": "settled_lots < min_settled_lots",
@@ -67,6 +67,7 @@
   },
   "tables": [
     "exit_mix",
+    "exit_legs",
     "deterioration_deciles",
     "entry_price_buckets",
     "wallet_history_buckets",

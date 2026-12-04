@@ -8,6 +8,7 @@ tiny in-process cohort, so the row assembly is exercised end to end.
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -17,6 +18,7 @@ import pytest
 
 from backend import config
 from backend.data.copy_trade import model, wallet_history
+from backend.data.factors.preregistration import preregistration_hash
 
 WALLET = "0x" + "22" * 20
 TOKEN = 7
@@ -98,6 +100,7 @@ def _signal(**overrides) -> dict:
         "signal_price": 0.40,
         "signal_cost_usd": 100.0,
         "decision_month": "2025-01",
+        "token_settlement": 1.0,
     }
     row.update(overrides)
     return row
@@ -113,6 +116,11 @@ def _trade(**overrides) -> dict:
         "exit_kind": "sell",
         "raw_entry": 0.45,
         "shares": 1_000.0,
+        "shares_sold": 1_000.0,
+        "shares_settled": 0.0,
+        "remainder_kind": None,
+        "partial_exit": False,
+        "_raw_proceeds": 500.0,
         "holding_seconds": 499,
     }
     row.update(overrides)
@@ -149,6 +157,9 @@ def _row(**overrides) -> dict:
         "wallet_roi_bucket": "10-25pct",
         "holding_seconds": 100,
         "net_pnl_excl_fees_usd": 1.0,
+        "partial_exit": False,
+        "wallet_leg_gross_usd": None,
+        "settlement_leg_gross_usd": None,
         "deterioration_decile": 1,
         "logit_change": 0.1,
         "deterioration_bps": 100.0,
@@ -260,8 +271,22 @@ def test_roi_bucket_edges(script) -> None:
         (0.25, "ge25pct"),
     ]
     for roi, expected in cases:
-        row = _build(script, history=_history(script, settlement_roi=roi))
+        row = _build(
+            script,
+            history=_history(
+                script, settlement_roi=roi, settlement_roi_shrunk=roi
+            ),
+        )
         assert row["wallet_roi_bucket"] == expected
+
+
+def test_roi_bucket_uses_shrunk_metric_not_raw_roi(script) -> None:
+    # High unshrunk ROI with a low shrunk ROI must land in the shrunk bucket.
+    history = _history(script, settlement_roi=0.90, settlement_roi_shrunk=0.05)
+    row = _build(script, history=history)
+    assert row["wallet_roi_bucket"] == "0-10pct"
+    assert row["wallet_settlement_roi"] == pytest.approx(0.90)
+    assert row["wallet_settlement_roi_shrunk"] == pytest.approx(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -285,6 +310,24 @@ def test_decile_assignment_is_deterministic_and_skips_nulls(script) -> None:
     assert first[1] == 1
 
 
+def test_deterioration_deciles_include_median_columns(script) -> None:
+    rows = [
+        _row(logit_change=0.10, deterioration_bps=100.0, deterioration_decile=1),
+        _row(logit_change=0.30, deterioration_bps=300.0, deterioration_decile=1),
+        _row(logit_change=0.20, deterioration_bps=200.0, deterioration_decile=1),
+        _row(logit_change=0.90, deterioration_bps=900.0, deterioration_decile=2),
+        _row(logit_change=None, deterioration_bps=None, deterioration_decile=2),
+    ]
+    table = script.deterioration_deciles(rows)
+    first = next(row for row in table if row["decile"] == 1)
+    second = next(row for row in table if row["decile"] == 2)
+    assert first["median_logit_change"] == pytest.approx(0.20)
+    assert first["median_deterioration_bps"] == pytest.approx(200.0)
+    # Medians use only finite values in the decile.
+    assert second["median_logit_change"] == pytest.approx(0.90)
+    assert second["median_deterioration_bps"] == pytest.approx(900.0)
+
+
 def test_exit_mix_counts_unresolved_without_pnl(script) -> None:
     rows = [
         _row(exit_kind="settlement", net_pnl_excl_fees_usd=3.0),
@@ -292,9 +335,50 @@ def test_exit_mix_counts_unresolved_without_pnl(script) -> None:
         _row(exit_kind="unresolved", net_pnl_excl_fees_usd=None),
     ]
     mix = script.exit_mix(rows)
+    assert mix["basis"] == "primary_exit_kind"
+    assert mix["partial_exit_trades"] == 0
     assert mix["settlement"] == {"n": 1, "net_pnl_excl_fees_usd": 3.0}
     assert mix["wallet_sell"] == {"n": 1, "net_pnl_excl_fees_usd": 5.0}
     assert mix["unresolved"] == {"n": 1, "net_pnl_excl_fees_usd": None}
+
+
+def test_partial_exit_legs_are_decomposed_and_recoverable(script) -> None:
+    # 400 shares sold at 0.60 (proceeds 240), 600 settled at 1.00 (600);
+    # raw entry 0.40, so wallet leg = 400*(0.60-0.40) = 80 and
+    # settlement leg = 600*(1.00-0.40) = 360.
+    trade = _trade(
+        exit_kind="sell",
+        raw_entry=0.40,
+        shares=1_000.0,
+        shares_sold=400.0,
+        shares_settled=600.0,
+        remainder_kind="settlement",
+        partial_exit=True,
+    )
+    pnl = {"fill_entry": 0.401, "closed": 1, "gross": 440.0, "slip": 1.0, "net": 439.0}
+    row = _build(script, trade=trade, pnl_row=pnl)
+    assert row["exit_kind"] == "wallet_sell"
+    assert row["shares_sold"] == pytest.approx(400.0)
+    assert row["shares_settled"] == pytest.approx(600.0)
+    assert row["remainder_kind"] == "settlement"
+    assert row["partial_exit"] is True
+    assert row["wallet_leg_gross_usd"] == pytest.approx(80.0)
+    assert row["settlement_leg_gross_usd"] == pytest.approx(360.0)
+
+    legs = script.exit_legs([row])
+    assert legs["basis"] == "raw gross leg decomposition"
+    assert legs["partial_exit_trades"] == 1
+    assert legs["wallet_sell_leg"] == {"n_trades": 1, "gross_usd": pytest.approx(80.0)}
+    assert legs["settlement_leg"] == {"n_trades": 1, "gross_usd": pytest.approx(360.0)}
+    assert legs["unresolved_trades"] == 0
+
+
+def test_unresolved_trade_has_no_decomposed_legs(script) -> None:
+    trade = _trade(exit_kind="unresolved", shares_sold=0.0, shares_settled=0.0)
+    row = _build(script, trade=trade, pnl_row={"closed": 0})
+    assert row["wallet_leg_gross_usd"] is None
+    assert row["settlement_leg_gross_usd"] is None
+    assert script.exit_legs([row])["unresolved_trades"] == 1
 
 
 def test_price_buckets_follow_registered_edges(script) -> None:
@@ -449,6 +533,57 @@ def test_trade_rows_sort_and_columns(script) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Join and point-in-time windows
+# ---------------------------------------------------------------------------
+
+
+def test_join_raises_on_mismatched_trade(script) -> None:
+    signals = pl.DataFrame(
+        {"wallet": [WALLET], "token_id": [TOKEN], "timestamp": [1_000]}
+    )
+    with pytest.raises(ValueError, match="join mismatch"):
+        script.join_signal_trades(signals, [_trade(signal_ts=999)])
+
+
+def test_count_prior_buys_excludes_same_second(script) -> None:
+    index = {(WALLET, TOKEN): [900, 1_000, 1_000, 1_100]}
+    assert script.count_prior_buys(index, WALLET, TOKEN, 1_000) == 1
+    assert script.count_prior_buys(index, WALLET, TOKEN, 1_001) == 3
+    assert script.count_prior_buys({}, WALLET, TOKEN, 1_000) == 0
+
+
+def test_volume_window_is_half_open_at_signal_timestamp(script) -> None:
+    prints = pl.DataFrame(
+        {
+            "token_id": [TOKEN, TOKEN, TOKEN, TOKEN],
+            "timestamp": [100, 999, 1_000, 1_001],
+            "exec_price": [0.4, 0.4, 0.4, 0.4],
+            "cost_usd": [10.0, 10.0, 10.0, 10.0],
+        }
+    )
+    index = script.model.PrintIndex(prints)
+    times, _prices, notionals = index.window_before(
+        TOKEN, since_ts=100, until_ts=1_000
+    )
+    assert list(times) == [100, 999]
+    assert float(notionals.sum()) == pytest.approx(20.0)
+
+
+def test_frozen_registration_hash_matches_canonical_json(script) -> None:
+    spec, digest = script.load_registration(script.DEFAULT_REGISTRATION)
+    assert script.FROZEN_REGISTRATION_SHA256 == digest
+    assert digest == "sha256:" + preregistration_hash(spec)
+
+
+def test_registration_rejects_non_zero_shrink_target(script) -> None:
+    spec, _digest = script.load_registration(script.DEFAULT_REGISTRATION)
+    bad = json.loads(json.dumps(spec))
+    bad["wallet_history"]["shrink_target"] = 0.5
+    with pytest.raises(ValueError, match="shrink_target"):
+        script.validate_registration(bad)
+
+
+# ---------------------------------------------------------------------------
 # Real engine on a tiny synthetic cohort
 # ---------------------------------------------------------------------------
 
@@ -524,3 +659,132 @@ def test_run_delay_uses_real_engine_on_tiny_cohort(script) -> None:
     assert row["wallet_roi_bucket"] == "insufficient_history"
     assert row["time_to_scheduled_end_s"] is None
     assert 1 <= row["deterioration_decile"] <= 10
+
+
+# ---------------------------------------------------------------------------
+# Byte determinism of the synthetic end-to-end path
+# ---------------------------------------------------------------------------
+
+
+def _tiny_cohort(script):
+    signals = pl.DataFrame(
+        {
+            "decision_month": ["2025-01"],
+            "wallet": [WALLET],
+            "condition_id": [CONDITION],
+            "token_symbol": ["YES"],
+            "condition_code": [0],
+            "token_id": [TOKEN],
+            "timestamp": [1_000],
+            "signal_price": [0.40],
+            "signal_cost_usd": [10_000.0],
+            "yes_settlement": [1.0],
+            "token_settlement": [1.0],
+            "settlement_known": [True],
+            "resolved_ts": [2_000],
+            "window_end": [2_000],
+        }
+    )
+    prints = pl.DataFrame(
+        {
+            "token_id": [TOKEN, TOKEN],
+            "timestamp": [1_001, 1_501],
+            "exec_price": [0.41, 0.42],
+            "cost_usd": [5_000.0, 5_000.0],
+        }
+    )
+    sells = pl.DataFrame(
+        {
+            "wallet": [WALLET],
+            "token_id": [TOKEN],
+            "timestamp": [1_500],
+            "exec_price": [0.60],
+            "cost_usd": [100.0],
+        }
+    )
+    return script.SLTP._Cohort(
+        cohort_id="A",
+        label="point-in-time",
+        hindsight=False,
+        signals=signals,
+        buys=prints,
+        sells=sells,
+        wallets=[WALLET],
+    )
+
+
+def _write_synthetic_run(script, directory: Path) -> tuple[bytes, bytes, bytes]:
+    directory.mkdir(parents=True, exist_ok=True)
+    context = script.HistoryContext(
+        ledger=wallet_history.ExpandingWalletLedger(lots=[], sells=[]),
+        prior_buys={},
+        league_by_condition={CONDITION: "epl"},
+        history_buys=0,
+    )
+    spec = _spec(script)
+    rows, counters, mismatches = script.run_delay(
+        _tiny_cohort(script),
+        0,
+        spec=spec,
+        history=context,
+        unusable_buys=0,
+        unusable_sells=0,
+    )
+    delay_block = script._delay_block(
+        delay=0,
+        rows=rows,
+        counters=counters,
+        unusable_buys=0,
+        unusable_sells=0,
+        join_mismatches=mismatches,
+        spec=spec,
+    )
+    artifact = script._clean(
+        script.assemble_artifact(
+            generated_from={
+                "registration_sha256": script.FROZEN_REGISTRATION_SHA256,
+                "registration_path": "docs/registration.json",
+                "code_version": "deadbeef",
+                "factor_data_version": "sha256:" + "b" * 64,
+                "event_frame_path": "var/events.parquet",
+                "membership_path": "var/membership.json",
+                "settlement_path": "var/settlement.parquet",
+            },
+            settings=script.build_settings(spec, delays=[0]),
+            cohorts={
+                "A": {
+                    "id": "A",
+                    "label": "point-in-time",
+                    "hindsight": False,
+                    "signals_total": 1,
+                    "by_month": [],
+                    "delays": [delay_block],
+                    "by_delay": script.by_delay_table([(0, rows)]),
+                }
+            },
+            diagnostics={
+                "rows_written": len(rows),
+                "join_mismatches_total": mismatches,
+                "fees": "not available",
+                "time_to_scheduled_end": "not available",
+            },
+            method_notes=["descriptive only"],
+        )
+    )
+    output = directory / "artifact.json"
+    trades = directory / "trades.parquet"
+    note = directory / "note.md"
+    script._atomic_write_json(output, artifact)
+    script._atomic_write_parquet(
+        trades, script.trade_rows_frame(script.sort_trade_rows(rows))
+    )
+    script._atomic_write_text(note, script.render_note(artifact))
+    return output.read_bytes(), trades.read_bytes(), note.read_bytes()
+
+
+def test_synthetic_run_is_byte_deterministic(script, tmp_path: Path) -> None:
+    first = _write_synthetic_run(script, tmp_path / "first")
+    second = _write_synthetic_run(script, tmp_path / "second")
+    assert first[0] == second[0]  # artifact JSON
+    assert first[1] == second[1]  # trades parquet
+    assert first[2] == second[2]  # note markdown

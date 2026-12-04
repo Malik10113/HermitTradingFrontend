@@ -83,6 +83,8 @@ The selection pool includes the wallet-only no-SL/TP baseline as
 
 ## Next steps
 
+- Next objective handoff: `docs/COPY_TRADE_VOLATILITY_TREND_HANDOFF_2026-12-04.md`
+  (volatility/trend-aware exits + wallet-behavior replication).
 - If the owner wants the partial-unresolved and cash-release edges closed, add
   tests and a new registration; do not edit this one.
 - Consider a `--note-only` CI check that the committed note equals

@@ -69,6 +69,7 @@ ABLATIONS = (
     "position_policy_permanent",
 )
 FULL_GATES = "volatility_chase_trend_regime"
+ESTIMATION_WINDOW = "trailing_30_days_strictly_before_the_utc_day"
 FIXED_GRID_CELL = (2000, 5000)
 FIXED_GRID_LABEL = "representative fixed cell, not the monthly-selection headline"
 COHORT_B_LABEL = "hindsight set, not a tradeable selector"
@@ -177,6 +178,10 @@ def load_frozen_registration(path: Path) -> tuple[dict[str, Any], str]:
         raise ValueError("registration trend threshold changed")
     if float(gates["vol_percentile"]) != 0.9:
         raise ValueError("registration volatility percentile changed")
+    if int(gates["vol_percentile_window_days"]) != 30:
+        raise ValueError("registration volatility percentile window changed")
+    if gates.get("estimation_window") != ESTIMATION_WINDOW:
+        raise ValueError("registration estimation window label changed")
     if gates["applies_to"] != "entry_only":
         raise ValueError("registration gate scope changed")
 
@@ -405,17 +410,20 @@ def _attach_vol_thresholds(
     features: list[dict[str, Any]],
     spec: Mapping[str, Any],
 ) -> dict[str, int]:
-    """Trailing 30-day 90th percentile over strictly earlier UTC days.
+    """Trailing N-day 90th percentile over strictly earlier UTC days.
 
-    For a signal at ``t`` the sample is every signal of the cohort with
-    ``t - 30 days <= signal_ts < start_of_utc_day(t)``.  The upper bound excludes
+    ``N`` is ``gates["vol_percentile_window_days"]``: for a signal at ``t`` the
+    sample is every signal of the cohort with
+    ``t - N days <= signal_ts < start_of_utc_day(t)``.  The upper bound excludes
     the signal's whole UTC day, so no same-day signal (including itself) can
     enter its own threshold.
     """
 
     percentile = 100.0 * float(spec["gates"]["vol_percentile"])
-    window_seconds = 30 * 86400
-    counts = {"prior_30_days": 0, "insufficient_prior_days": 0}
+    window_days = int(spec["gates"]["vol_percentile_window_days"])
+    window_seconds = window_days * 86400
+    source = f"prior_{window_days}_days"
+    counts = {source: 0, "insufficient_prior_days": 0}
     order = sorted(
         range(len(features)), key=lambda index: features[index]["signal_ts"]
     )
@@ -436,7 +444,7 @@ def _attach_vol_thresholds(
         feature = features[index]
         feature["vol_threshold"] = threshold
         feature["vol_threshold_source"] = (
-            "prior_30_days" if threshold is not None else "insufficient_prior_days"
+            source if threshold is not None else "insufficient_prior_days"
         )
         counts[feature["vol_threshold_source"]] += 1
     return counts
@@ -857,7 +865,7 @@ def build_settings(
             "vol_percentile": float(gates["vol_percentile"]),
             "vol_percentile_window_days": int(gates["vol_percentile_window_days"]),
             "applies_to": gates["applies_to"],
-            "estimation_window": "trailing_30_days_strictly_before_the_utc_day",
+            "estimation_window": gates["estimation_window"],
         },
         "position_policy": {
             "primary": spec["position_policy"]["primary"],
@@ -1018,15 +1026,21 @@ def render_note(artifact: Mapping[str, Any], *, artifact_bytes: int | None = Non
     lines.append("## Design")
     lines.append("")
     volume = settings.get("volatility") or {}
+    order_flow_enabled = bool(volume.get("order_flow_enabled"))
+    order_flow_note = (
+        "the order-flow term is enabled by the registration and evaluated per "
+        "signal."
+        if order_flow_enabled
+        else "the order-flow term is disabled by the registration because the "
+        "tape has no bid-ask spread source; it is not evaluated per signal."
+    )
     lines.append(
         "- Volatility: horizon "
         f"{volume.get('horizon_seconds', 0)} s, window "
         f"{volume.get('window_seconds', 0)} s, EWMA lambda "
         f"`{volume.get('ewma_lambda')}`, log-odds clamp "
         f"`{volume.get('logit_clamp')}`. Order-flow term "
-        f"**{'on' if volume.get('order_flow_enabled') else 'off'}**: the "
-        "order-flow term is disabled by the registration because the tape has "
-        "no bid-ask spread source; it is not evaluated per signal."
+        f"**{'on' if order_flow_enabled else 'off'}**: {order_flow_note}"
     )
     lines.append(
         "- Tau: "
@@ -1046,7 +1060,8 @@ def render_note(artifact: Mapping[str, Any], *, artifact_bytes: int | None = Non
         f"- Gates (entry only): chase `{gates.get('chase_threshold')}` sigma, "
         f"trend `{gates.get('trend_threshold')}` z, volatility above the "
         f"`{gates.get('vol_percentile')}` percentile of the trailing "
-        f"`{gates.get('vol_percentile_window_days')}` days."
+        f"`{gates.get('vol_percentile_window_days')}` days "
+        f"(estimator `{gates.get('estimation_window')}`)."
     )
     policy = settings.get("position_policy") or {}
     lines.append(
@@ -1292,6 +1307,27 @@ def _display_path(path: Path) -> str:
         return candidate.name
 
 
+#: Provenance path keys the fixed-grid ``validate_versions`` returns.  Every one
+#: is relativised before it enters the artifact, including the tape path.
+_PROVENANCE_PATH_KEYS = (
+    "event_frame_path",
+    "membership_path",
+    "panel_path",
+    "settlement_path",
+    "tape_path",
+)
+
+
+def _relativise_provenance_paths(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``data`` with every recorded dataset path repo-relative."""
+
+    relativised = dict(data)
+    for key in _PROVENANCE_PATH_KEYS:
+        if key in relativised and relativised[key] is not None:
+            relativised[key] = _display_path(Path(relativised[key]))
+    return relativised
+
+
 def load_behavior_frame(
     event_frame: Path, wallets: Sequence[str]
 ) -> pl.DataFrame:
@@ -1387,13 +1423,7 @@ def main(argv: list[str] | None = None) -> int:
             panel_path=args.panel,
             tape_path=Path(config.FOOTBALL_TAPE),
         )
-        for key in (
-            "event_frame_path",
-            "membership_path",
-            "panel_path",
-            "settlement_path",
-        ):
-            data[key] = _display_path(Path(data[key]))
+        data = _relativise_provenance_paths(data)
         if args.settlement != Path(config.SETTLEMENT_PATH):
             raise ValueError(
                 "settlement path is fixed by backend.config.SETTLEMENT_PATH "

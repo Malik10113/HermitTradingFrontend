@@ -491,6 +491,47 @@ def test_vol_threshold_window_edges(script, frozen):
             assert features[1]["vol_threshold"] is None
 
 
+def test_vol_threshold_reads_the_registration_window_days(script):
+    # Two signals two days apart.  Under a one-day window the earlier signal is
+    # outside the trailing sample; under the frozen 30-day window it is inside.
+    first = 1_736_078_400
+    second = first + 2 * 86_400
+    features = [
+        {
+            "signal_ts": first,
+            "sigma_price": 0.31,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+        {
+            "signal_ts": second,
+            "sigma_price": 0.47,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+    ]
+    one_day_spec = {
+        "gates": {"vol_percentile": 0.9, "vol_percentile_window_days": 1}
+    }
+    thirty_day_spec = {
+        "gates": {"vol_percentile": 0.9, "vol_percentile_window_days": 30}
+    }
+
+    one_day_features = [dict(feature) for feature in features]
+    one_day_counts = script._attach_vol_thresholds(one_day_features, one_day_spec)
+    assert one_day_features[1]["vol_threshold"] is None
+    assert one_day_features[1]["vol_threshold_source"] == "insufficient_prior_days"
+    assert one_day_counts == {"prior_1_days": 0, "insufficient_prior_days": 2}
+
+    thirty_day_features = [dict(feature) for feature in features]
+    thirty_day_counts = script._attach_vol_thresholds(
+        thirty_day_features, thirty_day_spec
+    )
+    assert thirty_day_features[1]["vol_threshold"] == pytest.approx(0.31)
+    assert thirty_day_features[1]["vol_threshold_source"] == "prior_30_days"
+    assert thirty_day_counts == {"prior_30_days": 1, "insufficient_prior_days": 1}
+
+
 def test_complement_buy_is_counted_and_never_a_filter(script, frozen):
     spec, _digest = frozen
     events = [
@@ -721,14 +762,20 @@ def test_order_flow_is_disabled_by_registration_not_per_signal(
 
 def test_provenance_paths_are_deterministic(script, tmp_path):
     assert script._display_path(script.ROOT / "docs" / "x.json") == "docs/x.json"
-    recorded = {
-        "event_frame_path": script._display_path(tmp_path / "events.parquet"),
-        "membership_path": script._display_path(tmp_path / "membership.json"),
-        "panel_path": script._display_path(tmp_path / "panel.parquet"),
-        "settlement_path": script._display_path(script.ROOT / "var" / "s.parquet"),
-    }
+    recorded = script._relativise_provenance_paths(
+        {
+            "event_frame_path": str(tmp_path / "events.parquet"),
+            "membership_path": str(tmp_path / "membership.json"),
+            "panel_path": str(tmp_path / "panel.parquet"),
+            "settlement_path": str(script.ROOT / "var" / "s.parquet"),
+            "tape_path": "/worktree/run/tape.parquet",
+        }
+    )
     assert recorded["event_frame_path"] == "events.parquet"
     assert recorded["settlement_path"] == "var/s.parquet"
+    # The fixed-grid ``validate_versions`` returns ``tape_path``; it must be
+    # relativised by the same loop as every other dataset path.
+    assert recorded["tape_path"] == "tape.parquet"
     for value in recorded.values():
         assert "/worktree/" not in value
         assert "/tmp/" not in value

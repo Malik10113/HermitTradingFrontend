@@ -71,6 +71,13 @@ def estimate_volatility(
     volume_usd: float | None,
     spec: VolatilitySpec,
 ) -> VolatilityEstimate:
+    for index in range(1, len(times)):
+        if int(times[index]) < int(times[index - 1]):
+            # The collapse below keeps the last print per second and every
+            # step assumes increasing time; an unsorted input would silently
+            # floor the step, so it is rejected rather than guessed at.
+            raise ValueError("times must be nondecreasing")
+
     window_start = signal_ts - spec.window_seconds
     window = [
         (t, p)

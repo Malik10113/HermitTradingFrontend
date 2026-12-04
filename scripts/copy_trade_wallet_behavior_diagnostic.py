@@ -627,6 +627,16 @@ def _cohort_block(
     )
 
 
+def _display_path(path: Path) -> str:
+    """A deterministic provenance path: repo-relative, else just the name."""
+
+    candidate = Path(path)
+    try:
+        return candidate.relative_to(ROOT).as_posix()
+    except ValueError:
+        return candidate.name
+
+
 def run(args: argparse.Namespace) -> int:
     spec, _digest = BASE.load_preregistration(BASE_REGISTRATION)
     versions = BASE.validate_versions(
@@ -636,6 +646,13 @@ def run(args: argparse.Namespace) -> int:
         panel_path=args.panel,
         tape_path=Path(config.FOOTBALL_TAPE),
     )
+    for key in (
+        "event_frame_path",
+        "membership_path",
+        "panel_path",
+        "settlement_path",
+    ):
+        versions[key] = _display_path(Path(versions[key]))
     cohorts, data_counts = SLTP.load_cohorts(
         event_frame=args.event_frame,
         membership_path=args.membership,

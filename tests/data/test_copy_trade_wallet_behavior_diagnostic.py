@@ -301,3 +301,19 @@ def test_note_has_no_per_trade_dump_and_no_registration_hash(script) -> None:
     assert "trade_index" not in note
     assert "0x" not in note
     assert "| 30 s |" in note
+
+
+def test_provenance_paths_are_deterministic(script, tmp_path):
+    assert script._display_path(script.ROOT / "docs" / "x.json") == "docs/x.json"
+    recorded = {
+        "event_frame_path": script._display_path(tmp_path / "events.parquet"),
+        "membership_path": script._display_path(tmp_path / "membership.json"),
+        "panel_path": script._display_path(tmp_path / "panel.parquet"),
+        "settlement_path": script._display_path(script.ROOT / "var" / "s.parquet"),
+    }
+    assert recorded["event_frame_path"] == "events.parquet"
+    assert recorded["settlement_path"] == "var/s.parquet"
+    for value in recorded.values():
+        assert "/worktree/" not in value
+        assert "/tmp/" not in value
+        assert not value.startswith("/")

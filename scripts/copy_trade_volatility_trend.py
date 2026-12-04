@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import bisect
 import importlib.util
 import json
 import math
@@ -344,6 +345,7 @@ def build_features(
     features: list[dict[str, Any]] = []
     tau_counts = {source: 0 for source in TAU_SOURCES}
     reason_counts = {reason: 0 for reason in VOLATILITY_REASONS}
+    trend_unavailable = 0
     for signal in cohort.signals.iter_rows(named=True):
         token_id = int(signal["token_id"])
         signal_ts = int(signal["timestamp"])
@@ -364,17 +366,26 @@ def build_features(
             volume_usd=None,
             spec=vol_spec,
         )
+        sigma_logit = estimate.sigma_logit
+        # ``_trend_z`` needs two minute buckets and a positive sigma; when either
+        # is missing it returns the neutral 0 and the run records why.
+        minute_buckets = {int(stamp) // 60 for stamp in times}
+        trend_available = len(minute_buckets) >= 2 and sigma_logit > 0.0
+        if not trend_available:
+            trend_unavailable += 1
         tau_counts[tau_source] += 1
         reason_counts[estimate.reason or "none"] += 1
         features.append(
             {
                 "decision_month": str(signal["decision_month"]),
+                "signal_ts": signal_ts,
                 "tau_source": tau_source,
                 "tau_seconds": tau,
                 "estimate": estimate,
                 "sigma_price": estimate.sigma_price,
-                "sigma_logit": estimate.sigma_logit,
-                "trend_z": _trend_z(times, prices, estimate.sigma_logit),
+                "sigma_logit": sigma_logit,
+                "trend_available": trend_available,
+                "trend_z": _trend_z(times, prices, sigma_logit),
                 "vol_threshold": None,
                 "vol_threshold_source": "pending",
             }
@@ -385,6 +396,7 @@ def build_features(
         "tau_source": tau_counts,
         "volatility_reason": reason_counts,
         "vol_threshold": threshold_counts,
+        "trend_unavailable": trend_unavailable,
     }
     return features, stats
 
@@ -393,26 +405,40 @@ def _attach_vol_thresholds(
     features: list[dict[str, Any]],
     spec: Mapping[str, Any],
 ) -> dict[str, int]:
-    """Expanding 90th percentile over strictly earlier decision months only."""
+    """Trailing 30-day 90th percentile over strictly earlier UTC days.
+
+    For a signal at ``t`` the sample is every signal of the cohort with
+    ``t - 30 days <= signal_ts < start_of_utc_day(t)``.  The upper bound excludes
+    the signal's whole UTC day, so no same-day signal (including itself) can
+    enter its own threshold.
+    """
 
     percentile = 100.0 * float(spec["gates"]["vol_percentile"])
-    months = sorted({feature["decision_month"] for feature in features})
-    prior: list[float] = []
-    counts = {"prior_months": 0, "insufficient_prior_months": 0}
-    for month in months:
-        rows = [feature for feature in features if feature["decision_month"] == month]
+    window_seconds = 30 * 86400
+    counts = {"prior_30_days": 0, "insufficient_prior_days": 0}
+    order = sorted(
+        range(len(features)), key=lambda index: features[index]["signal_ts"]
+    )
+    stamps = [int(features[index]["signal_ts"]) for index in order]
+    sigmas = [float(features[index]["sigma_price"]) for index in order]
+    for rank, index in enumerate(order):
+        signal_ts = stamps[rank]
+        day_start = (signal_ts // 86400) * 86400
+        lower = signal_ts - window_seconds
+        low = bisect.bisect_left(stamps, lower)
+        high = bisect.bisect_left(stamps, day_start)
+        sample = sigmas[low:high]
         threshold = (
-            float(np.percentile(np.asarray(prior, dtype=np.float64), percentile))
-            if prior
+            float(np.percentile(np.asarray(sample, dtype=np.float64), percentile))
+            if sample
             else None
         )
-        for feature in rows:
-            feature["vol_threshold"] = threshold
-            feature["vol_threshold_source"] = (
-                "prior_months" if threshold is not None else "insufficient_prior_months"
-            )
-            counts[feature["vol_threshold_source"]] += 1
-        prior.extend(float(feature["sigma_price"]) for feature in rows)
+        feature = features[index]
+        feature["vol_threshold"] = threshold
+        feature["vol_threshold_source"] = (
+            "prior_30_days" if threshold is not None else "insufficient_prior_days"
+        )
+        counts[feature["vol_threshold_source"]] += 1
     return counts
 
 
@@ -514,7 +540,14 @@ def levels_for_delay(
         sigma = float(feature["sigma_price"])
         chase_z = (p_now - price) / sigma if sigma > 0.0 else 0.0
         behavior = wallet_behavior.classify_wallet_behavior(
-            buys=behavior_index["BUY"].get((wallet, token_id), ()),
+            # The classifier distinguishes an exit from a complement buy, so it
+            # must see the wallet's complement-token buys too. Same-token buys
+            # still drive ``added_after_first_buy``; the union only feeds the
+            # ``complement_exit_unmodeled`` reason.
+            buys=(
+                *behavior_index["BUY"].get((wallet, token_id), ()),
+                *behavior_index["BUY"].get((wallet, token_id ^ 1), ()),
+            ),
             sells=behavior_index["SELL"].get((wallet, token_id), ()),
             wallet=wallet,
             token_id=token_id,
@@ -766,6 +799,7 @@ def run_study(
             "tau_source": feature_stats["tau_source"],
             "volatility_reason": feature_stats["volatility_reason"],
             "vol_threshold": feature_stats["vol_threshold"],
+            "trend_unavailable": feature_stats["trend_unavailable"],
         }
     return cohort_blocks, diagnostics
 
@@ -823,7 +857,7 @@ def build_settings(
             "vol_percentile": float(gates["vol_percentile"]),
             "vol_percentile_window_days": int(gates["vol_percentile_window_days"]),
             "applies_to": gates["applies_to"],
-            "estimation_window": "prior_months_only",
+            "estimation_window": "trailing_30_days_strictly_before_the_utc_day",
         },
         "position_policy": {
             "primary": spec["position_policy"]["primary"],
@@ -871,7 +905,12 @@ def assemble_artifact(
         "data": dict(data),
         "settings": dict(settings),
         "cohorts": dict(cohorts),
-        "diagnostics": dict(diagnostics),
+        "diagnostics": {
+            **dict(diagnostics),
+            # Top-level contract flag, not a per-signal ``reason``: the tape has
+            # no bid-ask spread, so the registration disables the term entirely.
+            "order_flow": "disabled_by_registration_missing_spread_source",
+        },
         "provenance": {
             "script": "scripts/copy_trade_volatility_trend.py",
             "code_version": config.code_version(),
@@ -972,8 +1011,8 @@ def render_note(artifact: Mapping[str, Any], *, artifact_bytes: int | None = Non
         )
     lines.append(
         "- Every decision uses prints strictly before the signal; levels are "
-        "fixed at the entry fill; the volatility percentile uses strictly "
-        "earlier decision months only."
+        "fixed at the entry fill; the volatility percentile uses a trailing "
+        "30-day window that ends strictly before the signal's own UTC day."
     )
     lines.append("")
     lines.append("## Design")
@@ -985,8 +1024,9 @@ def render_note(artifact: Mapping[str, Any], *, artifact_bytes: int | None = Non
         f"{volume.get('window_seconds', 0)} s, EWMA lambda "
         f"`{volume.get('ewma_lambda')}`, log-odds clamp "
         f"`{volume.get('logit_clamp')}`. Order-flow term "
-        f"**{'on' if volume.get('order_flow_enabled') else 'off'}** "
-        f"(no spread in the tape: reason `missing_spread`)."
+        f"**{'on' if volume.get('order_flow_enabled') else 'off'}**: the "
+        "order-flow term is disabled by the registration because the tape has "
+        "no bid-ask spread source; it is not evaluated per signal."
     )
     lines.append(
         "- Tau: "
@@ -1005,7 +1045,8 @@ def render_note(artifact: Mapping[str, Any], *, artifact_bytes: int | None = Non
     lines.append(
         f"- Gates (entry only): chase `{gates.get('chase_threshold')}` sigma, "
         f"trend `{gates.get('trend_threshold')}` z, volatility above the "
-        f"`{gates.get('vol_percentile')}` percentile of prior months."
+        f"`{gates.get('vol_percentile')}` percentile of the trailing "
+        f"`{gates.get('vol_percentile_window_days')}` days."
     )
     policy = settings.get("position_policy") or {}
     lines.append(
@@ -1061,7 +1102,8 @@ def render_note(artifact: Mapping[str, Any], *, artifact_bytes: int | None = Non
             )
             + ". Volatility threshold: "
             + ", ".join(
-                f"{name} {int(threshold.get(name, 0)):,}" for name in ("prior_months", "insufficient_prior_months")
+                f"{name} {int(threshold.get(name, 0)):,}"
+                for name in ("prior_30_days", "insufficient_prior_days")
             )
             + "."
         )
@@ -1236,10 +1278,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _display_path(path: Path) -> str:
+    """A deterministic provenance path: repo-relative, else just the name.
+
+    Absolute worktree and temporary paths must never leak into an artifact: they
+    differ per run and would break byte-for-byte reproducibility.
+    """
+
+    candidate = Path(path)
+    try:
+        return candidate.relative_to(ROOT).as_posix()
+    except ValueError:
+        return candidate.name
+
+
 def load_behavior_frame(
     event_frame: Path, wallets: Sequence[str]
 ) -> pl.DataFrame:
-    """One read of the followed wallets' own rows, plus observed match ends."""
+    """One read of the followed wallets' own rows, plus observed match ends.
+
+    The same usability filter the cohort builder applies to the tape is applied
+    here, so the wallet-behavior index and the prepared signal frames agree:
+    a known side and symbol, a non-zero notional and a price inside ``(0, 1)``.
+    Rows are not deduplicated: a repeated print is real tape evidence.
+    """
 
     columns = [
         "wallet",
@@ -1255,6 +1317,10 @@ def load_behavior_frame(
         pl.scan_parquet(event_frame)
         .select(columns)
         .filter(pl.col("wallet").is_in(list(wallets)))
+        .filter(pl.col("side").is_in(["BUY", "SELL"]))
+        .filter(pl.col("token_symbol").is_in(["YES", "NO"]))
+        .filter(pl.col("cost_usd").abs() > 0.0)
+        .filter((pl.col("exec_price") > 0.0) & (pl.col("exec_price") < 1.0))
         .collect()
     )
 
@@ -1266,8 +1332,11 @@ def _warnings(cohort_blocks: Mapping[str, Any]) -> list[str]:
         "the fixed-grid ablation is a representative cell, not the monthly-selection headline",
         "unresolved exits are excluded from net, not zeroed",
         "risk_to_stop with wallet_only has no stop and records invalid_risk",
-        "order-flow and spread terms stay off: the tape has no bid-ask spread",
-        "the volatility percentile uses strictly earlier decision months only",
+        "order-flow and spread terms stay off: the order-flow term is disabled "
+        "by the registration because the tape has no bid-ask spread source; it "
+        "is not evaluated per signal.",
+        "the volatility percentile uses a trailing 30 days that ends strictly "
+        "before the signal's own UTC day",
     ]
     for cohort_id, cohort in cohort_blocks.items():
         for delay_block in cohort["delays"]:
@@ -1318,6 +1387,13 @@ def main(argv: list[str] | None = None) -> int:
             panel_path=args.panel,
             tape_path=Path(config.FOOTBALL_TAPE),
         )
+        for key in (
+            "event_frame_path",
+            "membership_path",
+            "panel_path",
+            "settlement_path",
+        ):
+            data[key] = _display_path(Path(data[key]))
         if args.settlement != Path(config.SETTLEMENT_PATH):
             raise ValueError(
                 "settlement path is fixed by backend.config.SETTLEMENT_PATH "

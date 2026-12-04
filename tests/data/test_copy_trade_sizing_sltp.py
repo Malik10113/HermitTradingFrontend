@@ -1251,6 +1251,26 @@ def test_reentry_opens_only_after_the_position_closes() -> None:
     assert permanent["counters"]["duplicate_position"] == 1
 
 
+def test_reentry_does_not_change_the_missed_close_count() -> None:
+    """A key held once stays out of ``missed_close`` after the position closes."""
+
+    events = [
+        _print(ts=1_001, price=0.50),
+        # A wallet sell after the position has already settled: the key was held,
+        # so this is not a missed close under either position policy.
+        _sell(ts=3_000, price=0.50),
+    ]
+    signals = [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=2_000)]
+
+    reentry = _run(events, signals, position_policy="reentry")
+    permanent = _run(events, signals, position_policy="permanent")
+
+    assert reentry["counters"]["missed_close"] == permanent["counters"]["missed_close"]
+    assert reentry["counters"]["missed_close"] == 0
+    assert reentry["counters"]["filled"] == 1
+    assert permanent["counters"]["filled"] == 1
+
+
 def test_adaptive_wallet_only_exits_on_the_wallet_sell() -> None:
     events = [
         _print(ts=1_001, price=0.50, cost=100_000.0),

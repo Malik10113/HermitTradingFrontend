@@ -72,12 +72,23 @@ def estimate_volatility(
     spec: VolatilitySpec,
 ) -> VolatilityEstimate:
     window_start = signal_ts - spec.window_seconds
-    used = [
+    window = [
         (t, p)
         for t, p in zip(times, prices)
         # Strictly before the signal: a print at ``signal_ts`` is not usable.
         if window_start <= t < signal_ts
     ]
+    # The tape prints many trades inside the same second. One second is one
+    # observation, keeping the last print of that second, so a same-second pair
+    # is not read as a near-zero time step (a ``1e-9``-minute floor inflated the
+    # variance by ~1e9). ``observations`` counts collapsed points, not raw
+    # prints.
+    used: list[tuple[int, float]] = []
+    for t, p in window:
+        if used and used[-1][0] == t:
+            used[-1] = (t, p)
+        else:
+            used.append((t, p))
     observations = len(used)
 
     var_per_min = 0.0
@@ -90,7 +101,9 @@ def estimate_volatility(
             prev_ts = used[index - 1][0]
             curr_ts = used[index][0]
             d_logit = logits[index] - logits[index - 1]
-            dt_min = max((curr_ts - prev_ts) / 60.0, 1e-9)
+            # Collapsed timestamps are distinct whole seconds, so the step is at
+            # least 1/60 minute; never floor at a near-zero epsilon.
+            dt_min = max((curr_ts - prev_ts) / 60.0, 1.0 / 60.0)
             variance = d_logit * d_logit / dt_min
             weight = spec.ewma_lambda ** ((last_ts - curr_ts) / 60.0)
             weighted_sum += weight * variance

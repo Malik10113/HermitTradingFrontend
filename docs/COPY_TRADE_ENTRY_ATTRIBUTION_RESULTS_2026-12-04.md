@@ -5,7 +5,7 @@
 > unavailable in the tape and stay `null`; every money figure is **excluding fees**.
 
 Study: `docs/copy_trade_entry_attribution_preregistration_2026-12-04.json`
-(`sha256:ea6f2df25c19c881ea3340d5a7a20f787a5bc4018ee15e23bc8890e84378809a`).
+(`sha256:c8190d4a3b76670aa5da68262bd3304f64a5f746a9efbc12f2c38fc735ff3206`).
 Runner: `scripts/copy_trade_entry_attribution.py`.
 Artifacts: `var/factors/copy_trade_entry_attribution.json`,
 `var/factors/copy_trade_entry_attribution_trades.parquet` and the generated note
@@ -28,7 +28,10 @@ The new wallet-performance features are **expanding-window and point-in-time**:
 - minimum 20 settled lots and shrinkage `n·ROI/(n+20)` toward zero;
 - settlement ROI marks buy lots to settlement; sell-to-settlement edge is a separate metric so
   the two are never blended;
-- the observed match end and resolution timestamps are **labels only**, never feature values.
+- average holding is the **first-sell** holding of closed lots (`sell_ts − buy_ts`), and is
+  `null` when a lot was not sold; it is never derived from a resolution timestamp;
+- the current trade's observed match end and resolution timestamp are **never feature values**;
+  a *past* lot's resolution timestamp is used only as the `resolved_ts <= t` availability gate.
 
 Frozen reference execution: Conservative profile, `wallet_only` fill model, fixed-stake sizing,
 permanent position policy, delays `0, 1, 5, 10, 15, 20, 30` seconds. The study is deliberately
@@ -66,15 +69,23 @@ subset wins **55.3 %** of trades but has a mean win of **+$12.08** against a mea
 **−$19.08**. The wallet-sell subset wins only **43.6 %** but has a mean win of **+$11.68**
 against a mean loss of **−$6.61**.
 
+The primary-exit split above is the benchmark convention: 109 of the 10,597 trades are partial
+exits whose primary kind is `wallet_sell` and whose remainder settles. The artifact therefore
+also records a raw **leg** decomposition at 30 s: the settlement leg is −$10,009.26 across
+7,002 legs (6,893 full settlement + 109 remainders) and the wallet-sell leg is +$2,971.48 across
+3,701 legs; the legs sum to the −$7,037.78 gross total before −$553.47 of Conservative
+slippage. The primary-kind net totals (−$12,642.52 / +$5,051.27) remain the comparable
+benchmark figures.
+
 ## 4. Entry-price deterioration does not separate winners monotonically
 
 Cohort A, 30 s, deciles of `logit(copy entry) − logit(wallet signal)`; decile 1 is the copy
-paying the least relative to the wallet, decile 10 the most. Unresolved rows keep a decile but
-contribute only counts.
+paying the least relative to the wallet, decile 10 the most. Unresolved rows keep a decile and
+contribute to counts and feature means, but are excluded from PnL and win rate.
 
 | Decile | n | Median logit Δ | Settlement net | Wallet-sell net | Total net | Settlement win rate | Mean shrunk wallet ROI |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1,060 | −0.248 | −$383.03 | +$75.26 | −$307.77 | 0.479 | 0.13 |
+| 1 | 1,060 | −0.215 | −$383.03 | +$75.26 | −$307.77 | 0.479 | 0.13 |
 | 2 | 1,060 | −0.039 | −$3,077.27 | +$1,039.98 | −$2,037.29 | 0.528 | 0.08 |
 | 3 | 1,060 | +0.004 | −$1,536.91 | +$1,006.67 | −$530.24 | 0.527 | 0.08 |
 | 4 | 1,059 | +0.004 | +$2,587.92 | +$435.55 | +$3,023.47 | 0.550 | 0.08 |
@@ -82,13 +93,14 @@ contribute only counts.
 | 6 | 1,060 | +0.006 | −$2,750.87 | +$42.38 | −$2,708.49 | 0.585 | 0.07 |
 | 7 | 1,059 | +0.035 | −$2,021.02 | −$580.28 | −$2,601.30 | 0.544 | 0.08 |
 | 8 | 1,060 | +0.058 | −$1,798.23 | +$688.54 | −$1,109.69 | 0.558 | 0.07 |
-| 9 | 1,060 | +0.143 | +$819.21 | +$44.85 | +$864.06 | 0.609 | 0.11 |
-| 10 | 1,059 | +0.925 | −$42.92 | −$135.12 | −$178.03 | 0.667 | 0.21 |
+| 9 | 1,060 | +0.155 | +$819.21 | +$44.85 | +$864.06 | 0.609 | 0.11 |
+| 10 | 1,059 | +0.875 | −$42.92 | −$135.12 | −$178.03 | 0.667 | 0.21 |
 
 There is **no monotone relationship**. The loss is not concentrated in the decile that paid the
 most: decile 10 is roughly flat, decile 9 is positive, and deciles 2–8 carry the drawdown
 (their settlement net sums to −$13,035.79, more than the whole settlement loss because deciles
-4 and 9 are positive). Median entry deterioration is small — **+23.6 bps** and **+0.005 logit** —
+4 and 9 are positive). The overall median entry deterioration is small — **+23.6 bps** and
+**+0.005 logit** —
 so the typical copied trade is not badly late; the mean is pulled to +2,211 bps by a tail of
 low-price signals where a small absolute move is a large percentage move. This is why the logit
 scale is the primary measure and the bps decile is only a sensitivity view.
@@ -121,15 +133,16 @@ Cohort A, 30 s, bucketed by the expanding-window shrunk settlement ROI at the si
 |---|---:|---:|---:|---:|---:|
 | insufficient history | 4 | −$0.95 | $0.00 | −$0.95 | 0.50 |
 | negative | 533 | −$55.33 | −$0.89 | −$56.22 | 0.48 |
-| 0–10 % | 6,788 | −$998.48 | +$1,385.76 | +$387.28 | 0.51 |
-| 10–25 % | 2,393 | −$10,394.16 | +$3,597.28 | −$6,796.88 | 0.52 |
-| ≥ 25 % | 879 | −$1,193.61 | +$69.13 | −$1,124.49 | 0.48 |
+| 0–10 % | 6,827 | −$875.70 | +$1,421.22 | +$545.52 | 0.52 |
+| 10–25 % | 2,412 | −$9,850.31 | +$3,614.74 | −$6,235.57 | 0.53 |
+| ≥ 25 % | 821 | −$1,860.25 | +$16.21 | −$1,844.04 | 0.47 |
 
-Feature coverage is 99.96 % (only 4 of 10,597 filled trades lack 20 settled lots). The
-10–25 % bucket contains the largest loss; the ≥ 25 % bucket is also negative. A high historical
-settlement ROI did **not** select better copied trades in this cut. This is a descriptive
-result, not a rejection of the metric: the buckets are coarse, the history is marked to
-settlement, and the sample is one execution configuration.
+The bucket uses the shrunk ROI (`n·ROI/(n+20)`), not the raw ROI. Feature coverage is 99.96 %
+(only 4 of 10,597 filled trades lack 20 settled lots). The 10–25 % bucket contains the largest
+loss; the ≥ 25 % bucket is also negative. A high historical settlement ROI did **not** select
+better copied trades in this cut. This is a descriptive result, not a rejection of the metric:
+the buckets are coarse, the history is marked to settlement, and the sample is one execution
+configuration.
 
 ## 7. League and market concentration
 

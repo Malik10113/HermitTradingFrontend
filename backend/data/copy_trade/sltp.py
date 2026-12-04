@@ -300,6 +300,10 @@ def simulate(
     market_used: dict[int, float] = {}
     token_used: dict[tuple[str, int], float] = {}
     seen: set[tuple[str, int]] = set()
+    # ``seen`` is the duplicate guard and is released on a re-entry policy;
+    # ``ever_seen`` is the historical "ever held" set the missed-close counter
+    # needs, so a re-entered key stays out of ``missed_close`` either way.
+    ever_seen: set[tuple[str, int]] = set()
     open_heap: list[tuple[int, int, int]] = []
     sequence = 0
     signal_keys: set[tuple[str, int]] = set()
@@ -574,6 +578,7 @@ def simulate(
             )
 
         seen.add(key)
+        ever_seen.add(key)
         counters["filled"] += 1
         counters[resolved["exit_kind"]] = counters.get(resolved["exit_kind"], 0) + 1
         if resolved["shares_unresolved"] > 1e-9 and resolved["exit_kind"] != "unresolved":
@@ -599,7 +604,7 @@ def simulate(
         sequence += 1
         heapq.heappush(open_heap, (int(resolved["exit_ts"]), sequence, trade_index))
 
-    counters["missed_close"] = _missed_close_count(sells, seen, signal_keys)
+    counters["missed_close"] = _missed_close_count(sells, ever_seen, signal_keys)
     if adaptive is not None:
         counters.update(gate_counters)
 
@@ -939,10 +944,12 @@ def _count_cap_skip(
 
 def _missed_close_count(
     sells: model.SellIndex,
-    seen: set[tuple[str, int]],
+    ever_seen: set[tuple[str, int]],
     signal_keys: set[tuple[str, int]] | None = None,
 ) -> int:
-    return int(sells.missed_close_count(seen, signal_keys))
+    """Count sells in tokens the copy never held, historically."""
+
+    return int(sells.missed_close_count(ever_seen, signal_keys))
 
 
 # ---------------------------------------------------------------------------

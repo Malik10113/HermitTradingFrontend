@@ -420,28 +420,169 @@ def test_future_sell_never_becomes_sold_before_entry(script, frozen):
     assert summary["kinds"]["sold_before_entry"] == 0
 
 
-def test_first_month_has_no_volatility_threshold(script, frozen, fixed_registration):
-    spec, digest = frozen
-    events = _base_events()
+def test_vol_threshold_is_trailing_30_days_and_excludes_same_day(script, frozen):
+    spec, _digest = frozen
+    # 2025-01-05 12:00Z and 2025-01-25 12:00Z: same decision month, 20 days apart.
+    first = 1_736_078_400
+    second = 1_737_806_400
+    third = second + 3_600  # same UTC day as the second signal
+    events = [
+        _print(ts=first - 120, price=0.48),
+        _print(ts=first - 60, price=0.50),
+        _print(ts=second - 120, price=0.60),
+        _print(ts=second - 60, price=0.70),
+        _print(ts=third - 120, price=0.70),
+        _print(ts=third - 60, price=0.71),
+    ]
     signals = [
-        _signal(ts=1_000, price=0.50, month="2025-01", resolved_ts=3_000),
-        _signal(ts=2_000, price=0.53, month="2025-02", resolved_ts=4_000),
+        _signal(ts=first, price=0.50, month="2025-01", resolved_ts=first + 60),
+        _signal(ts=second, price=0.70, month="2025-01", resolved_ts=second + 60),
+        _signal(ts=third, price=0.71, month="2025-01", resolved_ts=third + 60),
     ]
     cohort = _cohort(script, events, signals)
-    prepared = _behavior_frame(_prepare(events, signals)[3])
     features, stats = script.build_features(cohort, actual_end={}, spec=spec)
+
+    assert features[0]["signal_ts"] == first
     assert features[0]["vol_threshold"] is None
-    assert features[0]["vol_threshold_source"] == "insufficient_prior_months"
-    assert features[1]["vol_threshold"] is not None
-    assert stats["vol_threshold"]["insufficient_prior_months"] == 1
-    assert stats["vol_threshold"]["prior_months"] == 1
-    blocks, diagnostics = _study(script, spec, cohort, prepared, fixed_registration[0], delays=(10,))
-    delay = blocks["A"]["delays"][0]
-    # No first-month signal may be skipped by the volatility-regime gate.
-    assert delay["gate_counts"]["full"].get("vol_regime", 0) == 0
-    artifact = _artifact(script, spec, digest, blocks, diagnostics, fixed_registration[0])
-    rendered = script.render_note(artifact)
-    assert "insufficient_prior_months 1" in rendered
+    assert features[0]["vol_threshold_source"] == "insufficient_prior_days"
+    # A same-month signal 20 days earlier is inside the trailing 30-day window.
+    assert features[1]["vol_threshold"] == pytest.approx(features[0]["sigma_price"])
+    assert features[1]["vol_threshold_source"] == "prior_30_days"
+    # The third signal shares the second's UTC day, so only the first counts.
+    assert features[2]["vol_threshold"] == pytest.approx(features[0]["sigma_price"])
+    assert features[2]["vol_threshold"] != pytest.approx(features[1]["sigma_price"])
+    assert stats["vol_threshold"] == {
+        "prior_30_days": 2,
+        "insufficient_prior_days": 1,
+    }
+    # No prior 30 days means no threshold, so the gate is disabled, not zero.
+    assert (
+        script.adaptive_spec(spec, vol_threshold=features[0]["vol_threshold"])
+        .vol_percentile
+        is None
+    )
+
+
+def test_vol_threshold_window_edges(script, frozen):
+    spec, _digest = frozen
+    first = 1_736_078_400
+    day = 86_400
+    for gap, expected in ((30 * day, "prior_30_days"), (31 * day, "insufficient_prior_days")):
+        later = first + gap
+        events = [
+            _print(ts=first - 120, price=0.48),
+            _print(ts=first - 60, price=0.50),
+            _print(ts=later - 120, price=0.55),
+            _print(ts=later - 60, price=0.60),
+        ]
+        signals = [
+            _signal(ts=first, price=0.50, month="2025-01", resolved_ts=first + 60),
+            _signal(ts=later, price=0.60, month="2025-02", resolved_ts=later + 60),
+        ]
+        cohort = _cohort(script, events, signals)
+        features, _stats = script.build_features(cohort, actual_end={}, spec=spec)
+        # The lower bound is inclusive at exactly 30 days and empty at 31.
+        assert features[1]["vol_threshold_source"] == expected
+        if expected == "prior_30_days":
+            assert features[1]["vol_threshold"] == pytest.approx(
+                features[0]["sigma_price"]
+            )
+        else:
+            assert features[1]["vol_threshold"] is None
+
+
+def test_complement_buy_is_counted_and_never_a_filter(script, frozen):
+    spec, _digest = frozen
+    events = [
+        _print(ts=700, price=0.48),
+        _print(ts=900, price=0.50),
+        _print(ts=1_001, price=0.50),
+        # The wallet buys the complement (NO) inside the delay.
+        _print(ts=1_005, price=0.45, token="NO", cost=50.0, wallet=WALLET),
+    ]
+    signals = [_signal(ts=1_000, price=0.50, window_end=1_500, resolved_ts=3_000)]
+    cohort = _cohort(script, events, signals)
+    prepared = _behavior_frame(_prepare(events, signals)[3])
+    features, _stats = script.build_features(cohort, actual_end={}, spec=spec)
+    behavior = script.build_behavior_index(
+        prepared,
+        {str(row["condition_id"]): int(row["condition_code"])
+         for row in cohort.signals.select("condition_id", "condition_code").unique().iter_rows(named=True)},
+        wallets=[WALLET],
+    )
+    levels, summary = script.levels_for_delay(cohort, features, behavior, 10, spec=spec)
+
+    assert summary["kinds"]["complement_exit_unmodeled"] == 1
+    assert summary["kinds"]["no_sell"] == 1
+    assert levels["full"][0].skip_reason is None
+    assert levels["wallet"][0].skip_reason is None
+
+
+def test_trend_unavailable_is_recorded(script, frozen, fixed_registration):
+    spec, _digest = frozen
+    fixed_spec = fixed_registration[0]
+    events = [
+        # Two minute buckets but a flat price: sigma_logit is zero.
+        _print(ts=700, price=0.40, cond="cond-1"),
+        _print(ts=900, price=0.40, cond="cond-1"),
+        # A single minute bucket is also unavailable.
+        _print(ts=1_700, price=0.40, cond="cond-2"),
+        _print(ts=1_710, price=0.60, cond="cond-2"),
+    ]
+    signals = [
+        _signal(ts=1_000, price=0.40, cond="cond-1", resolved_ts=3_000),
+        _signal(ts=2_000, price=0.60, cond="cond-2", resolved_ts=4_000),
+    ]
+    cohort = _cohort(script, events, signals)
+    features, stats = script.build_features(cohort, actual_end={}, spec=spec)
+
+    assert [feature["trend_available"] for feature in features] == [False, False]
+    assert [feature["trend_z"] for feature in features] == [0.0, 0.0]
+    assert stats["trend_unavailable"] == 2
+
+    prepared = _behavior_frame(_prepare(events, signals)[3])
+    blocks, diagnostics = _study(
+        script, spec, cohort, prepared, fixed_spec, delays=(10,)
+    )
+    assert blocks["A"]["features"]["trend_unavailable"] == 2
+    assert diagnostics["A"]["trend_unavailable"] == 2
+    assert blocks["A"]["delays"][0]["delay_seconds"] == 10
+
+
+def test_behavior_frame_applies_the_prepared_event_filter(script, tmp_path):
+    frame = pl.DataFrame(
+        [
+            _print(ts=700, price=0.48, wallet=WALLET),
+            {
+                **_print(ts=701, price=0.48, wallet=WALLET),
+                "exec_price": 0.0,
+            },
+            {**_print(ts=702, price=0.48, wallet=WALLET), "side": "MINT"},
+            {
+                **_print(ts=703, price=0.48, wallet=WALLET),
+                "token_symbol": "MAYBE",
+            },
+            {**_print(ts=704, price=0.48, wallet=WALLET), "cost_usd": 0.0},
+            {**_print(ts=705, price=0.48), "wallet": "0x" + "33" * 20},
+        ],
+        schema=EVENT_SCHEMA,
+    ).with_columns(
+        pl.lit(None, dtype=pl.Datetime("us", "UTC")).alias("actual_end_utc")
+    )
+    path = tmp_path / "events.parquet"
+    frame.write_parquet(path)
+
+    behaviour = script.load_behavior_frame(path, [WALLET])
+
+    prepared = model.prepare_events(frame).filter(
+        pl.col("wallet").is_in([WALLET])
+    )
+    assert sorted(behaviour["timestamp"].to_list()) == sorted(
+        prepared["timestamp"].to_list()
+    )
+    assert behaviour.height == 1
+    assert behaviour["timestamp"].to_list() == [700]
+    assert "actual_end_utc" in behaviour.columns
 
 
 # ---------------------------------------------------------------------------
@@ -538,3 +679,57 @@ def test_worker_and_sequential_runs_are_identical(script, frozen, fixed_registra
     assert [block["delay_seconds"] for block in parallel[0]["A"]["delays"]] == list(
         delays
     )
+
+
+# ---------------------------------------------------------------------------
+# Contract wording and provenance
+# ---------------------------------------------------------------------------
+
+
+def test_order_flow_is_disabled_by_registration_not_per_signal(
+    script, frozen, fixed_registration
+):
+    spec, digest = frozen
+    events = _base_events()
+    signals = _base_signals()
+    cohort = _cohort(script, events, signals)
+    prepared = _behavior_frame(_prepare(events, signals)[3])
+    blocks, diagnostics = _study(
+        script, spec, cohort, prepared, fixed_registration[0], delays=(10,)
+    )
+    artifact = _artifact(
+        script, spec, digest, blocks, diagnostics, fixed_registration[0]
+    )
+
+    assert (
+        artifact["diagnostics"]["order_flow"]
+        == "disabled_by_registration_missing_spread_source"
+    )
+    # The flag is top-level: no per-signal reason is invented.
+    assert "order_flow" not in diagnostics["A"]
+    note = script.render_note(artifact)
+    assert (
+        "the order-flow term is disabled by the registration because the tape "
+        "has no bid-ask spread source; it is not evaluated per signal"
+    ) in note
+    assert "reason `missing_spread`" not in note
+    assert any(
+        "not evaluated per signal" in warning
+        for warning in script._warnings(blocks)
+    )
+
+
+def test_provenance_paths_are_deterministic(script, tmp_path):
+    assert script._display_path(script.ROOT / "docs" / "x.json") == "docs/x.json"
+    recorded = {
+        "event_frame_path": script._display_path(tmp_path / "events.parquet"),
+        "membership_path": script._display_path(tmp_path / "membership.json"),
+        "panel_path": script._display_path(tmp_path / "panel.parquet"),
+        "settlement_path": script._display_path(script.ROOT / "var" / "s.parquet"),
+    }
+    assert recorded["event_frame_path"] == "events.parquet"
+    assert recorded["settlement_path"] == "var/s.parquet"
+    for value in recorded.values():
+        assert "/worktree/" not in value
+        assert "/tmp/" not in value
+        assert not value.startswith("/")

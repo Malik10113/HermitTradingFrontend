@@ -220,6 +220,34 @@ def test_identical_inputs_produce_identical_results() -> None:
     assert first == second
 
 
+def test_same_second_prints_do_not_explode() -> None:
+    t0 = SIGNAL_TS - 120
+    # Two prints in the same second: only the last one is used, so the step from
+    # the previous second is one minute long, never a 1e-9-minute epsilon.
+    collapsed = estimate(
+        times=[t0, t0 + 60], prices=[0.50, 0.90]
+    )
+    result = estimate(
+        times=[t0, t0 + 60, t0 + 60],
+        prices=[0.50, 0.50, 0.90],
+    )
+
+    assert math.isfinite(result.sigma_logit)
+    assert result.sigma_logit < 10.0
+    assert result.observations == 2
+    # The earlier same-second print is dropped in favour of the last one.
+    assert result == collapsed
+    assert result.sigma_logit == pytest.approx(abs(math.log(0.9 / 0.1)))
+
+    # A burst of same-second prints still yields one observation for that second.
+    burst_times = [t0, *([t0 + 60] * 50)]
+    burst_prices = [0.50, *[0.50] * 49, 0.90]
+    burst = estimate(times=burst_times, prices=burst_prices)
+    assert burst.observations == 2
+    assert burst.sigma_logit == pytest.approx(result.sigma_logit)
+    assert burst.sigma_logit < 10.0
+
+
 def test_realised_component_is_zero_for_flat_prints() -> None:
     times = [SIGNAL_TS - 120, SIGNAL_TS - 60, SIGNAL_TS - 30]
     prices = [0.4, 0.4, 0.4]

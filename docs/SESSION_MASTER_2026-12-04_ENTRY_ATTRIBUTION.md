@@ -32,6 +32,7 @@ entry filters, holding policy) are explicitly out of scope and need their own re
 | `a5c27dc` | results note + changelog |
 | `9d2ec37` | review fixes: first-sell holding, partial-exit legs, shrunk ROI bucket, medians, fail-closed join, tests |
 | `555a468` | review 2 fixes: admit negative-cost SELL rows, gate holding at resolution, settlement/wallet-sell win rates, unresolved shares |
+| `bec8c6c` | review 3 polish: per-exit win rates in the delay table; Cohort B rounding |
 
 ## Decisions
 
@@ -63,7 +64,7 @@ entry filters, holding policy) are explicitly out of scope and need their own re
   per share, positive for 71.7 %; first-sell holding 10.98 h mean / 3.82 h median.
 - Settlement win rate 55.3 % with mean win +$12.08 vs mean loss −$19.08; wallet-sell win rate
   43.6 % with +$11.68 vs −$6.61. Payoff asymmetry, not hit rate, explains the drag.
-- Cohort B (hindsight) 30 s: +$618.74; settlement −$146.63, wallet-sell +$765.37.
+- Cohort B (hindsight) 30 s: +$618.73; settlement −$146.63, wallet-sell +$765.37.
 
 ## Review
 
@@ -82,7 +83,15 @@ rows; holding also lacked a sell-before-resolution guard; settlement win rate wa
 artifact; unresolved remainders were invisible; even-median untested. Fixed in `555a468`:
 `abs(cost_usd)` for sells, holding only when `sell_ts <= resolved_ts`, settlement and
 wallet-sell win rates, `shares_unresolved` + unresolved-remainder counters, even-median and
-negative-sell tests. Review 3 verdict: _pending_.
+negative-sell tests.
+
+Clean-context review 3 (final): **PASS** — per-exit win rates now stored in the delay table,
+the note's per-kind columns match the method text, and the 30 s benchmark is unchanged.
+Accepted risks (minor/nit, not fixed): the league table keeps a blended win rate; sell shares
+are `abs(cost_usd)/exec_price` rather than the tape's `token_amount` (only material for
+cents-rounded micro-sells); real-tape byte determinism is checked manually (two 85,057-row runs)
+but not by a unit test; no partial settlement remainder exists in this data, so that
+`exit_legs` branch is only synthetically tested.
 
 ## Open questions / next steps
 

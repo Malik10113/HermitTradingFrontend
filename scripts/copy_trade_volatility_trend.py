@@ -18,7 +18,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import bisect
 import importlib.util
 import json
 import math
@@ -416,7 +415,8 @@ def _attach_vol_thresholds(
     sample is every signal of the cohort with
     ``t - N days <= signal_ts < start_of_utc_day(t)``.  The upper bound excludes
     the signal's whole UTC day, so no same-day signal (including itself) can
-    enter its own threshold.
+    enter its own threshold.  The percentile is computed once per UTC day and
+    shared by every signal in that day.
     """
 
     percentile = 100.0 * float(spec["gates"]["vol_percentile"])
@@ -427,26 +427,37 @@ def _attach_vol_thresholds(
     order = sorted(
         range(len(features)), key=lambda index: features[index]["signal_ts"]
     )
-    stamps = [int(features[index]["signal_ts"]) for index in order]
-    sigmas = [float(features[index]["sigma_price"]) for index in order]
-    for rank, index in enumerate(order):
-        signal_ts = stamps[rank]
+    # Bucket the features once by UTC day; every signal in a day shares the
+    # threshold computed from the days strictly before it.
+    buckets: dict[int, list[int]] = {}
+    for index in order:
+        signal_ts = int(features[index]["signal_ts"])
         day_start = (signal_ts // 86400) * 86400
-        lower = signal_ts - window_seconds
-        low = bisect.bisect_left(stamps, lower)
-        high = bisect.bisect_left(stamps, day_start)
-        sample = sigmas[low:high]
-        threshold = (
-            float(np.percentile(np.asarray(sample, dtype=np.float64), percentile))
-            if sample
-            else None
-        )
-        feature = features[index]
-        feature["vol_threshold"] = threshold
-        feature["vol_threshold_source"] = (
-            source if threshold is not None else "insufficient_prior_days"
-        )
-        counts[feature["vol_threshold_source"]] += 1
+        buckets.setdefault(day_start, []).append(index)
+    # Rolling list of ``(day_start, sigmas)`` for earlier days still inside the
+    # window.  Each day enters and leaves the sample at most once.
+    rolling: list[tuple[int, list[float]]] = []
+    for day_start in sorted(buckets):
+        cutoff = day_start - window_seconds
+        while rolling and rolling[0][0] < cutoff:
+            rolling.pop(0)
+        if rolling:
+            sample = np.asarray(
+                [sigma for _bucket_day, sigmas in rolling for sigma in sigmas],
+                dtype=np.float64,
+            )
+            threshold: float | None = float(np.percentile(sample, percentile))
+        else:
+            threshold = None
+        source_key = source if threshold is not None else "insufficient_prior_days"
+        indices = buckets[day_start]
+        day_sigmas = [float(features[index]["sigma_price"]) for index in indices]
+        for index in indices:
+            feature = features[index]
+            feature["vol_threshold"] = threshold
+            feature["vol_threshold_source"] = source_key
+            counts[source_key] += 1
+        rolling.append((day_start, day_sigmas))
     return counts
 
 

@@ -86,6 +86,7 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "exit_kind",
     "shares_sold",
     "shares_settled",
+    "shares_unresolved",
     "remainder_kind",
     "partial_exit",
     "wallet_leg_gross_usd",
@@ -137,6 +138,7 @@ TRADE_SCHEMA: dict[str, pl.DataType] = {
     "exit_kind": pl.String,
     "shares_sold": pl.Float64,
     "shares_settled": pl.Float64,
+    "shares_unresolved": pl.Float64,
     "remainder_kind": pl.String,
     "partial_exit": pl.Boolean,
     "wallet_leg_gross_usd": pl.Float64,
@@ -616,6 +618,7 @@ def build_trade_row(
         "exit_kind": _exit_kind(trade["exit_kind"]),
         "shares_sold": float(trade["shares_sold"]),
         "shares_settled": float(trade["shares_settled"]),
+        "shares_unresolved": float(trade.get("shares_unresolved") or 0.0),
         "remainder_kind": (
             None if trade.get("remainder_kind") is None else str(trade["remainder_kind"])
         ),
@@ -819,6 +822,32 @@ def _median(values: Iterable[Any]) -> float | None:
     return (numbers[middle - 1] + numbers[middle]) / 2.0
 
 
+def _win_rate(values: Iterable[Any]) -> float | None:
+    """Share of finite nets strictly above zero; ``None`` when there are none."""
+
+    nets = _finite(values)
+    if not nets:
+        return None
+    return sum(1 for net in nets if net > 0.0) / len(nets)
+
+
+def _exit_win_rates(rows: Sequence[Mapping[str, Any]]) -> dict[str, float | None]:
+    """Win rate per resolved exit kind, so settlement is never blended with sells."""
+
+    return {
+        "settlement_win_rate": _win_rate(
+            row["net_pnl_excl_fees_usd"]
+            for row in rows
+            if row["exit_kind"] == "settlement"
+        ),
+        "wallet_sell_win_rate": _win_rate(
+            row["net_pnl_excl_fees_usd"]
+            for row in rows
+            if row["exit_kind"] == "wallet_sell"
+        ),
+    }
+
+
 def _summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return attribution.summarise_rows(rows)
 
@@ -878,6 +907,14 @@ def exit_legs(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "unresolved_trades": sum(
             1 for row in rows if row["exit_kind"] == "unresolved"
         ),
+        # A partial exit keeps its trigger kind while its remainder is
+        # unresolved: those trades are invisible to ``unresolved_trades``.
+        "unresolved_remainder_trades": sum(
+            1 for row in rows if row.get("remainder_kind") == "unresolved"
+        ),
+        "unresolved_shares": math.fsum(
+            _finite(row.get("shares_unresolved") for row in rows)
+        ),
     }
 
 
@@ -909,6 +946,7 @@ def deterioration_deciles(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, A
                 "wallet_roi_coverage": (
                     None if not subset else len(rois) / len(subset)
                 ),
+                **_exit_win_rates(subset),
             }
         )
         out.append(summary)
@@ -928,10 +966,14 @@ def entry_price_buckets(
     buckets: list[dict[str, Any]] = []
     for label in labels:
         subset = [row for row in rows if row["entry_price_bucket"] == label]
-        buckets.append({"bucket": label, **_summary(subset)})
+        buckets.append(
+            {"bucket": label, **_summary(subset), **_exit_win_rates(subset)}
+        )
     if any(row["entry_price_bucket"] == "unknown" for row in rows):
         subset = [row for row in rows if row["entry_price_bucket"] == "unknown"]
-        buckets.append({"bucket": "unknown", **_summary(subset)})
+        buckets.append(
+            {"bucket": "unknown", **_summary(subset), **_exit_win_rates(subset)}
+        )
     return {"edges": [float(value) for value in edges], "buckets": buckets}
 
 
@@ -943,7 +985,9 @@ def wallet_history_buckets(
     out: list[dict[str, Any]] = []
     for label in WALLET_HISTORY_BUCKET_ORDER:
         subset = [row for row in rows if row["wallet_roi_bucket"] == label]
-        out.append({"bucket": label, **_summary(subset)})
+        out.append(
+            {"bucket": label, **_summary(subset), **_exit_win_rates(subset)}
+        )
     return out
 
 
@@ -1019,6 +1063,24 @@ def feature_availability(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "wallet_settlement_roi": {
             "non_null": sum(
                 row["wallet_settlement_roi"] is not None for row in rows
+            ),
+            "total": total,
+        },
+        "wallet_sell_edge_per_share": {
+            "non_null": sum(
+                row["wallet_sell_edge_per_share"] is not None for row in rows
+            ),
+            "total": total,
+        },
+        "wallet_avg_holding_seconds": {
+            "non_null": sum(
+                row["wallet_avg_holding_seconds"] is not None for row in rows
+            ),
+            "total": total,
+        },
+        "wallet_sell_count": {
+            "non_null": sum(
+                row["wallet_sell_count"] is not None for row in rows
             ),
             "total": total,
         },
@@ -1301,16 +1363,20 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "- Wallet history is expanding-window and point-in-time: only lots whose",
         "  outcome was available at `resolved_ts <= signal_ts` enter a signal's",
         "  history. There is no fixed lookback and no full-sample fit.",
+        "- A SELL print is a negative cash flow in the tape, so shares are",
+        "  `abs(cost_usd) / exec_price`; an exit is never dropped for its sign.",
         "- Fees are unavailable in the tape, so every net figure excludes fees and",
         "  `fees_usd` stays `null`.",
         "- No scheduled match-end source exists, so `time_to_scheduled_end_s` stays",
         "  `null` with reason `no_scheduled_end_source`. The current trade's",
         "  observed end/resolution is never a feature; past lots are gated only by",
         "  `resolved_ts <= signal_ts`; holding time uses the first strictly later",
-        "  sell and is `null` when no lot was sold.",
+        "  sell only when it printed by the lot's `resolved_ts`, and is `null`",
+        "  otherwise.",
         "- Unresolved positions keep a deterioration decile and contribute to counts",
         "  and feature means, but are excluded from PnL and win rate; they are never",
-        "  zeroed into net.",
+        "  zeroed into net. Win rates are reported overall and per resolved exit",
+        "  kind, so a settlement win rate is never a wallet-sell win rate.",
         "- `exit_mix` groups by primary exit kind; `exit_legs` decomposes raw gross",
         "  wallet-sell and settlement legs so partial exits are recoverable (before",
         "  profile slippage).",
@@ -1365,7 +1431,9 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                         "Decile",
                         "n",
                         "Unresolved",
-                        "Win rate",
+                        "Win rate (all resolved)",
+                        "Settlement win rate",
+                        "Wallet-sell win rate",
                         "Net (USD)",
                         "Mean bps",
                         "Mean logit",
@@ -1377,6 +1445,8 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                             row["n"],
                             row["unresolved_n"],
                             row["win_rate"],
+                            row["settlement_win_rate"],
+                            row["wallet_sell_win_rate"],
                             row["total_net_usd"],
                             row["mean_deterioration_bps"],
                             row["mean_logit_change"],
@@ -1576,14 +1646,18 @@ def run(args: argparse.Namespace) -> int:
         "the wallet's signal price.",
         "Wallet history is expanding-window and point-in-time: "
         "resolved_ts <= signal_ts, no fixed lookback; holding uses the first "
-        "strictly later sell and is null when no lot was sold.",
+        "strictly later sell printed by the lot's resolved_ts and is null "
+        "otherwise.",
+        "A SELL print is a negative cash flow in the tape, so sell shares are "
+        "abs(cost_usd) / exec_price and an exit is never dropped for its sign.",
         "Trailing 60-minute token volume uses signal_ts-3600 <= t < signal_ts.",
         "Fees are unavailable; net is gross minus slippage and excludes fees.",
         "Scheduled match end is unavailable; time_to_scheduled_end_s is null.",
         "The current trade's observed end/resolution is never a feature; past lots "
         "are gated only by resolved_ts <= signal_ts.",
         "Unresolved positions keep a deterioration decile and contribute to counts "
-        "and feature means, but are excluded from PnL and win rate, never zeroed.",
+        "and feature means, but are excluded from PnL and win rate, never zeroed. "
+        "Win rates are reported overall and per resolved exit kind.",
         "exit_mix groups by primary exit kind; exit_legs decomposes raw gross "
         "wallet-sell and settlement legs before profile slippage.",
         "Cohort B is a hindsight set, not a tradeable selector.",

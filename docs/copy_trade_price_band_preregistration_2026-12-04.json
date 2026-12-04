@@ -1,0 +1,231 @@
+{
+  "schema": "copy_trade_price_band_preregistration_v1",
+  "id": "copy-trade-price-band-2026-12-04",
+  "registered_utc": "2026-12-04",
+  "status": "research variant requested by the owner; not a verdict, profitability claim or tradeable strategy",
+  "question": "Does a price band around the copied wallet fill, combined with a 0-30 second delay ladder and monthly threshold selection, produce a viable copy result for either cohort?",
+  "data": {
+    "tape": "config.FOOTBALL_TAPE (read-only sibling Parquet; 7,791,455 fills at registration)",
+    "event_frame": "var/factors/trader_tape_events.parquet",
+    "event_frame_requirement": "rebuilt from the current tape immediately before the run; its sidecar data_version must equal factor_data_version() and its row_count must equal 2 x the current tape fill count; otherwise the run refuses to start",
+    "event_frame_expected_data_version": "sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2",
+    "event_frame_expected_row_count": 15582910,
+    "settlement": "config.SETTLEMENT_PATH (yes_settlement / no_settlement per condition)",
+    "membership_artifact": "var/factors/walkforward_consistency.json",
+    "membership_artifact_data_version": "sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a",
+    "panel": "var/cache/walkforward/panel.parquet",
+    "panel_data_version": "sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a",
+    "panel_reconciliation": "Cohort A membership is taken from the frozen Experiment C artifact and is never recomputed. The membership panel is at 044734..., while the current fill tape is at 73c7.... That difference is recorded in the artifact and the note; fills always come from the current tape, never from a panel or a stale event cache.",
+    "timestamp_unit": "epoch seconds, timezone-aware UTC",
+    "tick": 0.001,
+    "tick_source": "observed tape price grid (0.001 .. 0.999)",
+    "fees": "not available: the tape has no fee or rebate column. Fee fields are reported null and are never assumed zero. Frictionless is a labelled upper bound only.",
+    "book_coverage": "none in this dataset; Book resolves to Conservative with reason no_book_coverage"
+  },
+  "cohorts": {
+    "A": {
+      "id": "consistency_primary",
+      "label": "Experiment C consistency cohort (point-in-time membership)",
+      "membership_source": "memberships.consistency_primary in var/factors/walkforward_consistency.json",
+      "decision_months": [
+        "2025-04",
+        "2025-05",
+        "2025-08",
+        "2025-09",
+        "2025-10",
+        "2025-11",
+        "2025-12",
+        "2026-01",
+        "2026-02",
+        "2026-03",
+        "2026-04",
+        "2026-05",
+        "2026-08"
+      ],
+      "signal_rule": "a BUY fill in the decision month's window whose wallet is in that month's frozen top-20 list",
+      "overlap_rule": "a fill matching more than one decision month's window is copied once and attributed to the earliest such decision month",
+      "hindsight": false
+    },
+    "B": {
+      "id": "top_five_hindsight",
+      "label": "hindsight set, not a tradeable selector",
+      "wallets": [
+        "0xdc876e6873772d38716fda7f2452a78d426d7ab6",
+        "0x37e053beabee77acc15e641dfe8e395b2b2d024e",
+        "0x8b3234f9027f4e994e949df4b48b90ab79015950",
+        "0x2c335066fe58fe9237c3d3dc7b275c2a034a0563",
+        "0x71cd52a9bf9121cf8376ba13999468f5d659912d"
+      ],
+      "entry_window": {
+        "start_utc": "2025-04-01T00:00:00Z",
+        "end_utc": "2026-09-01T00:00:00Z",
+        "end_exclusive": true
+      },
+      "signal_rule": "a BUY fill in the entry window by one of the five fixed wallets",
+      "hindsight": true,
+      "warning": "chosen using full-period forward PnL; every Cohort B result carries the label 'hindsight set, not a tradeable selector'"
+    }
+  },
+  "windows": {
+    "cohort_a": "for decision month m: start = end of m + 7 days, end = end of the last outcome month; outcomes are m+1,m+2 except m=2025-05 -> 2025-08,2025-09 and m=2026-05 -> 2026-08,2026-09; the same gap overrides as Experiment C",
+    "cohort_b": "the fixed entry window in cohorts.B.entry_window",
+    "signal_timestamp": "the tape fill's own timestamp; a signal is known only at that instant",
+    "evaluation_end_for_sells": "2026-09-01T00:00:00Z for Cohort B; each Cohort A window end for its signals",
+    "no_lookahead": "membership at month m uses only data through m; no same-month or future membership is used to copy a fill"
+  },
+  "delays": {
+    "ladder_seconds": [
+      0,
+      1,
+      5,
+      10,
+      15,
+      20,
+      30
+    ],
+    "headline_delays": [
+      0,
+      5,
+      10,
+      20,
+      30
+    ],
+    "eligibility": "the copy print must satisfy print_ts >= signal_ts + delay and print_ts > signal_ts",
+    "search_window_seconds": 3600,
+    "exclude_triggering_fill": true,
+    "note": "no 1-minute or longer delay; the owner considers 1 minute stale for this analysis"
+  },
+  "fill_model": {
+    "prints": "event-frame rows with side BUY, one row per market fill; exec_price is the token price and cost_usd is the fill notional",
+    "first_print": "the first eligible print in the same condition_id and token_symbol at or after the delay deadline, with the triggering fill_key excluded",
+    "walk": "if the first print is smaller than the copy target, consume subsequent prints in the same condition_id and token_symbol inside the search window until filled or the window ends; at most 10 prints including the first",
+    "max_walk_prints": 10,
+    "raw_fill_price": "VWAP = sum(consumed cost_usd) / sum(consumed shares), shares = cost_usd / exec_price",
+    "no_fill": "no eligible print inside the search window is a recorded miss, never a zero-price fill",
+    "partial_fill": "filled_notional below the copy target by more than 0.01 USD is a partial fill",
+    "capacity_capped": "a partial fill caused by print capacity is counted as capacity-capped",
+    "delay_move_bps": "(first available, not-yet-consumed print exec_price - signal exec_price) / signal exec_price * 10000, reported separately from profile slippage",
+    "same_timestamp_tie_break": "signals are ordered by timestamp, wallet, condition_id, token_symbol, decision_month, signal price ascending, signal cost ascending and window_end; the event-frame row order is the final tie-break for Cohort A overlap dedupe",
+    "shared_liquidity": "prints are a shared pool: consumed notional is removed so a later signal or the same position's exit cannot reuse it; every delay run resets the pool to the full print set. Liquidity is allocated in signal order; a position's exit prints are reserved when its entry is processed, before later signals.",
+    "price_band": "the band filter is applied inside the entry and exit walks; out-of-band prints do not consume shared liquidity"
+  },
+  "sizing": {
+    "paper_bankroll_usd": 100000,
+    "fixed_stake_usd": 1000,
+    "cap_fraction": 0.05,
+    "copy_notional_usd": "min(fixed_stake_usd, cap_fraction * signal cost_usd, remaining token cap, remaining market cap, remaining total open cost cap, cash)",
+    "one_position_per": "(wallet, condition_id, token_symbol); later buys on an open or previously closed copy position are recorded as duplicate_position and skipped; no pyramiding",
+    "token_cap_usd": 5000,
+    "market_cap_usd": 10000,
+    "total_open_cost_cap_usd": 50000,
+    "max_concurrent_positions": 100,
+    "cash_floor_usd": 0,
+    "order": "signals processed in ascending signal timestamp, then wallet, condition_id, token_symbol; caps and cash are path-dependent and applied in that order",
+    "skipped_reasons": [
+      "duplicate_position",
+      "token_cap",
+      "market_cap",
+      "total_exposure_cap",
+      "cash"
+    ]
+  },
+  "exits": {
+    "mirror_sell": "the first SELL by the same wallet in the same condition_id and token_symbol strictly after the copy entry time and before the evaluation end closes the copy position in full at that sell's next print under the same delay ladder; the exit is booked at the copy's own exit fill time",
+    "partial_wallet_sell": "a partial sell by the copied wallet still closes the copy position in full; this is a declared simplification and is reported",
+    "no_sell": "hold to settlement",
+    "settlement": "entry shares pay token_settlement per share; settlement is used only when no mirrored sell exists; settlement_known must be true",
+    "unresolved": "token_settlement null or settlement_known false -> position unresolved, excluded from PnL and counted in unresolved_positions",
+    "monthly_timing": "settlement PnL is booked in the UTC month of resolved_ts_utc when present, otherwise the month of the evaluation end; mirrored exits are booked at their fill month",
+    "cohort_a_rebalance": "dropping out of the membership list does not force an exit; the position is held to the mirrored sell or settlement",
+    "partial_exit": "a partial exit whose remainder cannot be priced excludes the whole trade from PnL and counts it unresolved",
+    "unfillable_sell": "a mirrored sell with no eligible print is a missed exit: the position is held to settlement and counted as exit_missed, never priced at a fabricated print",
+    "missed_close": "a copied-wallet SELL in a signalled token the copy never held is a missed close, counted and never treated as a short",
+    "price_band": "a mirrored sell is filled only from prints inside the band around the wallet sell price; otherwise it is a missed exit held to settlement"
+  },
+  "profiles": {
+    "primary": "Conservative",
+    "reported": [
+      "Frictionless",
+      "Conservative",
+      "Stress"
+    ],
+    "fees": "not available; fee fields null and net is net_excl_fees",
+    "book": "not used in this variant; no L2 coverage"
+  },
+  "intents": {
+    "buy": "copy a BUY of the same token as a BUY of that token",
+    "sell": "a copied SELL closes a held copy position; if the copy holds no position in that token it is a missed_close, never a naked short",
+    "no_complement": "buying NO is never an exit for YES, and no complement purchase is treated as an exit"
+  },
+  "metrics": {
+    "per_fixed_band": [
+      "delay",
+      "band",
+      "profile",
+      "signals",
+      "filled",
+      "missed",
+      "capacity_capped_fraction",
+      "gross",
+      "slippage",
+      "net_excl_fees",
+      "roi",
+      "cost_bps",
+      "turnover",
+      "max_drawdown",
+      "top_wallet_abs_share",
+      "top_month_abs_share",
+      "monthly"
+    ],
+    "per_selection": [
+      "mode",
+      "profile",
+      "trades_selected",
+      "net_excl_fees",
+      "roi",
+      "cost_bps",
+      "turnover",
+      "max_drawdown",
+      "top_wallet_abs_share",
+      "top_month_abs_share",
+      "monthly",
+      "band_counts",
+      "selection_path",
+      "aggregate"
+    ],
+    "all_thresholds_reported": true,
+    "no_gate": true
+  },
+  "change_control": "any change to delays, thresholds, selection modes, minimum trades, cohorts, fill model or exits is a new registration with a new canonical hash, never an edit",
+  "relationship": "post-v2 latency/price-band variant; v2 remains the feasibility registration and is not edited. This study is not a correction to v2.",
+  "price_band": {
+    "thresholds": [
+      null,
+      0.0025,
+      0.005,
+      0.01,
+      0.02,
+      0.05,
+      0.1
+    ],
+    "units": "absolute probability (price) difference; 0.01 = one cent",
+    "definition": "a candidate print is eligible only when abs(print_price - reference_price) <= band",
+    "entry_reference": "the copied wallet own BUY fill price",
+    "exit_reference": "the copied wallet own SELL fill price",
+    "skip_rule": "out-of-band prints are skipped and are not consumed; the walk continues inside the search window",
+    "no_fill": "no in-band print inside the search window is a miss (entry) or a missed exit held to settlement (exit)",
+    "none": "None means no price filter; it is the baseline"
+  },
+  "selection": {
+    "modes": {
+      "rolling_1m": "for month m, choose the band with the highest Conservative net in month m-1; minimum 10 closed trades; fallback no filter",
+      "expanding": "for month m, choose the band with the highest cumulative Conservative net over months strictly before m; minimum 10 closed trades; fallback no filter",
+      "full_sample": "choose one band with the highest total Conservative net over the whole sample and apply it to every month; in-sample upper bound, not a tradeable selector"
+    },
+    "selection_profile": "Conservative",
+    "min_selection_trades": 10,
+    "tie_break": "prefer less filtering: no band first, then the widest band",
+    "fallback": "None (no filter)",
+    "no_lookahead": "rolling_1m and expanding use only months before m; full_sample is explicitly in-sample"
+  }
+}

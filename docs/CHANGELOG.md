@@ -16,6 +16,31 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-04  Copy-trade price-band / 0–30 second study
+
+- **Changed:** added a separate price-band registration
+  (`docs/copy_trade_price_band_preregistration_2026-12-04.json` plus its
+  note), `backend/data/copy_trade/bands.py` (rolling/expanding/full-sample
+  selection), `scripts/copy_trade_price_band.py`, and
+  `tests/data/test_copy_trade_price_band.py`; the fill walk now accepts an
+  optional absolute price band on entry and exit. The result note is rendered
+  from `var/factors/copy_trade_price_band.json` (gitignored).
+- **Why:** the owner considers the earlier 5-minute/1-hour ladder stale and
+  wants a 0–30 second ladder with a price band around the copied wallet’s fill,
+  selected month by month.
+- **Measured:** `uv run python scripts/copy_trade_price_band.py` on the current
+  event frame, exit 0, deterministic artifact across two runs. Cohort A is
+  negative under rolling, expanding and full-sample selection at every delay;
+  rolling 1 m at 30 s is −$7,455.00. Cohort B rolling 1 m is positive only at
+  30 s (+$1,880.49), is negative at 0–20 s, and the 30 s result is carried by
+  2026-05 (+$7,560.37, larger than the total); the full-sample +$3,564.91 is
+  in-sample. 0 s and 1 s coincide because the tape is second-granular.
+- **Notes:** this is a new study, not an edit to v2. The band is absolute
+  probability (`0.25¢ … 10¢`) and applies to entry and exit; out-of-band prints
+  are skipped without consuming liquidity. Fees remain unavailable.
+
+---
+
 ## 2026-12-03  Copy-trader feasibility for the consistency cohort and the hindsight top five
 
 - **Changed:** added the frozen copy-trade registration

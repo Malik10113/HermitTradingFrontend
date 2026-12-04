@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -530,6 +531,59 @@ def test_vol_threshold_reads_the_registration_window_days(script):
     assert thirty_day_features[1]["vol_threshold"] == pytest.approx(0.31)
     assert thirty_day_features[1]["vol_threshold_source"] == "prior_30_days"
     assert thirty_day_counts == {"prior_30_days": 1, "insufficient_prior_days": 1}
+
+
+def test_vol_threshold_is_computed_once_per_utc_day(script):
+    # Three UTC days: day 0 seeds the window, day 1 holds two signals, day 2
+    # follows.  Each signal's sigma is its price so the expectation is explicit.
+    day = 86_400
+    day0 = 1_736_035_200  # 2025-01-05 00:00Z, a UTC day boundary
+    features = [
+        {
+            "signal_ts": day0 + 1_000,
+            "sigma_price": 0.20,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+        {
+            "signal_ts": day0 + day + 1_000,
+            "sigma_price": 0.10,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+        {
+            "signal_ts": day0 + day + 2_000,
+            "sigma_price": 0.50,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+        {
+            "signal_ts": day0 + 2 * day + 1_000,
+            "sigma_price": 0.40,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+    ]
+    spec = {"gates": {"vol_percentile": 0.9, "vol_percentile_window_days": 30}}
+    counts = script._attach_vol_thresholds(features, spec)
+
+    # Day 0 has no strictly earlier day.
+    assert features[0]["vol_threshold"] is None
+    assert features[0]["vol_threshold_source"] == "insufficient_prior_days"
+    # Two signals in the same UTC day share one threshold: the 90th percentile
+    # of the prior day's single sigma.
+    assert features[1]["vol_threshold"] == pytest.approx(0.20)
+    assert features[2]["vol_threshold"] == pytest.approx(0.20)
+    assert features[1]["vol_threshold"] == features[2]["vol_threshold"]
+    assert features[1]["vol_threshold_source"] == "prior_30_days"
+    assert features[2]["vol_threshold_source"] == "prior_30_days"
+    # The next day includes the prior day's sigmas: day 1's 0.50 lifts the 90th
+    # percentile above day 0's 0.20.
+    expected = float(np.percentile([0.20, 0.10, 0.50], 90.0))
+    assert features[3]["vol_threshold"] == pytest.approx(expected)
+    assert features[3]["vol_threshold"] > 0.20
+    assert features[3]["vol_threshold_source"] == "prior_30_days"
+    assert counts == {"prior_30_days": 3, "insufficient_prior_days": 1}
 
 
 def test_complement_buy_is_counted_and_never_a_filter(script, frozen):

@@ -190,6 +190,8 @@ def _run(
     sizing: SizingSpec | None = None,
     exit_spec: ExitSpec | None = None,
     delay: int = 0,
+    adaptive: list[sltp.AdaptiveSignal] | None = None,
+    position_policy: str = "permanent",
 ) -> dict[str, Any]:
     signal_frame, prints, sells, paths = _build(events, signals)
     return sltp.simulate(
@@ -202,6 +204,8 @@ def _run(
         or ExitSpec(stop_bps=None, take_bps=None, fill_model="wallet_only"),
         delay_s=delay,
         collect_trades=True,
+        adaptive=adaptive,
+        position_policy=position_policy,
     )
 
 
@@ -1138,3 +1142,144 @@ def test_exit_walk_past_the_window_is_not_used() -> None:
     assert trade["shares_settled"] == pytest.approx(trade["shares"])
     net = result["profiles"]["frictionless"]["_trade_rows"][0]["net"]
     assert net == pytest.approx(-trade["entry_cost_usd"], abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Adaptive levels, entry gates and position policy
+# ---------------------------------------------------------------------------
+
+
+def _run_with_prints(
+    events: list[dict[str, Any]],
+    signals: list[dict[str, Any]],
+    adaptive: list[sltp.AdaptiveSignal] | None,
+    *,
+    position_policy: str = "permanent",
+) -> tuple[dict[str, Any], model.PrintIndex]:
+    signal_frame, prints, sells, paths = _build(events, signals)
+    result = sltp.simulate(
+        signals=signal_frame,
+        prints=prints,
+        sells=sells,
+        price_paths=paths,
+        sizing=SizingSpec(mode="fixed_stake"),
+        exit_spec=ExitSpec(stop_bps=None, take_bps=None, fill_model="wallet_only"),
+        delay_s=0,
+        collect_trades=True,
+        adaptive=adaptive,
+        position_policy=position_policy,
+    )
+    return result, prints
+
+
+def test_adaptive_gate_skips_before_the_entry_walk_and_keeps_liquidity() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cond="cond-1"),
+        _print(ts=2_001, price=0.50, cond="cond-2"),
+    ]
+    signals = [
+        _signal(ts=1_000, cond="cond-1"),
+        _signal(ts=2_000, cond="cond-2"),
+    ]
+    adaptive = [
+        sltp.AdaptiveSignal(
+            stop_distance=0.05, take_distance=0.10, skip_reason="chase"
+        )
+        for _ in signals
+    ]
+    result, prints = _run_with_prints(events, signals, adaptive)
+    assert result["counters"]["skip_chase"] == len(signals)
+    assert result["counters"]["filled"] == 0
+    assert result["trades"] == []
+    # The gate ran before ``prints.walk``: no print liquidity was consumed.
+    assert sum(float(value) for value in prints.remaining) == pytest.approx(
+        sum(float(value) for value in prints.notionals)
+    )
+
+
+def test_adaptive_levels_reanchor_from_the_entry_vwap() -> None:
+    events = [_print(ts=1_001, price=0.60, cost=100_000.0)]
+    signals = [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=5_000)]
+    adaptive = [
+        sltp.AdaptiveSignal(
+            stop_distance=0.05,
+            take_distance=0.10,
+            sigma_price=0.04,
+            trend_z=0.8,
+            chase_z=-0.3,
+        )
+    ]
+    result = _run(events, signals, adaptive=adaptive)
+    trade = result["trades"][0]
+    assert trade["raw_entry"] == pytest.approx(0.60)
+    assert trade["stop_price"] == pytest.approx(0.55)
+    assert trade["take_price"] == pytest.approx(0.70)
+    assert trade["level_source"] == "adaptive"
+    assert trade["sigma_price"] == pytest.approx(0.04)
+    assert trade["trend_z"] == pytest.approx(0.8)
+    assert trade["chase_z"] == pytest.approx(-0.3)
+
+
+def test_adaptive_zero_stop_distance_is_invalid_levels() -> None:
+    events = [_print(ts=1_001, price=0.50)]
+    signals = [_signal(ts=1_000, price=0.50)]
+    adaptive = [sltp.AdaptiveSignal(stop_distance=0.0, take_distance=0.10)]
+    result = _run(events, signals, adaptive=adaptive)
+    assert result["counters"]["invalid_levels"] == 1
+    assert result["counters"]["filled"] == 0
+    assert result["trades"] == []
+
+
+def test_reentry_opens_only_after_the_position_closes() -> None:
+    events = [
+        _print(ts=1_001, price=0.50),
+        _print(ts=3_001, price=0.50),
+    ]
+    signals = [
+        _signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=2_000),
+        _signal(ts=3_000, price=0.50, settlement=1.0, resolved_ts=5_000),
+    ]
+    adaptive = [
+        sltp.AdaptiveSignal(stop_distance=0.05, take_distance=0.10)
+        for _ in signals
+    ]
+    reentry = _run(events, signals, adaptive=adaptive, position_policy="reentry")
+    permanent = _run(events, signals, adaptive=adaptive, position_policy="permanent")
+    assert len(reentry["trades"]) == 2
+    assert reentry["counters"]["filled"] == 2
+    assert len(permanent["trades"]) == 1
+    assert permanent["counters"]["duplicate_position"] == 1
+
+
+def test_adaptive_wallet_only_exits_on_the_wallet_sell() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _sell(ts=1_500, price=0.55),
+        _print(ts=1_501, price=0.55, cost=100_000.0),
+    ]
+    signals = [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=5_000)]
+    adaptive = [sltp.AdaptiveSignal(stop_distance=None, take_distance=None)]
+    result = _run(events, signals, adaptive=adaptive)
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "wallet_sell"
+    assert trade["stop_price"] is None
+    assert trade["take_price"] is None
+    assert trade["level_source"] == "adaptive"
+
+
+def test_adaptive_length_must_match_the_signal_frame() -> None:
+    events = [_print(ts=1_001, price=0.50)]
+    signals = [_signal(ts=1_000)]
+    adaptive = [
+        sltp.AdaptiveSignal(stop_distance=0.05, take_distance=0.10),
+        sltp.AdaptiveSignal(stop_distance=0.05, take_distance=0.10),
+    ]
+    with pytest.raises(ValueError, match="height"):
+        _run(events, signals, adaptive=adaptive)
+
+
+def test_unknown_position_policy_is_rejected() -> None:
+    events = [_print(ts=1_001, price=0.50)]
+    signals = [_signal(ts=1_000)]
+    with pytest.raises(ValueError, match="position policy"):
+        _run(events, signals, position_policy="pyramid")

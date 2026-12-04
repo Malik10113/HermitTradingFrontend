@@ -60,6 +60,7 @@ from backend.data.copy_trade.sltp_contracts import (
 __all__ = [
     "BASE_BANKROLL_USD",
     "MAX_CONCURRENT_POSITIONS",
+    "AdaptiveSignal",
     "PricePathIndex",
     "SignalFrame",
     "build_signal_frame",
@@ -188,6 +189,25 @@ def build_signal_frame(frame: pl.DataFrame) -> SignalFrame:
     return SignalFrame(frame)
 
 
+@dataclass(frozen=True)
+class AdaptiveSignal:
+    """Signal-time adaptive levels and gates for one signal row.
+
+    Distances are measured at the signal price and re-anchored from the entry
+    VWAP by :func:`simulate`.  ``skip_reason`` is a declarative gate name
+    (``chase``, ``trend``, ``vol_regime``, ``invalid_levels``,
+    ``wallet_sold_before_entry``); a truthy value blocks the entry before any
+    print is consumed.
+    """
+
+    stop_distance: float | None
+    take_distance: float | None
+    skip_reason: str | None = None
+    sigma_price: float | None = None
+    trend_z: float | None = None
+    chase_z: float | None = None
+
+
 class PricePathIndex:
     """Per-token immutable print views for the exit scan.
 
@@ -246,6 +266,8 @@ def simulate(
     profiles: Sequence[str] = PROFILES,
     collect_wallet: bool = False,
     collect_trades: bool = False,
+    adaptive: Sequence[AdaptiveSignal] | None = None,
+    position_policy: str = "permanent",
 ) -> dict[str, Any]:
     """Run one ``(delay, sizing, exit)`` configuration.
 
@@ -253,9 +275,23 @@ def simulate(
     walks consume the shared print pool and the next configuration starts from
     a full pool.  Returns counters, per-profile totals and monthly aggregates,
     optional per-wallet monthly aggregates, and (tests only) trade rows.
+
+    ``adaptive`` carries per-signal levels and gate reasons; ``None`` keeps the
+    fixed-grid engine byte-identical.  ``position_policy`` is ``"permanent"``
+    (one position per ``(wallet, token)`` for the whole run) or ``"reentry"``
+    (a new position may open after the previous one closed).
     """
 
+    if position_policy not in ("permanent", "reentry"):
+        raise ValueError(f"unknown position policy: {position_policy!r}")
+    if adaptive is not None and len(adaptive) != signals.height:
+        raise ValueError(
+            "adaptive signals must match the signal frame height: "
+            f"{len(adaptive)} != {signals.height}"
+        )
+
     counters = {key: 0 for key in _COUNTER_KEYS}
+    gate_counters: dict[str, int] = {}
     bankroll = BASE_BANKROLL_USD
     cash = BASE_BANKROLL_USD
     open_cost = 0.0
@@ -301,6 +337,8 @@ def simulate(
             cash += position["_raw_proceeds"]
             realized_net += position["_realized_net"]
             token_key = (position["wallet"], position["token_id"])
+            if position_policy == "reentry":
+                seen.discard(token_key)
             token_used[token_key] = (
                 token_used.get(token_key, 0.0) - position["entry_cost_usd"]
             )
@@ -318,6 +356,13 @@ def simulate(
         token_id = token_ids[index]
         key = (wallet, token_id)
         signal_keys.add(key)
+        adaptive_item: AdaptiveSignal | None = None
+        if adaptive is not None:
+            adaptive_item = adaptive[index]
+            if adaptive_item.skip_reason:
+                gate_key = f"skip_{adaptive_item.skip_reason}"
+                gate_counters[gate_key] = gate_counters.get(gate_key, 0) + 1
+                continue
         if key in seen:
             counters["duplicate_position"] += 1
             continue
@@ -327,7 +372,13 @@ def simulate(
 
         signal_price = signal_prices[index]
         stop_for_sizing = None
-        if sizing.mode == "risk_to_stop" and stop_bps is not None:
+        if (
+            adaptive_item is not None
+            and sizing.mode == "risk_to_stop"
+            and adaptive_item.stop_distance is not None
+        ):
+            stop_for_sizing = signal_price - adaptive_item.stop_distance
+        elif sizing.mode == "risk_to_stop" and stop_bps is not None:
             stop_for_sizing = signal_price * (1.0 - float(stop_bps) / 10_000.0)
 
         decision = size_position(
@@ -390,10 +441,16 @@ def simulate(
 
         stop_price = None
         take_price = None
-        if stop_bps is not None:
-            stop_price = _clamp(entry_price * (1.0 - float(stop_bps) / 10_000.0))
-        if take_bps is not None:
-            take_price = _clamp(entry_price * (1.0 + float(take_bps) / 10_000.0))
+        if adaptive_item is not None:
+            if adaptive_item.stop_distance is not None:
+                stop_price = _clamp(entry_price - adaptive_item.stop_distance)
+            if adaptive_item.take_distance is not None:
+                take_price = _clamp(entry_price + adaptive_item.take_distance)
+        else:
+            if stop_bps is not None:
+                stop_price = _clamp(entry_price * (1.0 - float(stop_bps) / 10_000.0))
+            if take_bps is not None:
+                take_price = _clamp(entry_price * (1.0 + float(take_bps) / 10_000.0))
         if (stop_price is not None and stop_price >= entry_price) or (
             take_price is not None and take_price <= entry_price
         ):
@@ -489,6 +546,11 @@ def simulate(
             "_raw_proceeds": position_proceeds,
             "_realized_net": position_realized_net,
         }
+        if adaptive_item is not None:
+            meta["level_source"] = "adaptive"
+            meta["sigma_price"] = adaptive_item.sigma_price
+            meta["trend_z"] = adaptive_item.trend_z
+            meta["chase_z"] = adaptive_item.chase_z
         trades.append(meta)
 
         if resolved["shares_sold"] > 1e-9:
@@ -538,6 +600,8 @@ def simulate(
         heapq.heappush(open_heap, (int(resolved["exit_ts"]), sequence, trade_index))
 
     counters["missed_close"] = _missed_close_count(sells, seen, signal_keys)
+    if adaptive is not None:
+        counters.update(gate_counters)
 
     profile_blocks = _aggregate(
         trades=trades,

@@ -1163,7 +1163,7 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "",
         f"- Registration: `{generated['registration_path']}`",
         f"- Registration SHA-256: `{hash_token}`",
-        f"- Data version: `{generated['factor_data_version']}`",
+        f"- Data version: `{str(generated['factor_data_version']).removeprefix('sha256:')}` (SHA-256)",
         f"- Data: `{generated['event_frame_path']}`",
         f"- Membership: `{generated['membership_path']}`",
         f"- Settlement: `{generated['settlement_path']}`",

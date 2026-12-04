@@ -363,7 +363,7 @@ def test_note_has_exactly_one_registration_hash_and_no_claim(script) -> None:
             "registration_sha256": "sha256:" + "a" * 64,
             "registration_path": "docs/registration.json",
             "code_version": "deadbeef",
-            "factor_data_version": "version",
+            "factor_data_version": "sha256:" + "b" * 64,
             "event_frame_path": "var/events.parquet",
             "membership_path": "var/membership.json",
             "settlement_path": "var/settlement.parquet",

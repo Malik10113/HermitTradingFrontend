@@ -328,6 +328,76 @@ def test_deterioration_deciles_include_median_columns(script) -> None:
     assert second["median_deterioration_bps"] == pytest.approx(900.0)
 
 
+def test_decile_settlement_win_rate_is_settlement_only(script) -> None:
+    rows = [
+        _row(exit_kind="settlement", net_pnl_excl_fees_usd=2.0),
+        _row(exit_kind="settlement", net_pnl_excl_fees_usd=-1.0),
+        _row(exit_kind="wallet_sell", net_pnl_excl_fees_usd=-5.0),
+    ]
+    table = script.deterioration_deciles(rows)
+    first = next(row for row in table if row["decile"] == 1)
+    empty = next(row for row in table if row["decile"] == 2)
+
+    assert first["win_rate"] == pytest.approx(1.0 / 3.0)  # overall
+    assert first["settlement_win_rate"] == pytest.approx(0.5)
+    assert first["wallet_sell_win_rate"] == pytest.approx(0.0)
+    # No row of that kind means "not available", never zero.
+    assert empty["settlement_win_rate"] is None
+    assert empty["wallet_sell_win_rate"] is None
+
+
+def test_buckets_carry_per_exit_kind_win_rates(script) -> None:
+    rows = [
+        _row(
+            exit_kind="settlement",
+            entry_price_bucket="0.00-0.50",
+            net_pnl_excl_fees_usd=1.0,
+        ),
+        _row(
+            exit_kind="wallet_sell",
+            entry_price_bucket="0.00-0.50",
+            net_pnl_excl_fees_usd=-1.0,
+        ),
+    ]
+    table = script.entry_price_buckets(rows, [0.0, 0.5, 1.0])
+    bucket = table["buckets"][0]
+    assert bucket["settlement_win_rate"] == pytest.approx(1.0)
+    assert bucket["wallet_sell_win_rate"] == pytest.approx(0.0)
+
+    history = script.wallet_history_buckets(rows)
+    hit = next(row for row in history if row["n"] == 2)
+    assert hit["settlement_win_rate"] == pytest.approx(1.0)
+    assert hit["wallet_sell_win_rate"] == pytest.approx(0.0)
+    missed = next(row for row in history if row["n"] == 0)
+    assert missed["settlement_win_rate"] is None
+
+
+def test_median_averages_two_middle_values(script) -> None:
+    assert script._median([4.0, 1.0, 3.0, 2.0]) == pytest.approx(2.5)
+    assert script._median([None, 10.0, 2.0, 6.0, float("nan")]) == pytest.approx(6.0)
+    assert script._median([]) is None
+
+
+def test_feature_availability_reports_wallet_sell_coverage(script) -> None:
+    rows = [
+        _row(
+            wallet_sell_edge_per_share=0.02,
+            wallet_avg_holding_seconds=60.0,
+            wallet_sell_count=1,
+        ),
+        _row(
+            wallet_sell_edge_per_share=None,
+            wallet_avg_holding_seconds=None,
+            wallet_sell_count=0,
+        ),
+    ]
+    availability = script.feature_availability(rows)
+
+    assert availability["wallet_sell_edge_per_share"] == {"non_null": 1, "total": 2}
+    assert availability["wallet_avg_holding_seconds"] == {"non_null": 1, "total": 2}
+    assert availability["wallet_sell_count"] == {"non_null": 2, "total": 2}
+
+
 def test_exit_mix_counts_unresolved_without_pnl(script) -> None:
     rows = [
         _row(exit_kind="settlement", net_pnl_excl_fees_usd=3.0),
@@ -371,6 +441,34 @@ def test_partial_exit_legs_are_decomposed_and_recoverable(script) -> None:
     assert legs["wallet_sell_leg"] == {"n_trades": 1, "gross_usd": pytest.approx(80.0)}
     assert legs["settlement_leg"] == {"n_trades": 1, "gross_usd": pytest.approx(360.0)}
     assert legs["unresolved_trades"] == 0
+
+
+def test_partial_unresolved_remainder_is_counted_and_shares_summed(script) -> None:
+    # Primary kind is wallet_sell; only the remainder is unresolved.
+    trade = _trade(
+        exit_kind="sell",
+        raw_entry=0.40,
+        shares=1_000.0,
+        shares_sold=400.0,
+        shares_settled=0.0,
+        shares_unresolved=600.0,
+        remainder_kind="unresolved",
+        partial_exit=True,
+    )
+    pnl = {"fill_entry": 0.401, "closed": 1, "gross": 200.0, "slip": 1.0, "net": 199.0}
+    row = _build(script, trade=trade, pnl_row=pnl)
+
+    assert row["shares_unresolved"] == pytest.approx(600.0)
+    legs = script.exit_legs([row])
+    assert legs["unresolved_trades"] == 0
+    assert legs["unresolved_remainder_trades"] == 1
+    assert legs["unresolved_shares"] == pytest.approx(600.0)
+    # A fully resolved row contributes nothing to the unresolved totals.
+    plain = _build(script)
+    plain_legs = script.exit_legs([plain])
+    assert plain["shares_unresolved"] == pytest.approx(0.0)
+    assert plain_legs["unresolved_remainder_trades"] == 0
+    assert plain_legs["unresolved_shares"] == pytest.approx(0.0)
 
 
 def test_unresolved_trade_has_no_decomposed_legs(script) -> None:

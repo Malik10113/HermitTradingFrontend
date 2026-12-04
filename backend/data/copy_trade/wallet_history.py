@@ -11,9 +11,12 @@ The tape index ``resolved_ts`` is future information for the trade it labels.
 It is allowed here only as a label-availability gate: a lot whose outcome was
 not yet available at ``t`` never contributes to any metric at ``t``, even when
 its trade timestamp is earlier.  No metric value is derived from ``resolved_ts``:
-``holding_seconds`` is ``first_sell_ts - buy_ts`` only, and is ``None`` for a
-lot with no strictly later sell.  ``avg_holding_seconds`` is therefore the mean
-first-sell holding over closed lots and ``None`` when no lot was sold.
+``holding_seconds`` is ``first_sell_ts - buy_ts`` only when that sell print is
+at or before the lot's own ``resolved_ts``, and is ``None`` otherwise.  The
+``sell_ts <= resolved_ts`` guard keeps the exit print inside the lot's realised
+window, so the ``resolved_ts <= t`` gate also proves the sell happened by ``t``.
+``avg_holding_seconds`` is therefore the mean first-sell holding over closed
+lots and ``None`` when no lot was sold.
 
 Research only: no orders, no venue credentials, no profitability claim.
 """
@@ -186,7 +189,13 @@ def _buy_record(row: object) -> tuple[object, ...] | None:
 
 
 def _sell_record(row: object) -> tuple[object, ...] | None:
-    """Normalise one SELL row, or ``None`` when the row must be dropped."""
+    """Normalise one SELL row, or ``None`` when the row must be dropped.
+
+    The tape records a SELL as a negative cash flow, so ``cost_usd`` is
+    typically negative while ``usd_amount`` is positive.  Shares are therefore
+    ``abs(cost_usd) / exec_price``; only a zero (or unavailable) cost is
+    unusable.
+    """
 
     if not _settlement_known(row):
         return None
@@ -208,14 +217,14 @@ def _sell_record(row: object) -> tuple[object, ...] | None:
         or outcome is None
     ):
         return None
-    if not (0.0 < price < 1.0) or not (cost > 0.0):
+    if not (0.0 < price < 1.0) or not (abs(cost) > 0.0):
         return None
     if outcome not in (0.0, 1.0):
         return None
     return (
         wallet,
         int(resolved_ts),
-        float(cost) / float(price),
+        abs(float(cost)) / float(price),
         float(price),
         float(outcome),
         condition_id,
@@ -279,10 +288,15 @@ def build_lots(*, buys: Any, sells: Any) -> tuple[list[WalletLot], list[WalletSe
         if candidate:
             position = bisect_right(candidate, buy_ts)
             if position < len(candidate):
-                sell_ts = candidate[position]
-        # Only a strictly later sell defines a holding time.  An unsold lot has
-        # no observed exit, so its holding stays None: resolution is a label,
-        # never a feature value.
+                found = int(candidate[position])
+                # A sell printed after the lot resolved is future information
+                # for a lot labelled at ``resolved_ts``: it never defines the
+                # holding, and no resolution-derived proxy is substituted.
+                if found <= int(resolved_ts):
+                    sell_ts = found
+        # Only a strictly later sell printed by the lot's resolution defines a
+        # holding time.  An unsold lot has no observed exit, so its holding
+        # stays None: resolution is a label, never a feature value.
         holding: int | None = (
             int(sell_ts) - int(buy_ts) if sell_ts is not None else None
         )

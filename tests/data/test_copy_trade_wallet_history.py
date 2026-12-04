@@ -183,7 +183,7 @@ def test_invalid_rows_are_dropped_not_guessed() -> None:
         sell_row(settlement_known=False),
         sell_row(resolved_ts=None),
         sell_row(exec_price=1.5),
-        sell_row(cost_usd=-1.0),
+        sell_row(cost_usd=0.0),
         sell_row(token_settlement=0.25),
     ]
 
@@ -263,6 +263,49 @@ def test_avg_holding_is_mean_first_sell_holding_over_sold_lots_only() -> None:
     # Only the lot sold at 150 has a holding (50 s); the other stays None and
     # is not counted in the mean.
     assert history.avg_holding_seconds == pytest.approx(50.0)
+
+
+def test_negative_cost_sell_row_is_a_usable_sell_observation() -> None:
+    # The tape records a SELL as a negative cash flow: -98.18 USD at 0.70 is
+    # 140.257 shares, not a dropped row.
+    buys = [buy_row(timestamp=100, exec_price=0.50, resolved_ts=1_000)]
+    sells = [
+        sell_row(
+            timestamp=150, exec_price=0.70, cost_usd=-98.18, resolved_ts=1_000
+        )
+    ]
+
+    lots, observations = build_lots(
+        buys=frame(buys, BUY_COLUMNS), sells=frame(sells, SELL_COLUMNS)
+    )
+
+    assert len(observations) == 1
+    assert observations[0].shares == pytest.approx(98.18 / 0.70)
+    history = ExpandingWalletLedger(lots=lots, sells=observations).history("w", 1_000)
+    assert history.sell_count == 1
+    assert history.sell_edge_per_share == pytest.approx(0.70 - 1.0)
+    assert history.avg_holding_seconds == pytest.approx(50.0)
+
+
+def test_holding_never_uses_a_sell_after_the_lot_resolution() -> None:
+    buy = buy_row(timestamp=80, resolved_ts=100)
+
+    leaked, _ = build_lots(
+        buys=frame([buy], BUY_COLUMNS),
+        sells=frame([sell_row(timestamp=150, resolved_ts=1_000)], SELL_COLUMNS),
+    )
+    observed, _ = build_lots(
+        buys=frame([buy], BUY_COLUMNS),
+        sells=frame([sell_row(timestamp=90, resolved_ts=1_000)], SELL_COLUMNS),
+    )
+
+    # A sell printed after the lot resolved says nothing about a holding that
+    # ended at resolution, and resolved_ts is never substituted for it.
+    assert leaked[0].holding_seconds is None
+    assert observed[0].holding_seconds == 10
+    assert ExpandingWalletLedger(lots=leaked, sells=[]).history(
+        "w", 10_000
+    ).avg_holding_seconds is None
 
 
 def test_holding_does_not_use_a_sell_after_resolution_only() -> None:

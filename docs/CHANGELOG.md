@@ -16,6 +16,29 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-04  Copy-trade entry attribution / expanding-window wallet history
+
+- **Changed:** added `backend/data/copy_trade/attribution.py` (logit/bps
+  deterioration, deciles, bucket summaries), `backend/data/copy_trade/wallet_history.py`
+  (point-in-time wallet ROI/Brier/calibration/holding/sell edge on an expanding window),
+  `scripts/copy_trade_entry_attribution.py` (cohort × delay trade dataset, artifact, note),
+  and `docs/COPY_TRADE_ENTRY_ATTRIBUTION_RESULTS_2026-12-04.md`, with a frozen registration
+  and tests. No engine path changed.
+- **Why:** the 2026-12-04 research note asks whether copied trades lose because the wallet
+  chose badly or because the copy entered late, and requires wallet scoring on earlier data
+  only. This is Stage 1 (descriptive attribution); inventory, entry filters and holding
+  policy remain separate registrations.
+- **Measured:** full run exit 0 in ~45 s, byte-identical JSON/parquet/note across two runs.
+  Cohort A 30 s reproduces the prior wallet-only benchmark exactly (−$7,591.25; settlement
+  6,893 / −$12,642.52, wallet-sell 3,701 / +$5,051.27). Entry deterioration is non-monotone;
+  the 0.50–0.75 price bucket carries 99 % of the loss; the expanding wallet-ROI buckets are
+  not monotone. No profitability claim.
+- **Notes:** no scheduled match-end source exists, so `time_to_scheduled_end_s` is null with
+  `no_scheduled_end_source`; no nominal duration was substituted. Fees stay null. Cohort B
+  is labelled hindsight and not pooled.
+
+---
+
 ## 2026-12-04  Copy-trade price-band / 0–30 second study
 
 - **Changed:** added a separate price-band registration

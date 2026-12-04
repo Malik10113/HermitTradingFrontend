@@ -409,14 +409,16 @@ def _attach_vol_thresholds(
     features: list[dict[str, Any]],
     spec: Mapping[str, Any],
 ) -> dict[str, int]:
-    """Trailing N-day 90th percentile over strictly earlier UTC days.
+    """Day-aligned trailing N-day 90th percentile over earlier UTC days.
 
-    ``N`` is ``gates["vol_percentile_window_days"]``: for a signal at ``t`` the
-    sample is every signal of the cohort with
-    ``t - N days <= signal_ts < start_of_utc_day(t)``.  The upper bound excludes
-    the signal's whole UTC day, so no same-day signal (including itself) can
-    enter its own threshold.  The percentile is computed once per UTC day and
-    shared by every signal in that day.
+    ``N`` is ``gates["vol_percentile_window_days"]``.  For a signal on UTC day
+    ``D = floor(t / 86400)`` the sample is every signal of the cohort with
+    ``start_of_utc_day(D) - N days <= signal_ts < start_of_utc_day(D)``.  The
+    window is aligned to UTC-day boundaries rather than to the signal's own
+    clock time: a signal on day ``D - N`` is included regardless of its time
+    of day, a signal on day ``D - N - 1`` is excluded, and no same-day signal
+    (including the signal itself) can enter its own threshold.  The percentile
+    is computed once per UTC day and shared by every signal in that day.
     """
 
     percentile = 100.0 * float(spec["gates"]["vol_percentile"])

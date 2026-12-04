@@ -586,6 +586,87 @@ def test_vol_threshold_is_computed_once_per_utc_day(script):
     assert counts == {"prior_30_days": 3, "insufficient_prior_days": 1}
 
 
+def test_vol_threshold_includes_the_full_nth_prior_day(script):
+    # Frozen semantics: the 30-day window is aligned to UTC days, so all of day
+    # D - N is in the sample and all of day D - N - 1 is out.
+    day = 86_400
+    sample_day = 1_736_035_200  # 2025-01-05 00:00Z, a UTC day boundary
+    signal_day = sample_day + 30 * day
+    features = [
+        {
+            # 23:59 on day D - N: included for a 00:00 signal on day D.
+            "signal_ts": sample_day + day - 60,
+            "sigma_price": 0.10,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+        {
+            # 00:01 on day D - N - 1: one day outside the window, excluded.
+            "signal_ts": sample_day - day + 60,
+            "sigma_price": 0.90,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+        {
+            # Exactly 00:00 on day D.
+            "signal_ts": signal_day,
+            "sigma_price": 0.50,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+    ]
+    spec = {"gates": {"vol_percentile": 0.9, "vol_percentile_window_days": 30}}
+    script._attach_vol_thresholds(features, spec)
+
+    # The 23:59 sample alone seeds the window: a purely earlier day exists.
+    assert features[2]["vol_threshold_source"] == "prior_30_days"
+    assert features[2]["vol_threshold"] == pytest.approx(0.10)
+    # Had the 00:01 sample on day D - N - 1 leaked in, the 90th percentile of
+    # [0.10, 0.90] would be 0.82 instead.
+    assert features[2]["vol_threshold"] != pytest.approx(0.82)
+
+
+def test_same_day_signals_share_one_threshold(script):
+    # One signal at 00:01 and one at 23:59 of the same UTC day.  A prior sample
+    # at 00:01:30 on day D - N lies inside the earlier signal's per-signal
+    # ``t - N days`` window but outside the later one's; the frozen day-aligned
+    # code must give both signals the same threshold.
+    day = 86_400
+    sample_day = 1_736_035_200  # 2025-01-05 00:00Z
+    signal_day = sample_day + 30 * day
+    features = [
+        {
+            "signal_ts": sample_day + 90,  # 00:01:30 on day D - N
+            "sigma_price": 0.40,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+        {
+            "signal_ts": signal_day + 60,  # 00:01 on day D
+            "sigma_price": 0.10,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+        {
+            "signal_ts": signal_day + day - 60,  # 23:59 on day D
+            "sigma_price": 0.20,
+            "vol_threshold": None,
+            "vol_threshold_source": "pending",
+        },
+    ]
+    spec = {"gates": {"vol_percentile": 0.9, "vol_percentile_window_days": 30}}
+    script._attach_vol_thresholds(features, spec)
+
+    early, late = features[1], features[2]
+    # A per-signal window would include the sample for 00:01 (>= 00:01 - 30
+    # days) but drop it for 23:59 (< 23:59 - 30 days), yielding unequal values.
+    assert early["vol_threshold"] == pytest.approx(0.40)
+    assert late["vol_threshold"] == pytest.approx(0.40)
+    assert early["vol_threshold"] == late["vol_threshold"]
+    assert early["vol_threshold_source"] == late["vol_threshold_source"]
+    assert early["vol_threshold_source"] == "prior_30_days"
+
+
 def test_complement_buy_is_counted_and_never_a_filter(script, frozen):
     spec, _digest = frozen
     events = [

@@ -1,0 +1,294 @@
+"""Stop-loss / take-profit trigger scan for copy trades.
+
+Pure trigger and priority decision only.  :func:`scan_exit` never consumes
+liquidity, never walks the book and never sets the sold quantity: it returns
+``shares_sold = 0.0`` and the engine records the realized quantity when it
+walks the prints.  There is no clock, no global state and no mutation of the
+inputs.
+
+Frozen priority (handoff §4.4): stop-loss, then take-profit, then the copied
+wallet's sell, then settlement.  On the same print the stop wins.  A wallet
+sell at or before the entry fill is not an exit; a wallet sell strictly before
+a protective trigger closes the position under the existing mirrored-sell rule.
+
+Fill models (handoff §4.5):
+
+* ``wallet_only`` - no protective level; mirror the wallet or hold.
+* ``trigger_limit`` - rest a limit at the level.  A take fills at the take, a
+  gapped better print is not claimed.  A stop limit at ``stop_price`` fills
+  only when a print at or above the stop appears at or after the trigger; if
+  the market gaps through and never recovers the result is ``limit_unfilled``
+  and the engine holds to settlement.
+* ``first_fill_past`` - marketable order; fills at the trigger print itself,
+  worse than the level for a stop and better for a take.
+
+Levels are supplied by the caller (fixed at the entry fill); this module never
+derives them and never sees the settlement outcome before it is known.
+"""
+
+from __future__ import annotations
+
+import math
+
+from backend.data.copy_trade.sltp_contracts import (
+    FILL_MODELS,
+    ExitDecision,
+    ExitSpec,
+    PricePath,
+)
+
+__all__ = ["scan_exit"]
+
+PROTECTIVE_PRIORITY = "stop_then_take_then_wallet"
+
+
+def scan_exit(
+    *,
+    price_path: PricePath,
+    entry_fill_ts: int,
+    stop_price: float | None,
+    take_price: float | None,
+    wallet_sell: tuple[int, float] | None,
+    settlement_price: float | None,
+    settlement_known: bool,
+    evaluation_end: int,
+    spec: ExitSpec,
+) -> ExitDecision:
+    """Decide the first exit after ``entry_fill_ts`` from immutable prints.
+
+    ``price_path.times`` are epoch seconds and must ascend; ``price_path.start``
+    is the first candidate index.  Indices whose timestamp is at or before
+    ``entry_fill_ts`` are skipped even when ``start`` is too small.
+
+    ``wallet_sell`` is ``(ts, price)`` of the first copied-wallet sell after the
+    entry fill, or ``None``.  A sell outside ``(entry_fill_ts, evaluation_end]``
+    is ignored.  ``shares_sold`` is always ``0.0``: the engine owns the walk.
+    """
+
+    if spec.fill_model not in FILL_MODELS:
+        raise ValueError(f"unknown fill model: {spec.fill_model!r}")
+    if spec.priority != PROTECTIVE_PRIORITY:
+        raise ValueError(f"unsupported exit priority: {spec.priority!r}")
+
+    times = price_path.times
+    prices = price_path.prices
+    if len(times) != len(prices):
+        raise ValueError(
+            f"price path length mismatch: {len(times)} times, {len(prices)} prices"
+        )
+
+    wallet = _eligible_wallet(wallet_sell, entry_fill_ts, evaluation_end)
+    stop = _level(stop_price)
+    take = _level(take_price)
+    protective = spec.fill_model != "wallet_only" and (stop is not None or take is not None)
+
+    if not protective:
+        return _terminal(wallet, settlement_price, settlement_known, evaluation_end)
+
+    trigger_kind, trigger_index = _first_trigger(
+        times=times,
+        prices=prices,
+        start=price_path.start,
+        entry_fill_ts=entry_fill_ts,
+        stop=stop,
+        take=take,
+        fill_model=spec.fill_model,
+    )
+    if trigger_index is None:
+        return _terminal(wallet, settlement_price, settlement_known, evaluation_end)
+
+    kind = trigger_kind
+    trigger_ts = int(times[trigger_index])
+    assert kind is not None
+    level = stop if kind == "stop_loss" else take
+    assert level is not None
+
+    # A wallet sell strictly before the protective trigger wins; at the same
+    # second the protective exit wins (handoff §4.4).
+    if wallet is not None and int(wallet[0]) < trigger_ts:
+        return _wallet_decision(wallet)
+
+    if spec.fill_model == "first_fill_past":
+        fill_price = float(prices[trigger_index])
+        return ExitDecision(
+            kind=kind,
+            trigger_ts=trigger_ts,
+            trigger_price=level,
+            fill_ts=trigger_ts,
+            fill_price=fill_price,
+            shares_sold=0.0,
+            reason=spec.fill_model,
+        )
+
+    if kind == "take_profit":
+        # A resting take limit fills at the take; a gapped better print is not
+        # claimed as a better fill.
+        return ExitDecision(
+            kind=kind,
+            trigger_ts=trigger_ts,
+            trigger_price=level,
+            fill_ts=trigger_ts,
+            fill_price=level,
+            shares_sold=0.0,
+            reason=spec.fill_model,
+        )
+
+    # trigger_limit stop: the limit sits at the stop.  Equality on the trigger
+    # print may fill there; otherwise wait for a print at or above the stop.
+    fill_index = _limit_stop_fill_index(
+        prices=prices,
+        trigger_index=trigger_index,
+        stop=level,
+    )
+    if fill_index is None:
+        return ExitDecision(
+            kind="limit_unfilled",
+            trigger_ts=trigger_ts,
+            trigger_price=level,
+            fill_ts=None,
+            fill_price=None,
+            shares_sold=0.0,
+            reason="limit_unfilled",
+        )
+    return ExitDecision(
+        kind=kind,
+        trigger_ts=trigger_ts,
+        trigger_price=level,
+        fill_ts=int(times[fill_index]),
+        fill_price=level,
+        shares_sold=0.0,
+        reason=spec.fill_model,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _level(value: float | None) -> float | None:
+    """A usable probability level, or ``None`` when absent/non-finite."""
+
+    if value is None:
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _eligible_wallet(
+    wallet_sell: tuple[int, float] | None,
+    entry_fill_ts: int,
+    evaluation_end: int,
+) -> tuple[int, float] | None:
+    """The wallet sell only counts strictly after entry and inside the window."""
+
+    if wallet_sell is None:
+        return None
+    ts = int(wallet_sell[0])
+    price = float(wallet_sell[1])
+    if not math.isfinite(price):
+        return None
+    if entry_fill_ts < ts <= int(evaluation_end):
+        return (ts, price)
+    return None
+
+
+def _hits_stop(price: float, stop: float, fill_model: str) -> bool:
+    if fill_model == "trigger_limit":
+        return price <= stop
+    return price < stop
+
+
+def _hits_take(price: float, take: float, fill_model: str) -> bool:
+    if fill_model == "trigger_limit":
+        return price >= take
+    return price > take
+
+
+def _first_trigger(
+    *,
+    times,
+    prices,
+    start: int,
+    entry_fill_ts: int,
+    stop: float | None,
+    take: float | None,
+    fill_model: str,
+) -> tuple[str | None, int | None]:
+    """First stop/take print strictly after the entry fill; stop wins a tie."""
+
+    first = max(0, int(start))
+    for index in range(first, len(times)):
+        stamp = int(times[index])
+        if stamp <= entry_fill_ts:
+            continue
+        price = float(prices[index])
+        if not math.isfinite(price):
+            continue
+        if stop is not None and _hits_stop(price, stop, fill_model):
+            return "stop_loss", index
+        if take is not None and _hits_take(price, take, fill_model):
+            return "take_profit", index
+    return None, None
+
+
+def _limit_stop_fill_index(
+    *,
+    prices,
+    trigger_index: int,
+    stop: float,
+) -> int | None:
+    """First print at or above the stop limit at/after the trigger, if any."""
+
+    for index in range(trigger_index, len(prices)):
+        price = float(prices[index])
+        if math.isfinite(price) and price >= stop:
+            return index
+    return None
+
+
+def _wallet_decision(wallet: tuple[int, float]) -> ExitDecision:
+    return ExitDecision(
+        kind="wallet_sell",
+        trigger_ts=int(wallet[0]),
+        trigger_price=float(wallet[1]),
+        fill_ts=None,
+        fill_price=None,
+        shares_sold=0.0,
+        reason="wallet_mirror",
+    )
+
+
+def _terminal(
+    wallet: tuple[int, float] | None,
+    settlement_price: float | None,
+    settlement_known: bool,
+    evaluation_end: int,
+) -> ExitDecision:
+    """Wallet sell, else settlement, else unresolved."""
+
+    if wallet is not None:
+        return _wallet_decision(wallet)
+    if settlement_known and settlement_price is not None:
+        price = float(settlement_price)
+        if math.isfinite(price):
+            return ExitDecision(
+                kind="settlement",
+                trigger_ts=None,
+                trigger_price=None,
+                fill_ts=int(evaluation_end),
+                fill_price=price,
+                shares_sold=0.0,
+                reason="settlement",
+            )
+    return ExitDecision(
+        kind="unresolved",
+        trigger_ts=None,
+        trigger_price=None,
+        fill_ts=None,
+        fill_price=None,
+        shares_sold=0.0,
+        reason="no_settlement",
+    )

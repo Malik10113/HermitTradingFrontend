@@ -1,0 +1,394 @@
+"""Point-in-time stop/take selection: pure, deterministic, no clock, no data."""
+
+from __future__ import annotations
+
+import pytest
+
+from backend.data.copy_trade.selection import (
+    MIN_SELECTION_TRADES,
+    SELECTION_METHODS,
+    select_pairs,
+)
+from backend.data.copy_trade.sltp_contracts import Pair, PairMonthly
+
+MONTHS = ("2025-01", "2025-02", "2025-03")
+
+
+def row(
+    stop: int | None,
+    take: int | None,
+    month: str,
+    net: float,
+    trades: int,
+) -> PairMonthly:
+    return PairMonthly(
+        pair=Pair(stop_bps=stop, take_bps=take),
+        month=month,
+        net_usd=net,
+        closed_trades=trades,
+    )
+
+
+def test_default_min_trades_matches_contract() -> None:
+    assert MIN_SELECTION_TRADES == 10
+    assert SELECTION_METHODS == ("rolling_1m", "expanding", "full_sample")
+
+
+# ---------------------------------------------------------------------------
+# rolling_1m
+# ---------------------------------------------------------------------------
+
+
+def test_rolling_1m_uses_only_prior_month() -> None:
+    cheap = Pair(1000, 1000)
+    pricey = Pair(3000, 3000)
+    results = [
+        row(1000, 1000, "2025-01", 50.0, 20),
+        row(3000, 3000, "2025-01", 10.0, 20),
+        # The current month's huge net must not influence its own choice ...
+        row(3000, 3000, "2025-02", 10_000.0, 20),
+        row(1000, 1000, "2025-02", -10_000.0, 20),
+        # ... and neither must a later one.
+        row(3000, 3000, "2025-03", 99_999.0, 20),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == cheap
+    assert chosen["2025-03"] == pricey
+
+
+def test_rolling_1m_first_month_has_no_prior_month() -> None:
+    chosen = select_pairs(
+        months=MONTHS,
+        results=[row(1000, 1000, "2025-01", 500.0, 50)],
+        method="rolling_1m",
+    )
+    assert chosen["2025-01"] is None
+    # February sees January; March sees only February, which has no rows, so
+    # there is no qualifying pair and the fallback applies.
+    assert chosen["2025-02"] == Pair(1000, 1000)
+    assert chosen["2025-03"] is None
+
+
+def test_rolling_1m_single_month_returns_none() -> None:
+    assert select_pairs(
+        months=["2025-01"],
+        results=[row(1000, 1000, "2025-01", 1.0, 50)],
+        method="rolling_1m",
+    ) == {"2025-01": None}
+
+
+def test_rolling_1m_uses_preceding_entry_not_calendar_month() -> None:
+    # ``months`` skips 2025-02: the preceding entry is 2025-01, which is the
+    # only history the brief allows (a calendar gap is not an empty history).
+    chosen = select_pairs(
+        months=["2025-01", "2025-03"],
+        results=[row(2000, 2000, "2025-01", 40.0, 12)],
+        method="rolling_1m",
+    )
+    assert chosen["2025-01"] is None
+    assert chosen["2025-03"] == Pair(2000, 2000)
+
+
+# ---------------------------------------------------------------------------
+# expanding
+# ---------------------------------------------------------------------------
+
+
+def test_expanding_uses_only_months_before_current() -> None:
+    a = Pair(500, 500)
+    b = Pair(2000, 2000)
+    results = [
+        row(500, 500, "2025-01", 100.0, 20),
+        row(2000, 2000, "2025-01", 10.0, 20),
+        row(500, 500, "2025-02", -500.0, 20),
+        row(2000, 2000, "2025-02", 5.0, 20),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="expanding")
+    assert chosen["2025-01"] is None
+    assert chosen["2025-02"] == a  # January: 100 beats 10
+    # January+February: a = -400, b = 15 -> b wins.
+    assert chosen["2025-03"] == b
+
+
+def test_expanding_is_unchanged_by_future_months() -> None:
+    results = [
+        row(1000, 1000, "2025-01", 100.0, 20),
+        row(3000, 3000, "2025-01", -100.0, 20),
+        row(3000, 3000, "2025-02", 50.0, 20),
+    ]
+    baseline = select_pairs(months=MONTHS, results=results, method="expanding")
+    extended = select_pairs(
+        months=[*MONTHS, "2025-04"],
+        results=[*results, row(1000, 1000, "2025-04", -10_000.0, 20)],
+        method="expanding",
+    )
+    assert {month: extended[month] for month in MONTHS} == baseline
+    assert extended["2025-04"] == Pair(1000, 1000)
+
+
+# ---------------------------------------------------------------------------
+# full_sample
+# ---------------------------------------------------------------------------
+
+
+def test_full_sample_uses_every_month_for_one_pair() -> None:
+    results = [
+        row(1000, 1000, "2025-01", 10.0, 20),
+        row(1000, 1000, "2025-02", 10.0, 20),
+        row(3000, 5000, "2025-03", 55.0, 20),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="full_sample")
+    expected = Pair(3000, 5000)
+    assert chosen == {month: expected for month in MONTHS}
+
+
+def test_full_sample_with_no_eligible_pair_is_all_none() -> None:
+    # Three months x 3 closed trades = 9 cumulative, below the 10 minimum.
+    results = [
+        row(1000, 1000, "2025-01", 999.0, 3),
+        row(1000, 1000, "2025-02", 999.0, 3),
+        row(1000, 1000, "2025-03", 999.0, 3),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="full_sample")
+    assert chosen == {month: None for month in MONTHS}
+
+
+# ---------------------------------------------------------------------------
+# minimum closed trades
+# ---------------------------------------------------------------------------
+
+
+def test_min_trades_boundary() -> None:
+    results = [
+        # 9 closed trades: ineligible, even with the best net.
+        row(500, 500, "2025-01", 1_000.0, 9),
+        # 10 closed trades: eligible.
+        row(3000, 3000, "2025-01", 1.0, 10),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(3000, 3000)
+
+
+def test_no_eligible_pair_falls_back_to_none() -> None:
+    results = [
+        row(500, 500, "2025-01", 1_000.0, 5),
+        row(1000, 1000, "2025-01", 900.0, 9),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] is None
+
+
+def test_min_trades_counts_are_summed_across_duplicate_rows() -> None:
+    # 5 + 5 closed trades in the same month/pair reaches the 10 minimum.
+    results = [
+        row(1000, 1000, "2025-01", 10.0, 5),
+        row(1000, 1000, "2025-01", 15.0, 5),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(1000, 1000)
+
+
+def test_higher_min_closed_trades_can_exclude_everything() -> None:
+    results = [row(1000, 1000, "2025-01", 10.0, 15)]
+    chosen = select_pairs(
+        months=MONTHS,
+        results=results,
+        method="rolling_1m",
+        min_closed_trades=16,
+    )
+    assert chosen["2025-02"] is None
+    assert (
+        select_pairs(
+            months=MONTHS,
+            results=results,
+            method="rolling_1m",
+            min_closed_trades=15,
+        )["2025-02"]
+        == Pair(1000, 1000)
+    )
+
+
+# ---------------------------------------------------------------------------
+# tie-breaks
+# ---------------------------------------------------------------------------
+
+
+def test_tie_on_net_prefers_wider_stop() -> None:
+    results = [
+        row(500, 500, "2025-01", 100.0, 20),
+        row(3000, 500, "2025-01", 100.0, 20),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(3000, 500)
+
+
+def test_tie_on_net_and_stop_prefers_wider_take() -> None:
+    results = [
+        row(2000, 500, "2025-01", 100.0, 20),
+        row(2000, 5000, "2025-01", 100.0, 20),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(2000, 5000)
+
+
+def test_complete_tie_prefers_no_sltp_fallback() -> None:
+    results = [
+        row(3000, 5000, "2025-01", 100.0, 20),
+        row(None, None, "2025-01", 100.0, 20),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] is None
+    # full_sample must report the same canonical fallback for every month.
+    assert select_pairs(
+        months=MONTHS, results=results, method="full_sample"
+    ) == {month: None for month in MONTHS}
+
+
+def test_no_sltp_loses_when_a_pair_earns_more() -> None:
+    results = [
+        row(None, None, "2025-01", 50.0, 20),
+        row(1000, 1000, "2025-01", 60.0, 20),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(1000, 1000)
+
+
+# ---------------------------------------------------------------------------
+# aggregation and absence
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_rows_are_summed_not_replaced() -> None:
+    results = [
+        row(1000, 1000, "2025-01", 10.0, 6),
+        row(1000, 1000, "2025-01", 10.0, 6),  # total 20 net, 12 trades
+        row(2000, 2000, "2025-01", 19.0, 6),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(1000, 1000)
+
+
+def test_pairs_absent_from_history_are_not_candidates() -> None:
+    results = [
+        # The only pair observed in January loses money; a pair that exists
+        # only in February must not win February's choice as a zero-filled
+        # candidate.
+        row(1000, 1000, "2025-01", -50.0, 20),
+        row(3000, 3000, "2025-02", 1_000.0, 20),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="expanding")
+    assert chosen["2025-02"] == Pair(1000, 1000)
+    # March legitimately sees both months and picks the profitable pair.
+    assert chosen["2025-03"] == Pair(3000, 3000)
+
+
+def test_results_for_unknown_months_are_ignored() -> None:
+    results = [
+        row(3000, 3000, "2024-12", 1_000.0, 20),
+        row(1000, 1000, "2025-01", 1.0, 20),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="expanding")
+    assert chosen["2025-02"] == Pair(1000, 1000)
+
+
+def test_empty_months_returns_empty_mapping() -> None:
+    assert select_pairs(months=[], results=[], method="rolling_1m") == {}
+    assert select_pairs(months=[], results=[], method="full_sample") == {}
+
+
+def test_generator_input_is_consumed_once() -> None:
+    results = (
+        item
+        for item in [
+            row(1000, 1000, "2025-01", 10.0, 20),
+            row(2000, 2000, "2025-01", 1.0, 20),
+        ]
+    )
+    chosen = select_pairs(months=MONTHS, results=results, method="expanding")
+    assert chosen["2025-02"] == Pair(1000, 1000)
+
+
+# ---------------------------------------------------------------------------
+# determinism and validation
+# ---------------------------------------------------------------------------
+
+
+def test_rerun_is_identical() -> None:
+    results = [
+        row(500, 500, "2025-01", 100.0, 20),
+        row(3000, 5000, "2025-01", 100.0, 20),
+        row(1000, 2000, "2025-02", -20.0, 11),
+        row(None, None, "2025-02", 3.0, 30),
+    ]
+    first = select_pairs(months=MONTHS, results=results, method="expanding")
+    second = select_pairs(
+        months=MONTHS, results=list(reversed(results)), method="expanding"
+    )
+    assert first == second
+    assert (
+        select_pairs(months=MONTHS, results=results, method="expanding") == first
+    )
+
+
+def test_unknown_method_is_rejected() -> None:
+    with pytest.raises(ValueError, match="unknown selection method"):
+        select_pairs(months=MONTHS, results=[], method="best_effort")
+
+
+def test_months_must_be_strictly_ascending() -> None:
+    with pytest.raises(ValueError, match="strictly ascending"):
+        select_pairs(
+            months=["2025-02", "2025-01"], results=[], method="expanding"
+        )
+
+
+def test_duplicate_months_are_rejected() -> None:
+    with pytest.raises(ValueError, match="strictly ascending"):
+        select_pairs(
+            months=["2025-01", "2025-01"], results=[], method="expanding"
+        )
+
+
+@pytest.mark.parametrize("bad", ["2025-13", "2025-1", "2025/01", "202501"])
+def test_malformed_month_labels_are_rejected(bad: str) -> None:
+    with pytest.raises(ValueError):
+        select_pairs(months=[bad], results=[], method="expanding")
+
+
+def test_min_closed_trades_must_be_non_negative() -> None:
+    with pytest.raises(ValueError, match="min_closed_trades"):
+        select_pairs(
+            months=MONTHS,
+            results=[],
+            method="expanding",
+            min_closed_trades=-1,
+        )
+
+
+def test_no_month_at_or_after_current_month_is_used() -> None:
+    """A later month's result cannot leak into an earlier month's choice."""
+
+    leaky = [
+        row(1000, 1000, "2025-01", 1.0, 20),
+        row(3000, 3000, "2025-02", 1_000.0, 500),
+        row(3000, 3000, "2025-03", 10_000.0, 500),
+    ]
+    for method in ("rolling_1m", "expanding"):
+        chosen = select_pairs(months=MONTHS, results=leaky, method=method)
+        assert chosen["2025-01"] is None
+        assert chosen["2025-02"] == Pair(1000, 1000)
+    # Sanity: the same input under full_sample does use the future months and
+    # is therefore labelled in-sample by the caller, not by this function.
+    assert select_pairs(months=MONTHS, results=leaky, method="full_sample")[
+        "2025-01"
+    ] == Pair(3000, 3000)
+
+
+def test_long_float_sum_is_exact_across_duplicate_rows() -> None:
+    # Ten 0.1 rows sum to exactly 1.0 under math.fsum; a naive ``+=`` loop does
+    # not, and could flip a tie-break.  Both pairs are eligible, so the wider
+    # stop wins only when the nets compare equal.
+    results = [row(1000, 1000, "2025-01", 0.1, 2) for _ in range(10)]
+    results.append(row(3000, 3000, "2025-01", 1.0, 20))
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(3000, 3000)

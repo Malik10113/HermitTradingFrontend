@@ -1,0 +1,128 @@
+{
+  "schema": "copy_trade_volatility_trend_preregistration_v1",
+  "created_utc": "2026-12-04T00:00:00Z",
+  "handoff": "docs/COPY_TRADE_VOLATILITY_TREND_HANDOFF_2026-12-04.md",
+  "objective": "per-trade probability-variance stop/take levels, entry gates and wallet-behavior filters for copy trades",
+  "owner_defaults": {
+    "13.1": "A", "13.2": "A", "13.3": "A", "13.4": "A", "13.5": "A",
+    "13.6": "A", "13.7": "A", "13.8": "A", "13.9": "A", "13.10": "A"
+  },
+  "cohorts": {
+    "A": {
+      "definition": "frozen Experiment C consistency_primary per decision month",
+      "decision_delay_days": 7,
+      "forward_horizon_months": 2,
+      "gap_overrides": {"2025-05": ["2025-08", "2025-09"], "2026-05": ["2026-08", "2026-09"]}
+    },
+    "B": {
+      "definition": "five fixed wallets, same window",
+      "label": "hindsight set, not a tradeable selector",
+      "wallets": [
+        "0xdc876e6873772d38716fda7f2452a78d426d7ab6",
+        "0x37e053beabee77acc15e641dfe8e395b2b2d024e",
+        "0x8b3234f9027f4e994e949df4b48b90ab79015950",
+        "0x2c335066fe58fe9237c3d3dc7b275c2a034a0563",
+        "0x71cd52a9bf9121cf8376ba13999468f5d659912d"
+      ]
+    }
+  },
+  "delays_seconds": [0, 1, 5, 10, 15, 20, 30],
+  "profiles": ["frictionless", "conservative", "stress"],
+  "fill_models": ["trigger_limit", "first_fill_past"],
+  "volatility": {
+    "horizon_seconds": 900,
+    "horizon_sensitivity_seconds": [300, 1800],
+    "window_seconds": 3600,
+    "ewma_lambda": 0.94,
+    "logit_clamp": 1e-06,
+    "sigma_units": "per_sqrt_minute",
+    "tau_source": "sports_actual_end_utc_else_resolved_ts",
+    "order_flow": {
+      "enabled": false,
+      "k": null,
+      "nu": "log1p",
+      "reason": "missing_spread"
+    },
+    "missing_tau": "deadline_term_disabled_and_recorded",
+    "missing_spread": "order_flow_term_omitted_and_recorded",
+    "no_future_prints": true
+  },
+  "adaptive": {
+    "stop_multiple": 2.0,
+    "stop_multiple_sensitivity": [1.5, 2.5, 3.0],
+    "reward_risk": 2.0,
+    "reward_risk_sensitivity": [1.5, 3.0],
+    "max_stop_fraction": 1.0,
+    "tick": 0.001,
+    "levels": "computed_at_signal_time_then_reanchored_to_entry_fill_preserving_distances",
+    "priority": ["stop_loss", "take_profit", "wallet_sell", "settlement"],
+    "trailing_stop": false,
+    "partial_take_profit": false
+  },
+  "gates": {
+    "chase_threshold": 1.5,
+    "chase_sensitivity": [1.0, 2.0],
+    "trend_threshold": -1.0,
+    "trend_sensitivity": [0.0, -0.5],
+    "vol_percentile": 0.9,
+    "vol_percentile_sensitivity": [0.8, 0.95],
+    "vol_percentile_window_days": 30,
+    "applies_to": "entry_only"
+  },
+  "wallet_behavior": {
+    "sold_before_entry": "skip",
+    "sold_after_entry": "exit_via_wallet_sell",
+    "no_sell": "hold_to_settlement",
+    "complement_exit": "record_complement_exit_unmodeled_not_an_exit",
+    "added": "diagnostic_only"
+  },
+  "position_policy": {
+    "primary": "reentry_after_close",
+    "variants": ["reentry_after_close", "permanent_block"],
+    "add_on": false,
+    "no_pyramiding": true,
+    "max_concurrent_positions": 100
+  },
+  "ablations": [
+    "wallet_only",
+    "fixed_grid",
+    "volatility_no_gates",
+    "volatility_chase",
+    "volatility_chase_trend_regime",
+    "position_policy_permanent"
+  ],
+  "selection": {
+    "monthly_best_pair": false,
+    "estimated_parameters": ["order_flow_k", "vol_percentile"],
+    "estimation_window": "prior_months_only"
+  },
+  "evaluation": {
+    "holdout": "none",
+    "label": "research comparison, not a tradeable selector",
+    "cohort_b": "hindsight set, not a tradeable selector"
+  },
+  "metrics": [
+    "net_usd", "gross_usd", "slippage_usd", "fees_usd", "roi", "cost_bps", "turnover_usd",
+    "exit_reason_counts", "stop_hit_rate", "take_hit_rate", "average_holding_seconds",
+    "mfe_usd", "mae_usd", "average_position_usd", "median_position_usd",
+    "position_fraction_of_bankroll", "risk_usd", "cap_reasons", "max_drawdown_usd",
+    "top_wallet_concentration", "top_month_concentration", "monthly_path",
+    "per_wallet_per_month", "skip_rates", "wallet_behavior_mix"
+  ],
+  "no_leakage": [
+    "volatility, trend, spread, volume and tau use only prints strictly before the signal",
+    "stop and take distances are computed at signal time and re-anchored at the entry fill; no future high/low, settlement, MFE or MAE in a decision",
+    "the trigger scan starts strictly after the entry fill",
+    "order-flow k and the volatility percentile use only prior months",
+    "wallet behavior uses only trades strictly before the copy decision; a wallet sell after copy entry is an exit, never a filter",
+    "MFE and MAE are evaluation-only",
+    "missing tau or spread is an explicit reason, never a nominal duration or an invented spread"
+  ],
+  "determinism": {
+    "artifact": "var/factors/copy_trade_volatility_trend.json",
+    "note": "var/factors/copy_trade_volatility_trend_note.md",
+    "json": "sort_keys, indent 2, allow_nan false, trailing newline",
+    "wall_clock": "git_sha_only",
+    "random_seeds": "none"
+  }
+}

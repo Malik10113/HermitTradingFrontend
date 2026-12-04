@@ -1,0 +1,502 @@
+"""Integration tests for the volatility/trend-aware copy-trade study.
+
+Synthetic in-memory fixtures only: no ``var/`` reads, no network.  The study is
+driven through the real :mod:`backend.data.copy_trade` indexes and the frozen
+registration, so a change to a leaf that breaks the wiring fails here.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import pytest
+
+from backend import config
+from backend.data.copy_trade import model
+
+HASH_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+WALLET = "0x" + "11" * 20
+OTHER = "0x" + "22" * 20
+
+EVENT_SCHEMA = {
+    "wallet": pl.String,
+    "condition_id": pl.String,
+    "token_symbol": pl.String,
+    "side": pl.String,
+    "timestamp": pl.Int64,
+    "exec_price": pl.Float64,
+    "cost_usd": pl.Float64,
+    "yes_settlement": pl.Float64,
+    "token_settlement": pl.Float64,
+    "settlement_known": pl.Boolean,
+    "resolved_ts": pl.Int64,
+}
+
+SIGNAL_SCHEMA = {
+    "decision_month": pl.String,
+    "wallet": pl.String,
+    "condition_id": pl.String,
+    "token_symbol": pl.String,
+    "timestamp": pl.Int64,
+    "signal_price": pl.Float64,
+    "signal_cost_usd": pl.Float64,
+    "yes_settlement": pl.Float64,
+    "token_settlement": pl.Float64,
+    "settlement_known": pl.Boolean,
+    "resolved_ts": pl.Int64,
+    "window_end": pl.Int64,
+}
+
+
+def _load_script():
+    path = Path(config.ROOT) / "scripts" / "copy_trade_volatility_trend.py"
+    spec = importlib.util.spec_from_file_location(
+        "htf_copy_trade_volatility_trend", path
+    )
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def script():
+    return _load_script()
+
+
+@pytest.fixture(scope="module")
+def frozen(script):
+    return script.load_frozen_registration(script.DEFAULT_REGISTRATION)
+
+
+@pytest.fixture(scope="module")
+def fixed_registration(script):
+    return script.FIXED.load_frozen_registration(script.FIXED.DEFAULT_REGISTRATION)
+
+
+def _print(
+    *,
+    ts: int,
+    price: float,
+    cost: float = 100_000.0,
+    token: str = "YES",
+    cond: str = "cond-1",
+    wallet: str = OTHER,
+) -> dict[str, Any]:
+    return {
+        "wallet": wallet,
+        "condition_id": cond,
+        "token_symbol": token,
+        "side": "BUY",
+        "timestamp": ts,
+        "exec_price": price,
+        "cost_usd": cost,
+        "yes_settlement": 1.0,
+        "token_settlement": 1.0,
+        "settlement_known": True,
+        "resolved_ts": None,
+    }
+
+
+def _sell(
+    *,
+    ts: int,
+    price: float,
+    cost: float = 100.0,
+    token: str = "YES",
+    cond: str = "cond-1",
+    wallet: str = WALLET,
+) -> dict[str, Any]:
+    row = _print(ts=ts, price=price, cost=cost, token=token, cond=cond, wallet=wallet)
+    row["side"] = "SELL"
+    row["cost_usd"] = -abs(cost)
+    return row
+
+
+def _signal(
+    *,
+    ts: int,
+    price: float = 0.5,
+    cost: float = 100_000.0,
+    token: str = "YES",
+    cond: str = "cond-1",
+    wallet: str = WALLET,
+    window_end: int | None = None,
+    settlement: float | None = 1.0,
+    known: bool = True,
+    resolved_ts: int | None = None,
+    month: str = "2025-06",
+) -> dict[str, Any]:
+    return {
+        "decision_month": month,
+        "wallet": wallet,
+        "condition_id": cond,
+        "token_symbol": token,
+        "timestamp": ts,
+        "signal_price": price,
+        "signal_cost_usd": cost,
+        "yes_settlement": settlement,
+        "token_settlement": settlement,
+        "settlement_known": known,
+        "resolved_ts": resolved_ts,
+        "window_end": ts + 10_000 if window_end is None else window_end,
+    }
+
+
+def _prepare(
+    events: list[dict[str, Any]], signals: list[dict[str, Any]]
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Return ``(signals, buys, sells, prepared_events)`` with token ids."""
+
+    event_frame = pl.DataFrame(events, schema=EVENT_SCHEMA)
+    signal_frame = pl.DataFrame(signals, schema=SIGNAL_SCHEMA)
+    conditions = sorted(
+        set(event_frame["condition_id"].to_list())
+        | set(signal_frame["condition_id"].to_list())
+    )
+    prepared = model.add_token_ids(
+        model.prepare_events(event_frame), condition_ids=conditions
+    )
+    mapping = {value: index for index, value in enumerate(conditions)}
+    indexed = (
+        signal_frame.with_columns(
+            pl.col("condition_id")
+            .replace_strict(mapping, default=-1, return_dtype=pl.Int32)
+            .alias("condition_code"),
+            pl.when(pl.col("token_symbol") == "NO")
+            .then(1)
+            .otherwise(0)
+            .cast(pl.Int32)
+            .alias("token_side"),
+        )
+        .with_columns(
+            (pl.col("condition_code") * 2 + pl.col("token_side"))
+            .cast(pl.Int32)
+            .alias("token_id")
+        )
+        .sort("timestamp")
+    )
+    buys = prepared.filter(pl.col("side") == "BUY")
+    sells = prepared.filter(pl.col("side") == "SELL")
+    return indexed, buys, sells, prepared
+
+
+def _behavior_frame(prepared: pl.DataFrame) -> pl.DataFrame:
+    """The runner's behavior frame shape: raw tape columns, no token_id."""
+
+    return prepared.select(list(EVENT_SCHEMA))
+
+
+def _cohort(
+    script,
+    events: list[dict[str, Any]],
+    signals: list[dict[str, Any]],
+    *,
+    cohort_id: str = "A",
+    label: str = "synthetic",
+    hindsight: bool = False,
+):
+    indexed, buys, sells, _prepared = _prepare(events, signals)
+    return script.FIXED._Cohort(
+        cohort_id=cohort_id,
+        label=label,
+        hindsight=hindsight,
+        signals=indexed,
+        buys=buys,
+        sells=sells,
+        wallets=[WALLET],
+    )
+
+
+def _artifact(script, spec, digest, blocks, diagnostics, fixed_spec):
+    return script.assemble_artifact(
+        spec=spec,
+        digest=digest,
+        data={"fixture": True},
+        settings=script.build_settings(spec, fixed_spec),
+        cohorts=blocks,
+        diagnostics=diagnostics,
+    )
+
+
+def _study(script, spec, cohort, prepared, fixed_spec, *, delays=(0, 5)):
+    blocks, diagnostics = script.run_study(
+        cohorts={"A": cohort},
+        spec=spec,
+        behavior_frame=prepared,
+        actual_end={},
+        delays=delays,
+        sizing=script.FIXED.sizing_specs(fixed_spec),
+    )
+    return blocks, diagnostics
+
+
+def _base_events() -> list[dict[str, Any]]:
+    return [
+        _print(ts=700, price=0.48),
+        _print(ts=800, price=0.49),
+        _print(ts=900, price=0.50),
+        _print(ts=1_001, price=0.50),
+        _print(ts=1_900, price=0.52),
+        _print(ts=2_001, price=0.53),
+    ]
+
+
+def _base_signals() -> list[dict[str, Any]]:
+    return [
+        _signal(ts=1_000, price=0.50, resolved_ts=3_000),
+        _signal(ts=2_000, price=0.53, resolved_ts=4_000),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Matrix shape and determinism
+# ---------------------------------------------------------------------------
+
+
+def test_every_ablation_and_both_fill_models_are_present(script, frozen, fixed_registration):
+    spec, digest = frozen
+    events = _base_events()
+    signals = _base_signals()
+    indexed, buys, sells, prepared = _prepare(events, signals)
+    cohort = script.FIXED._Cohort(
+        cohort_id="A",
+        label="synthetic",
+        hindsight=False,
+        signals=indexed,
+        buys=buys,
+        sells=sells,
+        wallets=[WALLET],
+    )
+    blocks, diagnostics = _study(script, spec, cohort, prepared, fixed_registration[0])
+    artifact = _artifact(script, spec, digest, blocks, diagnostics, fixed_registration[0])
+
+    delay = artifact["cohorts"]["A"]["delays"][0]
+    assert tuple(delay["ablations"]) == script.ABLATIONS
+    full = delay["ablations"][script.FULL_GATES]["sizing"]
+    for mode in script.SIZING_MODES:
+        assert set(full[mode]["fill_models"]) == {"first_fill_past", "trigger_limit"}
+    for name in script.ABLATIONS:
+        if name == script.FULL_GATES:
+            continue
+        expected = (
+            "wallet_only" if name == "wallet_only" else "first_fill_past"
+        )
+        for mode in script.SIZING_MODES:
+            assert set(delay["ablations"][name]["sizing"][mode]["fill_models"]) == {
+                expected
+            }
+    fixed = delay["ablations"]["fixed_grid"]
+    assert fixed["label"] == script.FIXED_GRID_LABEL
+
+
+def test_study_is_deterministic(script, frozen, fixed_registration):
+    spec, digest = frozen
+    events = _base_events()
+    signals = _base_signals()
+    first = _study(
+        script, spec, _cohort(script, events, signals), _behavior_frame(_prepare(events, signals)[3]),
+        fixed_registration[0],
+    )
+    second = _study(
+        script, spec, _cohort(script, events, signals), _behavior_frame(_prepare(events, signals)[3]),
+        fixed_registration[0],
+    )
+    assert first == second
+    artifact = _artifact(
+        script, spec, digest, first[0], first[1], fixed_registration[0]
+    )
+    json.dumps(artifact, sort_keys=True, allow_nan=False)
+
+
+def test_note_carries_exactly_one_registration_hash(script, frozen, fixed_registration):
+    spec, digest = frozen
+    events = _base_events()
+    signals = _base_signals()
+    cohort = _cohort(script, events, signals)
+    blocks, diagnostics = _study(
+        script, spec, cohort, _behavior_frame(_prepare(events, signals)[3]), fixed_registration[0]
+    )
+    artifact = _artifact(script, spec, digest, blocks, diagnostics, fixed_registration[0])
+    note = script.render_note(artifact)
+    tokens = HASH_PATTERN.findall(note)
+    assert tokens == [f"sha256:{digest}"]
+    assert "profitability" in note.lower()
+
+
+# ---------------------------------------------------------------------------
+# Wallet behavior and gates
+# ---------------------------------------------------------------------------
+
+
+def test_wallet_sold_before_entry_skips_and_is_counted(script, frozen):
+    spec, _digest = frozen
+    events = [
+        _print(ts=700, price=0.48),
+        _print(ts=900, price=0.50),
+        _print(ts=1_001, price=0.50),
+        _sell(ts=1_005, price=0.51),
+        _sell(ts=2_100, price=0.55),
+    ]
+    signals = [
+        _signal(ts=1_000, price=0.50, resolved_ts=3_000),
+        _signal(ts=2_000, price=0.50, resolved_ts=4_000),
+    ]
+    cohort = _cohort(script, events, signals)
+    prepared = _behavior_frame(_prepare(events, signals)[3])
+    features, _stats = script.build_features(cohort, actual_end={}, spec=spec)
+    behavior = script.build_behavior_index(
+        prepared,
+        {str(row["condition_id"]): int(row["condition_code"])
+         for row in cohort.signals.select("condition_id", "condition_code").unique().iter_rows(named=True)},
+        wallets=[WALLET],
+    )
+    levels, summary = script.levels_for_delay(
+        cohort, features, behavior, 10, spec=spec
+    )
+    # The 1005 sell lands inside the 10 s delay: the first signal is skipped.
+    assert levels["full"][0].skip_reason == "wallet_sold_before_entry"
+    assert summary["gate_counts"]["full"]["wallet_sold_before_entry"] == 1
+    assert summary["kinds"]["sold_before_entry"] == 1
+    # The 2100 sell is after the second signal's 2010 decision: never a filter.
+    assert levels["full"][1].skip_reason != "wallet_sold_before_entry"
+    assert summary["kinds"]["sold_after_entry"] == 1
+
+
+def test_wallet_buy_inside_delay_is_not_a_sell(script, frozen):
+    spec, _digest = frozen
+    events = [
+        _print(ts=700, price=0.48),
+        _print(ts=900, price=0.50),
+        _print(ts=1_001, price=0.50),
+        _print(ts=1_005, price=0.51, cost=50.0, wallet=WALLET),
+    ]
+    signals = [_signal(ts=1_000, price=0.50, resolved_ts=3_000)]
+    cohort = _cohort(script, events, signals)
+    prepared = _behavior_frame(_prepare(events, signals)[3])
+    features, _stats = script.build_features(cohort, actual_end={}, spec=spec)
+    behavior = script.build_behavior_index(
+        prepared,
+        {str(row["condition_id"]): int(row["condition_code"])
+         for row in cohort.signals.select("condition_id", "condition_code").unique().iter_rows(named=True)},
+        wallets=[WALLET],
+    )
+    levels, summary = script.levels_for_delay(cohort, features, behavior, 10, spec=spec)
+    # A buy inside the delay is the wallet adding, never a sell before entry.
+    assert levels["full"][0].skip_reason is None
+    assert summary["kinds"]["sold_before_entry"] == 0
+    assert summary["kinds"]["added_after_first_buy"] == 1
+
+
+def test_future_sell_never_becomes_sold_before_entry(script, frozen):
+    spec, _digest = frozen
+    events = [
+        _print(ts=1_001, price=0.50),
+        _sell(ts=1_100, price=0.52, wallet=WALLET),
+    ]
+    signals = [_signal(ts=1_000, price=0.50, window_end=2_000, resolved_ts=3_000)]
+    cohort = _cohort(script, events, signals)
+    prepared = _behavior_frame(_prepare(events, signals)[3])
+    features, _stats = script.build_features(cohort, actual_end={}, spec=spec)
+    behavior = script.build_behavior_index(
+        prepared,
+        {str(row["condition_id"]): int(row["condition_code"])
+         for row in cohort.signals.select("condition_id", "condition_code").unique().iter_rows(named=True)},
+        wallets=[WALLET],
+    )
+    levels, summary = script.levels_for_delay(cohort, features, behavior, 10, spec=spec)
+    assert levels["full"][0].skip_reason is None
+    assert summary["kinds"]["sold_after_entry"] == 1
+    assert summary["kinds"]["sold_before_entry"] == 0
+
+
+def test_first_month_has_no_volatility_threshold(script, frozen, fixed_registration):
+    spec, digest = frozen
+    events = _base_events()
+    signals = [
+        _signal(ts=1_000, price=0.50, month="2025-01", resolved_ts=3_000),
+        _signal(ts=2_000, price=0.53, month="2025-02", resolved_ts=4_000),
+    ]
+    cohort = _cohort(script, events, signals)
+    prepared = _behavior_frame(_prepare(events, signals)[3])
+    features, stats = script.build_features(cohort, actual_end={}, spec=spec)
+    assert features[0]["vol_threshold"] is None
+    assert features[0]["vol_threshold_source"] == "insufficient_prior_months"
+    assert features[1]["vol_threshold"] is not None
+    assert stats["vol_threshold"]["insufficient_prior_months"] == 1
+    assert stats["vol_threshold"]["prior_months"] == 1
+    blocks, diagnostics = _study(script, spec, cohort, prepared, fixed_registration[0], delays=(10,))
+    delay = blocks["A"]["delays"][0]
+    # No first-month signal may be skipped by the volatility-regime gate.
+    assert delay["gate_counts"]["full"].get("vol_regime", 0) == 0
+    artifact = _artifact(script, spec, digest, blocks, diagnostics, fixed_registration[0])
+    rendered = script.render_note(artifact)
+    assert "insufficient_prior_months 1" in rendered
+
+
+# ---------------------------------------------------------------------------
+# Feature leakage and position policy
+# ---------------------------------------------------------------------------
+
+
+def test_feature_estimate_ignores_prints_at_or_after_the_signal(script, frozen):
+    spec, _digest = frozen
+    signals = [_signal(ts=1_000, price=0.50, resolved_ts=3_000)]
+    base_events = [_print(ts=700, price=0.48), _print(ts=900, price=0.50)]
+    clean = _cohort(script, base_events, signals)
+    leaky_events = [
+        *base_events,
+        _print(ts=1_000, price=0.90),
+        _print(ts=1_005, price=0.95),
+    ]
+    leaky = _cohort(script, leaky_events, signals)
+    clean_features, _ = script.build_features(clean, actual_end={}, spec=spec)
+    leaky_features, _ = script.build_features(leaky, actual_end={}, spec=spec)
+    assert clean_features[0]["sigma_price"] == leaky_features[0]["sigma_price"]
+    assert clean_features[0]["trend_z"] == leaky_features[0]["trend_z"]
+    assert clean_features[0]["estimate"].observations == 2
+
+
+def test_reentry_fills_more_signals_than_permanent_policy(script, frozen):
+    spec, _digest = frozen
+    events = [
+        _print(ts=700, price=0.48),
+        _print(ts=900, price=0.50),
+        _print(ts=1_001, price=0.50),
+        _print(ts=1_051, price=0.51),
+        _print(ts=1_101, price=0.55),
+        _sell(ts=1_050, price=0.52),
+        _sell(ts=1_150, price=0.56),
+    ]
+    signals = [
+        _signal(ts=1_000, price=0.50, window_end=1_400, resolved_ts=3_000),
+        _signal(ts=1_100, price=0.55, window_end=1_400, resolved_ts=4_000),
+    ]
+    cohort = _cohort(script, events, signals)
+    from backend.data.copy_trade.sltp_contracts import ExitSpec, SizingSpec
+
+    sizing = SizingSpec(mode="fixed_stake", fixed_stake_usd=100.0)
+    exit_spec = ExitSpec(stop_bps=None, take_bps=None, fill_model="wallet_only")
+    results = {}
+    for policy in ("permanent", "reentry"):
+        cohort.prints.reset()
+        results[policy] = script.sltp.simulate(
+            signals=cohort.signal_frame,
+            prints=cohort.prints,
+            sells=cohort.sells,
+            price_paths=cohort.paths,
+            sizing=sizing,
+            exit_spec=exit_spec,
+            delay_s=0,
+            position_policy=policy,
+        )
+    permanent = results["permanent"]["counters"]["filled"]
+    reentry = results["reentry"]["counters"]["filled"]
+    assert permanent == 1
+    assert reentry == 2
+    assert reentry > permanent

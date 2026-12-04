@@ -74,8 +74,9 @@ exits whose primary kind is `wallet_sell` and whose remainder settles. The artif
 also records a raw **leg** decomposition at 30 s: the settlement leg is −$10,009.26 across
 7,002 legs (6,893 full settlement + 109 remainders) and the wallet-sell leg is +$2,971.48 across
 3,701 legs; the legs sum to the −$7,037.78 gross total before −$553.47 of Conservative
-slippage. The primary-kind net totals (−$12,642.52 / +$5,051.27) remain the comparable
-benchmark figures.
+slippage. No partial exit has an unresolved remainder (0 trades); the 3 primary-unresolved
+trades carry 79.108 unresolved shares. The primary-kind net totals (−$12,642.52 / +$5,051.27)
+remain the comparable benchmark figures.
 
 ## 4. Entry-price deterioration does not separate winners monotonically
 
@@ -98,8 +99,8 @@ contribute to counts and feature means, but are excluded from PnL and win rate.
 
 There is **no monotone relationship**. The loss is not concentrated in the decile that paid the
 most: decile 10 is roughly flat, decile 9 is positive, and deciles 2–8 carry the drawdown
-(their settlement net sums to −$13,035.79, more than the whole settlement loss because deciles
-4 and 9 are positive). The overall median entry deterioration is small — **+23.6 bps** and
+(their settlement net sums to −$13,035.79, slightly more than the whole settlement loss because
+the outside deciles are net positive, notably decile 9 at +$819.21). The overall median entry deterioration is small — **+23.6 bps** and
 **+0.005 logit** —
 so the typical copied trade is not badly late; the mean is pulled to +2,211 bps by a tail of
 low-price signals where a small absolute move is a large percentage move. This is why the logit
@@ -138,7 +139,10 @@ Cohort A, 30 s, bucketed by the expanding-window shrunk settlement ROI at the si
 | ≥ 25 % | 821 | −$1,860.25 | +$16.21 | −$1,844.04 | 0.47 |
 
 The bucket uses the shrunk ROI (`n·ROI/(n+20)`), not the raw ROI. Feature coverage is 99.96 %
-(only 4 of 10,597 filled trades lack 20 settled lots). The 10–25 % bucket contains the largest
+(only 4 of 10,597 filled trades lack 20 settled lots). The expanding-window sell edge (sell
+price minus settlement value per share) has mean **+$0.0267** and median **+$0.0325** at 30 s
+and is positive for **71.7 %** of rows; the wallet's average first-sell holding is 10.98 h
+(mean) / 3.82 h (median), with 10,521 of 10,597 rows having at least one closed lot. The 10–25 % bucket contains the largest
 loss; the ≥ 25 % bucket is also negative. A high historical settlement ROI did **not** select
 better copied trades in this cut. This is a descriptive result, not a rejection of the metric:
 the buckets are coarse, the history is marked to settlement, and the sample is one execution

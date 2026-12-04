@@ -31,6 +31,7 @@ entry filters, holding policy) are explicitly out of scope and need their own re
 | `56d97e2` | one canonical hash in the generated note |
 | `a5c27dc` | results note + changelog |
 | `9d2ec37` | review fixes: first-sell holding, partial-exit legs, shrunk ROI bucket, medians, fail-closed join, tests |
+| `555a468` | review 2 fixes: admit negative-cost SELL rows, gate holding at resolution, settlement/wallet-sell win rates, unresolved shares |
 
 ## Decisions
 
@@ -58,7 +59,8 @@ entry filters, holding policy) are explicitly out of scope and need their own re
 - 109 partial exits; raw leg split at 30 s: settlement leg −$10,009.26 (7,002 legs),
   wallet-sell leg +$2,971.48 (3,701 legs), gross −$7,037.78 before −$553.47 slippage.
 - Wallet-ROI buckets (shrunk) are non-monotone: 0–10 % is +$545.52, 10–25 % is −$6,235.57,
-  ≥ 25 % is −$1,844.04. History coverage 99.96 %.
+  ≥ 25 % is −$1,844.04. History coverage 99.96 %. Sell edge mean +$0.0267 / median +$0.0325
+  per share, positive for 71.7 %; first-sell holding 10.98 h mean / 3.82 h median.
 - Settlement win rate 55.3 % with mean win +$12.08 vs mean loss −$19.08; wallet-sell win rate
   43.6 % with +$11.68 vs −$6.61. Payoff asymmetry, not hit rate, explains the drag.
 - Cohort B (hindsight) 30 s: +$618.74; settlement −$146.63, wallet-sell +$765.37.
@@ -73,7 +75,14 @@ unresolved wording and missing tests. Fixed in `9d2ec37`: first-sell-only holdin
 shrunk-ROI bucket, decile medians, fail-closed signal join, determinism/frozen-hash/prior-buy
 tests. Registration hash re-frozen at
 `sha256:c8190d4a3b76670aa5da68262bd3304f64a5f746a9efbc12f2c38fc735ff3206`.
-Review 2 (fix diff) verdict: _pending_.
+
+Clean-context review 2 (fix diff): **BLOCK** — the tape's SELL `cost_usd` is negative, so
+`_sell_record` dropped every sell and the wallet sell edge/holding were null on all 85,057
+rows; holding also lacked a sell-before-resolution guard; settlement win rate was not in the
+artifact; unresolved remainders were invisible; even-median untested. Fixed in `555a468`:
+`abs(cost_usd)` for sells, holding only when `sell_ts <= resolved_ts`, settlement and
+wallet-sell win rates, `shares_unresolved` + unresolved-remainder counters, even-median and
+negative-sell tests. Review 3 verdict: _pending_.
 
 ## Open questions / next steps
 

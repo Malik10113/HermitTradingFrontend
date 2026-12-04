@@ -390,17 +390,138 @@ the gate.
 
 ## 13. Open questions for the owner
 
-Defaults above are frozen unless the owner says otherwise:
+The defaults below are frozen unless you choose differently. Each question
+states why it matters, the options, the default, and what changes if you pick a
+different answer. Reply with the question numbers; no need to restate the
+context.
 
-1. Sizing modes: fixed stake, fixed fraction, risk-to-stop. Is `vol_scaled`
-   wanted in v1, or deferred?
-2. Is the exit priority stop > take > wallet sell correct, or should the
-   copied wallet’s sell win ties?
-3. Should v1 include trailing stops or partial take-profits? Default: no.
-4. Primary delay: all `0–30 s` reported; the headline should be a pre-declared
-   delay, not chosen after the run. Default: 30 s, with 0 s as the upper bound.
-5. Should the secondary 30 s / 1¢ band replication be included? Default: yes,
-   clearly labelled, not pooled.
+### 13.1 Which sizing modes should v1 test?
+
+**Why it matters.** The current copy sizes at `min($1,000, 5% of the copied
+wallet’s fill)`. The loss decomposition shows the losing NO positions had larger
+average cost than the winning NO positions, so sizing is not neutral: it changes
+which trades dominate the PnL. Fixed stake, fixed fraction and risk-to-stop
+answer three different questions:
+
+- fixed stake: does the exit policy work per trade?
+- fixed fraction: does compounding/equity sizing change the path?
+- risk-to-stop: does equalising risk per trade fix the settlement tail?
+
+`vol_scaled` is a fourth, different hypothesis: size down when the token’s
+trailing price volatility is high. It needs a trailing window and a target-vol
+parameter, and it can interact with the stop distance, so it is not a clean
+addition to the first comparison.
+
+**Options.**
+
+- **A (default):** fixed stake, fixed fraction, risk-to-stop. Three sizing
+  modes; no volatility model.
+- **B:** A plus `vol_scaled` using trailing 60-minute realized price volatility
+  from prints strictly before the signal, with a target-vol and a floor.
+- **C:** only fixed stake and risk-to-stop; drop fixed fraction to keep the
+  matrix smaller.
+
+**What changes.** B adds a volatility estimator, a target/floor parameter, one
+more result dimension, and tests for trailing-window leakage. C removes the
+equity-compounding question but keeps the risk-per-trade comparison.
+
+**Answer:** ______________________
+
+### 13.2 On a tie, should the stop, the take, or the copied wallet’s sell win?
+
+**Why it matters.** The trigger and a wallet sell can occur on the same print or
+the same second. The priority changes stop/take hit rates and PnL, especially on
+fast moves. It also encodes an assumption about what is live in the market: a
+resting protective order fires intrabar; a copied sell is observed after the
+wallet’s fill and then submitted.
+
+**Options.**
+
+- **A (default):** stop-loss → take-profit → wallet sell → settlement. Treats
+  the protective exit as already live and is conservative on risk.
+- **B:** wallet sell → stop-loss → take-profit → settlement. Treats the copied
+  signal as the primary exit and the protective order as secondary.
+- **C:** test A as primary and B as a robustness cut. More output, but it shows
+  whether the conclusion depends on the tie rule.
+
+**What changes.** A and B are one field in `ExitSpec`; C adds a second exit pass
+for the same sizing/parameter matrix. The result note must state the rule; it is
+not allowed to pick the tie rule after seeing PnL.
+
+**Answer:** ______________________
+
+### 13.3 Should v1 include trailing stops or partial take-profits?
+
+**Why it matters.** A fixed stop/take is one exit level set at entry and is easy
+to audit for leakage. A trailing stop depends on the high-water mark after
+entry; a partial take-profit needs a position ledger, multiple exit tranches,
+and more cash/cap accounting. Both can improve the path but also add parameters
+and overfitting risk. The request was stop-loss/take-profit, not trailing or
+scaled exits.
+
+**Options.**
+
+- **A (default):** fixed stop and fixed take, full exit only. No trailing, no
+  partial take.
+- **B:** add a trailing stop as a v1.1 variant with a trailing offset (e.g.,
+  5/10/20%) from the high-water mark since entry.
+- **C:** add partial take-profit (e.g., sell 50% at the first target, leave the
+  rest for a second target or settlement).
+
+**What changes.** B needs a path high-water scan and a trailing state machine;
+C needs a position ledger and two exit events per position. Either is a new
+registration, not an edit to v1.
+
+**Answer:** ______________________
+
+### 13.4 What is the pre-declared headline delay?
+
+**Why it matters.** All seven delays (`0,1,5,10,15,20,30 s`) will be reported.
+A single headline is still needed so the result is not chosen after seeing the
+ladder. `0 s` is an upper bound: it still pays the next observed print, not the
+copied wallet’s own price. `0 s` and `1 s` are identical because the tape is
+second-granular. `30 s` is the most conservative point in the requested ladder,
+but it is still optimistic because the copy must first observe the wallet’s
+fill.
+
+**Options.**
+
+- **A (default):** no single headline. Report all seven; label `0 s` the upper
+  bound and `30 s` the conservative reference. No delay is used to select the
+  others.
+- **B:** pre-declare `30 s` as the headline and use the rest as robustness.
+- **C:** pre-declare `5 s` or `10 s` as the realistic latency and use the rest as
+  robustness.
+
+**What changes.** A is the least post-hoc; B/C require a justification before
+the run, not after. The parameter selection is still per delay, so a headline
+does not change the runs, only which table is read first.
+
+**Answer:** ______________________
+
+### 13.5 Should the 30 s / 1¢ band replication be included?
+
+**Why it matters.** The price-band study found Cohort B positive only at 30 s,
+and the best fixed band was 1¢. That 1¢ result is in-sample and carried by
+2026-05. If the SL/TP study also applies a band, an improvement could come from
+the band, the exits, or their interaction. Mixing them would not isolate the
+exit policy.
+
+**Options.**
+
+- **A (default):** no band in the primary SL/TP study. Use the no-band copy so
+  the exit policy is isolated.
+- **B:** a clearly separate secondary run using the **rolling band selection**
+  from the price-band study, point-in-time, not the in-sample 1¢ band. Report it
+  side by side, never pooled.
+- **C:** a descriptive secondary run with the fixed 1¢ band, labelled
+  in-sample, for comparison only.
+
+**What changes.** A keeps the matrix smaller and the causal question clean. B
+adds a band dimension and a second selection layer; C is cheaper but cannot be
+called a result.
+
+**Answer:** ______________________
 
 ## 14. First action
 

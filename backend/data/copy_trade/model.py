@@ -45,6 +45,18 @@ DELAY_LABELS: Final[dict[int | None, str]] = {
     3600: "1h",
     None: "next_bar",
 }
+BAND_DELAYS: Final[tuple[int, ...]] = (0, 1, 5, 10, 15, 20, 30)
+BAND_DELAY_LABELS: Final[dict[int, str]] = {
+    0: "0s",
+    1: "1s",
+    5: "5s",
+    10: "10s",
+    15: "15s",
+    20: "20s",
+    30: "30s",
+}
+#: Absolute probability bands, in price units.  ``None`` is the no-filter baseline.
+PRICE_BANDS: Final[tuple[float | None, ...]] = (None, 0.0025, 0.005, 0.01, 0.02, 0.05, 0.10)
 PRIMARY_DELAY_SECONDS: Final[int] = 300
 SEARCH_WINDOW_SECONDS: Final[int] = 3600
 MAX_WALK_PRINTS: Final[int] = 10
@@ -421,6 +433,8 @@ class PrintIndex:
         start_ts: int,
         target_usd: float,
         signal_ts: int,
+        price_band: float | None = None,
+        reference_price: float | None = None,
     ) -> tuple[float, float, float, int, float, int, int] | None:
         """Consume prints until ``target_usd`` is filled.
 
@@ -452,6 +466,13 @@ class PrintIndex:
                 index += 1
                 continue
             price = float(prices[index])
+            if (
+                price_band is not None
+                and reference_price is not None
+                and abs(price - reference_price) > price_band
+            ):
+                index += 1
+                continue
             available = float(self.remaining[index])
             if available <= 0:
                 index += 1
@@ -477,6 +498,8 @@ class PrintIndex:
         start_ts: int,
         shares: float,
         signal_ts: int,
+        price_band: float | None = None,
+        reference_price: float | None = None,
     ) -> tuple[float, float, int, int, int] | None:
         """Sell ``shares`` by consuming prints.
 
@@ -503,6 +526,13 @@ class PrintIndex:
                 index += 1
                 continue
             price = float(self.prices[index])
+            if (
+                price_band is not None
+                and reference_price is not None
+                and abs(price - reference_price) > price_band
+            ):
+                index += 1
+                continue
             available_shares = float(self.remaining[index]) / price
             if available_shares <= 0:
                 index += 1
@@ -602,6 +632,7 @@ def simulate_fills(
     prints: PrintIndex,
     sells: SellIndex,
     delay: int | None,
+    price_band: float | None = None,
 ) -> list[dict[str, Any]]:
     """Run one delay level, returns one row per opened copy position.
 
@@ -687,6 +718,8 @@ def simulate_fills(
             start_ts=deadline,
             target_usd=target,
             signal_ts=timestamp,
+            price_band=price_band,
+            reference_price=float(row["signal_price"]),
         )
         if walked is None:
             counters["missed"] += 1
@@ -713,6 +746,7 @@ def simulate_fills(
             sells=sells,
             prints=prints,
             delay=delay,
+            price_band=price_band,
         )
         if sell_missed:
             counters["exit_missed"] += 1
@@ -789,6 +823,7 @@ def _resolve_exit(
     sells: SellIndex,
     prints: PrintIndex,
     delay: int | None,
+    price_band: float | None = None,
 ) -> tuple[int, str, float, int, float, bool]:
     """Return ``(exit_ts, kind, raw_exit_price, exit_ts_epoch, shares_sold,
     sell_missed)``.
@@ -812,13 +847,15 @@ def _resolve_exit(
         wallet, token_id, after_ts=entry_fill_ts, before_ts=window_end
     )
     if sell is not None:
-        sell_ts, _sell_price = sell
+        sell_ts, sell_price = sell
         deadline = delay_deadline(sell_ts, delay)
         walked = prints.walk_shares(
             token_id,
             start_ts=deadline,
             shares=float(shares),
             signal_ts=sell_ts,
+            price_band=price_band,
+            reference_price=float(sell_price),
         )
         if walked is not None:
             raw_exit, sold_shares, _used, _first_ts, last_ts = walked

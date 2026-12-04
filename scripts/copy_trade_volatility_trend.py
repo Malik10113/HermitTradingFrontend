@@ -21,6 +21,8 @@ import argparse
 import importlib.util
 import json
 import math
+import multiprocessing
+import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -74,6 +76,7 @@ LOGIT_CLAMP = 1e-6
 TAU_SOURCES = ("actual_end_utc", "resolved_ts", "missing_tau")
 VOLATILITY_REASONS = ("missing_tau", "missing_spread", "insufficient_history", "none")
 WALLET_BEHAVIOR_KINDS = ("sold_before_entry", "sold_after_entry", "no_sell")
+WORKERS = max(1, min(4, os.cpu_count() or 1))
 
 #: ``gates`` selects which ``compute_levels`` reasons may block an entry.  The
 #: wallet-sold filter is applied first and is not part of this map.
@@ -620,6 +623,24 @@ def run_delay_configs(
     return blocks
 
 
+#: Fork-inherited inputs for :func:`_run_delay_worker`.  Set in the parent just
+#: before the pool is created; each child gets a copy-on-write view and mutates
+#: only its own cohort print pool.
+_WORKER_STATE: dict[str, Any] = {}
+
+
+def _run_delay_worker(delay: int) -> tuple[int, dict[str, Any]]:
+    state = _WORKER_STATE
+    blocks = run_delay_configs(
+        state["cohort"],
+        spec=state["spec"],
+        sizing=state["sizing"],
+        delay=delay,
+        levels=state["levels"][delay],
+    )
+    return delay, blocks
+
+
 def run_study(
     *,
     cohorts: Mapping[str, Any],
@@ -628,9 +649,12 @@ def run_study(
     actual_end: Mapping[tuple[str, str, str, int, float, float], int],
     sizing: Mapping[str, SizingSpec],
     delays: Sequence[int] = DELAYS,
+    workers: int = WORKERS,
     verbose: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Pure study entry point: no I/O, no clock, deterministic."""
+
+    global _WORKER_STATE
 
     sizing_map = dict(sizing)
     wallets = sorted(
@@ -653,32 +677,81 @@ def run_study(
             cohort, actual_end=actual_end, spec=spec
         )
         delay_blocks: list[dict[str, Any]] = []
-        for delay in delays:
-            levels, behavior_summary = levels_for_delay(
-                cohort, features, behavior_index, delay, spec=spec
-            )
-            ablation_blocks = run_delay_configs(
-                cohort,
-                spec=spec,
-                sizing=sizing_map,
-                delay=delay,
-                levels=levels,
-            )
-            delay_blocks.append(
-                {
-                    "delay": model.BAND_DELAY_LABELS[delay],
-                    "delay_seconds": int(delay),
-                    "wallet_behavior": behavior_summary["kinds"],
-                    "gate_counts": behavior_summary["gate_counts"],
-                    "ablations": ablation_blocks,
-                }
-            )
-            if verbose:
-                print(
-                    f"  cohort {cohort_id}: delay {delay}s done",
-                    file=sys.stderr,
-                    flush=True,
+        if workers <= 1:
+            for delay in delays:
+                levels, behavior_summary = levels_for_delay(
+                    cohort, features, behavior_index, delay, spec=spec
                 )
+                ablation_blocks = run_delay_configs(
+                    cohort,
+                    spec=spec,
+                    sizing=sizing_map,
+                    delay=delay,
+                    levels=levels,
+                )
+                delay_blocks.append(
+                    {
+                        "delay": model.BAND_DELAY_LABELS[delay],
+                        "delay_seconds": int(delay),
+                        "wallet_behavior": behavior_summary["kinds"],
+                        "gate_counts": behavior_summary["gate_counts"],
+                        "ablations": ablation_blocks,
+                    }
+                )
+                if verbose:
+                    print(
+                        f"  cohort {cohort_id}: delay {delay}s done",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        else:
+            levels_by_delay: dict[int, Any] = {}
+            behavior_summaries: dict[int, Any] = {}
+            for delay in delays:
+                levels, behavior_summary = levels_for_delay(
+                    cohort, features, behavior_index, delay, spec=spec
+                )
+                levels_by_delay[delay] = levels
+                behavior_summaries[delay] = behavior_summary
+            _WORKER_STATE = {
+                "cohort": cohort,
+                "spec": spec,
+                "sizing": sizing_map,
+                "levels": levels_by_delay,
+            }
+            pool = None
+            try:
+                context = multiprocessing.get_context("fork")
+                pool = context.Pool(processes=min(workers, len(delays)))
+                results = pool.map(_run_delay_worker, list(delays))
+            finally:
+                if pool is not None:
+                    pool.close()
+                    pool.join()
+                _WORKER_STATE = {}
+            ablation_by_delay: dict[int, dict[str, Any]] = {}
+            for returned_delay, blocks in results:
+                assert returned_delay not in ablation_by_delay
+                ablation_by_delay[returned_delay] = blocks
+            assert set(ablation_by_delay) == set(delays)
+            for delay in delays:
+                behavior_summary = behavior_summaries[delay]
+                delay_blocks.append(
+                    {
+                        "delay": model.BAND_DELAY_LABELS[delay],
+                        "delay_seconds": int(delay),
+                        "wallet_behavior": behavior_summary["kinds"],
+                        "gate_counts": behavior_summary["gate_counts"],
+                        "ablations": ablation_by_delay[delay],
+                    }
+                )
+                if verbose:
+                    print(
+                        f"  cohort {cohort_id}: delay {delay}s done",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
         cohort_blocks[cohort_id] = {
             "id": cohort_id,
             "label": cohort.label,
@@ -1154,6 +1227,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
     parser.add_argument("--note-only", action="store_true")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=WORKERS,
+        help="forked delay-level worker processes (default: %(default)s)",
+    )
     return parser
 
 
@@ -1265,6 +1344,7 @@ def main(argv: list[str] | None = None) -> int:
             behavior_frame=behavior_frame,
             actual_end=actual_end,
             sizing=sizing,
+            workers=args.workers,
             verbose=True,
         )
         diagnostics = {

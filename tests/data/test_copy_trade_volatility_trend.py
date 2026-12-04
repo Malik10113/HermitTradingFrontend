@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import multiprocessing
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +62,9 @@ def _load_script():
     )
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
+    # Register before exec so the fork pool can resolve the module-level worker
+    # by its ``__module__`` name when the tasks are pickled.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -500,3 +505,36 @@ def test_reentry_fills_more_signals_than_permanent_policy(script, frozen):
     assert permanent == 1
     assert reentry == 2
     assert reentry > permanent
+
+
+def test_worker_and_sequential_runs_are_identical(script, frozen, fixed_registration):
+    if "fork" not in multiprocessing.get_all_start_methods():
+        pytest.skip("fork start method is unavailable on this platform")
+    spec, _digest = frozen
+    delays = (0, 5, 10, 15)
+    events = _base_events()
+    signals = _base_signals()
+    prepared = _behavior_frame(_prepare(events, signals)[3])
+    sizing = script.FIXED.sizing_specs(fixed_registration[0])
+    sequential = script.run_study(
+        cohorts={"A": _cohort(script, events, signals)},
+        spec=spec,
+        behavior_frame=prepared,
+        actual_end={},
+        delays=delays,
+        sizing=sizing,
+        workers=1,
+    )
+    parallel = script.run_study(
+        cohorts={"A": _cohort(script, events, signals)},
+        spec=spec,
+        behavior_frame=prepared,
+        actual_end={},
+        delays=delays,
+        sizing=sizing,
+        workers=2,
+    )
+    assert parallel == sequential
+    assert [block["delay_seconds"] for block in parallel[0]["A"]["delays"]] == list(
+        delays
+    )

@@ -363,14 +363,21 @@ def _select_for_group(
     baseline: dict[str, Any],
     method: str,
 ) -> dict[str, Any]:
-    """Select a pair per month from prior months, then stitch the chosen rows."""
+    """Select a pair per month from prior months, then stitch the chosen rows.
 
+    The wallet-only baseline is a candidate under ``Pair(None, None)``: the
+    frozen tie-break ends with ``no_sltp`` and ``full_sample`` must be an upper
+    bound over every available policy, baseline included.
+    """
+
+    baseline_rows = list(baseline["monthly"]["conservative"])
     months = sorted(
         {
             str(row["month"])
             for block in pair_blocks.values()
             for row in block["monthly"]["conservative"]
         }
+        | {str(row["month"]) for row in baseline_rows}
     )
     results = [
         PairMonthly(
@@ -382,6 +389,15 @@ def _select_for_group(
         for (stop, take), block in pair_blocks.items()
         for row in block["monthly"]["conservative"]
     ]
+    results.extend(
+        PairMonthly(
+            pair=Pair(stop_bps=None, take_bps=None),
+            month=str(row["month"]),
+            net_usd=float(row["net_pnl_excl_fees_usd"]),
+            closed_trades=int(row["trades_closed"]),
+        )
+        for row in baseline_rows
+    )
     chosen = pair_selection.select_pairs(
         months=months,
         results=results,
@@ -816,8 +832,14 @@ def build_settings(spec: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def render_note(artifact: dict[str, Any]) -> str:
-    """Render the research note from the artifact only (no clock, no data)."""
+def render_note(artifact: dict[str, Any], *, artifact_bytes: int | None = None) -> str:
+    """Render the research note from the artifact only (no clock, no data).
+
+    ``artifact_bytes`` is the on-disk size of ``var/factors/
+    copy_trade_sizing_sltp.json``; the caller passes it so ``--note-only``
+    reproduces the committed note byte for byte.  When omitted, the size line is
+    left out (unit tests render without a file).
+    """
 
     a = artifact
     settings = a.get("settings") or {}
@@ -838,6 +860,15 @@ def render_note(artifact: dict[str, Any]) -> str:
     lines.append(
         f"- Canonical preregistration: `{preregistration.get('path', 'n/a')}` "
         f"({preregistration.get('hash', 'n/a')})"
+    )
+    if artifact_bytes is not None:
+        lines.append(
+            f"- Artifact: `{DEFAULT_OUTPUT.relative_to(ROOT).as_posix()}` "
+            f"({int(artifact_bytes):,} bytes, generated and not committed)."
+        )
+    lines.append(
+        "- Unresolved exits are counted separately in the artifact's "
+        "`counters` and excluded from net, never zeroed."
     )
     lines.append(
         "- Price band: none. This study isolates the exit policy from the "
@@ -899,7 +930,8 @@ def render_note(artifact: dict[str, Any]) -> str:
         "past the level (worse than a stop, better than a take)."
     )
     lines.append(
-        "- Selection uses the Conservative monthly net of the 20 pairs, with at "
+        "- Selection uses the Conservative monthly net of the 20 pairs plus the "
+        "wallet-only no-SL/TP baseline (a candidate under `none`), with at "
         f"least {settings.get('min_selection_trades', 10)} closed trades. "
         "`rolling_1m` uses only the prior month, `expanding` only prior months; "
         "`full_sample` is the in-sample upper bound. The fallback is the "
@@ -934,9 +966,29 @@ def render_note(artifact: dict[str, Any]) -> str:
                 lines.append("")
                 lines.append(table)
                 lines.append("")
-        lines.append("### Selection at the conservative reference")
+                if mode == "risk_to_stop" and fill_model == "wallet_only":
+                    lines.append(
+                        "Wallet-only `risk_to_stop` has no stop, so no position "
+                        "is sized; `invalid_risk` signals by delay: "
+                        + ", ".join(
+                            "{}: {:,}".format(
+                                block["delay"],
+                                int(
+                                    _sizing_block(block, mode)["baseline"][
+                                        "counters"
+                                    ].get("invalid_risk", 0)
+                                ),
+                            )
+                            for block in delays
+                        )
+                        + "."
+                    )
+                    lines.append("")
+        reference = _reference_delay_block(delays)
+        lines.append("### Selection at the conservative reference (30 s)")
         lines.append("")
-        for sizing_block in delays[0]["sizing"]:
+        selection_sizing = [] if reference is None else reference["sizing"]
+        for sizing_block in selection_sizing:
             mode = sizing_block["mode"]
             for fill_block in sizing_block["fill_models"]:
                 fill_model = fill_block["fill_model"]
@@ -965,7 +1017,6 @@ def render_note(artifact: dict[str, Any]) -> str:
                 lines.append("")
         lines.append("### Monthly path — 30 s, rolling 1m, Conservative")
         lines.append("")
-        reference = _reference_delay_block(delays)
         if reference is None:
             lines.append("_No 30 s block recorded._")
             lines.append("")
@@ -1068,18 +1119,20 @@ def _fill_tables(
         rule = "|---|" + "---:|" * len(delays)
         rows: list[str] = []
         if fill_model == "wallet_only":
-            rows.append(
-                "| none | "
-                + " | ".join(
+            if mode == "risk_to_stop":
+                # No stop to size against: every signal is invalid_risk, not a
+                # flat zero-net strategy.
+                cells = ["not applicable (no stop)"] * len(delays)
+            else:
+                cells = [
                     _money(
                         _sizing_block(block, mode)["baseline"]["profiles"][
                             "conservative"
                         ].get("net_pnl_excl_fees_usd")
                     )
                     for block in delays
-                )
-                + " |"
-            )
+                ]
+            rows.append("| none | " + " | ".join(cells) + " |")
         else:
             for stop in STOP_BPS_GRID:
                 for take in TAKE_BPS_GRID:
@@ -1189,7 +1242,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"artifact schema is {artifact.get('schema')!r}, "
                     f"expected {ARTIFACT_SCHEMA!r}"
                 )
-            _atomic_write_text(args.note, render_note(artifact))
+            _atomic_write_text(
+                args.note, render_note(artifact, artifact_bytes=args.output.stat().st_size)
+            )
             print(f"copy_trade_sizing_sltp: note={args.note}")
             return 0
 
@@ -1246,7 +1301,10 @@ def main(argv: list[str] | None = None) -> int:
             diagnostics=diagnostics,
         )
         _atomic_write_json(args.output, artifact)
-        _atomic_write_text(args.note, render_note(artifact))
+        _atomic_write_text(
+            args.note,
+            render_note(artifact, artifact_bytes=args.output.stat().st_size),
+        )
     except (ValueError, KeyError, OSError, pl.exceptions.PolarsError) as error:
         print(f"copy_trade_sizing_sltp: {error}", file=sys.stderr)
         return 2

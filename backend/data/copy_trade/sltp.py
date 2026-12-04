@@ -439,6 +439,15 @@ def simulate(
             price_paths, token_id, entry_fill_ts, resolved["exit_ts"], entry_price
         )
 
+        if resolved["exit_kind"] == "unresolved":
+            # The v2 rule: an unresolved position books zero proceeds and zero
+            # net, so it can never shrink the bankroll by its stake.
+            position_proceeds = 0.0
+            position_realized_net = 0.0
+        else:
+            position_proceeds = float(resolved["raw_proceeds"])
+            position_realized_net = position_proceeds - entry_cost
+
         meta = {
             "trade_index": trade_index,
             "wallet": wallet,
@@ -477,8 +486,8 @@ def simulate(
             "walk_prints_exit": int(resolved["exit_prints"]),
             "capacity_capped": partial_entry,
             "delay_bps": _delay_bps(entry_price, signal_price),
-            "_raw_proceeds": resolved["raw_proceeds"],
-            "_realized_net": resolved["raw_proceeds"] - entry_cost,
+            "_raw_proceeds": position_proceeds,
+            "_realized_net": position_realized_net,
         }
         trades.append(meta)
 
@@ -637,10 +646,17 @@ def _resolve_exit(
             return _to_settlement(result, shares, settlement_known, window_end,
                                   entry_fill_ts, resolved_ts, kind=None)
         vwap, sold, used, _first_ts, last_ts = walked
-        price = float(vwap)
+        if int(last_ts) > int(window_end):
+            # The walk reached beyond the evaluation window: the exit is not
+            # available and no print after the window may price it.
+            return _to_settlement(result, shares, settlement_known, window_end,
+                                  entry_fill_ts, resolved_ts, kind=None)
         if exit_spec.fill_model == "trigger_limit" and decision.fill_price is not None:
-            # A resting limit at the level never claims a better gapped print.
-            price = min(price, float(decision.fill_price))
+            # A resting limit at the level fills at the level; the walk only
+            # determines the quantity.
+            price = float(decision.fill_price)
+        else:
+            price = float(vwap)
         result["exit_kind"] = kind
         result["shares_sold"] = float(sold)
         result["sell_price"] = price
@@ -675,6 +691,11 @@ def _resolve_exit(
             return _to_settlement(result, shares, settlement_known, window_end,
                                   entry_fill_ts, resolved_ts, kind=None)
         vwap, sold, used, _first_ts, last_ts = walked
+        if int(last_ts) > int(window_end):
+            # A fill that only completes after the window is not an exit.
+            result["sell_missed"] = True
+            return _to_settlement(result, shares, settlement_known, window_end,
+                                  entry_fill_ts, resolved_ts, kind=None)
         result["exit_kind"] = "wallet_sell"
         result["shares_sold"] = float(sold)
         result["sell_price"] = float(vwap)

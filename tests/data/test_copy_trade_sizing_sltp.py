@@ -746,3 +746,395 @@ def test_simulate_leaves_inputs_unmutated() -> None:
     assert (prints.prices == before[1]).all()
     assert (prints.notionals == before[2]).all()
     assert math.isfinite(float(result["profiles"]["stress"]["totals"]["net_pnl_excl_fees_usd"]))
+
+
+# ---------------------------------------------------------------------------
+# Baseline as a selection candidate
+# ---------------------------------------------------------------------------
+
+
+def _month_row(month: str, net: float, trades: int) -> dict[str, Any]:
+    return {
+        "month": month,
+        "trades_closed": trades,
+        "gross_pnl_usd": net,
+        "slippage_cost_usd": 0.0,
+        "fees_usd": None,
+        "net_pnl_excl_fees_usd": net,
+        "net_roi_on_bankroll": net / 100_000.0,
+        "entry_cost_usd": 1_000.0,
+        "cost_bps": 0.0,
+        "turnover_x": 0.0,
+        "position_usd_avg": 100.0,
+        "holding_seconds_avg": 60.0,
+        "exit_kinds": {
+            "wallet_sell": 0,
+            "stop_loss": 0,
+            "take_profit": 0,
+            "settlement": trades,
+            "unresolved": 0,
+        },
+    }
+
+
+def _selection_block(
+    rows: dict[str, tuple[float, int]], *, stop: int | None, take: int | None
+) -> dict[str, Any]:
+    monthly = {profile: [] for profile in PROFILES}
+    monthly["conservative"] = [
+        _month_row(month, net, trades) for month, (net, trades) in rows.items()
+    ]
+    return {
+        "stop_bps": stop,
+        "take_bps": take,
+        "profiles": {
+            profile: {"net_pnl_excl_fees_usd": 0.0, "trades_closed": 0}
+            for profile in PROFILES
+        },
+        "monthly": monthly,
+        "counters": {},
+    }
+
+
+def test_selection_adds_the_wallet_only_baseline_candidate(script) -> None:
+    pair_block = _selection_block(
+        {"2025-01": (100.0, 100), "2025-02": (100.0, 100), "2025-03": (100.0, 100)},
+        stop=500,
+        take=500,
+    )
+    baseline = _selection_block(
+        {"2025-01": (300.0, 200), "2025-02": (300.0, 200), "2025-03": (300.0, 200)},
+        stop=None,
+        take=None,
+    )
+    selection = script._select_for_group(
+        pair_blocks={(500, 500): pair_block},
+        baseline=baseline,
+        method="rolling_1m",
+    )
+    assert [entry["pair"] for entry in selection["months"]] == [None, None, None]
+    assert selection["pair_counts"] == {"none": 3}
+    assert selection["totals"]["conservative"]["net_pnl_excl_fees_usd"] == pytest.approx(
+        900.0
+    )
+    assert selection["totals"]["conservative"]["trades_closed"] == 600
+
+    full = script._select_for_group(
+        pair_blocks={(500, 500): pair_block},
+        baseline=baseline,
+        method="full_sample",
+    )
+    assert [entry["pair"] for entry in full["months"]] == [None, None, None]
+    assert full["label"] == "in_sample_upper_bound_only"
+
+
+def test_selection_applies_the_trade_minimum_to_the_baseline(script) -> None:
+    pair_block = _selection_block(
+        {"2025-01": (100.0, 100), "2025-02": (100.0, 100), "2025-03": (100.0, 100)},
+        stop=500,
+        take=500,
+    )
+    # The baseline has too few trades to qualify, so the pair must win every
+    # month that has prior history.
+    baseline = _selection_block(
+        {"2025-01": (300.0, 5), "2025-02": (300.0, 5), "2025-03": (300.0, 5)},
+        stop=None,
+        take=None,
+    )
+    selection = script._select_for_group(
+        pair_blocks={(500, 500): pair_block},
+        baseline=baseline,
+        method="rolling_1m",
+    )
+    pairs = [entry["pair"] for entry in selection["months"]]
+    assert pairs[0] is None  # no prior month: the fallback path
+    assert pairs[1:] == [
+        {"stop_bps": 500, "take_bps": 500},
+        {"stop_bps": 500, "take_bps": 500},
+    ]
+    # 300 from the first month's fallback plus 100 + 100 from the pair.
+    assert selection["totals"]["conservative"]["net_pnl_excl_fees_usd"] == pytest.approx(
+        500.0
+    )
+
+
+# ---------------------------------------------------------------------------
+# Note rendering: reference delay, artifact size, invalid risk
+# ---------------------------------------------------------------------------
+
+
+def _note_sizing_block(script, mode: str, net: float, *, invalid_risk: int = 0):
+    baseline = {
+        "stop_bps": None,
+        "take_bps": None,
+        "fill_model": "wallet_only",
+        "profiles": {
+            profile: {"net_pnl_excl_fees_usd": net, "trades_closed": 10}
+            for profile in PROFILES
+        },
+        "monthly": {profile: [] for profile in PROFILES},
+        "counters": {"invalid_risk": invalid_risk},
+    }
+    fill_models = []
+    for fill_model in ("trigger_limit", "first_fill_past"):
+        pairs = [
+            {
+                "stop_bps": stop,
+                "take_bps": take,
+                "profiles": {
+                    profile: {"net_pnl_excl_fees_usd": net, "trades_closed": 10}
+                    for profile in PROFILES
+                },
+                "monthly": {profile: [] for profile in PROFILES},
+                "counters": {},
+            }
+            for stop in script.STOP_BPS_GRID
+            for take in script.TAKE_BPS_GRID
+        ]
+        monthly_row = _month_row("2025-01", net, 10)
+        selection = {
+            "method": "rolling_1m",
+            "label": None,
+            "months": [{"month": "2025-01", "pair": None}],
+            "pair_counts": {"none": 1},
+            "totals": {
+                profile: {
+                    "net_pnl_excl_fees_usd": net,
+                    "trades_closed": 10,
+                    "max_drawdown_usd": -1.0,
+                }
+                for profile in PROFILES
+            },
+            "monthly": {profile: [] for profile in PROFILES},
+        }
+        selection["monthly"]["conservative"] = [monthly_row]
+        fill_models.append(
+            {
+                "fill_model": fill_model,
+                "pairs": pairs,
+                "selection": [selection],
+            }
+        )
+    return {"mode": mode, "baseline": baseline, "fill_models": fill_models}
+
+
+def _note_artifact(script, *, zero_net: float, thirty_net: float, mode: str = "fixed_stake"):
+    return {
+        "schema": "copy_trade_sizing_sltp_v1",
+        "preregistration": {
+            "path": "docs/copy_trade_sizing_sltp_preregistration_2026-12-04.json",
+            "hash": "sha256:" + "a" * 64,
+        },
+        "settings": {
+            "delays": ["0s", "30s"],
+            "upper_bound_delay_seconds": 0,
+            "conservative_reference_delay_seconds": 30,
+            "sizing_modes": [mode],
+            "profiles": list(PROFILES),
+        },
+        "cohorts": {
+            "A": {
+                "id": "A",
+                "label": "consistency cohort",
+                "hindsight": False,
+                "signals_total": 10,
+                "signals_by_decision_month": {"2025-01": 10},
+                "delays": [
+                    {
+                        "delay": "0s",
+                        "delay_seconds": 0,
+                        "sizing": [_note_sizing_block(script, mode, zero_net)],
+                    },
+                    {
+                        "delay": "30s",
+                        "delay_seconds": 30,
+                        "sizing": [_note_sizing_block(script, mode, thirty_net)],
+                    },
+                ],
+            }
+        },
+        "diagnostics": {},
+        "provenance": {},
+    }
+
+
+def test_render_note_selection_table_uses_the_30s_reference(script) -> None:
+    artifact = _note_artifact(script, zero_net=111.11, thirty_net=222.22)
+    note = script.render_note(artifact)
+    selection = note.split("### Selection at the conservative reference")[1]
+    selection = selection.split("### Monthly path")[0]
+    assert "222.22" in selection
+    assert "111.11" not in selection
+    # The 30 s table and the 30 s monthly path agree.
+    monthly = note.split("### Monthly path")[1]
+    assert "222.22" in monthly
+    assert "111.11" not in monthly
+
+
+def test_render_note_marks_wallet_only_risk_to_stop_not_applicable(script) -> None:
+    artifact = _note_artifact(
+        script, zero_net=0.0, thirty_net=0.0, mode="risk_to_stop"
+    )
+    for block in artifact["cohorts"]["A"]["delays"]:
+        for sizing in block["sizing"]:
+            sizing["baseline"]["counters"]["invalid_risk"] = 7
+    note = script.render_note(artifact)
+    assert "not applicable (no stop)" in note
+    assert "invalid_risk" in note
+    assert "7" in note
+    assert "| none | 0.00 |" not in note
+
+
+def test_render_note_includes_the_artifact_size_and_unresolved_line(script) -> None:
+    artifact = _note_artifact(script, zero_net=1.0, thirty_net=2.0)
+    note = script.render_note(artifact, artifact_bytes=12_345_678)
+    assert "12,345,678 bytes" in note
+    assert "Unresolved exits are counted separately" in note
+    assert note.count("sha256:") == 1
+
+
+# ---------------------------------------------------------------------------
+# Unresolved exits release the stake without charging the bankroll
+# ---------------------------------------------------------------------------
+
+
+def test_unresolved_does_not_shrink_a_later_fixed_fraction_size() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cond="cond-1"),
+        _print(ts=3_001, price=0.50, cond="cond-2"),
+    ]
+    signals = [
+        _signal(
+            ts=1_000,
+            price=0.50,
+            cond="cond-1",
+            settlement=None,
+            known=False,
+            resolved_ts=2_000,
+            window_end=2_500,
+        ),
+        _signal(
+            ts=3_000,
+            price=0.50,
+            cond="cond-2",
+            settlement=1.0,
+            resolved_ts=5_000,
+            wallet=OTHER,
+        ),
+    ]
+    result = _run(events, signals, sizing=SizingSpec(mode="fixed_fraction"))
+    first, second = result["trades"]
+    assert first["exit_kind"] == "unresolved"
+    assert second["bankroll_at_entry"] == pytest.approx(100_000.0, abs=1e-6)
+    assert second["entry_cost_usd"] == pytest.approx(1_000.0, abs=1e-6)
+    assert result["counters"]["unresolved"] == 1
+    assert result["profiles"]["conservative"]["totals"]["trades_closed"] == 1
+
+
+def test_unresolved_does_not_shrink_a_later_risk_to_stop_size() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cond="cond-1"),
+        _print(ts=3_001, price=0.50, cond="cond-2"),
+    ]
+    signals = [
+        _signal(
+            ts=1_000,
+            price=0.50,
+            cond="cond-1",
+            settlement=None,
+            known=False,
+            resolved_ts=2_000,
+            window_end=2_500,
+        ),
+        _signal(
+            ts=3_000,
+            price=0.50,
+            cond="cond-2",
+            settlement=1.0,
+            resolved_ts=5_000,
+            wallet=OTHER,
+        ),
+    ]
+    result = _run(
+        events,
+        signals,
+        sizing=SizingSpec(mode="risk_to_stop", risk_fraction=0.005),
+        exit_spec=ExitSpec(
+            stop_bps=1_000, take_bps=None, fill_model="first_fill_past"
+        ),
+    )
+    first, second = result["trades"]
+    assert first["exit_kind"] == "unresolved"
+    assert second["bankroll_at_entry"] == pytest.approx(100_000.0, abs=1e-6)
+    assert second["entry_cost_usd"] == pytest.approx(5_000.0, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Resting-limit fills and the evaluation window
+# ---------------------------------------------------------------------------
+
+
+def test_trigger_limit_stop_fills_at_the_stop_not_the_walked_vwap() -> None:
+    events = [
+        _print(ts=1_001, price=0.625, cost=100_000.0),
+        _print(ts=1_010, price=0.50, cost=100.0),
+        _print(ts=1_020, price=0.48, cost=100_000.0),
+    ]
+    signals = [_signal(ts=1_000, price=0.625, settlement=1.0, resolved_ts=5_000)]
+    result = _run(
+        events,
+        signals,
+        exit_spec=ExitSpec(stop_bps=2_000, take_bps=None, fill_model="trigger_limit"),
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "stop_loss"
+    assert trade["stop_price"] == pytest.approx(0.50)
+    assert _exit_price(result) == pytest.approx(0.50)
+
+
+def test_trigger_limit_take_fills_at_the_take_not_the_walked_vwap() -> None:
+    events = [
+        _print(ts=1_001, price=0.636, cost=100_000.0),
+        _print(ts=1_010, price=0.70, cost=100.0),
+        _print(ts=1_020, price=0.72, cost=100_000.0),
+    ]
+    signals = [_signal(ts=1_000, price=0.636, settlement=1.0, resolved_ts=5_000)]
+    result = _run(
+        events,
+        signals,
+        exit_spec=ExitSpec(stop_bps=None, take_bps=1_000, fill_model="trigger_limit"),
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "take_profit"
+    assert trade["take_price"] == pytest.approx(0.6996)
+    assert _exit_price(result) == pytest.approx(trade["take_price"])
+    # The walked prints sit above the take level, so the fill is not the VWAP.
+    assert _exit_price(result) < 0.71
+
+
+def test_exit_walk_past_the_window_is_not_used() -> None:
+    events = [
+        _print(ts=1_001, price=0.60, cost=100_000.0),
+        _print(ts=1_010, price=0.53, cost=100.0),
+        _print(ts=1_600, price=0.53, cost=100_000.0),
+    ]
+    signals = [
+        _signal(
+            ts=1_000,
+            price=0.60,
+            settlement=0.0,
+            resolved_ts=2_000,
+            window_end=1_500,
+        )
+    ]
+    result = _run(
+        events,
+        signals,
+        exit_spec=ExitSpec(stop_bps=1_000, take_bps=None, fill_model="first_fill_past"),
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["shares_sold"] == 0.0
+    assert trade["shares_settled"] == pytest.approx(trade["shares"])
+    net = result["profiles"]["frictionless"]["_trade_rows"][0]["net"]
+    assert net == pytest.approx(-trade["entry_cost_usd"], abs=1e-9)

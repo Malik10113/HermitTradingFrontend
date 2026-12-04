@@ -1270,6 +1270,34 @@ def test_reentry_does_not_change_the_missed_close_count() -> None:
     assert reentry["counters"]["filled"] == 1
     assert permanent["counters"]["filled"] == 1
 
+    # Discriminating case: the first signal fills and settles before the second
+    # signal, whose deadline has no print (so it is not a re-entry fill).  The
+    # key was already held, so the sell is not a missed close.  A ``seen`` set
+    # released on re-entry would no longer contain the key and would wrongly
+    # count that sell; the historical ``ever_seen`` set keeps it out.  This
+    # case fails on the pre-fix ``seen``-based code.
+    reentry_events = [
+        _print(ts=1_001, price=0.50),
+        _sell(ts=3_000, price=0.50),
+    ]
+    reentry_signals = [
+        _signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=2_000),
+        _signal(ts=4_000, price=0.50, settlement=1.0, resolved_ts=5_000),
+    ]
+
+    result = _run(reentry_events, reentry_signals, position_policy="reentry")
+
+    assert result["counters"]["filled"] == 1
+    # The second signal has no print at its deadline, so it never re-enters.
+    assert result["counters"]["missed"] == 1
+    assert result["counters"]["missed_close"] == 0
+    # Proof the old path diverges: once the first position closes under re-entry
+    # the released ``seen`` set no longer holds the key, so the sell group would
+    # count one missed close.  The fix passes the historical ``ever_seen`` set.
+    _frame, _prints, sells, _paths = _build(reentry_events, reentry_signals)
+    key = (reentry_signals[0]["wallet"], 0)
+    assert sells.missed_close_count(set(), {key}) == 1
+
 
 def test_adaptive_wallet_only_exits_on_the_wallet_sell() -> None:
     events = [

@@ -67,6 +67,7 @@
     "vol_percentile": 0.9,
     "vol_percentile_sensitivity": [0.8, 0.95],
     "vol_percentile_window_days": 30,
+    "estimation_window": "trailing_30_days_strictly_before_the_utc_day",
     "applies_to": "entry_only"
   },
   "wallet_behavior": {

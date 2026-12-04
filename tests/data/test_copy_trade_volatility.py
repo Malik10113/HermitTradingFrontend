@@ -248,6 +248,14 @@ def test_same_second_prints_do_not_explode() -> None:
     assert burst.sigma_logit < 10.0
 
 
+def test_unsorted_print_times_are_rejected() -> None:
+    times = [SIGNAL_TS - 120, SIGNAL_TS - 60, SIGNAL_TS - 90]
+    prices = [0.4, 0.5, 0.45]
+
+    with pytest.raises(ValueError, match="nondecreasing"):
+        estimate(times=times, prices=prices)
+
+
 def test_realised_component_is_zero_for_flat_prints() -> None:
     times = [SIGNAL_TS - 120, SIGNAL_TS - 60, SIGNAL_TS - 30]
     prices = [0.4, 0.4, 0.4]

@@ -7,7 +7,7 @@
 
 - Canonical JSON: [`docs/copy_trade_volatility_trend_preregistration_2026-12-04.json`](copy_trade_volatility_trend_preregistration_2026-12-04.json)
 - Handoff: [`docs/COPY_TRADE_VOLATILITY_TREND_HANDOFF_2026-12-04.md`](COPY_TRADE_VOLATILITY_TREND_HANDOFF_2026-12-04.md)
-- Canonical hash: `sha256:796d4effc303a841e58bdccb169460a9f18ea556316872e7b334126081461345`
+- Canonical hash: `sha256:6dc5d186a6cc529547522a48dc25b5b142fef6406ba94b88e920cb030fdbfc22`
 - Schema: `copy_trade_volatility_trend_preregistration_v1`
 - Relationship: a **new** registration. The fixed-grid sizing/SLTP registration
   is not edited and remains authoritative for its own study.

@@ -1100,6 +1100,7 @@ def by_delay_table(rows_by_delay: Sequence[tuple[int, Sequence[Mapping[str, Any]
                 "unresolved_n": summary["unresolved_n"],
                 "net_pnl_excl_fees_usd": summary["total_net_usd"],
                 "win_rate": summary["win_rate"],
+                **_exit_win_rates(rows),
             }
         )
     return out
@@ -1375,8 +1376,9 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "  otherwise.",
         "- Unresolved positions keep a deterioration decile and contribute to counts",
         "  and feature means, but are excluded from PnL and win rate; they are never",
-        "  zeroed into net. Win rates are reported overall and per resolved exit",
-        "  kind, so a settlement win rate is never a wallet-sell win rate.",
+        "  zeroed into net. The decile, entry-price, wallet-history and delay",
+        "  tables report win rates overall and per resolved exit kind, so a",
+        "  settlement win rate is never a wallet-sell win rate.",
         "- `exit_mix` groups by primary exit kind; `exit_legs` decomposes raw gross",
         "  wallet-sell and settlement legs so partial exits are recoverable (before",
         "  profile slippage).",

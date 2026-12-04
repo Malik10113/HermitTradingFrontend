@@ -166,7 +166,7 @@ Cohort A cut.
 ## 8. Cohort B (hindsight, not a selector)
 
 Cohort B at 30 s: 1,587 filled; settlement 1,100 at −$146.63; wallet-sell 487 at +$765.37;
-total +$618.74. The wallet-sell subset again carries the positive side. Cohort B is a fixed
+total +$618.73. The wallet-sell subset again carries the positive side. Cohort B is a fixed
 five-wallet hindsight set and is not pooled with Cohort A.
 
 ## 9. What this does and does not answer

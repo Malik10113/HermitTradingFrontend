@@ -686,6 +686,19 @@ def test_registration_rejects_non_zero_shrink_target(script) -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_by_delay_table_reports_per_exit_win_rates(script) -> None:
+    rows = [
+        _row(exit_kind="settlement", net_pnl_excl_fees_usd=2.0),
+        _row(exit_kind="settlement", net_pnl_excl_fees_usd=-1.0),
+        _row(exit_kind="wallet_sell", net_pnl_excl_fees_usd=-1.0),
+    ]
+    block = script.by_delay_table([(30, rows)])[0]
+    assert block["delay_seconds"] == 30
+    assert block["settlement_win_rate"] == 0.5
+    assert block["wallet_sell_win_rate"] == 0.0
+    assert block["win_rate"] == pytest.approx(1 / 3)
+
+
 def test_run_delay_uses_real_engine_on_tiny_cohort(script) -> None:
     signals = pl.DataFrame(
         {

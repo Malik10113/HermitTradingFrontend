@@ -86,7 +86,7 @@ policy must test thresholds and partial-exit sizing, not assume every sell is us
 ## 5. Hedging is not a rescue
 
 A complement purchase is a hedge, not an exit, and the hedge-only class still loses
-(−$794.58 at 30 s). It loses less than adding (−$7,103.22) or doing nothing (−$5,333.93), but
+(−$794.58 at 30 s). It loses less than adding (−$7,103.22) or doing nothing (−$5,334.02), but
 it is still a settlement-only loss.
 
 Pre-signal inventory also shows the same shape but not a clean entry filter:

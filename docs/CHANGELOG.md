@@ -16,6 +16,25 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-05  Copy-trade wallet inventory / Stage 2 diagnostic
+
+- **Changed:** added `backend/data/copy_trade/inventory.py` (YES/NO average-cost inventory,
+  hedges, reductions, unmatched-sell counter), `scripts/copy_trade_wallet_inventory.py`
+  (behaviour diagnostic, trade parquet, artifact, note), a frozen registration and
+  `docs/COPY_TRADE_WALLET_INVENTORY_RESULTS_2026-12-05.md`. No engine path changed.
+- **Why:** Stage 2 of the 2026-12-04 research note: a complement purchase is a hedge, not an
+  exit, and the copy should know how much of the original wallet position is actually closed.
+- **Measured:** full run exit 0 in ~50 s; byte-identical JSON/parquet/note across two runs;
+  30 s totals unchanged (Cohort A −$7,591.25, Cohort B +$618.73). At 30 s the copy loses
+  −$13,231.73 on trades where the wallet added, held or only hedged, and makes +$5,640.48 on
+  trades where it reduced, closed or reversed. The 50–99 % reduction bucket is still negative
+  (−$745.31), so a simple “exit on any sell” rule is not enough. No profitability claim.
+- **Notes:** unmatched sells are explicit (2,183 Cohort A signals, 4.39 M shares) because the
+  tape omits some acquisition paths; inventory is a lower bound. Post-signal behaviour is a
+  diagnostic label, never an entry filter.
+
+---
+
 ## 2026-12-04  Copy-trade entry attribution / expanding-window wallet history
 
 - **Changed:** added `backend/data/copy_trade/attribution.py` (logit/bps

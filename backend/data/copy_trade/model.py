@@ -615,6 +615,18 @@ class SellIndex:
             return None
         return stamp, float(prices[position])
 
+    def sells_between(
+        self, wallet: str, token_id: int, *, after_ts: int, before_ts: int
+    ) -> tuple[tuple[int, float, float], ...]:
+        """Eligible sell prints as ``(ts, price, shares)`` (frozen signature).
+
+        ``shares`` is the print's share quantity, derived from the tape's
+        notional and execution price.  Order is the index order: timestamp,
+        execution price, then notional.
+        """
+
+        raise NotImplementedError("F1-E1 implements SellIndex.sells_between")
+
     def missed_close_count(
         self,
         seen: set[tuple[str, int]],

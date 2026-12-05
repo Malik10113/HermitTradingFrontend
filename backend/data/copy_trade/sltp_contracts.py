@@ -33,6 +33,7 @@ __all__ = [
     "TAKE_BPS_GRID",
     "SIZING_MODES",
     "FILL_MODELS",
+    "WALLET_EXIT_POLICIES",
     "SELECTION_METHODS",
     "PROFILES",
     "MIN_SELECTION_TRADES",
@@ -57,6 +58,15 @@ STOP_BPS_GRID = (500, 1000, 2000, 3000)
 TAKE_BPS_GRID = (500, 1000, 2000, 3000, 5000)
 SIZING_MODES = ("fixed_stake", "fixed_fraction", "risk_to_stop")
 FILL_MODELS = ("wallet_only", "trigger_limit", "first_fill_past")
+#: Stage 4 wallet-exit policies. ``first_sell`` mirrors the first wallet sell,
+#: ``reduction_*`` wait for a cumulative same-side reduction of the signal-time
+#: position, and ``hold_to_settlement`` ignores wallet sells entirely.
+WALLET_EXIT_POLICIES = (
+    "first_sell",
+    "reduction_full",
+    "reduction_proportional",
+    "hold_to_settlement",
+)
 SELECTION_METHODS = ("rolling_1m", "expanding", "full_sample")
 PROFILES = ("frictionless", "conservative", "stress")
 MIN_SELECTION_TRADES = 10
@@ -86,6 +96,30 @@ class ExitSpec:
     take_bps: int | None
     fill_model: str  # "wallet_only" | "trigger_limit" | "first_fill_past"
     priority: str = "stop_then_take_then_wallet"
+    wallet_exit_policy: str = "first_sell"
+    wallet_reduction_threshold: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.wallet_exit_policy not in WALLET_EXIT_POLICIES:
+            raise ValueError(
+                f"unknown wallet exit policy: {self.wallet_exit_policy!r}"
+            )
+        reduction = self.wallet_exit_policy in (
+            "reduction_full",
+            "reduction_proportional",
+        )
+        if reduction:
+            threshold = self.wallet_reduction_threshold
+            if threshold is None or not (0.0 < float(threshold) <= 1.0):
+                raise ValueError(
+                    "reduction policies require a threshold in (0, 1]: "
+                    f"{self.wallet_reduction_threshold!r}"
+                )
+        elif self.wallet_reduction_threshold is not None:
+            raise ValueError(
+                "wallet_reduction_threshold is only valid for reduction policies: "
+                f"{self.wallet_exit_policy!r}"
+            )
 
 
 @dataclass(frozen=True)

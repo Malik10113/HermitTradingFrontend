@@ -29,6 +29,7 @@ derives them and never sees the settlement outcome before it is known.
 from __future__ import annotations
 
 import math
+from typing import Sequence
 
 from backend.data.copy_trade.sltp_contracts import (
     FILL_MODELS,
@@ -37,7 +38,7 @@ from backend.data.copy_trade.sltp_contracts import (
     PricePath,
 )
 
-__all__ = ["scan_exit"]
+__all__ = ["scan_exit", "select_reduction_trigger"]
 
 PROTECTIVE_PRIORITY = "stop_then_take_then_wallet"
 
@@ -162,8 +163,34 @@ def scan_exit(
 
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Stage 4 wallet-reduction trigger (frozen signature; body lands in F1-E1)
 # ---------------------------------------------------------------------------
+
+
+def select_reduction_trigger(
+    *,
+    times: Sequence[int],
+    prices: Sequence[float],
+    shares: Sequence[float],
+    at_signal_shares: float | None,
+    threshold: float,
+    after_ts: int,
+    before_ts: int,
+) -> tuple[int, float, float] | None:
+    """First same-side wallet sell that reaches ``threshold`` of the position.
+
+    ``times``, ``prices`` and ``shares`` are the wallet's sell prints on the
+    traded token in deterministic order.  A print is eligible when
+    ``after_ts < ts <= before_ts``.  ``at_signal_shares`` is the wallet's
+    same-side holding at the signal, and is the frozen denominator; a missing or
+    non-positive denominator means the threshold is never reached.
+
+    Returns ``(trigger_ts, trigger_price, cumulative_fraction)`` at the first
+    eligible print whose cumulative sold share reaches the threshold, with the
+    fraction capped at ``1.0``.  Pure: no clock, no mutation, no walk.
+    """
+
+    raise NotImplementedError("F1-E1 implements select_reduction_trigger")
 
 
 def _level(value: float | None) -> float | None:

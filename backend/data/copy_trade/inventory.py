@@ -157,6 +157,7 @@ def behaviour_after(
     *,
     signal_side: str,
     at_signal: InventoryState,
+    signal_ts: int,
     events: Sequence[InventoryEvent],
     window_end: int,
     spec: InventorySpec = InventorySpec(),

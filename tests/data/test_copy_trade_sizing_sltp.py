@@ -1439,7 +1439,10 @@ def test_reduction_proportional_at_half_sells_the_fraction_and_settles_the_rest(
     )
     trade = result["trades"][0]
     assert trade["exit_kind"] == "wallet_sell"
+    assert trade["shares_target"] == pytest.approx(0.6 * trade["shares"])
     assert trade["shares_sold"] == pytest.approx(0.6 * trade["shares"])
+    assert trade["fill_shortfall_shares"] == pytest.approx(0.0)
+    assert trade["liquidity_partial"] is False
     assert trade["shares_settled"] == pytest.approx(0.4 * trade["shares"])
     assert trade["shares_unresolved"] == 0.0
     assert trade["partial_exit"] is True
@@ -1453,6 +1456,75 @@ def test_reduction_proportional_at_half_sells_the_fraction_and_settles_the_rest(
         - trade["entry_cost_usd"]
     )
     assert net == pytest.approx(expected, abs=1e-9)
+
+
+def test_full_reduction_shortfall_is_liquidity_not_a_policy_remainder() -> None:
+    # The exit print holds only 100 shares: a full-reduction policy intends
+    # 2,000, so the walk falls 1,900 short.  That is a liquidity shortfall and
+    # must never be counted as a designed proportional remainder.
+    events = [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _sell(ts=1_010, price=0.50, cost=600.0),
+        _print(ts=1_011, price=0.48, cost=48.0),
+    ]
+    result = _run(
+        events,
+        _reduction_signals(),
+        exit_spec=_policy("reduction_full", 0.5),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = result["trades"][0]
+    assert trade["shares_target"] == pytest.approx(trade["shares"])
+    assert trade["shares_sold"] == pytest.approx(100.0)
+    assert trade["fill_shortfall_shares"] == pytest.approx(
+        trade["shares"] - trade["shares_sold"]
+    )
+    assert trade["liquidity_partial"] is True
+    assert trade["policy_partial"] is False
+
+
+def test_proportional_shortfall_keeps_both_the_remainder_and_the_shortfall() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _sell(ts=1_010, price=0.50, cost=600.0),
+        _print(ts=1_011, price=0.48, cost=48.0),
+    ]
+    result = _run(
+        events,
+        _reduction_signals(),
+        exit_spec=_policy("reduction_proportional", 0.5),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = result["trades"][0]
+    assert trade["shares_target"] == pytest.approx(0.6 * trade["shares"])
+    assert trade["shares_sold"] == pytest.approx(100.0)
+    assert trade["fill_shortfall_shares"] == pytest.approx(0.6 * trade["shares"] - 100.0)
+    assert trade["liquidity_partial"] is True
+    assert trade["policy_partial"] is True
+
+
+def test_reduction_fraction_survives_an_exit_walk_that_misses_the_window() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _sell(ts=1_010, price=0.50, cost=600.0),
+        _print(ts=1_012, price=0.48, cost=100_000.0),
+    ]
+    result = _run(
+        events,
+        _reduction_signals(window_end=1_010),
+        exit_spec=_policy("reduction_full", 0.5),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["sell_missed"] is True
+    assert trade["shares_sold"] == 0.0
+    # The trigger happened even though no print could fill it: the bucket
+    # table must still see the 60 % reduction.
+    assert trade["wallet_reduction_fraction"] == pytest.approx(0.6)
+    assert trade["shares_target"] == pytest.approx(trade["shares"])
+    assert trade["liquidity_partial"] is True
+    assert trade["policy_partial"] is False
 
 
 def test_reduction_full_at_one_with_only_sixty_percent_sold_holds_to_settlement() -> None:

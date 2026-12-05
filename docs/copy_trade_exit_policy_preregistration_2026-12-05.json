@@ -2,7 +2,7 @@
   "schema": "copy_trade_exit_policy_preregistration_v1",
   "created_utc": "2026-12-05T00:00:00Z",
   "source": "Stage 4 of the user-provided 2026-12-04 research note: compare registered copy-trade exit policies under the same cohorts, delays and execution profile as the Stage 2 inventory study",
-  "objective": "diagnostic comparison of five frozen copy-trade exit policies applied to the same realised wallet trades: any wallet sell (control), a 50 % reduction closed in full, a 50 % reduction closed proportionally, a 100 % reduction closed in full, and holding to settlement, reporting gross, slippage and net excluding fees without any profitability claim",
+  "objective": "diagnostic comparison of five frozen copy-trade exit policies applied to the same signal universe (each policy's entries can differ because an exit frees the position slot at a different time; the common-entry intersection is the like-for-like comparison): any wallet sell (control), a 50 % reduction closed in full, a 50 % reduction closed proportionally, a 100 % reduction closed in full, and holding to settlement, reporting gross, slippage and net excluding fees without any profitability claim",
   "cohorts": {
     "A": {
       "definition": "frozen Experiment C consistency_primary per decision month",
@@ -96,8 +96,17 @@
     "by_delay",
     "reduction_fraction_at_trigger",
     "holding_time",
-    "cohort_b_hindsight"
+    "cohort_b_hindsight",
+    "entry_sample",
+    "common_entry"
   ],
+  "comparison_basis": {
+    "signal_universe": "each policy is applied to the same signals (same cohorts, delays and execution profile)",
+    "entry_selection": "entry samples can differ: an exit frees the (wallet, token) slot at a different time, changing filled and max_positions",
+    "per_policy_counts": "each policy's entry sample (signals, filled, duplicate_position, max_positions, peak_open_positions, missed) is reported",
+    "like_for_like": "the common-entry intersection of (signal_ts, wallet, token_id) across the five policies at each (cohort, delay) is the primary comparison; each policy's summary on that intersection is reported",
+    "residual_caveat": "entry fills can still differ because the shared print pool is consumed in policy-specific order; the intersection removes the entry-selection difference, not every liquidity interaction"
+  },
   "reported_metrics": {
     "policy_summary": [
       "gross_pnl_usd",

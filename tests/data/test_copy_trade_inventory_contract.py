@@ -123,6 +123,7 @@ def test_signatures() -> None:
     assert list(inspect.signature(inventory.behaviour_after).parameters) == [
         "signal_side",
         "at_signal",
+        "signal_ts",
         "events",
         "window_end",
         "spec",

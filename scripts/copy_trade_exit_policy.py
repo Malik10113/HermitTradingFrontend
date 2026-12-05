@@ -3,10 +3,13 @@
 
 Applies the five frozen exit policies (first wallet sell, a 50 % reduction
 closed in full, a 50 % reduction closed proportionally, a 100 % reduction
-closed in full, and holding to settlement) to the same realised wallet trades
-the Stage 2 inventory study uses: the two copy cohorts at every pre-registered
+closed in full, and holding to settlement) to the same signal universe the
+Stage 2 inventory study uses: the two copy cohorts at every pre-registered
 delay, under the frozen reference execution (Conservative profile,
 ``wallet_only`` fill model, fixed-stake sizing, ``permanent`` position policy).
+Entries can differ between policies because an exit frees the position slot at
+a different time; the artifact reports each policy's entry sample and a
+common-entry intersection for the like-for-like comparison.
 
 Writes one deterministic artifact, one per-trade parquet and a research note
 rendered from the artifact only.  Research only: no orders, no venue
@@ -110,6 +113,7 @@ ENTRY_SAMPLE_KEYS: tuple[str, ...] = (
     "filled",
     "duplicate_position",
     "max_positions",
+    "capped",
     "peak_open_positions",
     "missed",
 )

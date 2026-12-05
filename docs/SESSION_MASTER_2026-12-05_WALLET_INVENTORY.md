@@ -28,7 +28,7 @@ claim.
 | `a8a518b` | frozen preregistration JSON/note/test |
 | `bcc53aa` | diagnostic runner, trade dataset, artifact, note |
 | `2d06558` | cap reduction at the original signal-time position |
-| `ef11dc4` | clamp post-window balances; reversal cannot come from an oversized sell; zero-holding is not `reduced` |
+| `9a55763` | clamp post-window balances; reversal cannot come from an oversized sell; zero-holding is not `reduced` |
 | `<docs>` | results note + changelog + this master |
 
 ## Decisions
@@ -68,10 +68,17 @@ balances, so an oversized same-side sell flipped the net sign while the book cli
 sell; 332 of 2,115 `reversed` rows were really closes. `reduced` could also fire when the
 signal side had no holding. The results doc's “reduced or closed” grouping wrongly included
 complement-driven reversals, the reduction table omitted the one no-holding row, and the
-Cohort B total was rounded inconsistently. Fixed in `ef11dc4`: each side's post-window balance
+Cohort B total was rounded inconsistently. Fixed in `9a55763`: each side's post-window balance
 is clipped at zero before `closed`/`reversed`, `reduced` requires a signal-side holding, and
 tests pin oversized-sell, zero-holding and complement-only reversal cases. Results refreshed
-to the corrected counts. Review 2 (fix diff) verdict: _pending_.
+to the corrected counts.
+
+Clean-context review 2 (fix diff): **PASS** — clipping, zero-holding and complement-only
+reversal behave as registered, and the results tables match the artifact. Accepted risks:
+post-window balance aggregates adds/sells rather than replaying every event sequentially; the
+complement-side clip is tested only synthetically; full-run byte determinism is checked
+manually. Nit fixed: the “doing nothing” prose now uses the class total (−$5,334.02), and the
+landed fix SHA is cited as `9a55763`.
 
 ## Open questions / next steps
 

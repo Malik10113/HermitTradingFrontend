@@ -416,7 +416,6 @@ def behaviour_after(
         raise ValueError(f"unknown signal side: {signal_side!r}")
 
     epsilon = spec.share_epsilon
-    complement = "NO" if signal_side == "YES" else "YES"
     same_side_at_signal = (
         at_signal.yes_shares if signal_side == "YES" else at_signal.no_shares
     )
@@ -454,13 +453,31 @@ def behaviour_after(
             else:
                 complement_sold += event.shares
 
-    same_side_after = same_side_at_signal + same_side_added - same_side_sold
+    # Post-window balances follow the book's clipping rule: a sell larger than
+    # the side it reduces can only flatten that side, never drive it negative.
+    # The raw ``same_side_sold`` stays in the result for diagnostics; the
+    # unmatched excess is the book's counter.
+    yes_at = at_signal.yes_shares
+    no_at = at_signal.no_shares
+    if signal_side == "YES":
+        yes_after = max(0.0, yes_at + same_side_added - same_side_sold)
+        no_after = max(0.0, no_at + complement_bought - complement_sold)
+    else:
+        no_after = max(0.0, no_at + same_side_added - same_side_sold)
+        yes_after = max(0.0, yes_at + complement_bought - complement_sold)
+    same_side_after = yes_after if signal_side == "YES" else no_after
+    net_after = yes_after - no_after
+
     reduction_fraction = _reduction_fraction(
         same_side_sold, same_side_at_signal, epsilon
     )
 
     closed = same_side_at_signal > epsilon and same_side_after <= epsilon
-    reduced = same_side_sold > epsilon and not closed
+    reduced = (
+        same_side_at_signal > epsilon
+        and same_side_sold > epsilon
+        and not closed
+    )
     hedged = complement_bought > epsilon and same_side_sold <= epsilon
     added = (
         same_side_added > epsilon
@@ -468,14 +485,9 @@ def behaviour_after(
         and complement_bought <= epsilon
     )
 
-    # ``same_side_after`` keeps the diagnostic sign; the reversal flag compares
-    # the raw (unclamped) net exposure before and after the window.  Net is
-    # ``YES - NO``, so the same-side terms point the other way for a NO signal:
-    # adding NO makes the book shorter, selling it makes it less short.
-    direction = 1.0 if signal_side == "YES" else -1.0
+    # A reversal flips the sign of the net exposure, so it compares the clipped
+    # post-window net with the signal-time net.
     net_at = at_signal.net_shares
-    net_after = net_at + direction * (same_side_added - same_side_sold)
-    net_after += direction * (complement_sold - complement_bought)
     reversed_ = (net_at > epsilon and net_after < -epsilon) or (
         net_at < -epsilon and net_after > epsilon
     )

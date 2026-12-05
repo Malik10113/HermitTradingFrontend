@@ -8,6 +8,7 @@ tiny in-process cohort, so row assembly is exercised end to end.
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -86,6 +87,28 @@ def _row(**overrides) -> dict:
     }
     row.update(overrides)
     return row
+
+
+# ---------------------------------------------------------------------------
+# Registration
+# ---------------------------------------------------------------------------
+
+
+def test_validate_registration_rejects_mutated_copy(script, spec) -> None:
+    mutated = json.loads(json.dumps(spec))
+    mutated["schema"] = "copy_trade_wallet_inventory_preregistration_v2"
+    with pytest.raises(ValueError, match="schema"):
+        script.validate_registration(mutated)
+
+    mutated = json.loads(json.dumps(spec))
+    mutated["delays_seconds"] = [1, 2, 3]
+    with pytest.raises(ValueError, match="delay"):
+        script.validate_registration(mutated)
+
+    mutated = json.loads(json.dumps(spec))
+    mutated["cohorts"]["B"]["label"] = "tradeable selector"
+    with pytest.raises(ValueError, match="Cohort B label"):
+        script.validate_registration(mutated)
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +343,75 @@ def test_note_has_exactly_one_hash_and_no_profitability_claim(script, spec) -> N
     assert "fees" in note.lower()
     assert "hedge" in note.lower()
     assert "reduction" in note.lower()
+
+
+def test_note_labels_cohort_b_as_hindsight(script, spec) -> None:
+    artifact = _minimal_artifact(script, spec)
+    block = json.loads(json.dumps(artifact["cohorts"]["A"]))
+    block.update(id="B", label="hindsight basket", hindsight=True)
+    artifact["cohorts"]["B"] = block
+
+    note = script.render_note(script._clean(artifact))
+
+    assert f"## Cohort B — {script.COHORT_B_LABEL}" in note
+    assert script.COHORT_B_LABEL in note
+    assert "Hindsight set: yes" in note
+
+
+def test_note_only_rerenders_the_same_note(
+    script, spec, tmp_path: Path
+) -> None:
+    artifact = _minimal_artifact(script, spec, [_row()])
+    artifact["generated_from"]["registration_sha256"] = (
+        script.FROZEN_REGISTRATION_SHA256
+    )
+    output = tmp_path / "artifact.json"
+    note = tmp_path / "note.md"
+    script._atomic_write_json(output, artifact)
+
+    assert (
+        script.main(
+            ["--note-only", "--output", str(output), "--note", str(note)]
+        )
+        == 0
+    )
+
+    rendered = note.read_text(encoding="utf-8")
+    loaded = json.loads(output.read_text(encoding="utf-8"))
+    assert rendered == script.render_note(loaded)
+    assert len(HASH_TOKEN.findall(rendered)) == 1
+
+
+def test_load_inventory_events_share_source_fallback(script, tmp_path: Path) -> None:
+    frame = pl.DataFrame(
+        {
+            "wallet": [WALLET, WALLET, WALLET],
+            "condition_id": [CONDITION, CONDITION, CONDITION],
+            "token_symbol": ["YES", "YES", "YES"],
+            "side": ["BUY", "BUY", "BUY"],
+            "timestamp": [1, 2, 3],
+            "log_index": [0, 1, 2],
+            "tx_fingerprint": ["0xa", "0xb", "0xc"],
+            "exec_price": [0.5, 0.5, 0.5],
+            "cost_usd": [3.5, 4.5, 2.0],
+            "signed_tokens": [7.0, 0.0, 0.0],
+            "token_amount": [9.0, 9.0, 0.0],
+        }
+    )
+    path = tmp_path / "events.parquet"
+    frame.write_parquet(path)
+    signals = pl.DataFrame({"condition_id": [CONDITION]})
+
+    events, diagnostics = script.load_inventory_events(
+        event_frame=path, signals=signals, wallets=[WALLET]
+    )
+
+    shares = sorted(
+        event.shares for event in events[(WALLET, CONDITION)]
+    )
+    # signed_tokens wins, then token_amount, then cost_usd / exec_price.
+    assert shares == pytest.approx([4.0, 7.0, 9.0])
+    assert diagnostics["event_rows"] == 3
 
 
 # ---------------------------------------------------------------------------

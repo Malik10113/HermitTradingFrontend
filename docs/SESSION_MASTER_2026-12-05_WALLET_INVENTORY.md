@@ -28,6 +28,7 @@ claim.
 | `a8a518b` | frozen preregistration JSON/note/test |
 | `bcc53aa` | diagnostic runner, trade dataset, artifact, note |
 | `2d06558` | cap reduction at the original signal-time position |
+| `ef11dc4` | clamp post-window balances; reversal cannot come from an oversized sell; zero-holding is not `reduced` |
 | `<docs>` | results note + changelog + this master |
 
 ## Decisions
@@ -49,20 +50,28 @@ claim.
   runs; one canonical note hash.
 - 30 s totals unchanged: Cohort A −$7,591.25 (settlement −$12,642.52, wallet-sell +$5,051.27);
   Cohort B +$618.73.
-- Cohort A 30 s by behaviour: reversed +$1,977.68 (n=2,115), closed +$574.16 (n=589),
-  reduced +$3,088.64 (n=1,886), hedged −$794.58 (n=1,257), added −$7,103.22 (n=2,100),
-  no action −$5,333.93 (n=2,650).
+- Cohort A 30 s by behaviour: reversed +$1,662.22 (n=1,783), closed +$889.62 (n=921),
+  reduced +$3,088.73 (n=1,885), hedged −$794.58 (n=1,257), added −$7,103.22 (n=2,100),
+  no action −$5,334.02 (n=2,651).
 - Reduction buckets: none −$12,908.72 (n=6,687), 0–25 % +$2,513.75 (n=530),
   25–50 % +$354.28 (n=228), 50–99 % −$745.31 (n=272), 100 %+ +$3,194.83 (n=2,879).
-- Cohort B 30 s shows the same shape: reduced +$3,522.49, reversed +$1,233.57,
-  closed +$67.62 vs hedged/added/no action negative.
+- Cohort B 30 s shows the same shape: reduced +$3,522.49, reversed +$1,229.92,
+  closed +$71.26 vs hedged/added/no action negative.
 - Unmatched sells: 2,183 Cohort A signals, 4,388,806 shares; one signal without a same-side
   holding; one dropped share row. Inventory is a lower bound for wallets whose acquisition
   paths are not in the tape.
 
 ## Review
 
-_To be filled after the clean-context review._
+Clean-context review 1: **BLOCK** — `reversed` was computed from unclamped post-window
+balances, so an oversized same-side sell flipped the net sign while the book clipped the same
+sell; 332 of 2,115 `reversed` rows were really closes. `reduced` could also fire when the
+signal side had no holding. The results doc's “reduced or closed” grouping wrongly included
+complement-driven reversals, the reduction table omitted the one no-holding row, and the
+Cohort B total was rounded inconsistently. Fixed in `ef11dc4`: each side's post-window balance
+is clipped at zero before `closed`/`reversed`, `reduced` requires a signal-side holding, and
+tests pin oversized-sell, zero-holding and complement-only reversal cases. Results refreshed
+to the corrected counts. Review 2 (fix diff) verdict: _pending_.
 
 ## Open questions / next steps
 

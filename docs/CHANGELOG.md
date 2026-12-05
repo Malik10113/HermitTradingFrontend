@@ -26,7 +26,7 @@ measured. Keep entries short enough to scan; link the commit or PR.
   exit, and the copy should know how much of the original wallet position is actually closed.
 - **Measured:** full run exit 0 in ~50 s; byte-identical JSON/parquet/note across two runs;
   30 s totals unchanged (Cohort A −$7,591.25, Cohort B +$618.73). At 30 s the copy loses
-  −$13,231.73 on trades where the wallet added, held or only hedged, and makes +$5,640.48 on
+  −$13,231.82 on trades where the wallet added, held or only hedged, and makes +$5,640.57 on
   trades where it reduced, closed or reversed. The 50–99 % reduction bucket is still negative
   (−$745.31), so a simple “exit on any sell” rule is not enough. No profitability claim.
 - **Notes:** unmatched sells are explicit (2,183 Cohort A signals, 4.39 M shares) because the

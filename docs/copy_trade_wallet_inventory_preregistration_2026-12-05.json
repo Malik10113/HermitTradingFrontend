@@ -1,0 +1,106 @@
+{
+  "schema": "copy_trade_wallet_inventory_preregistration_v1",
+  "created_utc": "2026-12-05T00:00:00Z",
+  "source": "Stage 2 of the user-provided 2026-12-04 research note: model wallet inventory rather than individual transactions",
+  "objective": "diagnostic inventory accounting per wallet and binary market: distinguish adds, reductions, closes, hedges and reversals, and measure copy PnL by what the followed wallet actually did after the signal",
+  "cohorts": {
+    "A": {
+      "definition": "frozen Experiment C consistency_primary per decision month",
+      "decision_delay_days": 7,
+      "forward_horizon_months": 2,
+      "gap_overrides": {"2025-05": ["2025-08", "2025-09"], "2026-05": ["2026-08", "2026-09"]}
+    },
+    "B": {
+      "definition": "five fixed wallets, same window",
+      "label": "hindsight set, not a tradeable selector",
+      "wallets": [
+        "0xdc876e6873772d38716fda7f2452a78d426d7ab6",
+        "0x37e053beabee77acc15e641dfe8e395b2b2d024e",
+        "0x8b3234f9027f4e994e949df4b48b90ab79015950",
+        "0x2c335066fe58fe9237c3d3dc7b275c2a034a0563",
+        "0x71cd52a9bf9121cf8376ba13999468f5d659912d"
+      ]
+    }
+  },
+  "delays_seconds": [0, 1, 5, 10, 15, 20, 30],
+  "execution": {
+    "profile": "conservative",
+    "fill_model": "wallet_only",
+    "sizing": "fixed_stake",
+    "position_policy": "permanent",
+    "fees": "null",
+    "fees_reason": "the tape has no fee column; net is excluding fees"
+  },
+  "inventory": {
+    "unit": "shares per token side",
+    "share_source": "abs(signed_tokens) when > 0, else token_amount, else abs(cost_usd)/exec_price",
+    "price": "exec_price",
+    "notional": "abs(cost_usd)",
+    "average_cost": "running weighted average per side; sells reduce at the running average",
+    "unmatched_sell": "if a side holds fewer shares than the sale, sell the held shares and add the excess to unmatched_sell_shares; never create negative share balances",
+    "ordering": ["timestamp", "log_index", "tx_fingerprint", "token_symbol", "side", "shares", "exec_price"],
+    "same_second": "signal-time state includes all events with timestamp <= signal_ts; post-signal behaviour uses signal_ts < timestamp <= window_end",
+    "complement_policy": "a complement purchase is a hedge and never an exit",
+    "derived": {
+      "net_shares": "yes_shares - no_shares",
+      "gross_shares": "yes_shares + no_shares",
+      "hedge_ratio": "min(yes,no)/max(yes,no) when both > 0 else null",
+      "realized_pnl_usd": "sum of sold_shares*(sell_price - running_average_cost)"
+    }
+  },
+  "behaviours": {
+    "classes": ["reversed", "closed", "reduced", "hedged", "added", "no_action"],
+    "primary_priority": ["reversed", "closed", "reduced", "hedged", "added", "no_action"],
+    "definitions": {
+      "closed": "same-side shares after the window are <= 0 while the signal-side holding was > 0",
+      "reduced": "some same-side shares were sold but the position did not close",
+      "hedged": "the complement was bought and no same-side shares were sold",
+      "added": "more same-side shares were bought and nothing was sold or hedged",
+      "reversed": "net YES-NO exposure changes sign",
+      "no_action": "none of the above"
+    },
+    "reduction_fraction": "same-side shares sold / same-side shares at the signal"
+  },
+  "reduction_buckets": {
+    "edges": [0.0, 0.000001, 0.25, 0.5, 0.99, 1000000.0],
+    "labels": ["no_reduction", "0-25pct", "25-50pct", "50-99pct", "100pct_or_more"],
+    "unavailable": "no_signal_side_holding"
+  },
+  "signal_features": {
+    "yes_shares": "inventory after the signal buy",
+    "no_shares": "inventory after the signal buy",
+    "net_shares": "yes - no",
+    "gross_shares": "yes + no",
+    "hedge_ratio": "min/max when both sides are held",
+    "realized_pnl_usd": "cumulative realized wallet PnL in the condition",
+    "no_future_leakage": true,
+    "post_signal_behaviour": "diagnostic label only; never an entry filter in this study"
+  },
+  "tables": [
+    "behaviour_mix",
+    "pnl_by_behaviour",
+    "reduction_buckets",
+    "inventory_at_signal",
+    "hedge_effect",
+    "by_delay",
+    "feature_availability",
+    "unmatched_sells"
+  ],
+  "artifact": {
+    "schema": "copy_trade_wallet_inventory_v1",
+    "json": "var/factors/copy_trade_wallet_inventory.json",
+    "trades_parquet": "var/factors/copy_trade_wallet_inventory_trades.parquet",
+    "note": "var/factors/copy_trade_wallet_inventory_note.md"
+  },
+  "determinism": {
+    "wall_clock_inputs": "none except the git SHA",
+    "row_order": [["cohort"], ["delay_seconds"], ["signal_ts"], ["wallet"], ["token_id"]],
+    "canonical_json": "sorted keys, no spaces, allow_nan false",
+    "atomic_write": true
+  },
+  "claims": {
+    "profitability_claim": false,
+    "ml_model": false,
+    "diagnostic_only": true
+  }
+}

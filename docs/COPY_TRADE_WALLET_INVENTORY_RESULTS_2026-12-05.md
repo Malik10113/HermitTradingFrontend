@@ -45,20 +45,21 @@ Cohort A, 30 s, grouped by what the wallet did **after** the signal (post-hoc la
 
 | Wallet behaviour | n | Share | Settlement net | Wallet-sell net | Total net | Win rate |
 |---|---:|---:|---:|---:|---:|---:|
-| reversed | 2,115 | 20.0% | +$241.95 | +$1,735.73 | **+$1,977.68** | 0.462 |
-| closed | 589 | 5.6% | +$55.73 | +$518.43 | **+$574.16** | 0.57 |
-| reduced | 1,886 | 17.8% | +$291.53 | +$2,797.11 | **+$3,088.64** | 0.40 |
+| reversed | 1,783 | 16.8% | +$238.51 | +$1,423.72 | **+$1,662.22** | 0.437 |
+| closed | 921 | 8.7% | +$59.17 | +$830.45 | **+$889.62** | 0.58 |
+| reduced | 1,885 | 17.8% | +$291.53 | +$2,797.20 | **+$3,088.73** | 0.40 |
 | hedged | 1,257 | 11.9% | −$794.58 | $0.00 | **−$794.58** | 0.535 |
 | added | 2,100 | 19.8% | −$7,103.22 | $0.00 | **−$7,103.22** | 0.561 |
-| no action | 2,650 | 25.0% | −$5,333.93 | $0.00 | **−$5,333.93** | 0.57 |
+| no action | 2,651 | 25.0% | −$5,333.93 | −$0.09 | **−$5,334.02** | 0.57 |
 
-The three classes where the wallet **reduced or closed** its same-side position total
-**+$5,640.48**. The three classes where it added, held or only hedged total **−$13,231.73**.
-That is the whole −$7,591.25.
+The three classes where the wallet **reduced, closed or reversed** its position total
+**+$5,640.57**. The three classes where it added, held or only hedged total **−$13,231.82**.
+That is the whole −$7,591.25. `reversed` includes net flips driven by a complement purchase,
+not only same-side sells.
 
-The same pattern appears in Cohort B at 30 s: `reduced` +$3,522.49, `reversed` +$1,233.57,
-`closed` +$67.62, against `hedged` −$1,578.53, `added` −$1,465.71 and `no action` −$1,160.70
-(total +$618.74).
+The same pattern appears in Cohort B at 30 s: `reduced` +$3,522.49, `reversed` +$1,229.92,
+`closed` +$71.26, against `hedged` −$1,578.53, `added` −$1,465.71 and `no action` −$1,160.70
+(total +$618.73).
 
 The win rates make the mechanism clear. `added` wins 56 % of trades and still loses $7,103
 because every exit is a settlement; `reduced` wins only 40 % but makes $3,089 because the
@@ -76,6 +77,7 @@ Cohort A, 30 s, by `reduction_fraction`:
 | 25–50 % | 228 | −$104.02 | +$458.30 | **+$354.28** |
 | 50–99 % | 272 | +$9.58 | −$754.89 | **−$745.31** |
 | 100 % or more | 2,879 | +$464.33 | +$2,730.50 | **+$3,194.83** |
+| no signal-side holding | 1 | $0.00 | −$0.09 | **−$0.09** |
 
 A simple “exit when the wallet sells anything” rule is not enough: the 50–99 % bucket is
 negative. The strongest cells are the full reduction/close and the small 0–25 % trim. A Stage 4
@@ -105,7 +107,8 @@ standalone entry filter in this cut.
 
 The tape does not show every way a wallet can acquire shares (mints, transfers, merges and
 other non-trade paths are outside the event frame). When a sale exceeds the visible book, the
-runner clips it and counts the excess:
+runner clips it in the signal-time book and counts the excess (post-signal sells are
+not applied to a book, so they are reported raw in `same_side_sold`):
 
 - Cohort A, 30 s: 2,183 signals with unmatched sell shares, **4,388,806** shares in total.
 - One signal had no same-side holding at the signal timestamp.

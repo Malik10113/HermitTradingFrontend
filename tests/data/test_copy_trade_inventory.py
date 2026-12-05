@@ -20,6 +20,7 @@ from backend.data.copy_trade.inventory import (
     InventoryState,
     behaviour_after,
     event_from_row,
+    signal_side_holdings,
 )
 
 WALLET = "0x" + "ab" * 20
@@ -652,3 +653,119 @@ def test_behaviour_side_and_primary_domains() -> None:
 def test_behaviour_rejects_unknown_side() -> None:
     with pytest.raises(ValueError):
         behaviour(at_signal=state_with(yes=1), side="MAYBE")
+
+
+# --- signal-time same-side holdings -----------------------------------------
+
+
+def make_signal(
+    *,
+    token: str = "YES",
+    ts: int = SIGNAL,
+    wallet: str = WALLET,
+    condition: str = CONDITION,
+) -> dict[str, object]:
+    return {
+        "wallet": wallet,
+        "condition_id": condition,
+        "token_symbol": token,
+        "timestamp": ts,
+    }
+
+
+def test_signal_holdings_include_a_same_second_event() -> None:
+    signals = [make_signal(ts=SIGNAL)]
+    events = {
+        (WALLET, CONDITION): [
+            make_event(side="BUY", token="YES", ts=SIGNAL, shares=25.0)
+        ]
+    }
+    holdings = signal_side_holdings(signals, events)
+    assert holdings == {0: pytest.approx(25.0)}
+
+
+def test_signal_holdings_complement_buy_is_not_a_same_side_holding() -> None:
+    signals = [make_signal(token="YES")]
+    events = {
+        (WALLET, CONDITION): [
+            make_event(side="BUY", token="NO", ts=SIGNAL - 1, shares=40.0)
+        ]
+    }
+    holdings = signal_side_holdings(signals, events)
+    assert holdings[0] == 0.0
+
+
+def test_signal_holdings_reads_the_signalled_side_of_the_book() -> None:
+    signals = [make_signal(token="YES"), make_signal(token="NO")]
+    events = {
+        (WALLET, CONDITION): [
+            make_event(side="BUY", token="YES", ts=10, shares=100.0),
+            make_event(side="BUY", token="NO", ts=20, shares=30.0),
+        ]
+    }
+    holdings = signal_side_holdings(signals, events)
+    assert holdings[0] == pytest.approx(100.0)
+    assert holdings[1] == pytest.approx(30.0)
+
+
+def test_signal_holdings_two_signals_advance_one_book_monotonically() -> None:
+    # The later signal is first in the sequence: the helper must group and sort
+    # rather than rewind a book.
+    signals = [make_signal(ts=2_000), make_signal(ts=1_000)]
+    events = {
+        (WALLET, CONDITION): [
+            make_event(side="BUY", token="YES", ts=500, shares=100.0),
+            make_event(side="BUY", token="YES", ts=1_500, shares=50.0),
+        ]
+    }
+    holdings = signal_side_holdings(signals, events)
+    assert holdings[1] == pytest.approx(100.0)
+    assert holdings[0] == pytest.approx(150.0)
+
+
+def test_signal_holdings_flat_book_is_zero_not_none() -> None:
+    signals = [make_signal()]
+    holdings = signal_side_holdings(signals, {})
+    assert holdings == {0: 0.0}
+    assert holdings[0] is not None
+
+
+def test_signal_holdings_ignores_events_after_the_signal() -> None:
+    signals = [make_signal(ts=SIGNAL)]
+    events = {
+        (WALLET, CONDITION): [
+            make_event(side="BUY", token="YES", ts=SIGNAL + 1, shares=100.0)
+        ]
+    }
+    assert signal_side_holdings(signals, events)[0] == 0.0
+
+
+def test_signal_holdings_separates_wallets_and_conditions() -> None:
+    other_wallet = "0x" + "ef" * 20
+    other_condition = "0x" + "12" * 20
+    signals = [
+        make_signal(ts=100),
+        make_signal(ts=100, wallet=other_wallet),
+        make_signal(ts=100, condition=other_condition),
+    ]
+    events = {
+        (WALLET, CONDITION): [
+            make_event(side="BUY", token="YES", ts=50, shares=70.0)
+        ],
+        (other_wallet, CONDITION): [
+            make_event(
+                side="BUY", token="YES", ts=50, shares=5.0, wallet=other_wallet
+            )
+        ],
+        (WALLET, other_condition): [
+            make_event(
+                side="BUY", token="YES", ts=50, shares=9.0, condition=other_condition
+            )
+        ],
+    }
+    holdings = signal_side_holdings(signals, events)
+    assert holdings == {
+        0: pytest.approx(70.0),
+        1: pytest.approx(5.0),
+        2: pytest.approx(9.0),
+    }

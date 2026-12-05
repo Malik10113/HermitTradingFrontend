@@ -190,7 +190,36 @@ def select_reduction_trigger(
     fraction capped at ``1.0``.  Pure: no clock, no mutation, no walk.
     """
 
-    raise NotImplementedError("F1-E1 implements select_reduction_trigger")
+    if at_signal_shares is None:
+        return None
+    denominator = float(at_signal_shares)
+    if not math.isfinite(denominator) or denominator <= 1e-12:
+        return None
+    if not (len(times) == len(prices) == len(shares)):
+        raise ValueError(
+            "reduction trigger inputs must align: "
+            f"{len(times)} times, {len(prices)} prices, {len(shares)} shares"
+        )
+
+    limit = float(threshold)
+    sold = 0.0
+    for index in range(len(times)):
+        stamp = int(times[index])
+        if stamp <= int(after_ts) or stamp > int(before_ts):
+            continue
+        price = float(prices[index])
+        quantity = float(shares[index])
+        if not math.isfinite(price) or price <= 0.0:
+            continue
+        if not math.isfinite(quantity) or quantity <= 0.0:
+            continue
+        sold += quantity
+        fraction = min(max(sold, 0.0), denominator) / denominator
+        if fraction > 1.0:
+            fraction = 1.0
+        if fraction >= limit - 1e-12:
+            return stamp, price, float(fraction)
+    return None
 
 
 def _level(value: float | None) -> float | None:

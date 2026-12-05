@@ -18,6 +18,22 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+__all__ = [
+    "ACTIONS",
+    "BEHAVIOURS",
+    "SHARE_EPSILON",
+    "TOKEN_SIDES",
+    "InventoryBook",
+    "InventoryChange",
+    "InventoryEvent",
+    "InventorySpec",
+    "InventoryState",
+    "WalletBehaviour",
+    "behaviour_after",
+    "event_from_row",
+    "signal_side_holdings",
+]
+
 SHARE_EPSILON = 1e-9
 TOKEN_SIDES: tuple[str, ...] = ("YES", "NO")
 ACTIONS: tuple[str, ...] = (
@@ -525,3 +541,44 @@ def behaviour_after(
         primary=primary,
         event_count=event_count,
     )
+
+
+def signal_side_holdings(
+    signals: Sequence[Mapping[str, Any]],
+    events: Mapping[tuple[str, str], Sequence[InventoryEvent]],
+) -> dict[int, float]:
+    """Same-side wallet holding at each signal, from one monotonic book per key.
+
+    ``signals`` are mappings carrying ``wallet``, ``condition_id``,
+    ``token_symbol`` and ``timestamp``; the returned mapping is the signal's
+    position in that sequence to the shares the wallet held on that token side
+    at the signal, ``yes_shares`` for ``YES`` and ``no_shares`` otherwise.
+
+    Signals are grouped by ``(wallet, condition_id)`` and consumed in
+    ``(timestamp, index)`` order, so a group's book only ever moves forward.
+    ``events[key]`` is already ordered by ``(timestamp, log_index,
+    tx_fingerprint)``; every event with ``timestamp <= signal_ts`` is applied,
+    which includes an event in the same second as the signal.  ``0.0`` is a
+    real answer (no holding); the mapping never carries ``None``.
+    """
+
+    grouped: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    for index, signal in enumerate(signals):
+        key = (str(signal["wallet"]), str(signal["condition_id"]))
+        grouped.setdefault(key, []).append((int(signal["timestamp"]), index))
+
+    holdings: dict[int, float] = {}
+    for key in sorted(grouped):
+        wallet, condition_id = key
+        book = InventoryBook(wallet=wallet, condition_id=condition_id)
+        stream = tuple(events.get(key, ()))
+        cursor = 0
+        for signal_ts, index in sorted(grouped[key]):
+            while cursor < len(stream) and int(stream[cursor].timestamp) <= signal_ts:
+                book.apply(stream[cursor])
+                cursor += 1
+            token_symbol = str(signals[index]["token_symbol"])
+            holdings[index] = (
+                book.yes_shares if token_symbol == "YES" else book.no_shares
+            )
+    return holdings

@@ -8,6 +8,7 @@ contracts, so a change to a leaf that breaks the wiring fails here.
 from __future__ import annotations
 
 import importlib.util
+import copy
 import json
 import math
 import re
@@ -192,6 +193,7 @@ def _run(
     delay: int = 0,
     adaptive: list[sltp.AdaptiveSignal] | None = None,
     position_policy: str = "permanent",
+    wallet_positions: list[float | None] | None = None,
 ) -> dict[str, Any]:
     signal_frame, prints, sells, paths = _build(events, signals)
     return sltp.simulate(
@@ -206,6 +208,7 @@ def _run(
         collect_trades=True,
         adaptive=adaptive,
         position_policy=position_policy,
+        wallet_positions=wallet_positions,
     )
 
 
@@ -1331,3 +1334,254 @@ def test_unknown_position_policy_is_rejected() -> None:
     signals = [_signal(ts=1_000)]
     with pytest.raises(ValueError, match="position policy"):
         _run(events, signals, position_policy="pyramid")
+
+
+# ---------------------------------------------------------------------------
+# Stage 4 wallet exit policies
+# ---------------------------------------------------------------------------
+
+# The entry print fills the 1,000 USD fixed stake at 0.50, so the copy holds
+# 2,000 shares; the wallet's next print is a 1,200-share (60 %) sell.
+WALLET_SHARES = 2_000.0
+
+
+def _reduction_events() -> list[dict[str, Any]]:
+    return [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _sell(ts=1_010, price=0.50, cost=600.0),
+        _print(ts=1_011, price=0.48, cost=100_000.0),
+    ]
+
+
+def _reduction_signals(**overrides: Any) -> list[dict[str, Any]]:
+    values: dict[str, Any] = {
+        "ts": 1_000,
+        "price": 0.50,
+        "settlement": 1.0,
+        "resolved_ts": 50_000,
+    }
+    values.update(overrides)
+    return [_signal(**values)]
+
+
+def _policy(
+    policy: str,
+    threshold: float | None = None,
+    *,
+    stop_bps: int | None = None,
+    fill_model: str = "wallet_only",
+) -> ExitSpec:
+    return ExitSpec(
+        stop_bps=stop_bps,
+        take_bps=None,
+        fill_model=fill_model,
+        wallet_exit_policy=policy,
+        wallet_reduction_threshold=threshold,
+    )
+
+
+def test_first_sell_policy_is_unchanged_by_wallet_positions() -> None:
+    events = _reduction_events()
+    signals = _reduction_signals()
+    plain = _run(events, signals, exit_spec=_policy("first_sell"))
+    with_position = _run(
+        events,
+        signals,
+        exit_spec=_policy("first_sell"),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = with_position["trades"][0]
+    assert trade["exit_kind"] == "wallet_sell"
+    assert trade["shares_sold"] == pytest.approx(trade["shares"])
+    assert trade["policy_partial"] is False
+    assert trade["wallet_reduction_fraction"] is None
+    assert trade["wallet_reduction_threshold"] is None
+    assert trade["wallet_at_signal_shares"] == pytest.approx(WALLET_SHARES)
+    assert plain["trades"][0]["wallet_at_signal_shares"] is None
+    stripped = {
+        key: value
+        for key, value in trade.items()
+        if key != "wallet_at_signal_shares"
+    }
+    plain_stripped = {
+        key: value
+        for key, value in plain["trades"][0].items()
+        if key != "wallet_at_signal_shares"
+    }
+    assert stripped == plain_stripped
+
+
+def test_reduction_full_at_half_exits_the_whole_position_at_the_crossing_sell() -> None:
+    result = _run(
+        _reduction_events(),
+        _reduction_signals(),
+        exit_spec=_policy("reduction_full", 0.5),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "wallet_sell"
+    assert trade["exit_ts"] == 1_011
+    assert trade["shares_sold"] == pytest.approx(trade["shares"])
+    assert trade["shares_settled"] == 0.0
+    assert trade["wallet_exit_policy"] == "reduction_full"
+    assert trade["wallet_reduction_threshold"] == pytest.approx(0.5)
+    assert trade["wallet_reduction_fraction"] == pytest.approx(0.6)
+    assert trade["wallet_at_signal_shares"] == pytest.approx(WALLET_SHARES)
+    assert trade["policy_partial"] is False
+
+
+def test_reduction_proportional_at_half_sells_the_fraction_and_settles_the_rest() -> None:
+    result = _run(
+        _reduction_events(),
+        _reduction_signals(),
+        exit_spec=_policy("reduction_proportional", 0.5),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "wallet_sell"
+    assert trade["shares_sold"] == pytest.approx(0.6 * trade["shares"])
+    assert trade["shares_settled"] == pytest.approx(0.4 * trade["shares"])
+    assert trade["shares_unresolved"] == 0.0
+    assert trade["partial_exit"] is True
+    assert trade["policy_partial"] is True
+    assert trade["wallet_reduction_fraction"] == pytest.approx(0.6)
+    # The remainder settles at 1.0; the sold 60 % leaves at the walk VWAP.
+    net = result["profiles"]["frictionless"]["_trade_rows"][0]["net"]
+    expected = (
+        trade["shares_sold"] * 0.48
+        + trade["shares_settled"] * 1.0
+        - trade["entry_cost_usd"]
+    )
+    assert net == pytest.approx(expected, abs=1e-9)
+
+
+def test_reduction_full_at_one_with_only_sixty_percent_sold_holds_to_settlement() -> None:
+    result = _run(
+        _reduction_events(),
+        _reduction_signals(),
+        exit_spec=_policy("reduction_full", 1.0),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["shares_sold"] == 0.0
+    assert trade["shares_settled"] == pytest.approx(trade["shares"])
+    assert trade["wallet_reduction_fraction"] is None
+    assert trade["policy_partial"] is False
+
+
+def test_hold_to_settlement_ignores_a_wallet_sell() -> None:
+    result = _run(
+        _reduction_events(),
+        _reduction_signals(),
+        exit_spec=_policy("hold_to_settlement"),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["shares_sold"] == 0.0
+    assert trade["shares_settled"] == pytest.approx(trade["shares"])
+    assert trade["wallet_exit_policy"] == "hold_to_settlement"
+    assert trade["wallet_reduction_fraction"] is None
+
+
+def test_a_stop_before_the_reduction_still_wins() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _print(ts=1_005, price=0.44, cost=100_000.0),
+        _sell(ts=1_010, price=0.50, cost=600.0),
+        _print(ts=1_011, price=0.48, cost=100_000.0),
+    ]
+    result = _run(
+        events,
+        _reduction_signals(),
+        exit_spec=_policy(
+            "reduction_full", 0.5, stop_bps=1_000, fill_model="first_fill_past"
+        ),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "stop_loss"
+    assert trade["exit_ts"] == 1_005
+    assert trade["wallet_reduction_fraction"] is None
+    assert trade["policy_partial"] is False
+
+
+def test_reduction_with_zero_signal_time_holding_holds_to_settlement() -> None:
+    result = _run(
+        _reduction_events(),
+        _reduction_signals(),
+        exit_spec=_policy("reduction_full", 0.5),
+        wallet_positions=[0.0],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["wallet_at_signal_shares"] == 0.0
+    assert trade["wallet_reduction_fraction"] is None
+
+
+def test_reduction_ignores_a_sell_after_the_window() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _sell(ts=1_020, price=0.50, cost=600.0),
+        _print(ts=1_021, price=0.48, cost=100_000.0),
+    ]
+    result = _run(
+        events,
+        _reduction_signals(window_end=1_015),
+        exit_spec=_policy("reduction_full", 0.5),
+        wallet_positions=[WALLET_SHARES],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["shares_sold"] == 0.0
+
+
+def test_reduction_requires_wallet_positions() -> None:
+    with pytest.raises(ValueError, match="wallet_positions"):
+        _run(
+            _reduction_events(),
+            _reduction_signals(),
+            exit_spec=_policy("reduction_full", 0.5),
+        )
+
+
+def test_reduction_runs_are_equal_and_inputs_unmutated() -> None:
+    events = _reduction_events()
+    signals = _reduction_signals()
+    snapshot = copy.deepcopy((events, signals))
+    signal_frame, prints, sells, paths = _build(events, signals)
+    token_id = signal_frame.token_ids[0]
+    signals_before = (
+        list(signal_frame.timestamps),
+        list(signal_frame.wallets),
+        list(signal_frame.token_ids),
+    )
+    print_arrays = (prints.times.copy(), prints.prices.copy(), prints.notionals.copy())
+    before = sells.sells_between(WALLET, token_id, after_ts=0, before_ts=10**12)
+    kwargs = {
+        "signals": signal_frame,
+        "prints": prints,
+        "sells": sells,
+        "price_paths": paths,
+        "sizing": SizingSpec(mode="fixed_stake"),
+        "exit_spec": _policy("reduction_proportional", 0.5),
+        "delay_s": 0,
+        "collect_trades": True,
+        "wallet_positions": [WALLET_SHARES],
+    }
+    first = sltp.simulate(**kwargs)
+    prints.reset()
+    second = sltp.simulate(**kwargs)
+    after = sells.sells_between(WALLET, token_id, after_ts=0, before_ts=10**12)
+    assert first == second
+    assert before == after
+    assert (events, signals) == snapshot
+    assert (
+        list(signal_frame.timestamps),
+        list(signal_frame.wallets),
+        list(signal_frame.token_ids),
+    ) == signals_before
+    assert (prints.times == print_arrays[0]).all()
+    assert (prints.prices == print_arrays[1]).all()
+    assert (prints.notionals == print_arrays[2]).all()

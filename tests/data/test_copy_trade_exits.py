@@ -10,7 +10,7 @@ import copy
 
 import pytest
 
-from backend.data.copy_trade.exits import scan_exit
+from backend.data.copy_trade.exits import scan_exit, select_reduction_trigger
 from backend.data.copy_trade.sltp_contracts import ExitSpec, PricePath
 
 
@@ -361,3 +361,157 @@ def test_unknown_fill_model_and_priority_are_rejected() -> None:
                 priority="take_then_stop_then_wallet",
             ),
         )
+
+
+# ---------------------------------------------------------------------------
+# Stage 4 cumulative wallet-reduction trigger
+# ---------------------------------------------------------------------------
+
+
+def _reduce(
+    times: list[int],
+    prices: list[float],
+    shares: list[float],
+    *,
+    at_signal: float | None = 100.0,
+    threshold: float = 0.5,
+    after: int = 100,
+    before: int = 1_000,
+):
+    return select_reduction_trigger(
+        times=times,
+        prices=prices,
+        shares=shares,
+        at_signal_shares=at_signal,
+        threshold=threshold,
+        after_ts=after,
+        before_ts=before,
+    )
+
+
+def test_reduction_trigger_crosses_half_then_full_cumulatively() -> None:
+    times = [110, 120, 130]
+    prices = [0.60, 0.55, 0.50]
+    shares = [30.0, 40.0, 30.0]
+    # 30 % does not reach half; 70 % does, at the second print.
+    half = _reduce(times, prices, shares, threshold=0.5)
+    assert half is not None
+    assert half[0] == 120
+    assert half[1] == pytest.approx(0.55)
+    assert half[2] == pytest.approx(0.7)
+    # 70 % is short of a full reduction; 100 % crosses at the third print.
+    full = _reduce(times, prices, shares, threshold=1.0)
+    assert full is not None
+    assert full[0] == 130
+    assert full[1] == pytest.approx(0.50)
+    assert full[2] == pytest.approx(1.0)
+
+
+def test_reduction_trigger_caps_the_fraction_at_one() -> None:
+    trigger = _reduce(
+        [110, 120], [0.60, 0.55], [60.0, 60.0], at_signal=100.0, threshold=1.0
+    )
+    assert trigger == (120, pytest.approx(0.55), pytest.approx(1.0))
+
+
+def test_reduction_trigger_needs_a_positive_denominator() -> None:
+    args = ([110], [0.60], [100.0])
+    assert _reduce(*args, at_signal=None, threshold=0.5) is None
+    assert _reduce(*args, at_signal=0.0, threshold=0.5) is None
+    assert _reduce(*args, at_signal=-5.0, threshold=0.5) is None
+    assert _reduce(*args, at_signal=1e-13, threshold=0.5) is None
+
+
+def test_reduction_trigger_not_reached_returns_none() -> None:
+    assert _reduce([110, 120], [0.60, 0.55], [10.0, 10.0], threshold=0.5) is None
+
+
+def test_reduction_trigger_window_bounds() -> None:
+    # The lower bound is exclusive: a print at the entry second is not a sell.
+    assert _reduce([100], [0.60], [100.0], after=100, before=200) is None
+    # The upper bound is inclusive: a print exactly at ``before_ts`` counts.
+    assert _reduce([200], [0.60], [100.0], after=100, before=200) == (
+        200,
+        pytest.approx(0.60),
+        pytest.approx(1.0),
+    )
+    # A print after ``before_ts`` never counts, even from an ordered list.
+    assert _reduce([201], [0.60], [100.0], after=100, before=200) is None
+
+
+def test_reduction_trigger_is_repeatable_and_does_not_mutate_inputs() -> None:
+    times = [110, 120, 130]
+    prices = [0.60, 0.55, 0.50]
+    shares = [30.0, 40.0, 30.0]
+    before = (
+        copy.deepcopy(times),
+        copy.deepcopy(prices),
+        copy.deepcopy(shares),
+    )
+    first = _reduce(times, prices, shares, threshold=0.5)
+    second = _reduce(times, prices, shares, threshold=0.5)
+    assert first == second
+    assert (times, prices, shares) == before
+    assert times == before[0]
+    assert prices == before[1]
+    assert shares == before[2]
+
+
+# ---------------------------------------------------------------------------
+# The sell index's share quantities feed the reduction selector
+# ---------------------------------------------------------------------------
+
+
+def _sell_frame(rows: list[tuple[str, int, int, float, float]]):
+    import polars as pl
+
+    return pl.DataFrame(
+        {
+            "wallet": [row[0] for row in rows],
+            "token_id": [row[1] for row in rows],
+            "timestamp": [row[2] for row in rows],
+            "exec_price": [row[3] for row in rows],
+            "cost_usd": [row[4] for row in rows],
+        }
+    )
+
+
+def test_sell_index_returns_shares_and_an_inclusive_upper_bound() -> None:
+    from backend.data.copy_trade.model import SellIndex
+
+    index = SellIndex(
+        _sell_frame(
+            [
+                ("w", 0, 100, 0.50, -600.0),  # 1,200 shares
+                ("w", 0, 200, 0.25, -100.0),  # 400 shares, at ``before_ts``
+                ("w", 0, 201, 0.50, -100.0),  # outside the window
+            ]
+        )
+    )
+    rows = index.sells_between("w", 0, after_ts=100, before_ts=200)
+    assert rows == (
+        (200, pytest.approx(0.25), pytest.approx(400.0)),
+    )
+    # ``first_after`` keeps its strict upper bound and ignores share counts.
+    assert index.first_after("w", 0, after_ts=0, before_ts=200) == (100, 0.50)
+    assert index.first_after("w", 0, after_ts=0, before_ts=1_000) == (100, 0.50)
+
+
+def test_sell_index_skips_unusable_prices_and_shares() -> None:
+    import math
+
+    from backend.data.copy_trade.model import SellIndex
+
+    index = SellIndex(
+        _sell_frame(
+            [
+                ("w", 0, 100, 0.0, -10.0),  # zero price: shares are infinite
+                ("w", 0, 110, math.nan, -10.0),
+                ("w", 0, 120, 0.40, 0.0),  # zero notional: zero shares
+                ("w", 0, 130, 0.40, -4.0),  # the only usable print
+            ]
+        )
+    )
+    assert index.sells_between("w", 0, after_ts=0, before_ts=1_000) == (
+        (130, pytest.approx(0.40), pytest.approx(10.0)),
+    )

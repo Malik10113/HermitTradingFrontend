@@ -27,7 +27,7 @@ NOTE_PATH = (
 
 HASH_TOKEN = re.compile(r"sha256:[0-9a-f]{64}")
 PINNED_HASH = (
-    "sha256:128ed8ee7191ca96328cda2cfd0b2008ba8c9558599320471521f8352293dda5"
+    "sha256:e03767e0dc1e413b6423ff29bba54e40686c0fc8f42bebe0a6fc51b4e177ee35"
 )
 EXPECTED_WALLETS = [
     "0xdc876e6873772d38716fda7f2452a78d426d7ab6",
@@ -151,7 +151,26 @@ def test_tables_are_frozen():
         "reduction_fraction_at_trigger",
         "holding_time",
         "cohort_b_hindsight",
+        "entry_sample",
+        "common_entry",
     ]
+
+
+def test_comparison_basis_is_frozen():
+    basis = _spec()["comparison_basis"]
+    assert "same signals" in basis["signal_universe"]
+    assert "frees the (wallet, token) slot at a different time" in (
+        basis["entry_selection"]
+    )
+    assert "common-entry intersection" in basis["like_for_like"]
+    assert "(signal_ts, wallet, token_id)" in basis["like_for_like"]
+    assert "shared print pool is consumed in policy-specific order" in (
+        basis["residual_caveat"]
+    )
+    assert "not every liquidity interaction" in basis["residual_caveat"]
+    objective = _spec()["objective"]
+    assert "same signal universe" in objective
+    assert "same realised wallet trades" not in objective
 
 
 def test_reported_metrics_and_caveat():

@@ -7,7 +7,7 @@
 > **not** change the frozen execution engine.
 
 - Canonical JSON: [`docs/copy_trade_exit_policy_preregistration_2026-12-05.json`](copy_trade_exit_policy_preregistration_2026-12-05.json)
-- Canonical hash: `sha256:128ed8ee7191ca96328cda2cfd0b2008ba8c9558599320471521f8352293dda5`
+- Canonical hash: `sha256:e03767e0dc1e413b6423ff29bba54e40686c0fc8f42bebe0a6fc51b4e177ee35`
 - Schema: `copy_trade_exit_policy_preregistration_v1`
 - Relationship: a **new** registration that reuses the cohorts, delays and
   execution profile of the Stage 2 wallet-inventory study. The Stage 2 files are
@@ -15,11 +15,28 @@
 
 ## 1. Objective
 
-Compare five frozen copy-trade exit policies on the same realised wallet trades.
+Compare five frozen copy-trade exit policies on the same **signal universe**.
 For each policy the study reports gross PnL, slippage and net PnL **excluding
 fees**, the unresolved count, the win rate and the holding time. It is a
 diagnostic historical simulation only: there is no profitability claim, no entry
 filter, and Cohort B is never pooled with Cohort A.
+
+### 1.1 Comparison basis
+
+Each policy is applied to the same signals, but an exit frees a `(wallet,
+token)` slot at a different time, so the per-policy **entry samples differ**
+(`filled` and `max_positions` are not the same). Every policy's entry sample
+(`signals`, `filled`, `duplicate_position`, `max_positions`,
+`peak_open_positions`, `missed`) is reported.
+
+The primary comparison is the **common-entry intersection** of
+`(signal_ts, wallet, token_id)` across the five policies at each
+`(cohort, delay)`; each policy's summary is also reported on that intersection.
+The all-entry operational numbers are shown separately.
+
+Residual caveat: entry fills can still differ because the shared print pool is
+consumed in policy-specific order. The intersection removes the entry-selection
+difference, not every liquidity interaction.
 
 ## 2. Cohorts
 
@@ -75,8 +92,10 @@ identical to it; the same row is therefore **not run twice**.
 ## 6. Tables
 
 `policy_summary`, `exit_mix`, `by_delay`, `reduction_fraction_at_trigger`,
-`holding_time`, `cohort_b_hindsight`. The summary reports gross, slippage, net
-excluding fees, unresolved n, win rate and holding seconds.
+`holding_time`, `cohort_b_hindsight`, `entry_sample`, `common_entry`. The
+summary reports gross, slippage, net excluding fees, unresolved n, win rate and
+holding seconds (mean and median over resolved trades only; unresolved rows are
+counted, never timed).
 
 **Caveat:** reductions in the 50–99 % bucket are reported separately; a threshold
 crossing inside that bucket is not evidence of a clean exit signal.

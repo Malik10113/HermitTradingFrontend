@@ -96,6 +96,9 @@ def _row(**overrides) -> dict:
         "shares": 100.0,
         "shares_sold": 100.0,
         "shares_settled": 0.0,
+        "shares_target": 100.0,
+        "fill_shortfall_shares": 0.0,
+        "liquidity_partial": False,
         "wallet_exit_policy": "reduction_full",
         "wallet_reduction_threshold": 0.5,
         "wallet_reduction_fraction": 0.5,
@@ -118,7 +121,7 @@ def _row(**overrides) -> dict:
 def test_registration_schema_policies_and_pinned_digest(script, spec) -> None:
     assert spec["schema"] == script.REGISTRATION_SCHEMA
     assert script.FROZEN_REGISTRATION_SHA256 == (
-        "sha256:128ed8ee7191ca96328cda2cfd0b2008ba8c9558599320471521f8352293dda5"
+        "sha256:e03767e0dc1e413b6423ff29bba54e40686c0fc8f42bebe0a6fc51b4e177ee35"
     )
     assert [policy["id"] for policy in spec["exit_policies"]] == [
         policy["id"] for policy in script.EXIT_POLICIES
@@ -447,10 +450,66 @@ def test_summarise_policy_counts_unresolved_and_totals_costs(
     assert summary["n"] == 2
     assert summary["unresolved_n"] == 1
     assert summary["total_net_usd"] == pytest.approx(3.5)
+    assert summary["net_pnl_usd_excluding_fees"] == pytest.approx(3.5)
     assert summary["total_gross_usd"] == pytest.approx(4.0)
+    assert summary["gross_pnl_usd"] == pytest.approx(4.0)
     assert summary["total_slippage_usd"] == pytest.approx(0.5)
+    assert summary["slippage_usd"] == pytest.approx(0.5)
     assert summary["policy_partial_n"] == 1
     assert summary["win_rate"] == pytest.approx(1.0)
+
+
+def test_holding_time_reports_resolved_trades_only(script, spec) -> None:
+    rows = [
+        _row(holding_seconds=600),
+        _row(
+            exit_kind="unresolved",
+            holding_seconds=100,
+            gross_pnl_usd=None,
+            slippage_usd=None,
+            net_pnl_excl_fees_usd=None,
+        ),
+    ]
+    holdings = script.holding_time(rows)
+    assert holdings["mean_seconds"] == pytest.approx(600.0)
+    assert holdings["median_seconds"] == pytest.approx(600.0)
+    assert holdings["resolved_n"] == 1
+    assert holdings["unresolved_n"] == 1
+
+    summary = script.summarise_policy(
+        rows, _policy("reduce_50_full"), spec["reported_metrics"]["caveat"]
+    )
+    assert summary["mean_holding_seconds"] == pytest.approx(600.0)
+    assert summary["holding_seconds"] == pytest.approx(600.0)
+    assert summary["median_holding_seconds"] == pytest.approx(600.0)
+    assert summary["unresolved_n"] == 1
+
+
+def test_common_entry_is_the_intersection_across_policies(script, spec) -> None:
+    policies = [_policy("any_sell_full"), _policy("hold_to_settlement")]
+    rows_by_policy = {
+        "any_sell_full": [
+            _row(policy="any_sell_full", signal_ts=1_000),
+            _row(policy="any_sell_full", signal_ts=2_000),
+        ],
+        "hold_to_settlement": [
+            _row(policy="hold_to_settlement", signal_ts=1_000),
+            _row(policy="hold_to_settlement", signal_ts=3_000),
+        ],
+    }
+    common = script.common_entry(
+        rows_by_policy, policies, spec["reported_metrics"]["caveat"]
+    )
+    assert common["common_n"] == 1
+    assert [entry["policy"] for entry in common["policies"]] == [
+        "any_sell_full",
+        "hold_to_settlement",
+    ]
+    assert [entry["n"] for entry in common["policies"]] == [1, 1]
+    assert all(
+        "net_pnl_usd_excluding_fees" in entry
+        for entry in common["policies"]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -466,11 +525,13 @@ def _write_synthetic_run(script, spec, directory: Path):
     summaries = {}
     counters = {}
     rows = []
+    rows_by_policy = {}
     for policy in policies:
         run_rows, run_counters, mismatches = script.run_policy(
             cohort, 0, policy, positions
         )
         rows.extend(run_rows)
+        rows_by_policy[policy["id"]] = run_rows
         summaries[policy["id"]] = {
             0: script.summarise_policy(
                 run_rows, policy, spec["reported_metrics"]["caveat"]
@@ -485,6 +546,11 @@ def _write_synthetic_run(script, spec, directory: Path):
         summaries=summaries,
         counters=counters,
         mismatches={0: 0},
+        common_entries={
+            0: script.common_entry(
+                rows_by_policy, policies, spec["reported_metrics"]["caveat"]
+            )
+        },
     )
     artifact = script.assemble_artifact(
         generated_from={
@@ -542,6 +608,41 @@ def test_note_is_renderable_and_makes_no_profit_claim(
     assert "fees" in text.lower()
     assert "50-99 %" in text
     assert "any_sell_full" in text
+    assert "same realised wallet trades" not in text
+    assert "signal universe" in text
+    assert "common-entry" in text
+    assert "Entry samples (all entries)" in text
+
+
+def test_artifact_carries_every_registration_table_and_metric(
+    script, spec, tmp_path: Path
+) -> None:
+    output, _trades, _note = _write_synthetic_run(script, spec, tmp_path / "run")
+    artifact = json.loads(output.read_text(encoding="utf-8"))
+
+    keys: set[str] = set()
+
+    def walk(value) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                keys.add(key)
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    walk(artifact)
+    for table in spec["tables"]:
+        assert table in keys, f"registration table {table!r} has no artifact key"
+    for metric in spec["reported_metrics"]["policy_summary"]:
+        assert metric in keys, f"reported metric {metric!r} has no artifact key"
+
+    delay = artifact["cohorts"]["A"]["delays"][0]
+    for policy in delay["policy_summary"]:
+        assert "net_pnl_usd_excluding_fees" in policy
+    assert "common_n" in delay["common_entry"]
+    assert delay["common_entry"]["common_n"] >= 0
+    assert "signals" in delay["entry_sample"][0]
 
 
 def test_trade_rows_sort_and_columns(script) -> None:

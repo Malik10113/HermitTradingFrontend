@@ -163,7 +163,7 @@ def scan_exit(
 
 
 # ---------------------------------------------------------------------------
-# Stage 4 wallet-reduction trigger (frozen signature; body lands in F1-E1)
+# Stage 4 wallet-reduction trigger
 # ---------------------------------------------------------------------------
 
 
@@ -217,6 +217,9 @@ def select_reduction_trigger(
         fraction = min(max(sold, 0.0), denominator) / denominator
         if fraction > 1.0:
             fraction = 1.0
+        # The tolerance absorbs share addition error: summing prints that are
+        # meant to hold exactly the signal-time quantity can land one ulp below
+        # the threshold (0.5) and must still trigger.
         if fraction >= limit - 1e-12:
             return stamp, price, float(fraction)
     return None

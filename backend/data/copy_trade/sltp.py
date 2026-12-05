@@ -539,6 +539,9 @@ def simulate(
             "shares_sold": float(resolved["shares_sold"]),
             "shares_settled": float(resolved["shares_settled"]),
             "shares_unresolved": float(resolved["shares_unresolved"]),
+            "shares_target": float(resolved["shares_target"]),
+            "fill_shortfall_shares": float(resolved["fill_shortfall_shares"]),
+            "liquidity_partial": bool(resolved["liquidity_partial"]),
             "raw_entry": float(entry_price),
             "entry_cost_usd": entry_cost,
             "stop_price": stop_price,
@@ -740,6 +743,9 @@ def _resolve_exit(
         "shares_sold": 0.0,
         "shares_settled": 0.0,
         "shares_unresolved": 0.0,
+        "shares_target": 0.0,
+        "fill_shortfall_shares": 0.0,
+        "liquidity_partial": False,
         "sell_price": None,
         "settlement_price": settlement_price if settlement_known else None,
         "raw_proceeds": 0.0,
@@ -756,22 +762,38 @@ def _resolve_exit(
     kind = decision.kind
     if kind in ("stop_loss", "take_profit"):
         start_ts = decision.fill_ts if decision.fill_ts is not None else decision.trigger_ts
+        target_shares = float(shares)
+        result["shares_target"] = target_shares
         walked = prints.walk_shares(
             token_id,
             start_ts=int(start_ts),
-            shares=float(shares),
+            shares=target_shares,
             signal_ts=entry_fill_ts,
             price_band=None,
             reference_price=None,
         )
         if walked is None:
             result["no_liquidity"] = True
+            _record_exit_target(
+                result,
+                shares=shares,
+                target=target_shares,
+                sold=0.0,
+                policy=policy,
+            )
             return _to_settlement(result, shares, settlement_known, window_end,
                                   entry_fill_ts, resolved_ts, kind=None)
         vwap, sold, used, _first_ts, last_ts = walked
         if int(last_ts) > int(window_end):
             # The walk reached beyond the evaluation window: the exit is not
             # available and no print after the window may price it.
+            _record_exit_target(
+                result,
+                shares=shares,
+                target=target_shares,
+                sold=0.0,
+                policy=policy,
+            )
             return _to_settlement(result, shares, settlement_known, window_end,
                                   entry_fill_ts, resolved_ts, kind=None)
         if exit_spec.fill_model == "trigger_limit" and decision.fill_price is not None:
@@ -786,6 +808,13 @@ def _resolve_exit(
         result["exit_ts"] = int(last_ts)
         result["exit_prints"] = int(used)
         result["raw_proceeds"] += float(sold) * price
+        _record_exit_target(
+            result,
+            shares=shares,
+            target=target_shares,
+            sold=sold,
+            policy=policy,
+        )
         _settle_remainder(
             result,
             shares=shares,
@@ -807,6 +836,13 @@ def _resolve_exit(
                 1.0 if reduction_fraction is None else float(reduction_fraction)
             )
             target_shares = float(shares) * min(max(fraction, 0.0), 1.0)
+        result["shares_target"] = target_shares
+        if policy in ("reduction_full", "reduction_proportional"):
+            # Kept even when the exit walk misses the window: the trigger still
+            # happened, so the bucket table must see the reduction fraction.
+            result["wallet_reduction_fraction"] = (
+                None if reduction_fraction is None else float(reduction_fraction)
+            )
         walked = prints.walk_shares(
             token_id,
             start_ts=int(deadline),
@@ -817,12 +853,26 @@ def _resolve_exit(
         )
         if walked is None:
             result["sell_missed"] = True
+            _record_exit_target(
+                result,
+                shares=shares,
+                target=target_shares,
+                sold=0.0,
+                policy=policy,
+            )
             return _to_settlement(result, shares, settlement_known, window_end,
                                   entry_fill_ts, resolved_ts, kind=None)
         vwap, sold, used, _first_ts, last_ts = walked
         if int(last_ts) > int(window_end):
             # A fill that only completes after the window is not an exit.
             result["sell_missed"] = True
+            _record_exit_target(
+                result,
+                shares=shares,
+                target=target_shares,
+                sold=0.0,
+                policy=policy,
+            )
             return _to_settlement(result, shares, settlement_known, window_end,
                                   entry_fill_ts, resolved_ts, kind=None)
         result["exit_kind"] = "wallet_sell"
@@ -830,13 +880,12 @@ def _resolve_exit(
         result["sell_price"] = float(vwap)
         result["exit_ts"] = int(last_ts)
         result["exit_prints"] = int(used)
-        if policy in ("reduction_full", "reduction_proportional"):
-            result["wallet_reduction_fraction"] = (
-                None if reduction_fraction is None else float(reduction_fraction)
-            )
-        result["policy_partial"] = bool(
-            policy == "reduction_proportional"
-            and float(sold) < float(shares) - 1e-9
+        _record_exit_target(
+            result,
+            shares=shares,
+            target=target_shares,
+            sold=sold,
+            policy=policy,
         )
         result["raw_proceeds"] += float(sold) * float(vwap)
         _settle_remainder(
@@ -859,6 +908,34 @@ def _resolve_exit(
     # ``settlement`` or ``unresolved``: no protective or wallet exit.
     return _to_settlement(result, shares, settlement_known, window_end,
                           entry_fill_ts, resolved_ts, kind=kind)
+
+
+def _record_exit_target(
+    result: dict[str, Any],
+    *,
+    shares: float,
+    target: float,
+    sold: float,
+    policy: str,
+) -> None:
+    """Split an intended quantity into a designed remainder and a shortfall.
+
+    ``policy_partial`` is a property of the policy: only a proportional exit
+    whose intended quantity is strictly below the held position leaves a
+    designed remainder.  A walk that sells less than it intended is a
+    liquidity shortfall, reported separately and never counted as the policy's
+    remainder.
+    """
+
+    intended = float(target)
+    shortfall = max(0.0, intended - float(sold))
+    result["shares_target"] = intended
+    result["fill_shortfall_shares"] = shortfall
+    result["liquidity_partial"] = bool(shortfall > 1e-9)
+    result["policy_partial"] = bool(
+        policy == "reduction_proportional"
+        and intended < float(shares) - 1e-9
+    )
 
 
 def _to_settlement(

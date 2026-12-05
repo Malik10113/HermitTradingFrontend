@@ -7,6 +7,7 @@ engine owns the walk.  Every test uses in-memory lists; no ``var/``, no I/O.
 from __future__ import annotations
 
 import copy
+import math
 
 import pytest
 
@@ -412,6 +413,34 @@ def test_reduction_trigger_caps_the_fraction_at_one() -> None:
         [110, 120], [0.60, 0.55], [60.0, 60.0], at_signal=100.0, threshold=1.0
     )
     assert trigger == (120, pytest.approx(0.55), pytest.approx(1.0))
+
+
+def test_reduction_trigger_triggers_on_a_fraction_of_exactly_half() -> None:
+    trigger = _reduce([110, 120], [0.60, 0.55], [25.0, 25.0], threshold=0.5)
+    assert trigger is not None
+    assert trigger[0] == 120
+    assert trigger[2] == pytest.approx(0.5)
+
+
+def test_reduction_trigger_one_ulp_below_the_tolerance_does_not_trigger() -> None:
+    # ``fraction >= threshold - 1e-12`` keeps a band under the threshold for
+    # share-addition error.  The band's edge triggers; one ulp below it does
+    # not, so the boundary is pinned rather than left to float luck.
+    edge = 0.5 - 1e-12
+    at_edge = _reduce([110], [0.60], [edge], at_signal=1.0, threshold=0.5)
+    assert at_edge is not None
+    assert at_edge[2] == pytest.approx(edge)
+
+    below = math.nextafter(edge, 0.0)
+    assert below < edge
+    assert _reduce([110], [0.60], [below], at_signal=1.0, threshold=0.5) is None
+
+
+def test_reduction_trigger_at_one_when_prints_sum_to_the_signal_holding() -> None:
+    trigger = _reduce([110, 120], [0.60, 0.55], [30.0, 70.0], threshold=1.0)
+    assert trigger is not None
+    assert trigger[0] == 120
+    assert trigger[2] == pytest.approx(1.0)
 
 
 def test_reduction_trigger_needs_a_positive_denominator() -> None:

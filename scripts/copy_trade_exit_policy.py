@@ -26,6 +26,7 @@ import importlib.util
 import json
 import math
 import os
+import statistics
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -57,7 +58,7 @@ REGISTRATION_SCHEMA = "copy_trade_exit_policy_preregistration_v1"
 ARTIFACT_SCHEMA = "copy_trade_exit_policy_v1"
 #: Pinned canonical hash of the checked-in registration document.
 FROZEN_REGISTRATION_SHA256 = (
-    "sha256:128ed8ee7191ca96328cda2cfd0b2008ba8c9558599320471521f8352293dda5"
+    "sha256:e03767e0dc1e413b6423ff29bba54e40686c0fc8f42bebe0a6fc51b4e177ee35"
 )
 COHORT_B_LABEL = "hindsight set, not a tradeable selector"
 DELAYS_SECONDS: tuple[int, ...] = (0, 1, 5, 10, 15, 20, 30)
@@ -103,6 +104,15 @@ ARTIFACT_PATHS = {
 BUCKETS: tuple[str, ...] = ("not_applicable", "below_50pct", "50_99pct", "100pct")
 #: A trigger fraction within this of a bucket edge belongs to the upper bucket.
 REDUCTION_EPSILON = 1e-9
+#: Engine counters reported as a policy's entry sample.
+ENTRY_SAMPLE_KEYS: tuple[str, ...] = (
+    "signals",
+    "filled",
+    "duplicate_position",
+    "max_positions",
+    "peak_open_positions",
+    "missed",
+)
 EVENT_COLUMNS: tuple[str, ...] = (
     "wallet",
     "condition_id",
@@ -131,6 +141,9 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "shares",
     "shares_sold",
     "shares_settled",
+    "shares_target",
+    "fill_shortfall_shares",
+    "liquidity_partial",
     "wallet_exit_policy",
     "wallet_reduction_threshold",
     "wallet_reduction_fraction",
@@ -158,6 +171,9 @@ TRADE_SCHEMA: dict[str, pl.DataType] = {
     "shares": pl.Float64,
     "shares_sold": pl.Float64,
     "shares_settled": pl.Float64,
+    "shares_target": pl.Float64,
+    "fill_shortfall_shares": pl.Float64,
+    "liquidity_partial": pl.Boolean,
     "wallet_exit_policy": pl.String,
     "wallet_reduction_threshold": pl.Float64,
     "wallet_reduction_fraction": pl.Float64,
@@ -491,6 +507,9 @@ def build_trade_row(
         "shares": float(trade["shares"]),
         "shares_sold": float(trade["shares_sold"]),
         "shares_settled": float(trade["shares_settled"]),
+        "shares_target": float(trade["shares_target"]),
+        "fill_shortfall_shares": float(trade["fill_shortfall_shares"]),
+        "liquidity_partial": bool(trade["liquidity_partial"]),
         "wallet_exit_policy": str(trade["wallet_exit_policy"]),
         "wallet_reduction_threshold": (
             None if threshold is None else float(threshold)
@@ -630,20 +649,115 @@ def summarise_policy(
     """One policy summary for a ``(cohort, delay)`` cell."""
 
     summary = attribution.summarise_rows(rows)
+    holdings = holding_time(rows)
+    gross = _total(row["gross_pnl_usd"] for row in rows)
+    slippage = _total(row["slippage_usd"] for row in rows)
+    net = _total(row["net_pnl_excl_fees_usd"] for row in rows)
     return {
         "policy": str(policy["id"]),
         "wallet_exit_policy": str(policy["wallet_exit_policy"]),
         "wallet_reduction_threshold": policy["wallet_reduction_threshold"],
         "description": str(policy.get("description", "")),
         **summary,
-        "total_gross_usd": _total(row["gross_pnl_usd"] for row in rows),
-        "total_slippage_usd": _total(row["slippage_usd"] for row in rows),
+        # Registration metric names, kept alongside the legacy totals.
+        "gross_pnl_usd": gross,
+        "slippage_usd": slippage,
+        "net_pnl_usd_excluding_fees": net,
+        "holding_seconds": holdings["mean_seconds"],
+        "total_gross_usd": gross,
+        "total_slippage_usd": slippage,
+        # The runner reports holding time over resolved trades only; the
+        # unresolved count stays a count.
+        "mean_holding_seconds": holdings["mean_seconds"],
+        "median_holding_seconds": holdings["median_seconds"],
+        "holding_time": holdings,
         "policy_partial_n": sum(1 for row in rows if row["policy_partial"]),
+        "liquidity_partial_n": sum(
+            1 for row in rows if row["liquidity_partial"]
+        ),
+        "exit_mix": {
+            "settlement_n": summary["settlement_n"],
+            "wallet_sell_n": summary["wallet_sell_n"],
+            "unresolved_n": summary["unresolved_n"],
+        },
         "reduction_fraction_at_trigger": reduction_table(
             rows, policy, caveat
         ),
         "caveat_50_99pct": caveat,
     }
+
+
+def holding_time(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Holding seconds over resolved trades; unresolved rows are only counted."""
+
+    resolved: list[float] = []
+    unresolved_n = 0
+    for row in rows:
+        if row.get("exit_kind") == "unresolved":
+            unresolved_n += 1
+            continue
+        value = row.get("holding_seconds")
+        if value is None or isinstance(value, bool):
+            continue
+        number = float(value)
+        if math.isfinite(number):
+            resolved.append(number)
+    return {
+        "mean_seconds": (
+            math.fsum(resolved) / len(resolved) if resolved else None
+        ),
+        "median_seconds": statistics.median(resolved) if resolved else None,
+        "resolved_n": len(resolved),
+        "unresolved_n": unresolved_n,
+    }
+
+
+def entry_sample(counters: Mapping[str, Any]) -> dict[str, int]:
+    """The engine counters that describe a policy's entry sample."""
+
+    return {
+        key: int(counters.get(key, 0))
+        for key in ENTRY_SAMPLE_KEYS
+    }
+
+
+def _entry_key(row: Mapping[str, Any]) -> tuple[int, str, int]:
+    return (int(row["signal_ts"]), str(row["wallet"]), int(row["token_id"]))
+
+
+def common_entry(
+    rows_by_policy: Mapping[str, Sequence[Mapping[str, Any]]],
+    policies: Sequence[Mapping[str, Any]],
+    caveat: str,
+) -> dict[str, Any]:
+    """Summarise every policy on the intersection of their entry sets.
+
+    Each policy sees the same signal universe, but an exit frees a
+    ``(wallet, token)`` slot at a different time, so per-policy entries differ.
+    The intersection is the like-for-like comparison.  Entry fills can still
+    differ because the shared print pool is consumed in policy-specific order;
+    the intersection removes the entry-selection difference, not every
+    liquidity interaction.
+    """
+
+    entry_sets = [
+        {
+            _entry_key(row)
+            for row in rows_by_policy.get(str(policy["id"]), ())
+        }
+        for policy in policies
+    ]
+    common = set.intersection(*entry_sets) if entry_sets else set()
+    summaries = []
+    for policy in policies:
+        policy_id = str(policy["id"])
+        subset = [
+            row
+            for row in rows_by_policy.get(policy_id, ())
+            if _entry_key(row) in common
+        ]
+        summaries.append(summarise_policy(subset, policy, caveat))
+    return {"common_n": len(common), "policies": summaries}
 
 
 def policy_by_delay(
@@ -879,10 +993,18 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "",
         "## Method",
         "",
-        "- Five frozen exit policies are applied to the same realised wallet",
-        "  trades: first wallet sell (control), a 50 % reduction closed in full,",
-        "  a 50 % reduction closed proportionally, a 100 % reduction closed in",
-        "  full, and holding to settlement.",
+        "- Five frozen exit policies are applied to the same **signal universe**:",
+        "  first wallet sell (control), a 50 % reduction closed in full, a 50 %",
+        "  reduction closed proportionally, a 100 % reduction closed in full, and",
+        "  holding to settlement.",
+        "- Each policy's exit timing frees a `(wallet, token)` slot at a different",
+        "  moment, so the per-policy **entry samples differ**. The **common-entry",
+        "  intersection** is the like-for-like comparison; the all-entry",
+        "  operational numbers are shown separately, with each policy's entry-",
+        "  sample size named.",
+        "- Entry fills can still differ because the shared print pool is consumed",
+        "  in policy-specific order: the intersection removes the entry-selection",
+        "  difference, not every liquidity interaction.",
         "- Execution is the frozen Conservative profile with the `wallet_only`",
         "  fill model, fixed-stake sizing and the `permanent` position policy.",
         "- Wallet and copy share quantities use the same source:",
@@ -939,6 +1061,72 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         )
         for delay_block in cohort["delays"]:
             lines.extend([f"#### Delay {delay_block['delay_seconds']}s", ""])
+            common = delay_block["common_entry"]
+            lines.extend(
+                [
+                    f"**Common-entry comparison** (n = {common['common_n']}): "
+                    "the like-for-like view.",
+                    "",
+                ]
+            )
+            lines.extend(
+                _table(
+                    [
+                        "Policy",
+                        "n",
+                        "Unresolved",
+                        "Win rate",
+                        "Gross (USD)",
+                        "Slippage (USD)",
+                        "Net excl. fees (USD)",
+                        "Mean holding (s)",
+                        "Median holding (s)",
+                    ],
+                    [
+                        [
+                            policy["policy"],
+                            policy["n"],
+                            policy["unresolved_n"],
+                            policy["win_rate"],
+                            policy["gross_pnl_usd"],
+                            policy["slippage_usd"],
+                            policy["net_pnl_usd_excluding_fees"],
+                            policy["holding_time"]["mean_seconds"],
+                            policy["holding_time"]["median_seconds"],
+                        ]
+                        for policy in common["policies"]
+                    ],
+                )
+            )
+            lines.append("")
+            lines.extend(["**Entry samples (all entries)**", ""])
+            lines.extend(
+                _table(
+                    [
+                        "Policy",
+                        "Signals",
+                        "Filled",
+                        "Duplicate position",
+                        "Max positions",
+                        "Peak open",
+                        "Missed",
+                    ],
+                    [
+                        [
+                            entry["policy"],
+                            entry["signals"],
+                            entry["filled"],
+                            entry["duplicate_position"],
+                            entry["max_positions"],
+                            entry["peak_open_positions"],
+                            entry["missed"],
+                        ]
+                        for entry in delay_block["entry_sample"]
+                    ],
+                )
+            )
+            lines.append("")
+            lines.extend(["**All-entry operational totals**", ""])
             lines.extend(
                 _table(
                     [
@@ -1073,9 +1261,21 @@ def _cohort_block(
     summaries: Mapping[str, Mapping[int, Mapping[str, Any]]],
     counters: Mapping[tuple[int, str], Mapping[str, Any]],
     mismatches: Mapping[int, int],
+    common_entries: Mapping[int, Mapping[str, Any]],
 ) -> dict[str, Any]:
     delay_blocks: list[dict[str, Any]] = []
     for delay in delays:
+        policy_entries: list[dict[str, Any]] = []
+        for policy in policies:
+            policy_id = str(policy["id"])
+            run_counters = counters[(int(delay), policy_id)]
+            policy_entries.append(
+                {
+                    **summaries[policy_id][int(delay)],
+                    "counters": dict(run_counters),
+                    "entry_sample": entry_sample(run_counters),
+                }
+            )
         delay_blocks.append(
             {
                 "delay_seconds": int(delay),
@@ -1086,13 +1286,28 @@ def _cohort_block(
                     )
                 ),
                 "join_mismatches": int(mismatches.get(int(delay), 0)),
-                "policies": [
-                    {
-                        **summaries[str(policy["id"])][int(delay)],
-                        "counters": dict(counters[(int(delay), str(policy["id"]))]),
-                    }
-                    for policy in policies
+                "policies": policy_entries,
+                "policy_summary": policy_entries,
+                "exit_mix": [
+                    {"policy": entry["policy"], **entry["exit_mix"]}
+                    for entry in policy_entries
                 ],
+                "reduction_fraction_at_trigger": [
+                    {
+                        "policy": entry["policy"],
+                        "buckets": entry["reduction_fraction_at_trigger"],
+                    }
+                    for entry in policy_entries
+                ],
+                "holding_time": [
+                    {"policy": entry["policy"], **entry["holding_time"]}
+                    for entry in policy_entries
+                ],
+                "entry_sample": [
+                    {"policy": entry["policy"], **entry["entry_sample"]}
+                    for entry in policy_entries
+                ],
+                "common_entry": dict(common_entries[int(delay)]),
             }
         )
     return {
@@ -1103,6 +1318,10 @@ def _cohort_block(
         "by_month": cohort.by_month(),
         "delays": delay_blocks,
         "by_delay": policy_by_delay(summaries, policies, delays),
+        "cohort_b_hindsight": {
+            "hindsight": bool(cohort.hindsight),
+            "label": str(cohort.label),
+        },
     }
 
 
@@ -1145,16 +1364,20 @@ def run(
         }
         counters: dict[tuple[int, str], Mapping[str, Any]] = {}
         mismatches: dict[int, int] = {}
+        common_entries: dict[int, dict[str, Any]] = {}
         for delay in delays:
+            rows_by_policy: dict[str, list[dict[str, Any]]] = {}
             for policy in policies:
+                policy_id = str(policy["id"])
                 rows, run_counters, join_mismatches = run_policy(
                     cohort, delay, policy, positions
                 )
+                rows_by_policy[policy_id] = rows
                 all_rows.extend(rows)
-                summaries[str(policy["id"])][int(delay)] = summarise_policy(
+                summaries[policy_id][int(delay)] = summarise_policy(
                     rows, policy, caveat
                 )
-                counters[(int(delay), str(policy["id"]))] = run_counters
+                counters[(int(delay), policy_id)] = run_counters
                 mismatches[int(delay)] = mismatches.get(int(delay), 0) + int(
                     join_mismatches
                 )
@@ -1165,6 +1388,15 @@ def run(
                     file=sys.stderr,
                     flush=True,
                 )
+            common_entries[int(delay)] = common_entry(
+                rows_by_policy, policies, caveat
+            )
+            print(
+                f"  {cohort_id} {delay}s common entries: "
+                f"{common_entries[int(delay)]['common_n']}",
+                file=sys.stderr,
+                flush=True,
+            )
         for key in inventory_totals:
             inventory_totals[key] += int(inventory_diagnostics[key])
         cohort_blocks[cohort_id] = _cohort_block(
@@ -1174,6 +1406,7 @@ def run(
             summaries=summaries,
             counters=counters,
             mismatches=mismatches,
+            common_entries=common_entries,
         )
 
     generated_from = {
@@ -1210,9 +1443,16 @@ def run(
         "Descriptive historical simulation only; no profitability is claimed.",
         "Execution is the frozen Conservative profile with the wallet_only fill "
         "model, fixed-stake sizing and the permanent position policy.",
-        "Five frozen exit policies are applied to the same realised wallet "
-        "trades: first wallet sell, 50 % reduction in full, 50 % reduction "
+        "Five frozen exit policies are applied to the same signal universe: "
+        "first wallet sell, 50 % reduction in full, 50 % reduction "
         "proportional, 100 % reduction in full, and hold to settlement.",
+        "Each policy's exit timing frees a (wallet, token) slot at a different "
+        "moment, so per-policy entry samples differ; the common-entry "
+        "intersection is the like-for-like comparison and the all-entry "
+        "numbers are reported separately. Entry fills can still differ because "
+        "the shared print pool is consumed in policy-specific order: the "
+        "intersection removes the entry-selection difference, not every "
+        "liquidity interaction.",
         "Wallet and copy share quantities use abs(cost_usd) / exec_price for "
         "buys and sells alike; numerator and denominator share one source.",
         "A reduction trigger is the first wallet sell whose cumulative same-side "

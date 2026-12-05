@@ -1,0 +1,139 @@
+{
+  "schema": "copy_trade_exit_policy_preregistration_v1",
+  "created_utc": "2026-12-05T00:00:00Z",
+  "source": "Stage 4 of the user-provided 2026-12-04 research note: compare registered copy-trade exit policies under the same cohorts, delays and execution profile as the Stage 2 inventory study",
+  "objective": "diagnostic comparison of five frozen copy-trade exit policies applied to the same realised wallet trades: any wallet sell (control), a 50 % reduction closed in full, a 50 % reduction closed proportionally, a 100 % reduction closed in full, and holding to settlement, reporting gross, slippage and net excluding fees without any profitability claim",
+  "cohorts": {
+    "A": {
+      "definition": "frozen Experiment C consistency_primary per decision month",
+      "decision_delay_days": 7,
+      "forward_horizon_months": 2,
+      "gap_overrides": {
+        "2025-05": [
+          "2025-08",
+          "2025-09"
+        ],
+        "2026-05": [
+          "2026-08",
+          "2026-09"
+        ]
+      }
+    },
+    "B": {
+      "definition": "five fixed wallets, same window",
+      "label": "hindsight set, not a tradeable selector",
+      "wallets": [
+        "0xdc876e6873772d38716fda7f2452a78d426d7ab6",
+        "0x37e053beabee77acc15e641dfe8e395b2b2d024e",
+        "0x8b3234f9027f4e994e949df4b48b90ab79015950",
+        "0x2c335066fe58fe9237c3d3dc7b275c2a034a0563",
+        "0x71cd52a9bf9121cf8376ba13999468f5d659912d"
+      ]
+    }
+  },
+  "delays_seconds": [
+    0,
+    1,
+    5,
+    10,
+    15,
+    20,
+    30
+  ],
+  "execution": {
+    "profile": "conservative",
+    "fill_model": "wallet_only",
+    "sizing": "fixed_stake",
+    "position_policy": "permanent",
+    "fees": "null",
+    "fees_reason": "the tape has no fee column; net is excluding fees"
+  },
+  "exit_policies": [
+    {
+      "id": "any_sell_full",
+      "wallet_exit_policy": "first_sell",
+      "wallet_reduction_threshold": null,
+      "description": "current control: first wallet sell, entire position"
+    },
+    {
+      "id": "reduce_50_full",
+      "wallet_exit_policy": "reduction_full",
+      "wallet_reduction_threshold": 0.5,
+      "description": "entire position sold at the first wallet sell whose cumulative same-side reduction reaches 50 %"
+    },
+    {
+      "id": "reduce_50_proportional",
+      "wallet_exit_policy": "reduction_proportional",
+      "wallet_reduction_threshold": 0.5,
+      "description": "sell the same cumulative fraction of the copy position as the wallet reduced, at the first sell whose cumulative same-side reduction reaches 50 %"
+    },
+    {
+      "id": "reduce_100_full",
+      "wallet_exit_policy": "reduction_full",
+      "wallet_reduction_threshold": 1.0,
+      "description": "entire position sold at the first wallet sell whose cumulative same-side reduction reaches 100 %; 100 % proportional is identical to this row and is therefore not run twice"
+    },
+    {
+      "id": "hold_to_settlement",
+      "wallet_exit_policy": "hold_to_settlement",
+      "wallet_reduction_threshold": null,
+      "description": "wallet sells ignored; the copy position is held to settlement"
+    }
+  ],
+  "reduction_definition": {
+    "denominator": "wallet same-side shares at the signal, including events with timestamp <= signal_ts, from the lower-bound inventory book",
+    "numerator": "wallet same-side sell shares with entry_fill_ts < timestamp <= window_end",
+    "share_source": "abs(cost_usd) / exec_price for both sides (the engine's canonical event frame has no signed_tokens; using one source keeps numerator and denominator consistent)",
+    "cumulative_fraction": "min(cumulative sold, at_signal) / at_signal, capped at 1.0",
+    "trigger": "first sell print whose cumulative fraction reaches the threshold",
+    "missing_holding": "a missing or zero signal-time holding means the threshold is never reached",
+    "complement_policy": "a complement purchase is neither a reduction nor an exit",
+    "protective_levels": "absent in this study because the fill model is wallet_only"
+  },
+  "tables": [
+    "policy_summary",
+    "exit_mix",
+    "by_delay",
+    "reduction_fraction_at_trigger",
+    "holding_time",
+    "cohort_b_hindsight"
+  ],
+  "reported_metrics": {
+    "policy_summary": [
+      "gross_pnl_usd",
+      "slippage_usd",
+      "net_pnl_usd_excluding_fees",
+      "unresolved_n",
+      "win_rate",
+      "holding_seconds"
+    ],
+    "caveat": "reductions in the 50-99 % bucket are reported separately; a threshold crossing inside that bucket is not evidence of a clean exit signal"
+  },
+  "artifact": {
+    "schema": "copy_trade_exit_policy_v1",
+    "json": "var/factors/copy_trade_exit_policy.json",
+    "trades_parquet": "var/factors/copy_trade_exit_policy_trades.parquet",
+    "note": "var/factors/copy_trade_exit_policy_note.md"
+  },
+  "determinism": {
+    "wall_clock_inputs": "none except the git SHA",
+    "row_order": [
+      "cohort",
+      "delay_seconds",
+      "policy",
+      "signal_ts",
+      "wallet",
+      "token_id"
+    ],
+    "canonical_json": "sorted keys, no spaces, allow_nan false",
+    "rounding_decimals": 6,
+    "atomic_write": true
+  },
+  "claims": {
+    "profitability_claim": false,
+    "diagnostic_only": true,
+    "historical_simulation_only": true,
+    "entry_filter": false,
+    "cohort_b_pooling": false
+  }
+}

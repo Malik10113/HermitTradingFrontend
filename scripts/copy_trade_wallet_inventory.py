@@ -64,7 +64,7 @@ ARTIFACT_SCHEMA = "copy_trade_wallet_inventory_v1"
 COHORT_B_LABEL = "hindsight set, not a tradeable selector"
 #: Pinned canonical hash of the checked-in registration document.
 FROZEN_REGISTRATION_SHA256 = (
-    "sha256:e51238e7e64e7b297e3070366ab4200527dabcce44fae5b6688641477dd084dc"
+    "sha256:cbe54c13ad5ea09114f90fc77fc78adfb9a668b41e1f2e4c918956105e6582c9"
 )
 BEHAVIOUR_ORDER: tuple[str, ...] = BEHAVIOURS
 NET_BUCKETS: tuple[str, ...] = ("net_long", "net_flat", "net_short")
@@ -288,7 +288,9 @@ def validate_registration(spec: Mapping[str, Any]) -> None:
     if tuple(behaviours.get("primary_priority", ())) != BEHAVIOUR_ORDER:
         _fail("registration behaviour priority changed")
     if behaviours.get("reduction_fraction") != (
-        "same-side shares sold / same-side shares at the signal"
+        "min(same-side shares sold, same-side shares at the signal) / "
+        "same-side shares at the signal, capped at 1; the raw sold amount is "
+        "retained in same_side_sold"
     ):
         _fail("registration reduction_fraction changed")
 

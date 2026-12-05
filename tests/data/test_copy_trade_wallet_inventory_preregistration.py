@@ -127,7 +127,9 @@ def test_behaviour_classes_and_priority():
     assert behaviours["primary_priority"] == behaviours["classes"]
     assert set(behaviours["definitions"]) == set(behaviours["classes"])
     assert behaviours["reduction_fraction"] == (
-        "same-side shares sold / same-side shares at the signal"
+        "min(same-side shares sold, same-side shares at the signal) / "
+        "same-side shares at the signal, capped at 1; the raw sold amount is "
+        "retained in same_side_sold"
     )
 
 

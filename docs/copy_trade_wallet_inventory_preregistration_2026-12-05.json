@@ -8,7 +8,16 @@
       "definition": "frozen Experiment C consistency_primary per decision month",
       "decision_delay_days": 7,
       "forward_horizon_months": 2,
-      "gap_overrides": {"2025-05": ["2025-08", "2025-09"], "2026-05": ["2026-08", "2026-09"]}
+      "gap_overrides": {
+        "2025-05": [
+          "2025-08",
+          "2025-09"
+        ],
+        "2026-05": [
+          "2026-08",
+          "2026-09"
+        ]
+      }
     },
     "B": {
       "definition": "five fixed wallets, same window",
@@ -22,7 +31,15 @@
       ]
     }
   },
-  "delays_seconds": [0, 1, 5, 10, 15, 20, 30],
+  "delays_seconds": [
+    0,
+    1,
+    5,
+    10,
+    15,
+    20,
+    30
+  ],
   "execution": {
     "profile": "conservative",
     "fill_model": "wallet_only",
@@ -38,7 +55,15 @@
     "notional": "abs(cost_usd)",
     "average_cost": "running weighted average per side; sells reduce at the running average",
     "unmatched_sell": "if a side holds fewer shares than the sale, sell the held shares and add the excess to unmatched_sell_shares; never create negative share balances",
-    "ordering": ["timestamp", "log_index", "tx_fingerprint", "token_symbol", "side", "shares", "exec_price"],
+    "ordering": [
+      "timestamp",
+      "log_index",
+      "tx_fingerprint",
+      "token_symbol",
+      "side",
+      "shares",
+      "exec_price"
+    ],
     "same_second": "signal-time state includes all events with timestamp <= signal_ts; post-signal behaviour uses signal_ts < timestamp <= window_end",
     "complement_policy": "a complement purchase is a hedge and never an exit",
     "derived": {
@@ -49,8 +74,22 @@
     }
   },
   "behaviours": {
-    "classes": ["reversed", "closed", "reduced", "hedged", "added", "no_action"],
-    "primary_priority": ["reversed", "closed", "reduced", "hedged", "added", "no_action"],
+    "classes": [
+      "reversed",
+      "closed",
+      "reduced",
+      "hedged",
+      "added",
+      "no_action"
+    ],
+    "primary_priority": [
+      "reversed",
+      "closed",
+      "reduced",
+      "hedged",
+      "added",
+      "no_action"
+    ],
     "definitions": {
       "closed": "same-side shares after the window are <= 0 while the signal-side holding was > 0",
       "reduced": "some same-side shares were sold but the position did not close",
@@ -59,11 +98,24 @@
       "reversed": "net YES-NO exposure changes sign",
       "no_action": "none of the above"
     },
-    "reduction_fraction": "same-side shares sold / same-side shares at the signal"
+    "reduction_fraction": "min(same-side shares sold, same-side shares at the signal) / same-side shares at the signal, capped at 1; the raw sold amount is retained in same_side_sold"
   },
   "reduction_buckets": {
-    "edges": [0.0, 0.000001, 0.25, 0.5, 0.99, 1000000.0],
-    "labels": ["no_reduction", "0-25pct", "25-50pct", "50-99pct", "100pct_or_more"],
+    "edges": [
+      0.0,
+      1e-06,
+      0.25,
+      0.5,
+      0.99,
+      1000000.0
+    ],
+    "labels": [
+      "no_reduction",
+      "0-25pct",
+      "25-50pct",
+      "50-99pct",
+      "100pct_or_more"
+    ],
     "unavailable": "no_signal_side_holding"
   },
   "signal_features": {
@@ -94,7 +146,23 @@
   },
   "determinism": {
     "wall_clock_inputs": "none except the git SHA",
-    "row_order": [["cohort"], ["delay_seconds"], ["signal_ts"], ["wallet"], ["token_id"]],
+    "row_order": [
+      [
+        "cohort"
+      ],
+      [
+        "delay_seconds"
+      ],
+      [
+        "signal_ts"
+      ],
+      [
+        "wallet"
+      ],
+      [
+        "token_id"
+      ]
+    ],
     "canonical_json": "sorted keys, no spaces, allow_nan false",
     "atomic_write": true
   },

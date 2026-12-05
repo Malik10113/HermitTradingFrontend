@@ -566,15 +566,63 @@ def test_behaviour_window_end_is_inclusive_and_later_events_excluded() -> None:
     assert after == pytest.approx(70.0)
 
 
-def test_behaviour_after_can_go_negative_without_clamping() -> None:
+def test_oversized_sell_of_small_holding_is_closed_not_reversed() -> None:
+    # The book clips a sell to the held shares, so the post-window side holding
+    # is flat, not -15: closing a long is not a reversal.
     result = behaviour(
         at_signal=state_with(yes=10),
         events=[make_event(side="SELL", shares=25, ts=SIGNAL + 10)],
     )
 
-    after = result.same_side_at_signal + result.same_side_added - result.same_side_sold
-    assert after == pytest.approx(-15.0)
+    assert result.same_side_sold == pytest.approx(25.0)
     assert result.closed is True
+    assert result.reduced is False
+    assert result.reversed is False
+    assert result.primary == "closed"
+
+
+def test_sell_without_a_signal_side_holding_is_not_reduced() -> None:
+    # No same-side holding at the signal: the sell cannot reduce it.
+    result = behaviour(
+        at_signal=state_with(yes=0),
+        events=[make_event(side="SELL", shares=5, ts=SIGNAL + 10)],
+    )
+
+    assert result.same_side_at_signal == 0.0
+    assert result.same_side_sold == pytest.approx(5.0)
+    assert result.reduced is False
+    assert result.closed is False
+    assert result.primary == "no_action"
+
+
+def test_complement_buy_can_reverse_a_long_without_a_sale() -> None:
+    # Long 10 YES, buy 100 NO: the net flips short even with no YES sold.
+    result = behaviour(
+        at_signal=state_with(yes=10),
+        events=[make_event(token="NO", shares=100, ts=SIGNAL + 10)],
+    )
+
+    assert result.same_side_sold == 0.0
+    assert result.complement_bought == pytest.approx(100.0)
+    assert result.hedged is True
+    assert result.reversed is True
+    assert result.primary == "reversed"
+
+
+def test_reversal_beats_close_when_net_flips_on_a_clipped_sell() -> None:
+    # Long 10 YES, buy 20 NO, sell 10 YES: the side is closed and the net goes
+    # short, so the documented priority keeps ``reversed``.
+    result = behaviour(
+        at_signal=state_with(yes=10),
+        events=[
+            make_event(token="NO", shares=20, ts=SIGNAL + 10),
+            make_event(side="SELL", shares=10, ts=SIGNAL + 20),
+        ],
+    )
+
+    assert result.closed is True
+    assert result.reversed is True
+    assert result.primary == "reversed"
 
 
 def test_behaviour_no_denominator_means_no_fraction() -> None:
@@ -587,7 +635,7 @@ def test_behaviour_no_denominator_means_no_fraction() -> None:
     assert result.reduction_fraction is None
     assert result.first_reduction_fraction is None
     assert result.first_reduction_ts == SIGNAL + 10
-    assert result.primary == "reduced"
+    assert result.primary == "no_action"
 
 
 def test_behaviour_side_and_primary_domains() -> None:

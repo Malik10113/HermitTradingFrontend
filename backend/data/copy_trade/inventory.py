@@ -380,6 +380,22 @@ def event_from_row(row: Mapping[str, Any]) -> InventoryEvent:
     )
 
 
+def _reduction_fraction(
+    sold: float, at_signal: float, epsilon: float
+) -> float | None:
+    """Share of the original signal-time position that was sold, capped at 1.
+
+    Shares bought after the signal are not part of the original position, so a
+    sale larger than ``at_signal`` still counts as a 100% reduction.  The raw
+    sold quantity stays in ``same_side_sold`` and the unmatched-sell counter
+    exposes any sell the book could not cover.
+    """
+
+    if at_signal <= epsilon:
+        return None
+    return min(max(sold, 0.0), at_signal) / at_signal
+
+
 def behaviour_after(
     *,
     signal_side: str,
@@ -429,10 +445,8 @@ def behaviour_after(
                 same_side_sold += event.shares
                 if first_reduction_ts is None:
                     first_reduction_ts = event.timestamp
-                    first_reduction_fraction = (
-                        same_side_sold / same_side_at_signal
-                        if same_side_at_signal > epsilon
-                        else None
+                    first_reduction_fraction = _reduction_fraction(
+                        same_side_sold, same_side_at_signal, epsilon
                     )
         else:
             if event.side == "BUY":
@@ -441,10 +455,8 @@ def behaviour_after(
                 complement_sold += event.shares
 
     same_side_after = same_side_at_signal + same_side_added - same_side_sold
-    reduction_fraction = (
-        same_side_sold / same_side_at_signal
-        if same_side_at_signal > epsilon
-        else None
+    reduction_fraction = _reduction_fraction(
+        same_side_sold, same_side_at_signal, epsilon
     )
 
     closed = same_side_at_signal > epsilon and same_side_after <= epsilon

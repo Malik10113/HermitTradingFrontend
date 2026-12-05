@@ -7,7 +7,7 @@
 > execution engine.
 
 - Canonical JSON: [`docs/copy_trade_wallet_inventory_preregistration_2026-12-05.json`](copy_trade_wallet_inventory_preregistration_2026-12-05.json)
-- Canonical hash: `sha256:e51238e7e64e7b297e3070366ab4200527dabcce44fae5b6688641477dd084dc`
+- Canonical hash: `sha256:cbe54c13ad5ea09114f90fc77fc78adfb9a668b41e1f2e4c918956105e6582c9`
 - Schema: `copy_trade_wallet_inventory_preregistration_v1`
 - Relationship: a **new** registration. The entry-attribution, volatility/trend
   and sizing/SLTP registrations are not edited and remain authoritative for
@@ -81,7 +81,7 @@ Primary priority is applied in that order.
 - `reversed` — net YES-NO exposure changes sign.
 - `no_action` — none of the above.
 
-`reduction_fraction = same-side shares sold / same-side shares at the signal`.
+`reduction_fraction = min(same-side shares sold, same-side shares at the signal) / same-side shares at the signal`, capped at 1; the raw sold amount stays in `same_side_sold`.
 
 ## 8. Reduction buckets
 

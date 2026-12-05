@@ -434,6 +434,24 @@ def test_behaviour_reduction_levels(
     assert result.primary == primary
 
 
+def test_reduction_fraction_caps_sells_of_post_signal_adds() -> None:
+    # 10 held at the signal, 100 added later, 100 sold: the original position
+    # can only be 100% reduced even though the raw sold quantity is larger.
+    result = behaviour(
+        at_signal=state_with(yes=10),
+        events=[
+            make_event(shares=100, ts=SIGNAL + 10),
+            make_event(side="SELL", shares=100, ts=SIGNAL + 20),
+        ],
+    )
+
+    assert result.same_side_added == pytest.approx(100.0)
+    assert result.same_side_sold == pytest.approx(100.0)
+    assert result.reduction_fraction == pytest.approx(1.0)
+    assert result.closed is False
+    assert result.primary == "reduced"
+
+
 def test_behaviour_add_is_not_a_reduction() -> None:
     result = behaviour(
         at_signal=state_with(yes=100),

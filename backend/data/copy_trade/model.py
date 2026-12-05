@@ -584,20 +584,33 @@ class SellIndex:
     """First sell by a copied wallet after an entry, keyed by (wallet, token)."""
 
     def __init__(self, sells: pl.DataFrame):
-        self._groups: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
+        self._groups: dict[
+            tuple[str, int], tuple[np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
         if sells.height == 0:
             return
         ordered = sells.sort(["wallet", "token_id", "timestamp", "exec_price", "cost_usd"])
         keys = list(zip(ordered["wallet"].to_list(), ordered["token_id"].to_list()))
         times = ordered["timestamp"].to_numpy().astype(np.int64)
         prices = ordered["exec_price"].to_numpy().astype(np.float64)
+        # A sell print's share quantity is its notional at the execution price.
+        # An unusable price yields a non-finite share count that
+        # :meth:`sells_between` filters out; ``first_after`` keeps its exact
+        # time/price behaviour and never reads this array.
+        costs = ordered["cost_usd"].to_numpy().astype(np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            shares = np.abs(costs) / prices
         if not keys:
             return
         start = 0
         for index in range(1, len(keys) + 1):
             if index == len(keys) or keys[index] != keys[start]:
                 key = (str(keys[start][0]), int(keys[start][1]))
-                self._groups[key] = (times[start:index], prices[start:index])
+                self._groups[key] = (
+                    times[start:index],
+                    prices[start:index],
+                    shares[start:index],
+                )
                 start = index
 
     def first_after(
@@ -606,7 +619,7 @@ class SellIndex:
         group = self._groups.get((str(wallet), int(token_id)))
         if group is None:
             return None
-        times, prices = group
+        times, prices, _shares = group
         position = int(np.searchsorted(times, after_ts, side="right"))
         if position >= len(times):
             return None
@@ -623,9 +636,29 @@ class SellIndex:
         ``shares`` is the print's share quantity, derived from the tape's
         notional and execution price.  Order is the index order: timestamp,
         execution price, then notional.
+
+        Unlike :meth:`first_after`, the upper bound is inclusive:
+        ``after_ts < ts <= before_ts``.  Prints with a non-finite or
+        non-positive price or share quantity are skipped.  Read-only.
         """
 
-        raise NotImplementedError("F1-E1 implements SellIndex.sells_between")
+        group = self._groups.get((str(wallet), int(token_id)))
+        if group is None:
+            return ()
+        times, prices, shares = group
+        left = int(np.searchsorted(times, int(after_ts), side="right"))
+        right = int(np.searchsorted(times, int(before_ts), side="right"))
+        eligible: list[tuple[int, float, float]] = []
+        for position in range(left, right):
+            print_ts = int(times[position])
+            price = float(prices[position])
+            quantity = float(shares[position])
+            if not math.isfinite(price) or price <= 0.0:
+                continue
+            if not math.isfinite(quantity) or quantity <= 0.0:
+                continue
+            eligible.append((print_ts, price, quantity))
+        return tuple(eligible)
 
     def missed_close_count(
         self,
@@ -636,7 +669,7 @@ class SellIndex:
 
         return sum(
             len(times)
-            for key, (times, _prices) in self._groups.items()
+            for key, (times, _prices, _shares) in self._groups.items()
             if key not in seen and (signal_keys is None or key in signal_keys)
         )
 

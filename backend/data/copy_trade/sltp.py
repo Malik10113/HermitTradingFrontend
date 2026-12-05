@@ -41,7 +41,7 @@ import numpy as np
 import polars as pl
 
 from backend.data.copy_trade import model
-from backend.data.copy_trade.exits import scan_exit
+from backend.data.copy_trade.exits import scan_exit, select_reduction_trigger
 from backend.data.copy_trade.sizing import (
     MARKET_CAP_USD,
     MIN_SIZE_USD,
@@ -295,13 +295,11 @@ def simulate(
             "wallet positions must match the signal frame height: "
             f"{len(wallet_positions)} != {signals.height}"
         )
-    if exit_spec.wallet_exit_policy != "first_sell":
-        if wallet_positions is None:
-            raise ValueError(
-                "reduction and hold policies require wallet_positions: "
-                f"{exit_spec.wallet_exit_policy!r}"
-            )
-        raise NotImplementedError("F1-E1 implements wallet exit policies")
+    if exit_spec.wallet_exit_policy != "first_sell" and wallet_positions is None:
+        raise ValueError(
+            "reduction and hold policies require wallet_positions: "
+            f"{exit_spec.wallet_exit_policy!r}"
+        )
 
     counters = {key: 0 for key in _COUNTER_KEYS}
     gate_counters: dict[str, int] = {}
@@ -502,6 +500,9 @@ def simulate(
             sells=sells,
             price_paths=price_paths,
             counters=counters,
+            wallet_position=(
+                None if wallet_positions is None else wallet_positions[index]
+            ),
         )
 
         trade_index = len(trades)
@@ -545,6 +546,19 @@ def simulate(
             "stop_bps": stop_bps,
             "take_bps": take_bps,
             "fill_model": exit_spec.fill_model,
+            "wallet_exit_policy": exit_spec.wallet_exit_policy,
+            "wallet_reduction_threshold": (
+                None
+                if exit_spec.wallet_reduction_threshold is None
+                else float(exit_spec.wallet_reduction_threshold)
+            ),
+            "wallet_reduction_fraction": resolved["wallet_reduction_fraction"],
+            "wallet_at_signal_shares": (
+                None
+                if wallet_positions is None or wallet_positions[index] is None
+                else float(wallet_positions[index])
+            ),
+            "policy_partial": bool(resolved["policy_partial"]),
             "risk_usd": risk_usd,
             "sizing_risk_usd": decision.risk_usd,
             "bankroll_at_entry": float(bankroll),
@@ -674,15 +688,40 @@ def _resolve_exit(
     sells: model.SellIndex,
     price_paths: PricePathIndex,
     counters: dict[str, int],
+    wallet_position: float | None = None,
 ) -> dict[str, Any]:
     """Resolve one position's exit and walk the shared pool for the quantity."""
 
+    policy = exit_spec.wallet_exit_policy
     path = price_paths.path(
         token_id, after_ts=entry_fill_ts, end_ts=window_end
     ) or PricePath(times=(), prices=(), notionals=(), start=0)
-    wallet_sell = sells.first_after(
-        wallet, token_id, after_ts=entry_fill_ts, before_ts=window_end
-    )
+    reduction_fraction: float | None = None
+    if policy == "hold_to_settlement":
+        # Wallet sells are ignored entirely; stop/take still apply.
+        wallet_sell: tuple[int, float] | None = None
+    elif policy in ("reduction_full", "reduction_proportional"):
+        eligible = sells.sells_between(
+            wallet, token_id, after_ts=entry_fill_ts, before_ts=window_end
+        )
+        trigger = select_reduction_trigger(
+            times=[row[0] for row in eligible],
+            prices=[row[1] for row in eligible],
+            shares=[row[2] for row in eligible],
+            at_signal_shares=wallet_position,
+            threshold=float(exit_spec.wallet_reduction_threshold),
+            after_ts=entry_fill_ts,
+            before_ts=window_end,
+        )
+        if trigger is None:
+            wallet_sell = None
+        else:
+            wallet_sell = (trigger[0], trigger[1])
+            reduction_fraction = float(trigger[2])
+    else:
+        wallet_sell = sells.first_after(
+            wallet, token_id, after_ts=entry_fill_ts, before_ts=window_end
+        )
     decision = scan_exit(
         price_path=path,
         entry_fill_ts=entry_fill_ts,
@@ -710,6 +749,8 @@ def _resolve_exit(
         "sell_missed": False,
         "partial_exit": False,
         "no_liquidity": False,
+        "wallet_reduction_fraction": None,
+        "policy_partial": False,
     }
 
     kind = decision.kind
@@ -760,10 +801,16 @@ def _resolve_exit(
     if kind == "wallet_sell":
         sell_ts = int(decision.trigger_ts)
         deadline = model.delay_deadline(sell_ts, delay_s)
+        target_shares = float(shares)
+        if policy == "reduction_proportional":
+            fraction = (
+                1.0 if reduction_fraction is None else float(reduction_fraction)
+            )
+            target_shares = float(shares) * min(max(fraction, 0.0), 1.0)
         walked = prints.walk_shares(
             token_id,
             start_ts=int(deadline),
-            shares=float(shares),
+            shares=target_shares,
             signal_ts=sell_ts,
             price_band=None,
             reference_price=None,
@@ -783,6 +830,14 @@ def _resolve_exit(
         result["sell_price"] = float(vwap)
         result["exit_ts"] = int(last_ts)
         result["exit_prints"] = int(used)
+        if policy in ("reduction_full", "reduction_proportional"):
+            result["wallet_reduction_fraction"] = (
+                None if reduction_fraction is None else float(reduction_fraction)
+            )
+        result["policy_partial"] = bool(
+            policy == "reduction_proportional"
+            and float(sold) < float(shares) - 1e-9
+        )
         result["raw_proceeds"] += float(sold) * float(vwap)
         _settle_remainder(
             result,

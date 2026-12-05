@@ -268,6 +268,7 @@ def simulate(
     collect_trades: bool = False,
     adaptive: Sequence[AdaptiveSignal] | None = None,
     position_policy: str = "permanent",
+    wallet_positions: Sequence[float | None] | None = None,
 ) -> dict[str, Any]:
     """Run one ``(delay, sizing, exit)`` configuration.
 
@@ -289,6 +290,18 @@ def simulate(
             "adaptive signals must match the signal frame height: "
             f"{len(adaptive)} != {signals.height}"
         )
+    if wallet_positions is not None and len(wallet_positions) != signals.height:
+        raise ValueError(
+            "wallet positions must match the signal frame height: "
+            f"{len(wallet_positions)} != {signals.height}"
+        )
+    if exit_spec.wallet_exit_policy != "first_sell":
+        if wallet_positions is None:
+            raise ValueError(
+                "reduction and hold policies require wallet_positions: "
+                f"{exit_spec.wallet_exit_policy!r}"
+            )
+        raise NotImplementedError("F1-E1 implements wallet exit policies")
 
     counters = {key: 0 for key in _COUNTER_KEYS}
     gate_counters: dict[str, int] = {}

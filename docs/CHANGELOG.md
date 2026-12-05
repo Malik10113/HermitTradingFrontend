@@ -16,6 +16,37 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-05  Copy-trade exit-policy comparison / Stage 4
+
+- **Changed:** added the Stage 4 engine (wallet-exit policies `first_sell`, `reduction_full`,
+  `reduction_proportional`, `hold_to_settlement`; `SellIndex.sells_between`;
+  `select_reduction_trigger`; `inventory.signal_side_holdings`), the frozen registration
+  `docs/copy_trade_exit_policy_preregistration_2026-12-05.json`, the runner
+  `scripts/copy_trade_exit_policy.py` with a deterministic artifact/parquet/note, and
+  `docs/COPY_TRADE_EXIT_POLICY_RESULTS_2026-12-05.md`.
+- **Why:** Stage 4 of the 2026-12-04 research note: the Stage 2 diagnostic showed the copy's PnL
+  separated by what the wallet did after the signal, but it could not say whether mirroring a
+  reduction survives delay, slippage and partial fills (`docs/COPY_TRADE_WALLET_INVENTORY_RESULTS_2026-12-05.md`
+  §10). Stage 4 tests that with a new registration.
+- **Measured:** full run exit 0 in ~104 s, 386,849 trade rows, 0 join mismatches, canonical
+  JSON/parquet/note byte-identical on repeated runs and `--note-only` reproduces the note. On the
+  common-entry sample at 30 s, Cohort A net: any sell −$3,260.28, 50 % full −$729.49, 50 %
+  proportional −$878.14, 100 % full −$1,697.96, hold −$257.01; Cohort B (hindsight): any sell
+  −$2,185.13, 50 % full −$1,940.74, 50 % proportional −$1,690.48, 100 % full −$1,258.28, hold
+  −$650.26. Holding is least negative at every delay; the 50–99 % trigger bucket is positive in
+  Cohort A (+$579.09, n=547) but the non-triggered majority still carries the settlement loss. No
+  profitability claim.
+- **Notes:** review 1 BLOCKed the first artifact because policies had different entry samples while
+  the note claimed identical trades; the fix wave added `entry_sample` and a `common_entry`
+  intersection, split designed proportional remainders from liquidity shortfalls
+  (`shares_target`, `fill_shortfall_shares`, `liquidity_partial`), and amended the registration to
+  the new canonical hash `sha256:e03767e0…ee35`. Review 2 PASSed. All-entry operational numbers and
+  the common-entry comparison are reported separately because they answer different questions; the
+  Cohort B all-entry sign flips against the common-entry sign. `5aa62cb`, `4f0502c`, `c2bb5f3`,
+  `6dd3234`, `86ea821`, `8c745e5`.
+
+---
+
 ## 2026-12-05  Copy-trade wallet inventory / Stage 2 diagnostic
 
 - **Changed:** added `backend/data/copy_trade/inventory.py` (YES/NO average-cost inventory,

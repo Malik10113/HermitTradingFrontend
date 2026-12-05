@@ -1,0 +1,180 @@
+# Copy-trade exit-policy comparison — Stage 4 results (2026-12-05)
+
+> Historical simulation output. This is **not evidence of profitability** and not a trading
+> recommendation. No order was placed, no venue credential was used and no fund moved. Cohort B is
+> a hindsight set and is never pooled with Cohort A.
+
+## 1. What was tested
+
+Five frozen exit policies, applied to the same signal universe as the Stage 2 wallet-inventory
+study, under the Conservative execution profile with the `wallet_only` fill model, fixed-stake
+sizing and the `permanent` position policy:
+
+| Policy id | Wallet exit |
+|---|---|
+| `any_sell_full` | first wallet sell, entire position (control) |
+| `reduce_50_full` | first cumulative same-side reduction ≥ 50 %, entire position |
+| `reduce_50_proportional` | at the same trigger, sell the same cumulative fraction of the copy |
+| `reduce_100_full` | first cumulative same-side reduction = 100 %, entire position |
+| `hold_to_settlement` | wallet sells ignored |
+
+Registration: `docs/copy_trade_exit_policy_preregistration_2026-12-05.json`
+(`sha256:e03767e0dc1e413b6423ff29bba54e40686c0fc8f42bebe0a6fc51b4e177ee35`).
+Data version: `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`.
+Artifact code version: `8c745e5`. Cohorts, delays (`0, 1, 5, 10, 15, 20, 30` seconds), execution
+and the fee-null rule are copied from the Stage 2 registration.
+
+## 2. Comparison basis
+
+Each policy is applied to the same **signal universe**, but the entered trades are not identical:
+an exit frees the `(wallet, token)` slot at a different time, so occupancy, `max_positions` and the
+`permanent` duplicate guard change the entry sample. The artifact therefore reports:
+
+- each policy's operational result on **all entries** it made, and
+- a **common-entry intersection** — the trades entered by all five policies at that delay — for
+  the like-for-like comparison.
+
+The intersection removes the entry-selection difference. It does not remove every liquidity
+interaction: entry fills can still differ because the shared print pool is consumed in
+policy-specific order. That residual is a limitation, not a matched-pair design.
+
+## 3. Cohort A — common entries at 30 s
+
+| Policy | n | wallet sells | settlements | gross USD | slippage USD | net USD | win rate | mean hold (h) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `any_sell_full` | 7,120 | 2,249 | 4,868 | −2,897.66 | 362.62 | −3,260.28 | 0.5145 | 20.72 |
+| `reduce_50_full` | 7,120 | 1,832 | 5,285 | −408.15 | 321.35 | −729.49 | 0.5245 | 18.60 |
+| `reduce_50_proportional` | 7,120 | 1,832 | 5,285 | −564.90 | 313.24 | −878.14 | 0.5299 | 64.30 |
+| `reduce_100_full` | 7,120 | 1,599 | 5,518 | −1,390.81 | 307.15 | −1,697.96 | 0.5263 | 18.37 |
+| `hold_to_settlement` | 7,120 | 0 | 7,117 | +24.39 | 281.40 | −257.01 | 0.5480 | 19.60 |
+
+Three unresolved exits in every row; they are counted and excluded from net and win rate, never
+zeroed. Fees are unavailable.
+
+**Holding to settlement is the least-negative policy.** Among the sell policies, the 50 %
+full-position exit is the least bad at 30 s, but it still trails holding by $472.49. The 100 %
+threshold is worse than 50 %: waiting for a full reduction sells later and keeps more of the
+settlement drag.
+
+## 4. Cohort A — common entries by delay (net USD)
+
+| Delay (s) | common n | any sell | reduce 50 full | reduce 50 prop. | reduce 100 full | hold |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 7,086 | −3,483.97 | −2,487.79 | −2,016.12 | −2,403.93 | −657.05 |
+| 1 | 7,086 | −3,483.97 | −2,487.79 | −2,016.12 | −2,403.93 | −657.05 |
+| 5 | 7,090 | −6,502.04 | −5,100.31 | −5,086.59 | −5,904.84 | −4,309.77 |
+| 10 | 7,106 | −8,444.87 | −6,987.94 | −6,930.38 | −7,149.59 | −6,220.10 |
+| 15 | 7,124 | −4,346.09 | −2,569.26 | −2,512.04 | −2,659.09 | −1,772.95 |
+| 20 | 7,116 | −4,970.78 | −3,529.13 | −3,400.63 | −3,632.58 | −2,713.52 |
+| 30 | 7,120 | −3,260.28 | −729.49 | −878.14 | −1,697.96 | −257.01 |
+
+The ordering is stable: holding is least negative at every delay, and the 0 s and 1 s rows are
+identical because the tape timestamp is whole seconds.
+
+## 5. Cohort B (hindsight, not a selector) — common entries at 30 s
+
+| Policy | n | gross USD | slippage USD | net USD | win rate |
+|---|---:|---:|---:|---:|---:|
+| `any_sell_full` | 773 | −2,116.64 | 68.50 | −2,185.13 | 0.4088 |
+| `reduce_50_full` | 773 | −1,877.45 | 63.29 | −1,940.74 | 0.4217 |
+| `reduce_50_proportional` | 773 | −1,629.09 | 61.39 | −1,690.48 | 0.4321 |
+| `reduce_100_full` | 773 | −1,198.15 | 60.14 | −1,258.28 | 0.4321 |
+| `hold_to_settlement` | 773 | −595.40 | 54.86 | −650.26 | 0.4502 |
+
+The same ordering holds at every delay, including the only positive delay (15 s): holding +$955.33,
+100 % reduction +$339.52, 50 % proportional −$94.48, 50 % full −$333.12, any sell −$614.81. Cohort B
+is shown separately and is not pooled.
+
+## 6. Operational (all-entry) numbers differ — and that matters
+
+| Cohort A, 30 s | filled | max-position rejections | net USD (all entries) |
+|---|---:|---:|---:|
+| `any_sell_full` | 10,597 | 18,359 | −7,591.25 |
+| `reduce_50_full` | 10,556 | 19,027 | −5,392.39 |
+| `reduce_50_proportional` | 7,433 | 91,055 | −3,612.77 |
+| `reduce_100_full` | 10,388 | 23,402 | −5,674.25 |
+| `hold_to_settlement` | 9,211 | 56,306 | −695.70 |
+
+Cohort B, 30 s: any sell +$618.73, 50 % full +$363.90, 50 % proportional −$1,678.89, 100 % full
+−$561.09, hold +$91.88 (1,587 / 1,587 / 778 / 1,587 / 1,587 filled).
+
+The Cohort B sign flips between all entries (+$618.73 for any sell) and the common entries
+(−$2,185.13). The all-entry figure is the operational result of that policy on its own sample; the
+common-entry figure is the like-for-like comparison. Neither is a forecast, and the difference is
+exactly why the comparison basis is stated.
+
+## 7. The 50–99 % caveat
+
+On Cohort A common entries at 30 s, the `reduce_50_full` trigger buckets are:
+
+| Trigger bucket | n | net USD |
+|---|---:|---:|
+| no trigger (`not_applicable`) | 5,248 | −3,299.40 |
+| 50–99 % | 547 | +579.09 |
+| 100 % | 1,325 | +1,990.81 |
+
+The triggered subsets are positive, but the policy total is negative (−$729.49) because the
+non-triggered majority is carried to settlement at a loss. The 50–99 % bucket is not a clean exit
+signal: in Cohort B it is −$89.90 for the full policy and +$160.35 for the proportional policy, and
+the proportional variant's designed remainder changes the result. A threshold crossing inside that
+band should not be read as evidence of an edge.
+
+Mean holding time for `reduce_50_proportional` is inflated (64.3 h in A, 956 h in B) because the
+trade's exit timestamp is the last leg — the designed remainder settles at the window end — not the
+sell leg.
+
+## 8. What this does and does not show
+
+- **Does an inventory-aware exit beat the current any-sell control on a like-for-like sample?**
+  Yes, descriptively: every 50 %/100 % policy is less negative than `any_sell_full` at every delay
+  in both cohorts.
+- **Does any wallet-exit policy beat simply holding to settlement?** No, not on the common-entry
+  sample: holding is least negative at every delay in both cohorts.
+- **Does the Stage 2 diagnostic's "reductions make money" survive execution?** Only for the
+  triggered subset. The full policy still carries the non-triggered settlement positions, and after
+  delay, slippage and partial fills the policy total trails holding. This is a descriptive
+  decomposition, not a causal claim.
+- **Is this a strategy?** No. It is a registered historical comparison with one execution profile,
+  no confidence intervals, no significance tests, no scheduled match end and no fees. Do not read
+  it as evidence that any policy should be traded.
+
+## 9. Limits
+
+1. Common-entry is an intersection, not a matched pair; shared print-pool consumption can still
+   make entry fills differ across policies.
+2. Fees are unavailable (`fees_usd` is null); a scheduled match end is unavailable, so the
+   settlement timestamp is the window end.
+3. Cohort B is hindsight; it is never pooled.
+4. Unresolved exits are counted, never zeroed (three in Cohort A).
+5. A partially unresolved remainder is not separately excluded from the resolved holding mean; no
+   such row was found in this run, but the accounting does not prove its absence.
+6. The 50–99 % bucket is reported with a caveat; it is not an entry filter and not an exit rule.
+7. One execution profile (Conservative), fixed-stake sizing, no position pyramiding.
+
+## 10. Reproduction
+
+```bash
+uv run python scripts/copy_trade_exit_policy.py          # ~104 s, 386,849 trade rows
+uv run python scripts/copy_trade_exit_policy.py --note-only
+uv run pytest tests/data/test_copy_trade_exit_policy.py \
+  tests/data/test_copy_trade_exit_policy_preregistration.py \
+  tests/data/test_copy_trade_exits.py \
+  tests/data/test_copy_trade_sizing_sltp.py -q
+scripts/test_domains.sh --domain data
+```
+
+Artifacts: `var/factors/copy_trade_exit_policy.json`,
+`var/factors/copy_trade_exit_policy_trades.parquet`,
+`var/factors/copy_trade_exit_policy_note.md`. The run is deterministic: the canonical JSON, the
+typed parquet and the note are byte-identical on repeated runs, and `--note-only` reproduces the
+note from the artifact.
+
+## 11. Next steps
+
+1. **Stage 3 — entry filters.** Test price-bucket and wallet-history filters one at a time with
+   chronological/expanding-window estimation and clustered market-level evaluation. Do not use
+   post-signal behaviour as an entry filter.
+2. Portfolio reporting: drawdown, capital utilisation, concurrent positions and daily returns are
+   still absent.
+3. A fee source and a scheduled match end would change the holding and settlement comparison; add
+   them as a new registration, never by editing this one.

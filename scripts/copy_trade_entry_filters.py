@@ -22,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -51,6 +52,17 @@ STAGE1_SCHEMA = "copy_trade_entry_attribution_v1"
 STAGE1_REGENERATE = "uv run python scripts/copy_trade_entry_attribution.py"
 NO_MONTH_DIMENSION = "no_month_dimension"
 
+#: Runtime pin of the frozen Stage 3 registration.  A changed document is a
+#: different study; fail closed before reading any input.
+FROZEN_REGISTRATION_SHA256 = (
+    "sha256:be0d9f5d9055c06df03db7f13ce1e41e83ebf56c3eb2f6b05db8928d5a6d5ae3"
+)
+
+#: Floats rounded to ten decimals so a small p-value is not stored as 0.0.
+_P_VALUE_KEYS = frozenset({"p_raw", "p_adj", "p_adjusted", "p_two_sided"})
+_PUBLIC_DECIMALS = 6
+_P_VALUE_DECIMALS = 10
+
 #: Columns the library reads.  ``holding_seconds`` and ``exit_kind`` feed
 #: ``summarise_rows``; the rest feed the filter and the monthly aggregation.
 TRADE_COLUMNS: tuple[str, ...] = (
@@ -73,6 +85,20 @@ def _fail(message: str) -> None:
     raise ValueError(message)
 
 
+def _stage3_registration() -> str:
+    """The Stage 3 registration hash, pinned: a changed file is a new study."""
+
+    stage3 = _prefixed(registration_hash(contracts.load_registration()))
+    if stage3 != FROZEN_REGISTRATION_SHA256:
+        _fail(
+            "Stage 3 registration hash mismatch for "
+            f"{_display_path(contracts.REGISTRATION_PATH)}: {stage3!r} != pinned "
+            f"{FROZEN_REGISTRATION_SHA256!r}; the frozen study changed, so this "
+            "runner refuses to write an artifact"
+        )
+    return stage3
+
+
 def _display_path(path: Path) -> str:
     """Repo-relative path when possible, else the bare file name."""
 
@@ -89,13 +115,17 @@ def _prefixed(digest: str) -> str:
     return digest if digest.startswith("sha256:") else f"sha256:{digest}"
 
 
-def _clean(value: Any) -> Any:
-    """JSON-safe copy: numpy scalars unwrapped, floats rounded, NaN -> None."""
+def _clean(value: Any, *, key: str | None = None) -> Any:
+    """JSON-safe copy: numpy scalars unwrapped, floats rounded, NaN -> None.
+
+    Ordinary floats keep six decimals; p-values keep ten so a small p is not
+    silently stored as ``0.0``.
+    """
 
     if isinstance(value, Mapping):
-        return {str(key): _clean(item) for key, item in value.items()}
+        return {str(name): _clean(item, key=str(name)) for name, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_clean(item) for item in value]
+        return [_clean(item, key=key) for item in value]
     if isinstance(value, bool) or value is None or isinstance(value, (str, int)):
         return value
     if hasattr(value, "item") and callable(value.item):
@@ -109,7 +139,8 @@ def _clean(value: Any) -> Any:
         return value
     if number != number or number in (float("inf"), float("-inf")):
         return None
-    rounded = round(number, 6)
+    decimals = _P_VALUE_DECIMALS if key in _P_VALUE_KEYS else _PUBLIC_DECIMALS
+    rounded = round(number, decimals)
     return 0.0 if rounded == 0 else rounded
 
 
@@ -186,14 +217,78 @@ def load_stage1_artifact(path: Path) -> dict[str, Any]:
         "registration_sha256": recorded,
         "data_version": str(data_version),
         "registration_path": _display_path(spec_path),
+        "rows_written": _stage1_rows_written(payload),
+        "cohort_rows": _stage1_cohort_rows(payload),
     }
 
 
-def load_rows(path: Path) -> list[dict[str, Any]]:
-    """The trade rows the library needs, or a closed failure."""
+def _stage1_rows_written(payload: Mapping[str, Any]) -> int | None:
+    """``diagnostics.rows_written`` when the Stage 1 artifact reports it."""
 
+    diagnostics = payload.get("diagnostics")
+    if not isinstance(diagnostics, Mapping):
+        return None
+    value = diagnostics.get("rows_written")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _stage1_cohort_rows(payload: Mapping[str, Any]) -> dict[str, int]:
+    """Per-cohort row totals, summed from each cohort's per-delay ``filled``.
+
+    The Stage 1 artifact has no explicit per-cohort row field; ``filled`` is
+    the row count it reports for that cohort at that delay.
+    """
+
+    cohorts = payload.get("cohorts")
+    if not isinstance(cohorts, Mapping):
+        return {}
+    totals: dict[str, int] = {}
+    for cohort, entry in cohorts.items():
+        if not isinstance(entry, Mapping):
+            continue
+        delays = entry.get("delays")
+        if not isinstance(delays, list) or not delays:
+            continue
+        counts = [
+            delay.get("filled")
+            for delay in delays
+            if isinstance(delay, Mapping)
+        ]
+        if len(counts) != len(delays) or any(
+            isinstance(value, bool) or not isinstance(value, int) for value in counts
+        ):
+            continue
+        totals[str(cohort)] = int(sum(counts))
+    return totals
+
+
+def stage1_row_count(stage1: Mapping[str, Any]) -> tuple[int | None, str]:
+    """The row count the Stage 1 artifact implies, and where it came from.
+
+    The per-cohort totals (summed from each cohort's per-delay ``filled``) are
+    preferred because they cover the whole trade file; ``rows_written`` is the
+    fallback.  ``None`` means the artifact exposes no row count at all, and the
+    caller records the parquet's own count with that fact.
+    """
+
+    cohort_rows = stage1.get("cohort_rows") or {}
+    if cohort_rows:
+        return int(sum(cohort_rows.values())), "cohorts_delays_filled_sum"
+    rows_written = stage1.get("rows_written")
+    if isinstance(rows_written, int) and not isinstance(rows_written, bool):
+        return rows_written, "diagnostics.rows_written"
+    return None, "unavailable"
+
+
+def load_rows(path: Path) -> dict[str, Any]:
+    """The trade rows the library needs, their count and their byte hash."""
+
+    path = Path(path)
     try:
-        frame = pl.read_parquet(Path(path))
+        raw = path.read_bytes()
+        frame = pl.read_parquet(path)
     except (OSError, pl.exceptions.PolarsError) as error:
         _fail(
             f"cannot read the trade rows {path}: {error}; "
@@ -205,7 +300,11 @@ def load_rows(path: Path) -> list[dict[str, Any]]:
             f"trade rows {path} are missing the columns {missing}; "
             f"regenerate them with: {STAGE1_REGENERATE}"
         )
-    return frame.select(list(TRADE_COLUMNS)).to_dicts()
+    return {
+        "rows": frame.select(list(TRADE_COLUMNS)).to_dicts(),
+        "trades_rows": int(frame.height),
+        "trades_sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -339,7 +438,7 @@ def _spec(cell: Mapping[str, Any], label: str) -> Mapping[str, Any] | None:
     return None
 
 
-def _money(value: Any) -> str:
+def _dollars(value: Any) -> str:
     if value is None:
         return "n/a"
     return f"{float(value):,.2f}"
@@ -348,7 +447,15 @@ def _money(value: Any) -> str:
 def _p(value: Any) -> str:
     if value is None:
         return "n/a"
-    return f"{float(value):.4f}"
+    # Four significant digits: a tiny p keeps its magnitude instead of
+    # printing as 0.0000.
+    return f"{float(value):.4g}"
+
+
+def _display(label: Any) -> str:
+    """The human band label; the frozen id is a key, not display text."""
+
+    return contracts.DISPLAY_LABEL.get(str(label), str(label))
 
 
 def _int(value: Any) -> str:
@@ -373,6 +480,17 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "",
         f"Stage 1 artifact: `{source['stage1_artifact']}` (trades: `{source['trades']}`).",
         "",
+        f"Trade rows: {source.get('trades_rows', 'not recorded')} "
+        f"(`{source.get('trades_sha256', 'not recorded')}`).",
+        "",
+        (
+            f"Stage 1 row count: {source['stage1_rows']} "
+            f"(`{source['stage1_rows_source']}`)."
+            if source.get("stage1_rows") is not None
+            else "Stage 1 artifact reports no row count; the trade row count "
+            "above is recorded from the parquet alone."
+        ),
+        "",
         "Fees: `null_not_available` — every net figure in this note excludes fees.",
         "",
     ]
@@ -391,8 +509,9 @@ def render_note(artifact: Mapping[str, Any]) -> str:
             if cell["family"] != family:
                 continue
             for spec in cell["specs"]:
-                if spec["label"] not in labels:
-                    labels.append(spec["label"])
+                display = _display(spec["label"])
+                if display not in labels:
+                    labels.append(display)
         rendered = ", ".join(f"`{label}`" for label in labels)
         lines.append(f"- `{family}` bands, in registration order: {rendered}.")
     lines.append("")
@@ -400,6 +519,13 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "One band is tested at a time; no combination of bands is formed. "
         "`full_sample` nets every band's rows in sample (an in-sample upper "
         "bound); `expanding` selects a month only on months strictly before it."
+    )
+    lines.append("")
+    lines.append(
+        "The paired p-values compare a band's monthly net with the all-rows "
+        "baseline on shared months, lag 0 (Newey-West); `full_sample` uses every "
+        "shared month, while `expanding` uses only the months its walk-forward "
+        "path selected. Raw p-values are Holm-adjusted within the cell."
     )
     lines.append("")
 
@@ -410,8 +536,9 @@ def render_note(artifact: Mapping[str, Any]) -> str:
             lines.append("")
             header = (
                 "| Delay s | Band | Kept n | Unresolved | Baseline n | Baseline net "
-                "| Full-sample net | Full p (Holm) | Expanding selected n "
-                "| Expanding selected net | Expanding p (Holm) |"
+                "| Full-sample net | Paired p (Holm), full sample "
+                "| Expanding selected n | Expanding selected net "
+                "| Paired p (Holm), expanding selected months |"
             )
             lines.append(header)
             lines.append(
@@ -430,10 +557,11 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                 assert anchor is not None
                 baseline = anchor["baseline"]
                 for spec in anchor["specs"]:
-                    label = spec["label"]
-                    full_spec = _spec(full, label) if full is not None else None
+                    raw_label = spec["label"]
+                    label = _display(raw_label)
+                    full_spec = _spec(full, raw_label) if full is not None else None
                     expanding_spec = (
-                        _spec(expanding, label) if expanding is not None else None
+                        _spec(expanding, raw_label) if expanding is not None else None
                     )
                     lines.append(
                         "| {delay} | `{label}` | {kept} | {unresolved} | {bn} | {bnet} "
@@ -443,9 +571,9 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                             kept=_int(spec["coverage"]["kept"]),
                             unresolved=_int(spec["evaluated"]["unresolved"]),
                             bn=_int(baseline["n"]),
-                            bnet=_money(baseline["net_pnl_usd"]),
+                            bnet=_dollars(baseline["net_pnl_usd"]),
                             fnet=(
-                                _money(full_spec["evaluated"]["net_pnl_usd"])
+                                _dollars(full_spec["evaluated"]["net_pnl_usd"])
                                 if full_spec is not None
                                 else "not run"
                             ),
@@ -460,7 +588,7 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                                 else "not run"
                             ),
                             enet=(
-                                _money(
+                                _dollars(
                                     expanding_spec["walk_forward"]["selected_net_pnl_usd"]
                                 )
                                 if expanding_spec is not None
@@ -501,11 +629,11 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                     "| {high} | {clusters} | {unresolved} |".format(
                         cohort=cohort,
                         family=family,
-                        label=spec["label"],
+                        label=_display(spec["label"]),
                         n=_int(evaluated["n_resolved"]),
-                        mean=_money(evaluated["mean_pnl_usd"]),
-                        low=_money(interval.get("ci_low")),
-                        high=_money(interval.get("ci_high")),
+                        mean=_dollars(evaluated["mean_pnl_usd"]),
+                        low=_dollars(interval.get("ci_low")),
+                        high=_dollars(interval.get("ci_high")),
                         clusters=_int(interval.get("n_clusters")),
                         unresolved=_int(evaluated["unresolved"]),
                     )
@@ -616,9 +744,20 @@ def run(args: argparse.Namespace) -> int:
     # rejected selection cannot leave a stale artifact behind.
     modes = {cohort: modes_for_cohort(cohort, args.mode) for cohort in cohorts}
 
+    stage3 = _stage3_registration()
     stage1 = load_stage1_artifact(args.stage1_artifact)
-    stage3 = _prefixed(registration_hash(contracts.load_registration()))
-    rows = load_rows(args.trades)
+    loaded = load_rows(args.trades)
+    rows = loaded["rows"]
+
+    expected_rows, rows_source = stage1_row_count(stage1)
+    if expected_rows is not None and loaded["trades_rows"] != expected_rows:
+        _fail(
+            f"trade rows {args.trades} hold {loaded['trades_rows']} rows but the "
+            f"Stage 1 artifact reports {expected_rows} for the same cohort set "
+            f"({rows_source}); the parquet and the artifact are from different "
+            f"runs. Regenerate both with: {STAGE1_REGENERATE}"
+        )
+
     cells = build_cells(
         rows, families=families, cohorts=cohorts, delays=delays, modes=modes
     )
@@ -626,8 +765,12 @@ def run(args: argparse.Namespace) -> int:
         registration_sha256=stage3,
         source={
             "trades": _display_path(args.trades),
+            "trades_sha256": loaded["trades_sha256"],
+            "trades_rows": loaded["trades_rows"],
             "stage1_artifact": _display_path(args.stage1_artifact),
             "stage1_registration_sha256": stage1["registration_sha256"],
+            "stage1_rows": expected_rows,
+            "stage1_rows_source": rows_source,
             "data_version": stage1["data_version"],
         },
         cells=cells,
@@ -653,7 +796,7 @@ def run_note_only(args: argparse.Namespace) -> int:
             f"artifact schema is {artifact.get('schema')!r}, expected "
             f"{ARTIFACT_SCHEMA!r}"
         )
-    expected = _prefixed(registration_hash(contracts.load_registration()))
+    expected = _stage3_registration()
     if artifact.get("registration_sha256") != expected:
         _fail(
             "artifact registration hash mismatch: "

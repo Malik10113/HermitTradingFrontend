@@ -36,7 +36,9 @@ import polars as pl
 
 from backend.data.copy_trade.attribution import summarise_rows
 from backend.data.copy_trade.entry_filter_contracts import (
+    BOOTSTRAP,
     CLUSTER_COLUMN,
+    COHORT_MODES,
     FILTER_FIELD,
     PRICE_BANDS,
     SELECTION_MODES,
@@ -257,7 +259,9 @@ def monthly_net(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             "month": month,
             "n": counts[month],
             "n_resolved": resolved[month],
-            "net_pnl_usd": math.fsum(nets[month]),
+            # A month with no resolved row has no net; report ``None`` rather
+            # than a fabricated 0.0.
+            "net_pnl_usd": (math.fsum(nets[month]) if resolved[month] else None),
         }
         for month in sorted(order)
     ]
@@ -311,7 +315,9 @@ def evaluate(
             ci_clusters.append(cluster)
 
     n_resolved = len(nets)
-    net_total = math.fsum(nets)
+    # Zero resolved rows have no total, no mean and no win rate; each stays
+    # ``None`` instead of collapsing to 0.0.
+    net_total = math.fsum(nets) if n_resolved else None
     mean_pnl = net_total / n_resolved if n_resolved else None
     win_rate = wins / n_resolved if n_resolved else None
 
@@ -344,8 +350,13 @@ def evaluate(
             {
                 "condition_id": condition,
                 "n": int(per_condition[condition][0]),
+                "n_resolved": len(per_condition[condition][1]),
                 "net_pnl_usd": _require_finite(
-                    math.fsum(per_condition[condition][1]),
+                    (
+                        math.fsum(per_condition[condition][1])
+                        if per_condition[condition][1]
+                        else None
+                    ),
                     name=f"per_condition[{condition!r}].net_pnl_usd",
                 ),
             }
@@ -378,6 +389,11 @@ def select_specs(
     rows and a positive cumulative net.  The first month can never be selected
     (it has no prior) and is reported ``insufficient_prior``.  ``full_sample``
     selects every month as an in-sample upper bound, never as a selector.
+
+    A month whose rows are all unresolved has ``net_pnl_usd = None``; it still
+    counts towards ``n`` but contributes nothing positive to the cumulative
+    net.  An empty selection has no net: ``selected_net_pnl_usd`` is ``None``,
+    never a fabricated 0.0.
     """
 
     if mode not in SELECTION_MODES:
@@ -435,18 +451,26 @@ def select_specs(
             if is_selected:
                 selected.append(entry["month"])
             prior_n += entry["n"]
-            prior_net += entry["net_pnl_usd"]
+            if entry["net_pnl_usd"] is not None:
+                prior_net += entry["net_pnl_usd"]
+            # A month with no resolved row contributes nothing positive, so
+            # the cumulative net simply does not move for it.
 
     by_month = {entry["month"]: entry for entry in months}
+    selected_n = sum(by_month[month]["n"] for month in selected)
+    selected_nets = [
+        by_month[month]["net_pnl_usd"]
+        for month in selected
+        if by_month[month]["net_pnl_usd"] is not None
+    ]
     return {
         "mode": mode,
         "label": spec.label,
         "months": months,
         "selected_months": selected,
-        "selected_n": sum(by_month[month]["n"] for month in selected),
-        "selected_net_pnl_usd": math.fsum(
-            by_month[month]["net_pnl_usd"] for month in selected
-        ),
+        "selected_n": selected_n,
+        # No selected row, or no selected resolved row, has no net.
+        "selected_net_pnl_usd": (math.fsum(selected_nets) if selected_nets else None),
     }
 
 
@@ -490,8 +514,9 @@ def run_matrix(
 
     The baseline is every row of the same cohort and delay, unfiltered.  The
     paired test compares the band's monthly net with the baseline's month by
-    month, over months present on both sides, lag 0; raw p-values are
-    Holm-adjusted across the family.
+    month, lag 0; raw p-values are Holm-adjusted across the family.  In
+    ``full_sample`` every shared month feeds the test, while in ``expanding``
+    only the months the walk-forward path selected do.
     """
 
     specs = specs_for_family(family)
@@ -499,6 +524,11 @@ def run_matrix(
         raise ValueError(
             f"unknown selection mode: {mode!r}; expected one of "
             f"{list(SELECTION_MODES)}"
+        )
+    if mode not in COHORT_MODES.get(cohort, ()):
+        raise ValueError(
+            f"mode {mode!r} is not registered for cohort {cohort!r}; "
+            f"registered modes are {list(COHORT_MODES.get(cohort, ()))}"
         )
 
     cohort_rows = [
@@ -522,7 +552,12 @@ def run_matrix(
     items: list[dict[str, Any]] = []
     for spec in specs:
         kept, coverage = apply_filter(cohort_rows, spec)
-        evaluated = evaluate(kept)
+        evaluated = evaluate(
+            kept,
+            n_boot=BOOTSTRAP["n_boot"],
+            seed=BOOTSTRAP["seed"],
+            alpha=BOOTSTRAP["alpha"],
+        )
         walk_forward = select_specs(
             kept,
             mode=mode,
@@ -533,8 +568,24 @@ def run_matrix(
             entry["month"]: entry["net_pnl_usd"]
             for entry in monthly_net(kept)
         }
-        shared = sorted(set(spec_monthly) & set(baseline_monthly))
-        differences = [spec_monthly[month] - baseline_monthly[month] for month in shared]
+        if mode == "expanding":
+            # The expanding p-value must read exactly the months the path
+            # selected, never an unselected month's out-of-sample net.
+            candidates = set(walk_forward["selected_months"])
+        else:
+            candidates = set(spec_monthly)
+        # A month with no resolved row on either side has no paired
+        # difference; pairing a ``None`` would invent one.
+        paired_months = [
+            month
+            for month in sorted(candidates & set(baseline_monthly))
+            if spec_monthly.get(month) is not None
+            and baseline_monthly.get(month) is not None
+        ]
+        differences = [
+            spec_monthly[month] - baseline_monthly[month]
+            for month in paired_months
+        ]
         paired = newey_west_paired_t(differences, lag=0)
         items.append(
             {
@@ -543,6 +594,7 @@ def run_matrix(
                 "evaluated": evaluated,
                 "walk_forward": walk_forward,
                 "paired": paired,
+                "paired_months": paired_months,
                 "p_raw": paired["p_two_sided"],
             }
         )
@@ -560,6 +612,7 @@ def run_matrix(
                 "evaluated": item["evaluated"],
                 "walk_forward": item["walk_forward"],
                 "paired": item["paired"],
+                "paired_months": item["paired_months"],
                 "p_raw": correction["p_raw"],
                 "p_adj": correction["p_adj"],
             }

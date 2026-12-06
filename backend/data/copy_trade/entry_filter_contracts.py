@@ -38,6 +38,7 @@ __all__ = [
     "FILTER_FIELD",
     "PRICE_BANDS",
     "WALLET_ROI_BANDS",
+    "DISPLAY_LABEL",
     "SELECTION_MODES",
     "PRIMARY_MODE",
     "COHORT_MODES",
@@ -81,6 +82,24 @@ WALLET_ROI_BANDS: tuple[tuple[str, float | None, float | None], ...] = (
     ("roi_020_050", 0.2, 0.5),
     ("roi_gt_050", 0.5, None),
 )
+
+#: Human labels for the frozen band ids.  The ids are stable keys in the
+#: registration and the artifact; a note prints these instead.  Each label
+#: restates the implemented membership ``low <= x < high`` (the final price
+#: band is closed on the right), never a looser reading of the id.
+DISPLAY_LABEL: dict[str, str] = {
+    "p000_010": "0.00 <= p < 0.10",
+    "p010_025": "0.10 <= p < 0.25",
+    "p025_050": "0.25 <= p < 0.50",
+    "p050_075": "0.50 <= p < 0.75",
+    "p075_090": "0.75 <= p < 0.90",
+    "p090_100": "0.90 <= p <= 1.00",
+    "roi_le_m20": "ROI < -20%",
+    "roi_m20_000": "-20% <= ROI < 0%",
+    "roi_000_020": "0% <= ROI < 20%",
+    "roi_020_050": "20% <= ROI < 50%",
+    "roi_gt_050": "ROI >= 50%",
+}
 
 SELECTION_MODES: tuple[str, ...] = ("expanding", "full_sample")
 PRIMARY_MODE = "expanding"

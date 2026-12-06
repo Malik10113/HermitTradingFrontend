@@ -38,7 +38,7 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
-from backend.data.copy_trade import portfolio, sltp
+from backend.data.copy_trade import model, portfolio, sltp
 from backend.data.copy_trade.sltp_contracts import ExitSpec, SizingSpec
 from backend.data.factors.preregistration import preregistration_hash
 from backend.data.versions import factor_data_version
@@ -158,21 +158,62 @@ def load_sizing_registration(path: Path) -> tuple[dict[str, Any], str]:
     sizing = spec.get("sizing")
     if not isinstance(sizing, Mapping):
         raise RunnerError(f"sizing registration {path} has no sizing block")
+    caps = sizing.get("caps")
+    if not isinstance(caps, Mapping):
+        raise RunnerError(f"sizing registration {path} has no sizing.caps block")
+    bankroll = sizing.get("bankroll")
+    if not isinstance(bankroll, Mapping):
+        raise RunnerError(f"sizing registration {path} has no sizing.bankroll block")
     checks = (
-        ("fixed_stake_usd", FIXED_STAKE_USD),
-        ("fraction", FRACTION),
-        ("risk_fraction", RISK_FRACTION),
+        ("sizing.fixed_stake_usd", sizing.get("fixed_stake_usd"), FIXED_STAKE_USD),
+        ("sizing.fraction", sizing.get("fraction"), FRACTION),
+        ("sizing.risk_fraction", sizing.get("risk_fraction"), RISK_FRACTION),
+        (
+            "sizing.caps.max_position_fraction",
+            caps.get("max_position_fraction"),
+            model.CAP_FRACTION,
+        ),
+        (
+            "sizing.caps.signal_notional_fraction",
+            caps.get("signal_notional_fraction"),
+            model.CAP_FRACTION,
+        ),
+        ("sizing.caps.token_usd", caps.get("token_usd"), model.TOKEN_CAP_USD),
+        ("sizing.caps.market_usd", caps.get("market_usd"), model.MARKET_CAP_USD),
+        (
+            "sizing.caps.total_open_cost_usd",
+            caps.get("total_open_cost_usd"),
+            model.TOTAL_OPEN_COST_CAP_USD,
+        ),
+        (
+            "sizing.caps.max_concurrent_positions",
+            caps.get("max_concurrent_positions"),
+            model.MAX_CONCURRENT_POSITIONS,
+        ),
+        (
+            "sizing.bankroll.base_usd",
+            bankroll.get("base_usd"),
+            sltp.BASE_BANKROLL_USD,
+        ),
     )
-    for key, pinned in checks:
+    for field, actual, pinned in checks:
         try:
-            matches = float(sizing.get(key)) == pinned
+            matches = float(actual) == float(pinned)
         except (TypeError, ValueError):
             matches = False
         if not matches:
             raise RunnerError(
-                f"sizing registration sizing.{key} is {sizing.get(key)!r}, "
+                f"sizing registration {field} is {actual!r}, "
                 f"runner pins {pinned!r}"
             )
+    # The study's own bankroll alias must agree with the model constant the
+    # runner pins; a drift between the two would size off a different base.
+    if float(model.PAPER_BANKROLL_USD) != float(sltp.BASE_BANKROLL_USD):
+        raise RunnerError(
+            "model.PAPER_BANKROLL_USD is "
+            f"{model.PAPER_BANKROLL_USD!r} but sltp.BASE_BANKROLL_USD is "
+            f"{sltp.BASE_BANKROLL_USD!r}"
+        )
     baseline = spec.get("baseline")
     if not isinstance(baseline, Mapping) or baseline.get("fill_model") != FILL_MODEL:
         raise RunnerError(
@@ -184,6 +225,17 @@ def load_sizing_registration(path: Path) -> tuple[dict[str, Any], str]:
             "fraction": FRACTION,
             "risk_fraction": RISK_FRACTION,
             "fill_model": FILL_MODEL,
+            "caps": {
+                "max_position_fraction": float(caps["max_position_fraction"]),
+                "signal_notional_fraction": float(
+                    caps["signal_notional_fraction"]
+                ),
+                "token_usd": float(caps["token_usd"]),
+                "market_usd": float(caps["market_usd"]),
+                "total_open_cost_usd": float(caps["total_open_cost_usd"]),
+                "max_concurrent_positions": int(caps["max_concurrent_positions"]),
+            },
+            "bankroll": {"base_usd": float(bankroll["base_usd"])},
         },
         _file_sha256(path),
     )
@@ -335,14 +387,24 @@ def cell_trades(
     sizing_mode: str,
     *,
     delay_s: int = DELAY_SECONDS,
+    sizing: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run one ``(cohort, sizing)`` cell and return its resolved trade rows."""
+    """Run one ``(cohort, sizing)`` cell and return its resolved trade rows.
+
+    Every sizing input, including the position-percent and signal-notional
+    caps, is taken from the loaded registration; the dataclass defaults are
+    never relied on.  A caller that omits ``sizing`` gets the pinned
+    registration, so the caps cannot silently drift.
+    """
 
     if sizing_mode not in EVALUABLE_SIZING_MODES:
         raise RunnerError(
             f"sizing mode {sizing_mode!r} is not evaluable under the frozen "
             f"{EXIT_POLICY!r} exit policy"
         )
+    if sizing is None:
+        sizing, _ = load_sizing_registration(SIZING_REGISTRATION)
+    caps = sizing["caps"]
     cohort.prints.reset()
     result = sltp.simulate(
         signals=cohort.signal_frame,
@@ -351,9 +413,11 @@ def cell_trades(
         price_paths=cohort.paths,
         sizing=SizingSpec(
             mode=sizing_mode,
-            fixed_stake_usd=FIXED_STAKE_USD,
-            fraction=FRACTION,
-            risk_fraction=RISK_FRACTION,
+            fixed_stake_usd=float(sizing["fixed_stake_usd"]),
+            fraction=float(sizing["fraction"]),
+            risk_fraction=float(sizing["risk_fraction"]),
+            max_position_fraction=float(caps["max_position_fraction"]),
+            signal_notional_fraction=float(caps["signal_notional_fraction"]),
         ),
         exit_spec=ExitSpec(
             stop_bps=None, take_bps=None, fill_model=FILL_MODEL
@@ -693,6 +757,15 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         f"risk fraction {float(sizing['risk_fraction']) * 100.0:.2f} %, fill "
         f"model `{sizing['fill_model']}` (registration SHA-256 "
         f"`{generated['sizing_registration_sha256']}`).",
+        f"- Cap pins: max position "
+        f"{_fraction_pct(sizing['caps']['max_position_fraction'])} of bankroll, "
+        f"signal notional "
+        f"{_fraction_pct(sizing['caps']['signal_notional_fraction'])} of the "
+        f"signal's notional, token {_usd(sizing['caps']['token_usd'])} USD, "
+        f"market {_usd(sizing['caps']['market_usd'])} USD, total open cost "
+        f"{_usd(sizing['caps']['total_open_cost_usd'])} USD, max concurrent "
+        f"positions {int(sizing['caps']['max_concurrent_positions'])}, bankroll "
+        f"{_usd(sizing['bankroll']['base_usd'])} USD.",
         f"- Matrix: delay {int(matrix['delay_seconds'])} s, profile "
         f"`{matrix['profile']}`, exit policy `{matrix['exit_policy']}`.",
         f"- Fees: `{artifact['fees']}`. The tape has no fee column, so every",
@@ -924,7 +997,7 @@ def run(args: argparse.Namespace) -> int:
                     flush=True,
                 )
                 continue
-            rows = cell_trades(cohort, sizing_mode, delay_s=delay_s)
+            rows = cell_trades(cohort, sizing_mode, delay_s=delay_s, sizing=sizing)
             rows_by_cell[(cohort_id, sizing_mode)] = rows
             all_rows.extend(rows)
             print(
@@ -1004,6 +1077,16 @@ def note_only(args: argparse.Namespace) -> int:
         raise RunnerError(
             f"artifact {args.output} has no complete generated_from provenance "
             f"block ({', '.join(required)}); refusing to render a note"
+        )
+    sizing = generated.get("sizing")
+    if (
+        not isinstance(sizing, Mapping)
+        or not isinstance(sizing.get("caps"), Mapping)
+        or not isinstance(sizing.get("bankroll"), Mapping)
+    ):
+        raise RunnerError(
+            f"artifact {args.output} has no complete sizing provenance block "
+            "(sizing.caps, sizing.bankroll); refusing to render a note"
         )
     _atomic_write_text(args.note, render_note(artifact))
     return 0

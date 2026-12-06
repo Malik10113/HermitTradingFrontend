@@ -17,9 +17,19 @@ Conventions frozen there and repeated here:
 * A date without an exit produces no daily row; nothing is interpolated.
 * Fees are not available on the tape, so no fee is invented here either.
 
+Utilisation is sampled at every event tick (every distinct entry or exit
+timestamp), not only at exits: ``sum(entry_cost_usd of open positions) /
+equity_t``.  Equity is flat across an entry tick (it is still the base plus the
+cumulative realised net of exits at or before that timestamp) and the open cost
+is the state after all events at the tick.  The time-weighted mean drops any
+interval whose equity is ``<= 0`` from both numerator and denominator, because
+the ratio is undefined there; the number of dropped intervals is reported as
+``intervals_skipped_nonpositive_equity``.
+
 Every function accepts an in-memory sequence of trade mappings with at least
-:data:`REQUIRED_TRADE_KEYS`.  A missing key or a non-finite net/cost raises
-``ValueError`` rather than silently emitting a plausible number.
+:data:`REQUIRED_TRADE_KEYS`.  A missing key, a non-finite net/cost or a
+non-integral timestamp raises ``ValueError`` rather than silently emitting a
+plausible number.
 """
 
 from __future__ import annotations
@@ -54,6 +64,34 @@ __all__ = [
 ]
 
 
+def _as_int(value: Any, *, field: str, position: int) -> int:
+    """Accept an integer or an integral float, never a truncation.
+
+    A float timestamp such as ``1767225600.5`` would silently lose its
+    fractional second and move an event; an integral float or an ``int`` is
+    exact.  Strings, bools and non-integral floats are rejected.
+    """
+
+    if isinstance(value, bool):
+        raise ValueError(
+            f"trade[{position}] {field} must be an integer nanosecond/seconds "
+            f"timestamp, got {value!r}"
+        )
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise ValueError(
+                f"trade[{position}] {field} must be an integer or an integral "
+                f"float, got {value!r}"
+            )
+        return int(value)
+    raise ValueError(
+        f"trade[{position}] {field} must be an integer or an integral float, "
+        f"got {type(value).__name__} {value!r}"
+    )
+
+
 def _validated(trades: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Return canonical trade dicts, validating the frozen input contract."""
 
@@ -78,8 +116,8 @@ def _validated(trades: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             {
                 "_pos": position,
                 "trade_index": trade["trade_index"],
-                "entry_ts": int(trade["entry_ts"]),
-                "exit_ts": int(trade["exit_ts"]),
+                "entry_ts": _as_int(trade["entry_ts"], field="entry_ts", position=position),
+                "exit_ts": _as_int(trade["exit_ts"], field="exit_ts", position=position),
                 "entry_cost_usd": cost,
                 "realized_net_usd": net,
                 "exit_kind": str(trade["exit_kind"]),
@@ -193,16 +231,36 @@ def drawdown_series(curve: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def utilisation_series(curve: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Open cost as a fraction of realised equity at every exit point."""
+def utilisation_series(
+    trades: Sequence[Mapping[str, Any]], *, base_usd: float
+) -> list[dict[str, Any]]:
+    """Open cost as a fraction of realised equity at every event tick.
 
+    Ticks are every distinct entry and exit timestamp, matching
+    :func:`concurrency_series`; equity is the base capital plus the cumulative
+    realised net of exits at or before the tick, so it is flat across entry-only
+    ticks.  An interval whose equity is non-positive yields ``None`` rather than
+    a fabricated ratio.
+    """
+
+    rows = _validated(trades)
+    concurrency = _concurrency(rows)
+    exit_events = sorted(
+        (int(row["exit_ts"]), float(row["realized_net_usd"])) for row in rows
+    )
     out: list[dict[str, Any]] = []
-    for point in curve:
-        equity = float(point["equity_usd"])
+    cumulative = 0.0
+    pointer = 0
+    for point in concurrency:
+        ts = int(point["ts"])
+        while pointer < len(exit_events) and exit_events[pointer][0] <= ts:
+            cumulative += exit_events[pointer][1]
+            pointer += 1
+        equity = float(base_usd) + cumulative
         open_cost = float(point["open_cost_usd"])
         out.append(
             {
-                "ts": int(point["ts"]),
+                "ts": ts,
                 "equity_usd": equity,
                 "open_cost_usd": open_cost,
                 "utilization": (open_cost / equity) if equity > 0.0 else None,
@@ -286,11 +344,16 @@ def _daily_row(date: str, start: float, end: float, n_exits: int) -> dict[str, A
 
 def _mean_utilization(
     rows: Sequence[Mapping[str, Any]], concurrency: Sequence[Mapping[str, Any]], base_usd: float
-) -> float | None:
-    """Duration-weighted mean utilisation over the concurrency event ticks."""
+) -> tuple[float | None, int]:
+    """Duration-weighted mean utilisation over the concurrency event ticks.
+
+    Returns the mean and the number of intervals dropped because equity was
+    ``<= 0`` (the ratio is undefined there).  Zero-length intervals are skipped
+    without being counted: they carry no duration, not a non-positive equity.
+    """
 
     if len(concurrency) < 2:
-        return None
+        return None, 0
     exits = sorted(
         (int(row["exit_ts"]), float(row["realized_net_usd"]))
         for row in rows
@@ -299,6 +362,7 @@ def _mean_utilization(
     total_duration = 0
     cumulative = 0.0
     pointer = 0
+    skipped_nonpositive_equity = 0
     for i in range(len(concurrency) - 1):
         ts = int(concurrency[i]["ts"])
         while pointer < len(exits) and exits[pointer][0] <= ts:
@@ -306,6 +370,7 @@ def _mean_utilization(
             pointer += 1
         equity = base_usd + cumulative
         if equity <= 0.0:
+            skipped_nonpositive_equity += 1
             continue
         duration = int(concurrency[i + 1]["ts"]) - ts
         if duration <= 0:
@@ -314,16 +379,17 @@ def _mean_utilization(
         weighted += utilization * duration
         total_duration += duration
     if total_duration == 0:
-        return None
-    return weighted / total_duration
+        return None, skipped_nonpositive_equity
+    return weighted / total_duration, skipped_nonpositive_equity
 
 
 def _summary(rows: Sequence[Mapping[str, Any]], base_usd: float) -> dict[str, Any]:
     curve = _equity_curve(rows, base_usd)
     concurrency = _concurrency(rows)
     drawdown = drawdown_series(curve)
-    utilisation = utilisation_series(curve)
+    utilisation = utilisation_series(rows, base_usd=base_usd)
     daily = daily_returns(curve)
+    twmu, skipped_nonpositive_equity = _mean_utilization(rows, concurrency, base_usd)
 
     total_net = math.fsum(float(row["realized_net_usd"]) for row in rows)
     max_drawdown_usd = max((row["drawdown_usd"] for row in drawdown), default=None)
@@ -349,7 +415,8 @@ def _summary(rows: Sequence[Mapping[str, Any]], base_usd: float) -> dict[str, An
         "max_drawdown_pct_peak": max(pct_peak_values, default=None),
         "peak_open_positions": peak_positions,
         "peak_utilization": max(utilization_values, default=None),
-        "time_weighted_mean_utilization": _mean_utilization(rows, concurrency, base_usd),
+        "time_weighted_mean_utilization": twmu,
+        "intervals_skipped_nonpositive_equity": skipped_nonpositive_equity,
         "n_daily_rows": len(daily),
     }
 
@@ -373,7 +440,7 @@ def build_report(
         "summary": _summary(rows, float(base_usd)),
         "equity_curve": curve,
         "drawdown": drawdown_series(curve),
-        "utilisation": utilisation_series(curve),
+        "utilisation": utilisation_series(rows, base_usd=float(base_usd)),
         "concurrency": _concurrency(rows),
         "daily_returns": daily_returns(curve),
     }

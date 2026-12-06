@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -45,6 +46,9 @@ from backend.data.versions import factor_data_version
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRATION = (
     ROOT / "docs" / "copy_trade_portfolio_preregistration_2026-12-06.json"
+)
+SIZING_REGISTRATION = (
+    ROOT / "docs" / "copy_trade_sizing_sltp_preregistration_2026-12-04.json"
 )
 DEFAULT_EVENT_FRAME = Path(config.TRADER_TAPE_EVENTS_PATH)
 DEFAULT_MEMBERSHIP = ROOT / "var" / "factors" / "walkforward_consistency.json"
@@ -121,6 +125,97 @@ class RunnerError(ValueError):
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
+
+
+def _file_sha256(path: Path) -> str:
+    """``sha256:<hex>`` over the file bytes, for a pinned input artifact."""
+
+    return "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def load_sizing_registration(path: Path) -> tuple[dict[str, Any], str]:
+    """Load the frozen sizing registration and pin the runner's sizing inputs.
+
+    The runner carries the sizing constants as module defaults for the pure
+    functions; this reads the registered document and fails closed if any
+    constant drifted from it.  The digest is over the file bytes and is
+    recorded in the artifact so a later reader can identify the exact pins.
+    """
+
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise RunnerError(f"cannot read sizing registration {path}: {error}") from error
+    try:
+        spec = json.loads(raw)
+    except ValueError as error:
+        raise RunnerError(
+            f"sizing registration {path} is not valid JSON: {error}"
+        ) from error
+    if not isinstance(spec, Mapping):
+        raise RunnerError(f"sizing registration {path} must be a JSON object")
+    sizing = spec.get("sizing")
+    if not isinstance(sizing, Mapping):
+        raise RunnerError(f"sizing registration {path} has no sizing block")
+    checks = (
+        ("fixed_stake_usd", FIXED_STAKE_USD),
+        ("fraction", FRACTION),
+        ("risk_fraction", RISK_FRACTION),
+    )
+    for key, pinned in checks:
+        try:
+            matches = float(sizing.get(key)) == pinned
+        except (TypeError, ValueError):
+            matches = False
+        if not matches:
+            raise RunnerError(
+                f"sizing registration sizing.{key} is {sizing.get(key)!r}, "
+                f"runner pins {pinned!r}"
+            )
+    baseline = spec.get("baseline")
+    if not isinstance(baseline, Mapping) or baseline.get("fill_model") != FILL_MODEL:
+        raise RunnerError(
+            f"sizing registration baseline.fill_model must be {FILL_MODEL!r}"
+        )
+    return (
+        {
+            "fixed_stake_usd": FIXED_STAKE_USD,
+            "fraction": FRACTION,
+            "risk_fraction": RISK_FRACTION,
+            "fill_model": FILL_MODEL,
+        },
+        _file_sha256(path),
+    )
+
+
+def read_membership_provenance(path: Path, *, factor_version: str) -> dict[str, Any]:
+    """Read the membership artifact's own data version and bytes digest.
+
+    ``prepare_cohorts`` consumes the membership file without checking its
+    version, so the runner does it here: a membership built from an older
+    factor version is a stale cohort definition and must not be silently
+    reported as current.  A missing or non-string ``data_version`` counts as
+    stale (fail closed).
+    """
+
+    path = Path(path)
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise RunnerError(f"cannot read membership {path}: {error}") from error
+    try:
+        payload = json.loads(raw)
+    except ValueError as error:
+        raise RunnerError(f"membership {path} is not valid JSON: {error}") from error
+    version = payload.get("data_version") if isinstance(payload, Mapping) else None
+    version_text = version if isinstance(version, str) and version else None
+    return {
+        "membership_path": _display_path(path),
+        "membership_data_version": version_text,
+        "membership_sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+        "membership_stale": version_text != factor_version,
+    }
 
 
 def load_registration(path: Path) -> tuple[dict[str, Any], str]:
@@ -460,7 +555,7 @@ def trade_frame(rows: Sequence[Mapping[str, Any]]) -> pl.DataFrame:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
-    path = Path(path)
+    path = _resolve_output(path, label="text output")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     temporary.write_text(text, encoding="utf-8")
@@ -481,6 +576,26 @@ def _display_path(path: Path) -> str:
         return candidate.name
 
 
+def _resolve_output(path: Path, *, label: str) -> Path:
+    """Resolve a generated-artifact path and require it under ``<repo>/var/``.
+
+    Every writer funnels through this guard: a run must never overwrite a
+    tracked document or anything outside the ignored ``var/`` tree.  The check
+    happens before a temporary file is created.
+    """
+
+    resolved = Path(path).resolve()
+    var_root = (ROOT / "var").resolve()
+    try:
+        resolved.relative_to(var_root)
+    except ValueError as error:
+        raise RunnerError(
+            f"{label} {path} resolves to {resolved}, outside {var_root}; "
+            "generated artifacts must be written under var/"
+        ) from error
+    return resolved
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     _atomic_write_text(
         path,
@@ -495,7 +610,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
-    path = Path(path)
+    path = _resolve_output(path, label="parquet output")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     frame.write_parquet(temporary)
@@ -544,6 +659,8 @@ def render_note(artifact: Mapping[str, Any]) -> str:
     generated = artifact["generated_from"]
     hash_token = str(artifact["registration_sha256"])
     data_version = str(generated["factor_data_version"])
+    membership_stale = bool(generated["membership_stale"])
+    sizing = generated["sizing"]
     lines: list[str] = [
         "# Copy-trade portfolio reporting (2026-12-06)",
         "",
@@ -556,9 +673,26 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         f"- Code version: `{generated['code_version']}`",
         f"- Event frame: `{generated['event_frame_path']}`",
         f"- Membership: `{generated['membership_path']}`",
+        f"- Membership data version: "
+        f"`{generated['membership_data_version']}` "
+        f"(file SHA-256 `{generated['membership_sha256']}`)",
+        "- Membership stale: "
+        + (
+            "**yes** — the membership artifact was built from an older factor "
+            "version; the cohort definition does not describe the current data. "
+            "Rebuild it with `uv run python scripts/walkforward_consistency.py` "
+            "before treating these cells as current."
+            if membership_stale
+            else "no — the membership data version equals the factor data version."
+        ),
         f"- Capital: {_usd(capital['base_usd'])} USD, realised only "
         f"(`{capital['basis']}`); open positions are "
         f"{'marked' if capital['open_positions_marked'] else 'never marked'}.",
+        f"- Sizing pins: fixed stake {_usd(sizing['fixed_stake_usd'])} USD, "
+        f"fraction {float(sizing['fraction']) * 100.0:.2f} % of bankroll, "
+        f"risk fraction {float(sizing['risk_fraction']) * 100.0:.2f} %, fill "
+        f"model `{sizing['fill_model']}` (registration SHA-256 "
+        f"`{generated['sizing_registration_sha256']}`).",
         f"- Matrix: delay {int(matrix['delay_seconds'])} s, profile "
         f"`{matrix['profile']}`, exit policy `{matrix['exit_policy']}`.",
         f"- Fees: `{artifact['fees']}`. The tape has no fee column, so every",
@@ -573,8 +707,15 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "- Max drawdown is measured against the base capital and against the",
         "  running peak equity, in USD and as a percentage of each denominator.",
         "- Utilisation is the summed entry cost of open positions divided by the",
-        "  realised equity at that exit point. The time-weighted mean weights",
-        "  each interval between event timestamps by its duration.",
+        "  realised equity at that same timestamp, sampled at every entry and",
+        "  exit event tick (not only at exits). Equity is flat across an entry",
+        "  tick; open cost is the state after all events at the tick. The",
+        "  time-weighted mean weights each interval between event timestamps by",
+        "  its duration.",
+        "- An interval whose equity is zero or negative is excluded from both",
+        "  the numerator and the denominator of the time-weighted mean, because",
+        "  the ratio is undefined there; the number of excluded intervals is",
+        "  reported as `intervals_skipped_nonpositive_equity`.",
         "- Concurrency counts open positions after all events at a timestamp",
         "  (exits are applied before entries when timestamps tie).",
         "- A daily row exists only for a UTC date with at least one exit; its",
@@ -620,6 +761,8 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                 f"| Peak utilisation | {_fraction_pct(summary['peak_utilization'])} |",
                 "| Time-weighted mean utilisation | "
                 f"{_fraction_pct(summary['time_weighted_mean_utilization'])} |",
+                "| Intervals skipped (equity <= 0) | "
+                f"{int(summary['intervals_skipped_nonpositive_equity'])} |",
                 f"| Peak concurrent positions | {int(summary['peak_open_positions'])} |",
                 f"| Daily rows (UTC dates with exits) | {int(summary['n_daily_rows'])} |",
                 f"| Best day return | {_pct(best)} |",
@@ -628,6 +771,17 @@ def render_note(artifact: Mapping[str, Any]) -> str:
             ]
         )
 
+    stale_lines = (
+        [
+            "- Membership stale: the membership artifact carries a data version",
+            "  older than the current factor data version, so the cohorts are",
+            "  not a point-in-time selection over the current data; the cells",
+            "  are flagged `membership_stale` and must be rebuilt before being",
+            "  read as current.",
+        ]
+        if membership_stale
+        else []
+    )
     lines.extend(
         [
             "## Limitations",
@@ -640,16 +794,17 @@ def render_note(artifact: Mapping[str, Any]) -> str:
             "  before fees.",
             "- Daily rows cover dates with exits only; a date without an exit has",
             "  no row and no return.",
+            *stale_lines,
             "- Cohort B is a "
             + COHORT_B_LABEL
             + " and is never pooled with cohort A.",
-            "- Metrics are exit-point observations of a historical simulation;",
-            "  they are not a forecast and not a recommendation.",
+            "- Metrics are exit-point and event-tick observations of a historical",
+            "  simulation; they are not a forecast and not a recommendation.",
             "",
             "## Reproduce",
             "",
             "```bash",
-            "uv run python scripts/copy_trade_portfolio.py",
+            "uv run python scripts/copy_trade_portfolio.py --allow-stale-membership",
             "uv run python scripts/copy_trade_portfolio.py --note-only",
             "uv run pytest tests/data/test_copy_trade_portfolio_runner.py -q",
             "```",
@@ -682,10 +837,10 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--sizing",
         action="append",
-        choices=EVALUABLE_SIZING_MODES,
+        choices=SIZING_MODES,
         dest="sizing",
-        metavar="fixed_stake|fixed_fraction",
-        help="evaluable sizing mode; repeatable, default both",
+        metavar="fixed_stake|fixed_fraction|risk_to_stop",
+        help="sizing mode; repeatable, default all (risk_to_stop is not_applicable)",
     )
     parser.add_argument(
         "--event-frame", type=Path, default=DEFAULT_EVENT_FRAME
@@ -694,6 +849,15 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--trades-output", type=Path, default=DEFAULT_TRADES)
     parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
+    parser.add_argument(
+        "--allow-stale-membership",
+        action="store_true",
+        help=(
+            "report even when the membership artifact's data_version differs "
+            "from the current factor data version; the artifact and note record "
+            "membership_stale=true"
+        ),
+    )
     parser.add_argument(
         "--note-only",
         action="store_true",
@@ -716,7 +880,30 @@ def write_trades(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
+    # Guard every output before reading data or simulating: a rejected path
+    # must fail before any temporary file exists.
+    for path, label in (
+        (args.output, "artifact output"),
+        (args.trades_output, "trades output"),
+        (args.note, "note output"),
+    ):
+        _resolve_output(path, label=label)
+
     spec, digest = load_registration(DEFAULT_REGISTRATION)
+    sizing, sizing_sha = load_sizing_registration(SIZING_REGISTRATION)
+    factor_version = factor_data_version()
+    membership = read_membership_provenance(
+        args.membership, factor_version=factor_version
+    )
+    if membership["membership_stale"] and not args.allow_stale_membership:
+        raise RunnerError(
+            "membership "
+            f"{membership['membership_path']} carries data_version "
+            f"{membership['membership_data_version']!r} but the current factor "
+            f"data version is {factor_version!r}; rebuild it with "
+            "`uv run python scripts/walkforward_consistency.py`, or pass "
+            "--allow-stale-membership to report it with membership_stale=true"
+        )
     cohorts_selected = _selected(args.cohorts, COHORTS)
     modes_selected = _selected(args.sizing, SIZING_MODES)
 
@@ -754,10 +941,12 @@ def run(args: argparse.Namespace) -> int:
         rows_by_cell=rows_by_cell,
         generated_from={
             "code_version": code_version(),
-            "factor_data_version": factor_data_version(),
+            "factor_data_version": factor_version,
             "event_frame_path": _display_path(args.event_frame),
-            "membership_path": _display_path(args.membership),
             "registration_sha256": digest,
+            "sizing": sizing,
+            "sizing_registration_sha256": sizing_sha,
+            **membership,
         },
     )
     payload = _clean(artifact)
@@ -777,6 +966,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def note_only(args: argparse.Namespace) -> int:
+    _resolve_output(args.note, label="note output")
     try:
         artifact = json.loads(Path(args.output).read_text(encoding="utf-8"))
     except OSError as error:
@@ -801,7 +991,12 @@ def note_only(args: argparse.Namespace) -> int:
         "factor_data_version",
         "event_frame_path",
         "membership_path",
+        "membership_data_version",
+        "membership_sha256",
+        "membership_stale",
         "registration_sha256",
+        "sizing",
+        "sizing_registration_sha256",
     )
     if not isinstance(generated, Mapping) or any(
         key not in generated for key in required

@@ -25,6 +25,17 @@
         "tests/data/test_copy_trade_portfolio.py",
         "tests/data/test_copy_trade_portfolio_runner.py"
       ]
+    },
+    "entry-filter-grid": {
+      "owns": [
+        "backend/data/copy_trade/entry_filter_grid.py",
+        "scripts/copy_trade_entry_filter_grid.py",
+        "docs/copy_trade_entry_filter_grid_preregistration_2026-12-06.json",
+        "docs/COPY_TRADE_ENTRY_FILTER_GRID_PREREGISTRATION_2026-12-06.md"
+      ],
+      "tests": [
+        "tests/data/test_copy_trade_entry_filter_grid.py"
+      ]
     }
   }
 }

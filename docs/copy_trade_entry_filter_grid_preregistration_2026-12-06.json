@@ -1,0 +1,110 @@
+{
+  "schema": "copy_trade_entry_filter_grid_preregistration_v1",
+  "id": "copy-trade-entry-filter-grid-2026-12-06",
+  "created_utc": "2026-12-06",
+  "status": "frozen",
+  "purpose": "Stage 3 follow-up: grid-wide multiplicity correction over the 42-cell entry-filter matrix and a condition-level holdout replication of the two primary survivors. Diagnostic only; no profitability, significance, effectiveness or tradeability claim.",
+  "inputs": {
+    "stage3_registration": "docs/copy_trade_entry_filter_preregistration_2026-12-06.json",
+    "stage3_registration_sha256": "sha256:be0d9f5d9055c06df03db7f13ce1e41e83ebf56c3eb2f6b05db8928d5a6d5ae3",
+    "stage3_artifact": "var/factors/copy_trade_entry_filters.json",
+    "stage3_artifact_schema": "copy_trade_entry_filters_v1",
+    "stage3_artifact_sha256": "sha256:6080bf48ed194489dd7a04c3fdac8425f2b4142b159eb2be1768333ecc006a1c",
+    "stage1_trades": "var/factors/copy_trade_entry_attribution_trades.parquet",
+    "stage1_trades_sha256": "sha256:d6802c4534402643ae634275085141102fec307c412add9adc359d90ae4f5ba1",
+    "stage1_trades_rows": 85057,
+    "factor_data_version": "sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2"
+  },
+  "correction": {
+    "alpha": 0.05,
+    "primary": {
+      "id": "grid_all_spec_tests",
+      "unit": "one spec-level paired-month p-value",
+      "members": "every spec of every cell in the Stage 3 artifact",
+      "expected_size": 231,
+      "method": "holm"
+    },
+    "secondary": {
+      "id": "grid_cell_minima",
+      "unit": "the minimum p_raw within each Stage 3 cell",
+      "expected_size": 42,
+      "method": "holm"
+    },
+    "descriptive_fdr": {
+      "id": "grid_all_spec_tests_bh",
+      "members": "the same 231 tests as the primary family",
+      "method": "bh",
+      "q": 0.05,
+      "role": "descriptive_only"
+    }
+  },
+  "survivor_rule": {
+    "source": "Stage 3 artifact",
+    "mode": "expanding",
+    "column": "p_adj",
+    "threshold": 0.05,
+    "expected": [
+      {
+        "cohort": "A",
+        "delay_s": 10,
+        "family": "price_band",
+        "mode": "expanding",
+        "label": "p000_010"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 10,
+        "family": "price_band",
+        "mode": "expanding",
+        "label": "p090_100"
+      }
+    ]
+  },
+  "replication": {
+    "unit": "condition_id",
+    "split": {
+      "rule": "sha256(condition_id utf-8)[0:2] interpreted as one hex byte; < 128 selection, >= 128 holdout",
+      "selection_label": "selection",
+      "holdout_label": "holdout"
+    },
+    "cells": [
+      {
+        "cohort": "A",
+        "delay_s": 10,
+        "family": "price_band",
+        "mode": "expanding",
+        "labels": [
+          "p000_010",
+          "p090_100"
+        ]
+      }
+    ],
+    "test": {
+      "method": "run_matrix",
+      "paired": "newey_west_lag_0",
+      "baseline": "all_rows_same_cohort_delay_half",
+      "min_selection_trades": 10,
+      "bootstrap": {
+        "n_boot": 1000,
+        "seed": 0,
+        "alpha": 0.05
+      }
+    },
+    "outcome_rule": {
+      "min_paired_months": 2,
+      "replicated": "same sign as the full-sample paired mean and holdout within-cell Holm p_adj < 0.05",
+      "sign_only": "same sign and holdout within-cell Holm p_adj >= 0.05",
+      "not_replicated": "opposite sign",
+      "not_evaluable": "fewer than 2 paired months"
+    }
+  },
+  "fees": "null_not_available",
+  "forbidden_claims": [
+    "profitable",
+    "significant",
+    "effective",
+    "works",
+    "tradeable",
+    "should be traded"
+  ]
+}

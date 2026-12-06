@@ -1,0 +1,123 @@
+{
+  "created_utc": "2026-12-06",
+  "estimation": {
+    "bootstrap": {
+      "alpha": 0.05,
+      "delay_seconds": 30,
+      "n_boot": 1000,
+      "seed": 0
+    },
+    "cluster": "condition_id",
+    "cohort_modes": {
+      "A": [
+        "expanding",
+        "full_sample"
+      ],
+      "B": [
+        "full_sample"
+      ]
+    },
+    "delays_seconds": [
+      0,
+      1,
+      5,
+      10,
+      15,
+      20,
+      30
+    ],
+    "min_selection_trades": 10,
+    "modes": [
+      "expanding",
+      "full_sample"
+    ],
+    "multiplicity": {
+      "family": "family_x_cohort_x_delay",
+      "method": "holm"
+    },
+    "paired_test": {
+      "baseline": "all_rows_same_cohort_delay_month",
+      "lag": 0,
+      "method": "newey_west_paired_t"
+    },
+    "primary_mode": "expanding",
+    "selection_rule": "prior_expanding_net_positive"
+  },
+  "families": {
+    "price_band": {
+      "bands": [
+        {
+          "high": 0.1,
+          "label": "p000_010",
+          "low": 0.0
+        },
+        {
+          "high": 0.25,
+          "label": "p010_025",
+          "low": 0.1
+        },
+        {
+          "high": 0.5,
+          "label": "p025_050",
+          "low": 0.25
+        },
+        {
+          "high": 0.75,
+          "label": "p050_075",
+          "low": 0.5
+        },
+        {
+          "high": 0.9,
+          "label": "p075_090",
+          "low": 0.75
+        },
+        {
+          "high": 1.0,
+          "label": "p090_100",
+          "low": 0.9
+        }
+      ],
+      "field": "signal_price"
+    },
+    "wallet_roi": {
+      "bands": [
+        {
+          "high": -0.2,
+          "label": "roi_le_m20",
+          "low": null
+        },
+        {
+          "high": 0.0,
+          "label": "roi_m20_000",
+          "low": -0.2
+        },
+        {
+          "high": 0.2,
+          "label": "roi_000_020",
+          "low": 0.0
+        },
+        {
+          "high": 0.5,
+          "label": "roi_020_050",
+          "low": 0.2
+        },
+        {
+          "high": null,
+          "label": "roi_gt_050",
+          "low": 0.5
+        }
+      ],
+      "field": "wallet_settlement_roi"
+    }
+  },
+  "fees": "null_not_available",
+  "missing_data_policy": {
+    "insufficient_history": "exclude",
+    "unknown_feature": "exclude",
+    "unresolved_outcome": "counted_not_zeroed"
+  },
+  "purpose": "Stage 3 diagnostic: pre-signal entry filters tested one at a time; no profitability claim.",
+  "schema": "copy_trade_entry_filter_preregistration_v1",
+  "status": "frozen",
+  "value_column": "net_pnl_excl_fees_usd"
+}

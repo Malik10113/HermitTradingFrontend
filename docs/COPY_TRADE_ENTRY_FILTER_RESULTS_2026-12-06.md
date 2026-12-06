@@ -75,7 +75,7 @@ no chronological dimension. Only `full_sample` is registered for cohort B; reque
   artifact's `source` as `stage1_factor_data_version` and `current_factor_data_version`.
 - 42 matrix cells written (2 families × {A: 2 modes, B: 1 mode} × 7 delays).
 - Two full runs produced byte-identical artifacts:
-  `copy_trade_entry_filters.json` → `312f950225ada22ce5b2fdf5ad55dc3cc2e88aa2bdf9dfb64bd8522a034d727b`,
+  `copy_trade_entry_filters.json` → `6080bf48ed194489dd7a04c3fdac8425f2b4142b159eb2be1768333ecc006a1c`,
   `copy_trade_entry_filters_note.md` → `6a6707990bcf8cb3bd37861b7b61fcad330b9d53ddb60b255f67169722a93e14`.
   The full run takes about 11 s.
 - P-values are stored at ten decimal places, so a small p is not silently rounded to `0.0`;
@@ -379,7 +379,7 @@ scripts/test_domains.sh --domain data --fast
 ```
 
 The full run takes about 11 s on the current tape. Artifact SHA-256:
-`312f950225ada22ce5b2fdf5ad55dc3cc2e88aa2bdf9dfb64bd8522a034d727b`; note SHA-256:
+`6080bf48ed194489dd7a04c3fdac8425f2b4142b159eb2be1768333ecc006a1c`; note SHA-256:
 `6a6707990bcf8cb3bd37861b7b61fcad330b9d53ddb60b255f67169722a93e14`;
 trade rows `sha256:d6802c4534402643ae634275085141102fec307c412add9adc359d90ae4f5ba1`;
 Stage 1 and current factor data version

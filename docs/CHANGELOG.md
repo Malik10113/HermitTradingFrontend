@@ -75,9 +75,8 @@ measured. Keep entries short enough to scan; link the commit or PR.
   `0.50 <= p < 0.75` is negative at every delay. Deterministic artifacts:
   `copy_trade_entry_filters.json`
   `6080bf48ed194489dd7a04c3fdac8425f2b4142b159eb2be1768333ecc006a1c`, note
-  `6a6707990bcf8cb3bd37861b7b61fcad330b9d53ddb60b255f67169722a93e14` at `f42908f`; the results
-  doc quotes `312f9502…` from the fix commit `7a98020` because `generated_from.code_version` is
-  part of the artifact bytes, with identical cells. Commits `6d613ff`, `73e3acd`, `5c38d12`,
+  `6a6707990bcf8cb3bd37861b7b61fcad330b9d53ddb60b255f67169722a93e14` at `f42908f`; the artifact
+  is deterministic and the results doc quotes this master-rerun hash. Commits `6d613ff`, `73e3acd`, `5c38d12`,
   `1016c94`, `7a98020`.
 
 ---

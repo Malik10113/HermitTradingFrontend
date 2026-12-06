@@ -81,9 +81,9 @@ Runs and artifacts:
   records `membership_stale: true` and the run used
   `--allow-stale-membership`.
 - Artifact bytes include `generated_from.code_version`, so a rerun on a
-  different commit stamps a different hash even when the cells are unchanged.
-  The Stage 3 results doc quotes the artifact observed at `7a98020`
-  (`312f9502…`); the master rerun at `f42908f` is `6080bf48…`.
+  different commit stamps a different hash even when the cells are unchanged;
+  reruns from the same commit are byte-identical. The Stage 3 results doc now
+  quotes the master rerun at `f42908f` (`6080bf48…`).
 
 Findings:
 

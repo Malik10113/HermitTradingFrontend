@@ -1,0 +1,116 @@
+{
+  "schema": "copy_trade_stop_policy_preregistration_v2",
+  "id": "copy-trade-stop-policy-v2-2026-12-06",
+  "created_utc": "2026-12-06",
+  "status": "frozen",
+  "supersedes": {
+    "study": "copy-trade-stop-policy-2026-12-06",
+    "registration": "docs/copy_trade_stop_policy_preregistration_2026-12-06.json",
+    "registration_sha256": "sha256:5b227e52543cf9869b737456a1e937e8565bbc0c8b3b21b07ef1fc572aa46154",
+    "scope": "adds a risk_to_stop sizing arm and the full stop/take handoff metric set; does not edit or rerun the frozen v1 artifact"
+  },
+  "purpose": "Stage 5b diagnostic: stop-only exit policies with fixed-stake and risk_to_stop sizing, reported with the full stop/take handoff metric set on common entries. Not a profitability, effectiveness or tradeability claim.",
+  "inputs": {
+    "event_frame": "var/factors/trader_tape_events.parquet",
+    "membership": "var/factors/walkforward_consistency.json",
+    "membership_data_version": "sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a",
+    "factor_data_version": "sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2"
+  },
+  "execution": {
+    "profile": "conservative",
+    "fill_model": "first_fill_past",
+    "take_bps": null,
+    "position_policy": "permanent",
+    "base_capital_usd": 100000.0,
+    "fixed_stake_usd": 1000.0,
+    "risk_fraction": 0.005,
+    "caps": {
+      "max_position_fraction": 0.05,
+      "signal_notional_fraction": 0.05,
+      "token_usd": 5000.0,
+      "market_usd": 10000.0,
+      "total_open_cost_usd": 50000.0,
+      "max_concurrent_positions": 100
+    },
+    "stops_are_fixed_at_entry_vwap": true,
+    "no_trailing_stop": true,
+    "no_partial_stop": true
+  },
+  "policies": [
+    {"id": "fixed_first_sell_none", "sizing_mode": "fixed_stake", "wallet_exit_policy": "first_sell", "stop_bps": null},
+    {"id": "fixed_first_sell_stop_500", "sizing_mode": "fixed_stake", "wallet_exit_policy": "first_sell", "stop_bps": 500},
+    {"id": "fixed_first_sell_stop_1000", "sizing_mode": "fixed_stake", "wallet_exit_policy": "first_sell", "stop_bps": 1000},
+    {"id": "fixed_first_sell_stop_2000", "sizing_mode": "fixed_stake", "wallet_exit_policy": "first_sell", "stop_bps": 2000},
+    {"id": "fixed_hold_none", "sizing_mode": "fixed_stake", "wallet_exit_policy": "hold_to_settlement", "stop_bps": null},
+    {"id": "fixed_hold_stop_500", "sizing_mode": "fixed_stake", "wallet_exit_policy": "hold_to_settlement", "stop_bps": 500},
+    {"id": "fixed_hold_stop_1000", "sizing_mode": "fixed_stake", "wallet_exit_policy": "hold_to_settlement", "stop_bps": 1000},
+    {"id": "fixed_hold_stop_2000", "sizing_mode": "fixed_stake", "wallet_exit_policy": "hold_to_settlement", "stop_bps": 2000},
+    {"id": "risk_first_sell_stop_500", "sizing_mode": "risk_to_stop", "wallet_exit_policy": "first_sell", "stop_bps": 500},
+    {"id": "risk_first_sell_stop_1000", "sizing_mode": "risk_to_stop", "wallet_exit_policy": "first_sell", "stop_bps": 1000},
+    {"id": "risk_first_sell_stop_2000", "sizing_mode": "risk_to_stop", "wallet_exit_policy": "first_sell", "stop_bps": 2000},
+    {"id": "risk_hold_stop_500", "sizing_mode": "risk_to_stop", "wallet_exit_policy": "hold_to_settlement", "stop_bps": 500},
+    {"id": "risk_hold_stop_1000", "sizing_mode": "risk_to_stop", "wallet_exit_policy": "hold_to_settlement", "stop_bps": 1000},
+    {"id": "risk_hold_stop_2000", "sizing_mode": "risk_to_stop", "wallet_exit_policy": "hold_to_settlement", "stop_bps": 2000}
+  ],
+  "delays_seconds": [10, 30],
+  "cohorts": {
+    "A": {"role": "primary", "label": "Experiment C consistency cohort (point-in-time)"},
+    "B": {"role": "descriptive", "label": "hindsight set, not a tradeable selector"}
+  },
+  "comparison": {
+    "basis": "common_entry_intersection",
+    "common_set": "signals entered by every one of the 14 policies at the same cohort and delay",
+    "portfolio_metrics_on": "common entries only",
+    "primary_contrast": "risk_to_stop vs fixed_stake at the same anchor and stop; each stop vs no stop within fixed_stake",
+    "multiplicity": "none: descriptive contrast, no hypothesis test"
+  },
+  "metrics": [
+    "n",
+    "gross_pnl_usd",
+    "slippage_usd",
+    "fees_usd_null",
+    "net_pnl_excl_fees_usd",
+    "roi",
+    "cost_bps",
+    "turnover",
+    "exit_reason_counts",
+    "stop_hit_rate",
+    "take_hit_rate",
+    "unresolved",
+    "average_holding_seconds",
+    "median_holding_seconds",
+    "mfe_usd_mean",
+    "mae_usd_mean",
+    "average_position_usd",
+    "median_position_usd",
+    "average_position_pct_bankroll",
+    "average_risk_usd",
+    "cap_reasons",
+    "final_equity_usd",
+    "total_return_pct",
+    "max_drawdown_usd",
+    "max_drawdown_pct_base",
+    "max_drawdown_pct_peak",
+    "peak_utilization",
+    "time_weighted_mean_utilization",
+    "peak_open_positions",
+    "n_daily_rows",
+    "top_wallet_abs_share",
+    "top_month_abs_share",
+    "monthly_path"
+  ],
+  "fees": "null_not_available",
+  "missing_data_policy": {
+    "unresolved_outcome": "counted_not_zeroed",
+    "risk_without_stop": "invalid_risk_excluded",
+    "no_signal_time_holding": "not_applicable_for_these_policies"
+  },
+  "forbidden_claims": [
+    "profitable",
+    "significant",
+    "effective",
+    "works",
+    "tradeable",
+    "should be traded"
+  ]
+}

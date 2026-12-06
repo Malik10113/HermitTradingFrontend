@@ -123,3 +123,12 @@ The runner pins the registration hash, the membership data version and the
 factor data version; it fails closed before reading cohorts on a mismatch. The
 note is rendered from the artifact only; `--note-only` rejects a foreign
 registration digest or an incomplete artifact.
+
+## v2 follow-up
+
+`docs/COPY_TRADE_STOP_POLICY_V2_RESULTS_2026-12-06.md` adds the `risk_to_stop`
+sizing arm and the full stop/take handoff metric set under a new registration.
+The risk arm is mostly neutralised by the frozen 5 % signal-notional cap
+(average position ~19 USD, average realised risk ~1 USD, not 500 USD); where it
+differs it usually increases the loss. The fixed-stake stop results above are
+reproduced.

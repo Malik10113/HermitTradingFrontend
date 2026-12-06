@@ -16,6 +16,29 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-06  Stop-only v2: risk-to-stop sizing and the full metric set
+
+- **Changed:** added the frozen v2 registration
+  `docs/copy_trade_stop_policy_v2_preregistration_2026-12-06.json`
+  (`sha256:8ad0dcdf…dda6`), extended `backend/data/copy_trade/stop_policy.py` with
+  `risk_to_stop` sizing and the stop/take handoff §7 metrics,
+  `scripts/copy_trade_stop_policy_v2.py`, `tests/data/test_copy_trade_stop_policy_v2.py`,
+  the v2 registration note and `docs/COPY_TRADE_STOP_POLICY_V2_RESULTS_2026-12-06.md`.
+  v1 stays frozen and is not rerun; v2 supersedes its scope only.
+- **Why:** v1 ran fixed stake only and reported a narrower metric set. The handoff requires
+  risk-to-stop sizing and gross/slippage/ROI/cost bps/turnover/holding/MFE-MAE/position/risk/
+  concentration/monthly-path reporting before the stop study is complete.
+- **Measured:** 14 policies x 2 delays x 2 cohorts, exit 0; artifact and note byte-identical on
+  rerun. The risk arm is mostly neutralised by the frozen 5 % signal-notional cap: average
+  position ~19.19 USD and average risk ~0.96 USD, not 500 USD. At 30 s risk vs fixed same stop:
+  +101.53 USD net at 5 %, −280.38 at 10 %, −280.36 at 20 %; at 10 s the risk arm is materially
+  worse (first_sell 5 % −9,461.50 vs −7,563.24 fixed). Fixed-stake stops reproduce v1. Full
+  metrics: cost bps 26.6 no-stop → 34–36 with stops; turnover 1.70×; mean holding 20.5 h;
+  top wallet share 25.87 %, top month 28.99 %.
+- **Notes:** descriptive common-entry contrast, no hypothesis test, fees null, realised equity
+  only, Cohort B hindsight-only. Artifact `90539f89…82a1`, note `29c64073…ee31`;
+  `--group stop-policy` 16 passed.
+
 ## 2026-12-06  Copy-trade stop-only policies with portfolio drawdown
 
 - **Changed:** added the frozen registration

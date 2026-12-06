@@ -6,16 +6,23 @@ no claim of gain and is not a recommendation. No order was placed, no venue
 credential was used and no fund moved.
 
 Artifact: `var/factors/copy_trade_portfolio.json` (12 MB, SHA-256
-`da0e5af70f379d0cfb48b72fc212fbf8bb94c08ebf749f9940837576a22f9bba`).
+`a046a265b8c137809a52bd9bed3a5ea1fd0e1f68988fcc4cd39e874bacd90b68`).
 Per-trade rows: `var/factors/copy_trade_portfolio_trades.parquet` (24,368 rows).
-Note: `var/factors/copy_trade_portfolio_note.md`. Both are generated and
-untracked; a rerun of the same command reproduced all three byte-for-byte.
+Note: `var/factors/copy_trade_portfolio_note.md`. All three are generated and
+untracked; two consecutive reruns of the same command reproduced them
+byte-for-byte.
 
 ## Frozen matrix
 
 - Registration: `docs/copy_trade_portfolio_preregistration_2026-12-06.json`,
   canonical SHA-256
   `sha256:7bb227c61090661c9dc8453a562bc7c5117f9a170f8266253df99db844531c2d`.
+- Data version:
+  `sha256:0016d9222cd1486a375641514cb6ce1b5e829028a5355ba4b6c1d5a1272c7315`
+  (hashed factor inputs). Code version:
+  `388359bb0280af6dd05872b435e4e6ec6273c721`. Event frame:
+  `var/factors/trader_tape_events.parquet`; membership:
+  `var/factors/walkforward_consistency.json`.
 - Cohorts: A (point-in-time consistency cohort) and B (hindsight set, not a
   tradeable selector; never pooled with A).
 - Delay: 30 s. Execution profile: `frictionless`. Exit policy: `first_sell`
@@ -149,15 +156,17 @@ scripts/test_domains.sh --domain data --fast
 ```
 
 The runner verifies the registration hash against the pinned value in the
-script, writes the artifact and trade parquet atomically, and renders the note
-from the artifact only. `--note-only` rejects an artifact whose registration
-digest differs from the pinned value.
+script, stamps the artifact with a `generated_from` block (code version, factor
+data version, event-frame and membership paths, registration digest), writes the
+artifact and trade parquet atomically, and renders the note from the artifact
+only. `--note-only` rejects an artifact whose registration digest differs from
+the pinned value or whose provenance block is incomplete.
 
 Observed hashes of this run (identical on a rerun):
 
-- `copy_trade_portfolio.json`: `da0e5af70f379d0cfb48b72fc212fbf8bb94c08ebf749f9940837576a22f9bba`
+- `copy_trade_portfolio.json`: `a046a265b8c137809a52bd9bed3a5ea1fd0e1f68988fcc4cd39e874bacd90b68`
 - `copy_trade_portfolio_trades.parquet`: `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`
-- `copy_trade_portfolio_note.md`: `cc61a400d5cbd8d25d81633f38bd4f121974478c6d65475e415056c677821f6a`
+- `copy_trade_portfolio_note.md`: `d8b16b4f180592b44f6dc61de6d64f6a832a212c067e17e27f2b8ab44b2487dd`
 
 ## Limitations
 

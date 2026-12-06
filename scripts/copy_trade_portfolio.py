@@ -40,6 +40,7 @@ from backend import config
 from backend.data.copy_trade import portfolio, sltp
 from backend.data.copy_trade.sltp_contracts import ExitSpec, SizingSpec
 from backend.data.factors.preregistration import preregistration_hash
+from backend.data.versions import factor_data_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRATION = (
@@ -344,6 +345,7 @@ def build_artifact(
     cohorts: Sequence[str],
     sizing_modes: Sequence[str],
     rows_by_cell: Mapping[tuple[str, str], Sequence[Mapping[str, Any]]],
+    generated_from: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Assemble the canonical artifact from the resolved cell trades."""
 
@@ -388,6 +390,7 @@ def build_artifact(
     return {
         "schema": ARTIFACT_SCHEMA,
         "registration_sha256": str(registration_sha256),
+        "generated_from": dict(generated_from),
         "capital": {
             "base_usd": base_usd,
             "basis": str(capital["basis"]),
@@ -464,6 +467,20 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.replace(temporary, path)
 
 
+def code_version() -> str:
+    """Git SHA of the running checkout, or ``"unknown"`` outside a repo."""
+
+    return config.code_version()
+
+
+def _display_path(path: Path) -> str:
+    candidate = Path(path)
+    try:
+        return candidate.relative_to(ROOT).as_posix()
+    except ValueError:
+        return candidate.name
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     _atomic_write_text(
         path,
@@ -524,7 +541,9 @@ def render_note(artifact: Mapping[str, Any]) -> str:
 
     capital = artifact["capital"]
     matrix = artifact["matrix"]
+    generated = artifact["generated_from"]
     hash_token = str(artifact["registration_sha256"])
+    data_version = str(generated["factor_data_version"])
     lines: list[str] = [
         "# Copy-trade portfolio reporting (2026-12-06)",
         "",
@@ -533,6 +552,10 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "> venue credential was used and no fund moved.",
         "",
         f"- Registration SHA-256 (canonical identity): `{hash_token}`",
+        f"- Data version: `{data_version}` (SHA-256 over the factor inputs)",
+        f"- Code version: `{generated['code_version']}`",
+        f"- Event frame: `{generated['event_frame_path']}`",
+        f"- Membership: `{generated['membership_path']}`",
         f"- Capital: {_usd(capital['base_usd'])} USD, realised only "
         f"(`{capital['basis']}`); open positions are "
         f"{'marked' if capital['open_positions_marked'] else 'never marked'}.",
@@ -729,6 +752,13 @@ def run(args: argparse.Namespace) -> int:
         cohorts=cohorts_selected,
         sizing_modes=modes_selected,
         rows_by_cell=rows_by_cell,
+        generated_from={
+            "code_version": code_version(),
+            "factor_data_version": factor_data_version(),
+            "event_frame_path": _display_path(args.event_frame),
+            "membership_path": _display_path(args.membership),
+            "registration_sha256": digest,
+        },
     )
     payload = _clean(artifact)
     _atomic_write_json(args.output, payload)
@@ -764,6 +794,21 @@ def note_only(args: argparse.Namespace) -> int:
         raise RunnerError(
             f"artifact {args.output} carries registration digest {digest!r} "
             f"!= frozen {FROZEN_REGISTRATION_SHA256}; refusing to render a note"
+        )
+    generated = artifact.get("generated_from")
+    required = (
+        "code_version",
+        "factor_data_version",
+        "event_frame_path",
+        "membership_path",
+        "registration_sha256",
+    )
+    if not isinstance(generated, Mapping) or any(
+        key not in generated for key in required
+    ):
+        raise RunnerError(
+            f"artifact {args.output} has no complete generated_from provenance "
+            f"block ({', '.join(required)}); refusing to render a note"
         )
     _atomic_write_text(args.note, render_note(artifact))
     return 0

@@ -52,6 +52,19 @@ def script():
     return _load_script()
 
 
+@pytest.fixture(autouse=True)
+def _stub_factor_data_version(script, monkeypatch):
+    """Never hash real factor inputs from an offline test.
+
+    Every runner test sees a stable current factor version; the mismatch test
+    overrides it with a different value.
+    """
+
+    monkeypatch.setattr(
+        script, "factor_data_version", lambda: "sha256:" + "ab" * 32
+    )
+
+
 def _rows() -> list[dict]:
     rows: list[dict] = []
     for cohort, months in (("A", ("2026-01", "2026-02")), ("B", ("all",))):
@@ -175,6 +188,20 @@ def test_frozen_stage3_registration_hash_mismatch_fails_closed(
     assert not inputs["output"].exists()
 
 
+def test_stage1_data_version_mismatch_fails_closed(
+    script, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(script, "factor_data_version", lambda: "sha256:" + "cd" * 32)
+    inputs = _stage1_inputs(tmp_path)
+    code = script.main(_args(inputs, "--cohort", "A", "--delay", "30"))
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "current factor data version" in captured.err
+    assert REGENERATE in captured.err
+    assert not inputs["output"].exists()
+    assert not inputs["note"].exists()
+
+
 def test_stage1_row_count_mismatch_fails_closed(script, tmp_path, capsys):
     inputs = _stage1_inputs(tmp_path)
     artifact = json.loads(inputs["stage1"].read_text(encoding="utf-8"))
@@ -280,7 +307,8 @@ def test_two_runs_are_byte_identical(script, tmp_path, capsys):
     assert artifact["schema"] == "copy_trade_entry_filters_v1"
     assert artifact["fees"] == "null_not_available"
     assert artifact["registration_sha256"].startswith("sha256:")
-    assert artifact["source"]["data_version"] == "sha256:" + "ab" * 32
+    assert artifact["source"]["stage1_factor_data_version"] == "sha256:" + "ab" * 32
+    assert artifact["source"]["current_factor_data_version"] == "sha256:" + "ab" * 32
     assert artifact["source"]["stage1_registration_sha256"].startswith("sha256:")
     assert set(artifact["generated_from"]) == {"code_version", "python", "polars"}
     cells = artifact["cells"]
@@ -309,7 +337,8 @@ def test_note_is_rendered_from_the_artifact_only(script, tmp_path, capsys):
 
     assert note.count(artifact["registration_sha256"]) == 1
     assert artifact["source"]["stage1_registration_sha256"] not in note
-    assert artifact["source"]["data_version"] in note
+    assert artifact["source"]["stage1_factor_data_version"] in note
+    assert artifact["source"]["current_factor_data_version"] in note
     assert artifact["source"]["trades_sha256"] in note
     assert "Paired p (Holm)" in note
     assert "null_not_available" in note
@@ -334,6 +363,32 @@ def test_note_is_rendered_from_the_artifact_only(script, tmp_path, capsys):
     inputs["stage1"].unlink()
     assert script.main(_args(inputs, "--note-only")) == 0
     assert inputs["note"].read_text(encoding="utf-8") == note
+
+
+def test_note_prints_n_a_for_an_unresolved_baseline(script, tmp_path):
+    inputs = _stage1_inputs(tmp_path)
+    unresolved = [
+        {
+            **row,
+            "exit_kind": "unresolved",
+            "holding_seconds": None,
+            "net_pnl_excl_fees_usd": None,
+        }
+        for row in _rows()
+    ]
+    pl.DataFrame(unresolved, schema=ROW_SCHEMA).write_parquet(inputs["trades"])
+
+    assert script.main(_args(inputs, "--cohort", "A", "--delay", "30")) == 0
+    artifact = json.loads(inputs["output"].read_text(encoding="utf-8"))
+    anchor = next(
+        cell
+        for cell in artifact["cells"]
+        if cell["cohort"] == "A" and cell["mode"] == "full_sample"
+    )
+    assert anchor["baseline"]["n_resolved"] == 0
+    assert anchor["baseline"]["net_pnl_usd"] is None
+    note = inputs["note"].read_text(encoding="utf-8")
+    assert "| n/a |" in note
 
 
 def test_unregistered_delay_is_rejected(script, tmp_path, capsys):

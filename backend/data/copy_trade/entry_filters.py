@@ -538,12 +538,19 @@ def run_matrix(
     ]
 
     baseline_summary = summarise_rows(cohort_rows)
+    baseline_resolved = int(
+        baseline_summary["settlement_n"] + baseline_summary["wallet_sell_n"]
+    )
     baseline = {
         "n": int(baseline_summary["n"]),
-        "n_resolved": int(
-            baseline_summary["settlement_n"] + baseline_summary["wallet_sell_n"]
+        "n_resolved": baseline_resolved,
+        # A baseline with no resolved row has no net; summing an empty set to
+        # ``0.0`` would fabricate a number (the same class as the band fix).
+        "net_pnl_usd": (
+            float(baseline_summary["total_net_usd"])
+            if baseline_resolved
+            else None
         ),
-        "net_pnl_usd": float(baseline_summary["total_net_usd"]),
     }
     baseline_monthly = {
         entry["month"]: entry["net_pnl_usd"] for entry in monthly_net(cohort_rows)

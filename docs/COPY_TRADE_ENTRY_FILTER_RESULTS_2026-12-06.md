@@ -15,7 +15,8 @@ Source: the Stage 1 attribution artifact `var/factors/copy_trade_entry_attributi
 (Stage 1 registration `sha256:c8190d4a3b76670aa5da68262bd3304f64a5f746a9efbc12f2c38fc735ff3206`)
 and its trade rows `var/factors/copy_trade_entry_attribution_trades.parquet`
 (85,057 rows, `sha256:d6802c4534402643ae634275085141102fec307c412add9adc359d90ae4f5ba1`).
-Runner data version: `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`.
+Stage 1 and current factor data version: `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`
+(the runner verifies the two match before reading rows).
 
 This is a diagnostic comparison with no profitability claim.
 
@@ -68,20 +69,27 @@ no chronological dimension. Only `full_sample` is registered for cohort B; reque
 - It also records the trade parquet's SHA-256 and row count (85,057) and fails closed when the
   parquet's row count differs from the count the Stage 1 artifact reports for the same cohort
   set (85,057, summed from each cohort's per-delay `filled`).
+- It recomputes `factor_data_version()` and fails closed when the Stage 1 artifact's
+  `factor_data_version` differs, naming
+  `uv run python scripts/copy_trade_entry_attribution.py`; both values are recorded in the
+  artifact's `source` as `stage1_factor_data_version` and `current_factor_data_version`.
 - 42 matrix cells written (2 families × {A: 2 modes, B: 1 mode} × 7 delays).
 - Two full runs produced byte-identical artifacts:
-  `copy_trade_entry_filters.json` → `64bf39bc4232ae0d65aa6c45c0d5fd769dee8cedf33de12928754b852b9b5134`,
-  `copy_trade_entry_filters_note.md` → `e9f56fce3f89358da107fd76f5f4b069e9215b63e6d5596f87fc5139a5f64cb7`.
+  `copy_trade_entry_filters.json` → `312f950225ada22ce5b2fdf5ad55dc3cc2e88aa2bdf9dfb64bd8522a034d727b`,
+  `copy_trade_entry_filters_note.md` → `6a6707990bcf8cb3bd37861b7b61fcad330b9d53ddb60b255f67169722a93e14`.
   The full run takes about 11 s.
 - P-values are stored at ten decimal places, so a small p is not silently rounded to `0.0`;
   other floats keep six.
-- `--note-only` re-renders the note from the artifact alone (same bytes) and reads no tape data.
+- `--note-only` re-renders the note from the artifact plus the frozen registration (no tape
+  read; same bytes).
 - Tests: `tests/data/test_copy_trade_entry_filters.py` (the expanding p ignores an unselected
-  month while the full-sample p moves; zero-resolved nets are `null`; the cohort-mode gate;
-  bootstrap forwarding), `tests/data/test_copy_trade_entry_filters_runner.py` (offline,
-  synthetic parquet; fail-closed inputs, the frozen hash pin, the row-count check,
-  byte-identical reruns and display-label note wording) and
-  `tests/data/test_copy_trade_entry_filter_contract.py` (display labels and the frozen bands).
+  month while the full-sample p moves; zero-resolved nets and a zero-resolved baseline are
+  `null`; the cohort-mode gate; bootstrap forwarding),
+  `tests/data/test_copy_trade_entry_filters_runner.py` (offline, synthetic parquet;
+  fail-closed inputs, the frozen hash pin, the Stage 1 data-version check, the row-count check,
+  byte-identical reruns, an unresolved baseline printed as `n/a` and display-label note
+  wording) and `tests/data/test_copy_trade_entry_filter_contract.py` (display labels and the
+  frozen bands).
 
 ## 3. Full-sample band nets
 
@@ -297,8 +305,8 @@ finding.
 
 Cohort A carries 3 unresolved positions at every delay (the `0% <= ROI < 20%` band holds them
 at 30 s); cohort B has none. Unresolved rows are counted in `n`, excluded from net and win
-rate, and never zeroed. A band or month with no resolved row prints `n/a` in this note and
-stores `null` in the artifact.
+rate, and never zeroed. A band, month or baseline group with no resolved row prints `n/a` in
+this note and stores `null` in the artifact; the baseline block also carries `n_resolved`.
 
 ## 8. What the matrix shows
 
@@ -327,9 +335,10 @@ stores `null` in the artifact.
   (`0.00 <= p < 0.10` 0.01717, `0.90 <= p <= 1.00` 0.01894) — and neither repeats at a
   neighbouring delay. Holm is applied inside a cell, not across the 42-cell grid, so even
   those two are not corrected for the grid-wide search.
-- **Zero-resolved bands are `null`, not zero.** No cohort-A band at these delays has zero
-  resolved rows, but the library and note now represent that case explicitly rather than
-  summing an empty list to `0.00`.
+- **Zero-resolved groups are `null`, not zero.** No cohort-A band or baseline at these delays
+  has zero resolved rows, but the library and note now represent that case explicitly rather
+  than summing an empty list to `0.00`; a zero-resolved baseline reports `n_resolved: 0` and
+  `net_pnl_usd: null`, printed as `n/a`.
 - **Cohort B is hindsight.** `0.25 <= p < 0.50` is positive at every delay (2,238.61 to
   5,392.82) and `0.50 <= p < 0.75` negative at every delay, but the wallet set was chosen on
   full-period outcomes and the single month gives no honest paired test. It is shown as a
@@ -370,7 +379,8 @@ scripts/test_domains.sh --domain data --fast
 ```
 
 The full run takes about 11 s on the current tape. Artifact SHA-256:
-`64bf39bc4232ae0d65aa6c45c0d5fd769dee8cedf33de12928754b852b9b5134`; note SHA-256:
-`e9f56fce3f89358da107fd76f5f4b069e9215b63e6d5596f87fc5139a5f64cb7`;
+`312f950225ada22ce5b2fdf5ad55dc3cc2e88aa2bdf9dfb64bd8522a034d727b`; note SHA-256:
+`6a6707990bcf8cb3bd37861b7b61fcad330b9d53ddb60b255f67169722a93e14`;
 trade rows `sha256:d6802c4534402643ae634275085141102fec307c412add9adc359d90ae4f5ba1`;
-artifact data version `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`.
+Stage 1 and current factor data version
+`sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`.

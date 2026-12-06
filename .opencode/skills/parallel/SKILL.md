@@ -1,6 +1,6 @@
 ---
 name: parallel
-description: Use when the user runs /parallel or asks for a massively parallel multi-worktree implementation run. Decomposes one high-level change into atomic, non-overlapping tasks, lands a frozen skeleton, dispatches one thinly scoped subagent per task in its own bootstrapped worktree, integrates results as they land, runs a clean-context reviewer, routes blockers to the owning feature, and reports progress per feature.
+description: Use when the user runs /parallel or asks for a massively parallel multi-worktree implementation run. Decomposes one high-level change into atomic, non-overlapping tasks, lands a frozen skeleton, dispatches one thinly scoped subagent per task in its own bootstrapped worktree, integrates results as they land, runs sharded clean-context reviewers and starts a fix per shard as its findings land, routes blockers to the owning feature, and reports progress per feature.
 compatibility: opencode
 metadata:
   workflow: parallel-delivery
@@ -140,7 +140,10 @@ bounded state on disk, never by absorbing the child's transcript.
   never `--all` or `--changed` in a subagent. A `skip` or `nothing to run` is `BLOCKED`, not a
   pass. The master runs `--all` before a wave merges.
 - Reviewers are read-only and clean-context (`git diff <BASE>..HEAD` + acceptance script only;
-  never briefs, reports, or ledger).
+  never briefs, reports, or ledger). Review is **sharded** (semantics, docs, one per feature);
+  each shard returns as it finishes and its `blocker`/`major` findings start a fix atom
+  immediately, while the other shards keep reviewing. Reviewers run the shard's `--group`
+  tests, never `--all`. A fix is re-reviewed only on its own fix diff, one cycle.
 - Never touch `/root/FundedBetBacktesting/` (read-only upstream data). Executors never push; only
   the master pushes after the gate and `trail check` pass.
 
@@ -152,7 +155,8 @@ bounded state on disk, never by absorbing the child's transcript.
 | `references/protocol.md` | Once before first dispatch (phases 0–8, dispatch math, blocker routing) |
 | `references/recon-brief.md` | Dispatching read-only recon agents (`≤ 1,500`-token budget) |
 | `references/executor-brief.md` | Writing an atomic task brief (`≤ 500`-token report budget) |
-| `references/reviewer-brief.md` | Dispatching a wave reviewer |
+| `references/reviewer-brief.md` | Dispatching a sharded wave reviewer |
 | `references/ledger-and-reports.md` | Creating or updating `ledger.json`, `plan.tsv`, or reports |
 | `scripts/plan_check.mjs` | Validating `plan.tsv` before dispatch (incl. optional `budget_s`) |
 | `scripts/watch_run.mjs` | Supervising in-flight atoms: `HOLD` / `INTERVENE`, no transcript read |
+| `scripts/review_shards.mjs` | Before Phase 6: partition the diff into review shards and route findings |

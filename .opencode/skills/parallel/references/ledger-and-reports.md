@@ -76,6 +76,19 @@ revert, and width change.
     { "wave": 1, "verdict": "BLOCK", "blockers": 1, "major": 0, "minor": 2,
       "unpinned": ["p95 output timestamp"] }
   ],
+  "review_shards": [
+    { "shard": "semantics", "base": "a906b89", "head": "3f9c1ab", "status": "reported",
+      "verdict": "BLOCK", "findings": 2, "fix_task": "F1-FIX1", "fix_commit": "7c21d90",
+      "re_review": "PASS" },
+    { "shard": "F1", "base": "a906b89", "head": "3f9c1ab", "status": "reviewing",
+      "verdict": null, "findings": 0, "fix_task": null, "fix_commit": null, "re_review": null }
+  ],
+  "findings": [
+    { "id": "SEM-001", "shard": "semantics", "severity": "blocker",
+      "path": "backend/data/cache.py", "line": "41-58", "status": "fixed", "fix_task": "F1-FIX1" },
+    { "id": "F1-003", "shard": "F1", "severity": "minor",
+      "path": "backend/data/cache.py", "line": 77, "status": "accepted", "fix_task": null }
+  ],
   "hedges": [
     { "task": "F1-E5", "branches": ["pll/1118-1402/f1-e5", "pll/1118-1402/f1-e5b"],
       "chosen": "pll/1118-1402/f1-e5b", "reason": "smaller diff, same gate" }
@@ -130,6 +143,22 @@ One entry per wave, cited in the progress report. `unpinned` items are the revie
 behaviours the diff decided that no test pins; carry them forward until they are tested or
 declared intentional. A review that returns `BLOCK` without at least one blocker is a
 reviewer defect.
+
+### Sharded review record
+
+`review_shards` is one entry per shard, not per wave. `base`/`head` freeze the diff the
+reviewer read; `fix_task`/`fix_commit` name the atom spawned from that shard's
+`blocker`/`major` findings; `re_review` is the verdict on the fix diff only.
+
+`findings` is the durable routing table: the id, shard, severity, exact location, and status
+(`open`, `fixed`, `accepted`, `duplicate`). The fix atom's brief cites the id; its commit
+message carries the id when the project allows it. A finding with no `fix_task` and status
+`open` is an unowned defect.
+
+The master may dispatch a shard's fix while other shards are still reviewing; this is the one
+place where a writer runs concurrently with a reader. The reader is pinned to `base..head`,
+so the fix in another worktree cannot change what it is reviewing. Never let two fix atoms
+own the same path: route a cross-shard finding to the shard that owns the contract.
 
 Status values: `queued`, `dispatched`, `reported`, `steered`, `merged`, `reverted`, `blocked`,
 `parked`, `abandoned`. A task with no `commit` is not done, whatever the report says.

@@ -614,6 +614,18 @@ def test_run_matrix_keeps_null_nets_out_of_the_resolved_count():
             assert evaluated["net_pnl_usd"] is None
 
 
+def test_run_matrix_baseline_net_is_none_when_nothing_resolved():
+    rows = [
+        _row(month="2026-01", condition="c1", net=None, exit_kind="unresolved"),
+        _row(month="2026-01", condition="c2", net=None, exit_kind="unresolved"),
+    ]
+    cell = run_matrix(rows, family="price_band", cohort="A", delay_s=30, mode="full_sample")
+    assert cell["baseline"]["n"] == 2
+    assert cell["baseline"]["n_resolved"] == 0
+    # No resolved row means no net; ``0.0`` would be a fabricated number.
+    assert cell["baseline"]["net_pnl_usd"] is None
+
+
 def test_run_matrix_rejects_an_unknown_family():
     with pytest.raises(ValueError, match="unknown filter family"):
         run_matrix([], family="league", cohort="A", delay_s=30, mode="expanding")

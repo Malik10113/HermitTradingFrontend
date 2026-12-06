@@ -38,6 +38,7 @@ from backend import config
 from backend.data.copy_trade import entry_filter_contracts as contracts
 from backend.data.copy_trade.entry_filter_contracts import registration_hash
 from backend.data.copy_trade.entry_filters import run_matrix
+from backend.data.versions import factor_data_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TRADES = (
@@ -476,7 +477,9 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "",
         f"Stage 3 registration: `{artifact['registration_sha256']}`.",
         "",
-        f"Source data version: `{source['data_version']}`.",
+        f"Stage 1 factor data version: `{source['stage1_factor_data_version']}`.",
+        "",
+        f"Current factor data version: `{source['current_factor_data_version']}`.",
         "",
         f"Stage 1 artifact: `{source['stage1_artifact']}` (trades: `{source['trades']}`).",
         "",
@@ -746,6 +749,14 @@ def run(args: argparse.Namespace) -> int:
 
     stage3 = _stage3_registration()
     stage1 = load_stage1_artifact(args.stage1_artifact)
+    current_version = factor_data_version()
+    if stage1["data_version"] != current_version:
+        _fail(
+            f"Stage 1 artifact {_display_path(args.stage1_artifact)} carries factor "
+            f"data version {stage1['data_version']!r} but the current factor data "
+            f"version is {current_version!r}; the artifact was built from "
+            f"different inputs. Regenerate it with: {STAGE1_REGENERATE}"
+        )
     loaded = load_rows(args.trades)
     rows = loaded["rows"]
 
@@ -771,7 +782,8 @@ def run(args: argparse.Namespace) -> int:
             "stage1_registration_sha256": stage1["registration_sha256"],
             "stage1_rows": expected_rows,
             "stage1_rows_source": rows_source,
-            "data_version": stage1["data_version"],
+            "stage1_factor_data_version": stage1["data_version"],
+            "current_factor_data_version": current_version,
         },
         cells=cells,
     )

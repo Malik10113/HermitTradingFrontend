@@ -5,14 +5,14 @@ output only: this document reports what the registered metrics measured, makes
 no claim of gain and is not a recommendation. No order was placed, no venue
 credential was used and no fund moved.
 
-Artifact: `var/factors/copy_trade_portfolio.json` (12,801,476 bytes, SHA-256
-`226b4cd84620305a17ea7ce0b25106e24d00fd7a5c648f2ec493b0b1169f6beb`).
+Artifact: `var/factors/copy_trade_portfolio.json` (12,801,586 bytes, SHA-256
+`6030861671d83b8c422bb07f26dd7ad47c4d8bf8033fb4a7b4a25f47920392f4`).
 Per-trade rows: `var/factors/copy_trade_portfolio_trades.parquet` (24,368 rows,
 SHA-256 `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`).
 Note: `var/factors/copy_trade_portfolio_note.md` (SHA-256
-`ffd65d4f985e7f4771a6e0296a652e721c4612e5350f6b4f479b984660460a2e`). All
+`c87a596e751542ee68442fb598b7990d9cf2717d9c3b4dd620fbf646703c27b6`). All
 three are generated and untracked; two consecutive reruns of the same command
-reproduced them byte-for-byte.
+reproduced the JSON, note and trade rows byte-for-byte.
 
 ## Frozen matrix
 
@@ -22,7 +22,7 @@ reproduced them byte-for-byte.
 - Data version:
   `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`
   (hashed factor inputs). Code version of the observed run:
-  `f42908fadc97f3bd3bed6aec2c515222b5ef0b89`. Event frame:
+  `662ddf5eb60a065e3f66259b2e4fd9672c5a7c0d`. Event frame:
   `var/factors/trader_tape_events.parquet`; membership:
   `var/factors/walkforward_consistency.json`.
 - Cohorts: A (point-in-time consistency cohort) and B (hindsight set, not a
@@ -48,25 +48,32 @@ reproduced them byte-for-byte.
 - Fees: `null_not_available`. The tape has no fee column, so every figure is
   before fees and is never shown as net of fees.
 
-## Membership provenance — stale, explicitly flagged
+## Membership provenance — frozen Cohort A definition
 
-`var/factors/walkforward_consistency.json` carries its own
+`var/factors/walkforward_consistency.json` carries
 `data_version = sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`
 (file SHA-256
 `sha256:b47d4999a305eeeff931380123a3bad76a52eaea6107cee1b80f9fd892322e63`),
-which is **older** than the current factor data version
-`sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`.
-The artifact therefore records `membership_stale: true`, and the note states it
-in the header and the limitations.
+exactly the value pinned for the frozen Experiment C membership in
+`docs/copy_trade_feasibility_preregistration_v2_2026-12-03.json`
+(`data.membership_artifact_data_version`). The artifact records
+`membership_stale: false` and asserts that pin before any simulation.
 
-The runner refuses this by default. These results were generated with
-`--allow-stale-membership`, so the cohorts describe the membership artifact as
-it exists, not a point-in-time selection over the current factor inputs. A
-default run exits non-zero and names the rebuild command:
+That version is **deliberately different** from the factor data version
+`sha256:73c737dd…`: the panel fingerprints the tape, settlement, lifecycle,
+results and markets tables with the `walk_forward_cohorts_v3` builder token,
+while `factor_data_version()` fingerprints the event-frame inputs with
+`trader_factors_v2`. The Stage 1 feasibility registration records the
+difference and states that Cohort A is taken frozen, never recomputed. A
+runner that compared the two namespaces would reject the frozen cohort on
+every run; a runner that treated the difference as staleness would report the
+pre-registered membership as out of date. Neither is correct.
 
-```bash
-uv run python scripts/walkforward_consistency.py
-```
+The runner fails closed only when the artifact's `data_version` differs from
+the pinned Stage 1 value — that is, when the file is not the frozen Cohort A
+definition, for example after a rebuild from other sources.
+`--allow-stale-membership` remains an explicit opt-in to report such an
+artifact with `membership_stale: true`; it is not needed for the frozen file.
 
 ## Metric definitions and denominators
 
@@ -205,7 +212,7 @@ policy, not a data gap.
 ## Artifacts and reproduction
 
 ```bash
-uv run python scripts/copy_trade_portfolio.py --allow-stale-membership
+uv run python scripts/copy_trade_portfolio.py
 uv run python scripts/copy_trade_portfolio.py --note-only
 uv run pytest tests/data/test_copy_trade_portfolio_runner.py -q
 scripts/test_domains.sh --domain data --fast
@@ -216,28 +223,28 @@ script, pins the sizing values, fill model, position-percent and
 signal-notional caps, absolute token/market/total-open-cost caps, the
 concurrent-position cap and the bankroll to the sizing registration (failing
 closed on any drift), records the membership file's own data version and
-SHA-256 (failing closed on a mismatch unless `--allow-stale-membership` is
-passed), stamps the artifact with a
-`generated_from` block (code version, factor data version, event-frame and
-membership paths and digests, sizing and cap pins, bankroll and registration
-digests), writes only under `<repo>/var/`, writes the artifact and trade
-parquet atomically, and renders the note from the artifact only.
-`--note-only` rejects an artifact whose registration digest differs from the
-pinned value or whose provenance block is incomplete.
+SHA-256 and asserts it equals the frozen Stage 1 pin (failing closed on a
+mismatch unless `--allow-stale-membership` is passed), stamps the artifact with
+a `generated_from` block (code version, factor data version, event-frame and
+membership paths and digests, the expected frozen membership version, sizing
+and cap pins, bankroll and registration digests), writes only under
+`<repo>/var/`, writes the artifact and trade parquet atomically, and renders
+the note from the artifact only. `--note-only` rejects an artifact whose
+registration digest differs from the pinned value or whose provenance block is
+incomplete.
 
 Observed hashes of this run (identical on a rerun):
 
-- `copy_trade_portfolio.json`: `226b4cd84620305a17ea7ce0b25106e24d00fd7a5c648f2ec493b0b1169f6beb`
+- `copy_trade_portfolio.json`: `6030861671d83b8c422bb07f26dd7ad47c4d8bf8033fb4a7b4a25f47920392f4`
 - `copy_trade_portfolio_trades.parquet`: `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`
-- `copy_trade_portfolio_note.md`: `ffd65d4f985e7f4771a6e0296a652e721c4612e5350f6b4f479b984660460a2e`
+- `copy_trade_portfolio_note.md`: `c87a596e751542ee68442fb598b7990d9cf2717d9c3b4dd620fbf646703c27b6`
 
 ## Limitations
 
-- **Membership stale:** the membership artifact was built from an older factor
-  data version than the current inputs. The cohorts describe that membership,
-  not a point-in-time selection over the current data; rebuild it with
-  `uv run python scripts/walkforward_consistency.py` before reading these cells
-  as current. The artifact records `membership_stale: true`.
+- **Membership provenance:** the artifact asserts the frozen Stage 1
+  membership pin. If that pin drifts, the run fails closed; the cells are never
+  silently rebased onto a different membership. Cohort A is the pre-registered
+  Experiment C definition and is not a fresh point-in-time selection.
 - Equity is realised only; open positions are never marked, so the final equity
   is the base capital plus realised net.
 - An unresolved exit books zero net by the frozen policy; it is counted and

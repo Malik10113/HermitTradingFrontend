@@ -64,6 +64,18 @@ ARTIFACT_SCHEMA = "copy_trade_portfolio_v1"
 FROZEN_REGISTRATION_SHA256 = (
     "sha256:7bb227c61090661c9dc8453a562bc7c5117f9a170f8266253df99db844531c2d"
 )
+#: Pinned ``data_version`` of the frozen Experiment C membership artifact, as
+#: recorded in ``docs/copy_trade_feasibility_preregistration_v2_2026-12-03.json``
+#: (``data.membership_artifact_data_version``).
+#:
+#: The panel fingerprints its own sources with the ``walk_forward_cohorts_v3``
+#: builder token (tape, settlement, lifecycle, results and markets tables),
+#: while ``factor_data_version()`` uses ``trader_factors_v2`` over the
+#: event-frame inputs. The two version namespaces are deliberately different;
+#: comparing them would reject the frozen Cohort A definition on every run.
+FROZEN_MEMBERSHIP_DATA_VERSION = (
+    "sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a"
+)
 COHORTS: tuple[str, ...] = ("A", "B")
 SIZING_MODES: tuple[str, ...] = (
     "fixed_stake",
@@ -241,14 +253,19 @@ def load_sizing_registration(path: Path) -> tuple[dict[str, Any], str]:
     )
 
 
-def read_membership_provenance(path: Path, *, factor_version: str) -> dict[str, Any]:
+def read_membership_provenance(
+    path: Path, *, expected_version: str
+) -> dict[str, Any]:
     """Read the membership artifact's own data version and bytes digest.
 
     ``prepare_cohorts`` consumes the membership file without checking its
-    version, so the runner does it here: a membership built from an older
-    factor version is a stale cohort definition and must not be silently
-    reported as current.  A missing or non-string ``data_version`` counts as
-    stale (fail closed).
+    version, so the runner does it here. Cohort A is taken frozen from
+    Experiment C, so the artifact must carry the ``data_version`` pinned in the
+    Stage 1 feasibility registration. That version fingerprints the
+    ``walk_forward_cohorts_v3`` panel sources and is deliberately not the
+    factor input version; a rebuilt panel from other sources must fail closed
+    instead of being reported as the frozen cohort. A missing or non-string
+    ``data_version`` counts as stale.
     """
 
     path = Path(path)
@@ -265,8 +282,9 @@ def read_membership_provenance(path: Path, *, factor_version: str) -> dict[str, 
     return {
         "membership_path": _display_path(path),
         "membership_data_version": version_text,
+        "membership_expected_data_version": expected_version,
         "membership_sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
-        "membership_stale": version_text != factor_version,
+        "membership_stale": version_text != expected_version,
     }
 
 
@@ -724,6 +742,8 @@ def render_note(artifact: Mapping[str, Any]) -> str:
     hash_token = str(artifact["registration_sha256"])
     data_version = str(generated["factor_data_version"])
     membership_stale = bool(generated["membership_stale"])
+    membership_version = str(generated["membership_data_version"])
+    membership_expected = str(generated["membership_expected_data_version"])
     sizing = generated["sizing"]
     lines: list[str] = [
         "# Copy-trade portfolio reporting (2026-12-06)",
@@ -738,17 +758,22 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         f"- Event frame: `{generated['event_frame_path']}`",
         f"- Membership: `{generated['membership_path']}`",
         f"- Membership data version: "
-        f"`{generated['membership_data_version']}` "
+        f"`{membership_version}` "
         f"(file SHA-256 `{generated['membership_sha256']}`)",
-        "- Membership stale: "
+        f"- Frozen Stage 1 membership version: `{membership_expected}`",
+        "- Membership equals the frozen Stage 1 artifact: "
         + (
-            "**yes** — the membership artifact was built from an older factor "
-            "version; the cohort definition does not describe the current data. "
-            "Rebuild it with `uv run python scripts/walkforward_consistency.py` "
-            "before treating these cells as current."
+            "**no** — the artifact is not the pre-registered Cohort A "
+            "definition; its cells are flagged `membership_stale` and must "
+            "not be read as the frozen study."
             if membership_stale
-            else "no — the membership data version equals the factor data version."
+            else "yes — the artifact is the pre-registered Cohort A definition."
         ),
+        "- The membership version fingerprints the Experiment C panel "
+        "(`walk_forward_cohorts_v3`) and deliberately differs from the factor "
+        "data version above, which fingerprints the event-frame inputs "
+        "(`trader_factors_v2`); the Stage 1 feasibility registration records "
+        "that difference.",
         f"- Capital: {_usd(capital['base_usd'])} USD, realised only "
         f"(`{capital['basis']}`); open positions are "
         f"{'marked' if capital['open_positions_marked'] else 'never marked'}.",
@@ -846,11 +871,11 @@ def render_note(artifact: Mapping[str, Any]) -> str:
 
     stale_lines = (
         [
-            "- Membership stale: the membership artifact carries a data version",
-            "  older than the current factor data version, so the cohorts are",
-            "  not a point-in-time selection over the current data; the cells",
-            "  are flagged `membership_stale` and must be rebuilt before being",
-            "  read as current.",
+            "- Membership provenance: the membership artifact does not carry",
+            "  the frozen Experiment C data version pinned by the Stage 1",
+            "  feasibility registration, so the cohorts are not the",
+            "  pre-registered Cohort A definition; the cells are flagged",
+            "  `membership_stale`.",
         ]
         if membership_stale
         else []
@@ -877,7 +902,7 @@ def render_note(artifact: Mapping[str, Any]) -> str:
             "## Reproduce",
             "",
             "```bash",
-            "uv run python scripts/copy_trade_portfolio.py --allow-stale-membership",
+            "uv run python scripts/copy_trade_portfolio.py",
             "uv run python scripts/copy_trade_portfolio.py --note-only",
             "uv run pytest tests/data/test_copy_trade_portfolio_runner.py -q",
             "```",
@@ -927,7 +952,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         action="store_true",
         help=(
             "report even when the membership artifact's data_version differs "
-            "from the current factor data version; the artifact and note record "
+            "from the frozen Experiment C version pinned by the Stage 1 "
+            "feasibility registration; the artifact and note record "
             "membership_stale=true"
         ),
     )
@@ -966,16 +992,17 @@ def run(args: argparse.Namespace) -> int:
     sizing, sizing_sha = load_sizing_registration(SIZING_REGISTRATION)
     factor_version = factor_data_version()
     membership = read_membership_provenance(
-        args.membership, factor_version=factor_version
+        args.membership, expected_version=FROZEN_MEMBERSHIP_DATA_VERSION
     )
     if membership["membership_stale"] and not args.allow_stale_membership:
         raise RunnerError(
             "membership "
             f"{membership['membership_path']} carries data_version "
-            f"{membership['membership_data_version']!r} but the current factor "
-            f"data version is {factor_version!r}; rebuild it with "
-            "`uv run python scripts/walkforward_consistency.py`, or pass "
-            "--allow-stale-membership to report it with membership_stale=true"
+            f"{membership['membership_data_version']!r} but the frozen "
+            "Experiment C artifact recorded in the Stage 1 feasibility "
+            f"registration is {FROZEN_MEMBERSHIP_DATA_VERSION!r}; restore the "
+            "frozen artifact, or pass --allow-stale-membership to report it "
+            "with membership_stale=true"
         )
     cohorts_selected = _selected(args.cohorts, COHORTS)
     modes_selected = _selected(args.sizing, SIZING_MODES)
@@ -1065,6 +1092,7 @@ def note_only(args: argparse.Namespace) -> int:
         "event_frame_path",
         "membership_path",
         "membership_data_version",
+        "membership_expected_data_version",
         "membership_sha256",
         "membership_stale",
         "registration_sha256",

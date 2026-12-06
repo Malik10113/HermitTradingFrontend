@@ -7,9 +7,12 @@ so the fast suite never runs ``sltp.simulate`` over the real signal universe.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import inspect
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +21,7 @@ import polars as pl
 import pytest
 
 from backend import config
+from backend.data.copy_trade import portfolio
 
 FORBIDDEN_NOTE_WORDS = ("profit", "edge", "works")
 HASH_TOKEN = re.compile(r"sha256:[0-9a-f]{64}")
@@ -27,6 +31,10 @@ T_JAN1_0100 = 1767229200
 T_JAN1_0130 = 1767231000
 T_JAN3_0000 = 1767398400
 BASE = 100_000.0
+FACTOR_VERSION = "sha256:" + "ab" * 32
+STALE_VERSION = "sha256:" + "cd" * 32
+VAR_ROOT = Path(config.ROOT) / "var"
+PYTEST_OUTPUT = VAR_ROOT / "factors" / "_pytest"
 
 
 def _load_script():
@@ -42,6 +50,32 @@ def _load_script():
 @pytest.fixture(scope="module")
 def script():
     return _load_script()
+
+
+@pytest.fixture(autouse=True)
+def _clean_pytest_outputs():
+    """Keep every generated test artifact under var/ and remove it after."""
+
+    yield
+    shutil.rmtree(PYTEST_OUTPUT, ignore_errors=True)
+
+
+def _out_dir(path: Path) -> Path:
+    digest = hashlib.sha1(str(path).encode()).hexdigest()[:12]
+    out = PYTEST_OUTPUT / digest
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _membership(out: Path, version: str = FACTOR_VERSION) -> Path:
+    path = out / "membership.json"
+    path.write_text(
+        json.dumps(
+            {"schema": "walkforward_consistency_v1", "data_version": version}
+        ),
+        encoding="utf-8",
+    )
+    return path
 
 
 def _cohort(cohort_id: str) -> SimpleNamespace:
@@ -113,30 +147,37 @@ def fake_matrix(monkeypatch, script):
     monkeypatch.setattr(script, "prepare_cohorts", fake_prepare)
     monkeypatch.setattr(script, "cell_trades", fake_cell)
     # Provenance is injected: the unit suite never hashes the sibling data.
-    monkeypatch.setattr(
-        script, "factor_data_version", lambda: "sha256:" + "ab" * 32
-    )
+    monkeypatch.setattr(script, "factor_data_version", lambda: FACTOR_VERSION)
     monkeypatch.setattr(script, "code_version", lambda: "test-code-version")
     return script
 
 
-def _paths(tmp_path: Path) -> list[str]:
+def _paths(path: Path, *, membership_version: str = FACTOR_VERSION) -> list[str]:
+    out = _out_dir(path)
     return [
         "--output",
-        str(tmp_path / "portfolio.json"),
+        str(out / "portfolio.json"),
         "--trades-output",
-        str(tmp_path / "trades.parquet"),
+        str(out / "trades.parquet"),
         "--note",
-        str(tmp_path / "note.md"),
+        str(out / "note.md"),
+        "--membership",
+        str(_membership(out, membership_version)),
     ]
 
 
-def _run(script, tmp_path: Path, extra: list[str] | None = None) -> int:
-    return script.main(_paths(tmp_path) + list(extra or []))
+def _run(
+    script,
+    path: Path,
+    extra: list[str] | None = None,
+    *,
+    membership_version: str = FACTOR_VERSION,
+) -> int:
+    return script.main(_paths(path, membership_version=membership_version) + list(extra or []))
 
 
-def _artifact(tmp_path: Path) -> dict:
-    return json.loads((tmp_path / "portfolio.json").read_text(encoding="utf-8"))
+def _artifact(path: Path) -> dict:
+    return json.loads((_out_dir(path) / "portfolio.json").read_text(encoding="utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -203,13 +244,28 @@ def test_artifact_shape_and_matrix(fake_matrix, tmp_path):
         "factor_data_version",
         "event_frame_path",
         "membership_path",
+        "membership_data_version",
+        "membership_sha256",
+        "membership_stale",
         "registration_sha256",
+        "sizing",
+        "sizing_registration_sha256",
     }
     assert generated["code_version"] == "test-code-version"
-    assert generated["factor_data_version"] == "sha256:" + "ab" * 32
+    assert generated["factor_data_version"] == FACTOR_VERSION
     assert generated["registration_sha256"] == fake_matrix.FROZEN_REGISTRATION_SHA256
     assert generated["event_frame_path"].endswith("trader_tape_events.parquet")
-    assert generated["membership_path"].endswith("walkforward_consistency.json")
+    assert generated["membership_path"].endswith("membership.json")
+    assert generated["membership_data_version"] == FACTOR_VERSION
+    assert HASH_TOKEN.fullmatch(generated["membership_sha256"])
+    assert generated["membership_stale"] is False
+    assert generated["sizing"] == {
+        "fixed_stake_usd": 1_000.0,
+        "fraction": 0.01,
+        "risk_fraction": 0.005,
+        "fill_model": "wallet_only",
+    }
+    assert HASH_TOKEN.fullmatch(generated["sizing_registration_sha256"])
     assert artifact["capital"] == {
         "base_usd": BASE,
         "basis": "closed_trade_realized_net_pnl_only",
@@ -246,6 +302,12 @@ def test_evaluable_cell_metrics(fake_matrix, tmp_path):
     assert summary["n_daily_rows"] == 2
     assert summary["max_drawdown_usd"] == pytest.approx(50.0)
     assert cell["equity_curve"][-1]["equity_usd"] == BASE + 150.0
+    # The 3_500 entry-only tick, not an exit row, is the true peak. The
+    # artifact rounds floats to six decimals.
+    assert summary["peak_utilization"] == pytest.approx(
+        3500.0 / (BASE + 200.0), abs=1e-6
+    )
+    assert summary["intervals_skipped_nonpositive_equity"] == 0
 
 
 def test_risk_to_stop_is_not_applicable_without_metrics(fake_matrix, tmp_path):
@@ -280,10 +342,103 @@ def test_selection_narrows_the_matrix(fake_matrix, tmp_path):
     ]
 
 
-def test_sizing_choice_rejects_risk_to_stop(fake_matrix, tmp_path):
-    with pytest.raises(SystemExit) as excinfo:
-        _run(fake_matrix, tmp_path, ["--sizing", "risk_to_stop"])
-    assert excinfo.value.code == 2
+def test_sizing_choice_accepts_risk_to_stop_as_not_applicable(fake_matrix, tmp_path):
+    assert _run(fake_matrix, tmp_path, ["--sizing", "risk_to_stop"]) == 0
+    artifact = _artifact(tmp_path)
+    assert [(cell["cohort"], cell["sizing_mode"]) for cell in artifact["cells"]] == [
+        ("A", "risk_to_stop"),
+        ("B", "risk_to_stop"),
+    ]
+    for cell in artifact["cells"]:
+        assert cell["status"] == "not_applicable"
+        assert cell["reason"] == "no_stop_in_exit_policy"
+
+
+def test_stale_membership_fails_closed_without_the_flag(fake_matrix, tmp_path, capsys):
+    code = _run(fake_matrix, tmp_path, membership_version=STALE_VERSION)
+
+    assert code == 2
+    captured = capsys.readouterr()
+    assert STALE_VERSION in captured.err
+    assert FACTOR_VERSION in captured.err
+    assert "walkforward_consistency.py" in captured.err
+    assert "--allow-stale-membership" in captured.err
+    out = _out_dir(tmp_path)
+    assert not (out / "portfolio.json").exists()
+    assert not (out / "trades.parquet").exists()
+    assert not (out / "note.md").exists()
+
+
+def test_stale_membership_is_recorded_and_flagged_when_allowed(
+    fake_matrix, tmp_path
+):
+    assert (
+        _run(
+            fake_matrix,
+            tmp_path,
+            ["--allow-stale-membership"],
+            membership_version=STALE_VERSION,
+        )
+        == 0
+    )
+    artifact = _artifact(tmp_path)
+    generated = artifact["generated_from"]
+    assert generated["membership_data_version"] == STALE_VERSION
+    assert generated["membership_stale"] is True
+    note = (_out_dir(tmp_path) / "note.md").read_text(encoding="utf-8")
+    assert "Membership stale: **yes**" in note
+    assert "walkforward_consistency.py" in note
+
+
+def test_output_outside_var_is_rejected_before_any_write(
+    fake_matrix, tmp_path, monkeypatch, capsys
+):
+    def boom(**kwargs):  # pragma: no cover - must never run
+        raise AssertionError("rejected output path still read data")
+
+    monkeypatch.setattr(fake_matrix, "prepare_cohorts", boom)
+    outside = tmp_path / "portfolio.json"
+    code = fake_matrix.main(
+        [
+            "--output",
+            str(outside),
+            "--trades-output",
+            str(_out_dir(tmp_path) / "trades.parquet"),
+            "--note",
+            str(_out_dir(tmp_path) / "note.md"),
+        ]
+    )
+    assert code == 2
+    assert "outside" in capsys.readouterr().err
+    assert not outside.exists()
+
+
+def test_base_usd_default_matches_the_registration(fake_matrix, tmp_path):
+    spec = json.loads(
+        fake_matrix.DEFAULT_REGISTRATION.read_text(encoding="utf-8")
+    )
+    default = inspect.signature(portfolio.summarise_portfolio).parameters[
+        "base_usd"
+    ].default
+    assert default == spec["capital"]["base_usd"] == BASE
+
+    assert _run(fake_matrix, tmp_path) == 0
+    assert _artifact(tmp_path)["capital"]["base_usd"] == BASE
+    assert _artifact(tmp_path)["cells"][0]["summary"]["base_usd"] == BASE
+
+
+def test_sizing_registration_mismatch_exits_nonzero(
+    fake_matrix, tmp_path, monkeypatch, capsys
+):
+    spec = json.loads(fake_matrix.SIZING_REGISTRATION.read_text(encoding="utf-8"))
+    spec["sizing"]["fraction"] = 0.02
+    altered = tmp_path / "altered_sizing.json"
+    altered.write_text(json.dumps(spec), encoding="utf-8")
+    monkeypatch.setattr(fake_matrix, "SIZING_REGISTRATION", altered)
+
+    assert _run(fake_matrix, tmp_path) == 2
+    assert "fraction" in capsys.readouterr().err
+    assert not (_out_dir(tmp_path) / "portfolio.json").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -294,15 +449,18 @@ def test_sizing_choice_rejects_risk_to_stop(fake_matrix, tmp_path):
 def test_two_runs_are_byte_identical(fake_matrix, tmp_path):
     first = tmp_path / "first"
     second = tmp_path / "second"
-    assert _run(fake_matrix, first) == 0
-    assert _run(fake_matrix, second) == 0
+    # Both runs must cite the same membership file, so its recorded path does
+    # not differ; the artifact byte-for-byte equality then covers the rest.
+    shared = ["--membership", str(_out_dir(first) / "membership.json")]
+    assert _run(fake_matrix, first, shared) == 0
+    assert _run(fake_matrix, second, shared) == 0
     for name in ("portfolio.json", "trades.parquet", "note.md"):
-        assert (first / name).read_bytes() == (second / name).read_bytes()
+        assert (_out_dir(first) / name).read_bytes() == (_out_dir(second) / name).read_bytes()
 
 
 def test_artifact_json_is_canonical(fake_matrix, tmp_path):
     assert _run(fake_matrix, tmp_path) == 0
-    raw = (tmp_path / "portfolio.json").read_text(encoding="utf-8")
+    raw = (_out_dir(tmp_path) / "portfolio.json").read_text(encoding="utf-8")
     canonical = (
         json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":")) + "\n"
     )
@@ -311,20 +469,22 @@ def test_artifact_json_is_canonical(fake_matrix, tmp_path):
 
 def test_note_only_reproduces_the_note_byte_for_byte(fake_matrix, tmp_path):
     assert _run(fake_matrix, tmp_path) == 0
-    original = (tmp_path / "note.md").read_bytes()
-    (tmp_path / "note.md").unlink()
+    out = _out_dir(tmp_path)
+    original = (out / "note.md").read_bytes()
+    (out / "note.md").unlink()
     assert fake_matrix.main(["--note-only"] + _paths(tmp_path)) == 0
-    assert (tmp_path / "note.md").read_bytes() == original
+    assert (out / "note.md").read_bytes() == original
 
 
 def test_note_only_rejects_a_wrong_digest(fake_matrix, tmp_path):
     assert _run(fake_matrix, tmp_path) == 0
+    out = _out_dir(tmp_path)
     artifact = _artifact(tmp_path)
     artifact["registration_sha256"] = "sha256:" + "0" * 64
-    (tmp_path / "portfolio.json").write_text(
+    (out / "portfolio.json").write_text(
         json.dumps(artifact, sort_keys=True), encoding="utf-8"
     )
-    note = tmp_path / "note.md"
+    note = out / "note.md"
     before = note.read_bytes()
     assert fake_matrix.main(["--note-only"] + _paths(tmp_path)) == 2
     assert note.read_bytes() == before
@@ -332,12 +492,13 @@ def test_note_only_rejects_a_wrong_digest(fake_matrix, tmp_path):
 
 def test_note_only_rejects_a_missing_provenance_block(fake_matrix, tmp_path):
     assert _run(fake_matrix, tmp_path) == 0
+    out = _out_dir(tmp_path)
     artifact = _artifact(tmp_path)
-    del artifact["generated_from"]
-    (tmp_path / "portfolio.json").write_text(
+    del artifact["generated_from"]["sizing"]
+    (out / "portfolio.json").write_text(
         json.dumps(artifact, sort_keys=True), encoding="utf-8"
     )
-    note = tmp_path / "note.md"
+    note = out / "note.md"
     before = note.read_bytes()
     assert fake_matrix.main(["--note-only"] + _paths(tmp_path)) == 2
     assert note.read_bytes() == before
@@ -345,7 +506,7 @@ def test_note_only_rejects_a_missing_provenance_block(fake_matrix, tmp_path):
 
 def test_note_has_no_claim_wording(fake_matrix, tmp_path):
     assert _run(fake_matrix, tmp_path) == 0
-    prose = HASH_TOKEN.sub("", (tmp_path / "note.md").read_text(encoding="utf-8"))
+    prose = HASH_TOKEN.sub("", (_out_dir(tmp_path) / "note.md").read_text(encoding="utf-8"))
     lowered = prose.lower()
     found = [word for word in FORBIDDEN_NOTE_WORDS if word in lowered]
     assert found == []
@@ -353,7 +514,7 @@ def test_note_has_no_claim_wording(fake_matrix, tmp_path):
 
 def test_note_covers_every_cell_and_the_boundary(fake_matrix, tmp_path):
     assert _run(fake_matrix, tmp_path) == 0
-    note = (tmp_path / "note.md").read_text(encoding="utf-8")
+    note = (_out_dir(tmp_path) / "note.md").read_text(encoding="utf-8")
     for cohort in ("A", "B"):
         for mode in ("fixed_stake", "fixed_fraction"):
             assert f"Cohort {cohort} — {mode}" in note
@@ -362,9 +523,13 @@ def test_note_covers_every_cell_and_the_boundary(fake_matrix, tmp_path):
     assert "hindsight set" in note
     assert "before fees" in note
     assert "not a recommendation" in note
-    assert "Data version: `sha256:" + "ab" * 32 + "`" in note
+    assert "Data version: `" + FACTOR_VERSION + "`" in note
     assert "Code version: `test-code-version`" in note
     assert "trader_tape_events.parquet" in note
+    assert "Membership stale: no" in note
+    assert "Membership data version: `" + FACTOR_VERSION + "`" in note
+    assert "intervals_skipped_nonpositive_equity" in note
+    assert "Sizing pins: fixed stake 1,000.00 USD" in note
 
 
 # ---------------------------------------------------------------------------
@@ -440,7 +605,7 @@ def test_trade_frame_schema_and_frozen_order(script):
 
 def test_trades_parquet_is_written(fake_matrix, tmp_path):
     assert _run(fake_matrix, tmp_path) == 0
-    frame = pl.read_parquet(tmp_path / "trades.parquet")
+    frame = pl.read_parquet(_out_dir(tmp_path) / "trades.parquet")
     assert frame.columns == list(fake_matrix.TRADE_COLUMNS)
     assert frame.height == 4 * 3
     # Two fixed_stake cells at +150 and two fixed_fraction cells at +75.

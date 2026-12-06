@@ -5,12 +5,14 @@ output only: this document reports what the registered metrics measured, makes
 no claim of gain and is not a recommendation. No order was placed, no venue
 credential was used and no fund moved.
 
-Artifact: `var/factors/copy_trade_portfolio.json` (12 MB, SHA-256
-`a046a265b8c137809a52bd9bed3a5ea1fd0e1f68988fcc4cd39e874bacd90b68`).
-Per-trade rows: `var/factors/copy_trade_portfolio_trades.parquet` (24,368 rows).
-Note: `var/factors/copy_trade_portfolio_note.md`. All three are generated and
-untracked; two consecutive reruns of the same command reproduced them
-byte-for-byte.
+Artifact: `var/factors/copy_trade_portfolio.json` (12,801,272 bytes, SHA-256
+`ba46f3436ce878b896c28d641f1a1210c45a1e56249e5ff98fd40e93aed335ab`).
+Per-trade rows: `var/factors/copy_trade_portfolio_trades.parquet` (24,368 rows,
+SHA-256 `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`).
+Note: `var/factors/copy_trade_portfolio_note.md` (SHA-256
+`84a4cba54576c3e37a7558f193532afa6f27925d96ba4976e8c9fb83b3da537e`). All
+three are generated and untracked; two consecutive reruns of the same command
+reproduced them byte-for-byte.
 
 ## Frozen matrix
 
@@ -19,8 +21,8 @@ byte-for-byte.
   `sha256:7bb227c61090661c9dc8453a562bc7c5117f9a170f8266253df99db844531c2d`.
 - Data version:
   `sha256:0016d9222cd1486a375641514cb6ce1b5e829028a5355ba4b6c1d5a1272c7315`
-  (hashed factor inputs). Code version:
-  `388359bb0280af6dd05872b435e4e6ec6273c721`. Event frame:
+  (hashed factor inputs). Code version of the observed run:
+  `580e599c0a72424b5e6a3fbd7662f0c4a8551cc7`. Event frame:
   `var/factors/trader_tape_events.parquet`; membership:
   `var/factors/walkforward_consistency.json`.
 - Cohorts: A (point-in-time consistency cohort) and B (hindsight set, not a
@@ -29,11 +31,34 @@ byte-for-byte.
   (first wallet sell). Fill model: `wallet_only`.
 - Capital: 100,000.00 USD, realised only (`closed_trade_realized_net_pnl_only`);
   open positions are never marked.
-- Sizing: `fixed_stake` = 1,000.00 USD per trade; `fixed_fraction` = 1 % of
-  bankroll at entry. `risk_to_stop` is part of the frozen matrix but is not
-  evaluable under `first_sell` (see below).
+- Sizing pins, read from
+  `docs/copy_trade_sizing_sltp_preregistration_2026-12-04.json` (file SHA-256
+  `sha256:89a99b738cd31612900d341f71fe636e9ff37b5a6a6878e8789e9f1517a7bdb1`)
+  and recorded in `generated_from.sizing`: `fixed_stake_usd` = 1,000.00,
+  `fraction` = 0.01, `risk_fraction` = 0.005, `fill_model` = `wallet_only`.
+  The runner fails closed if any constant drifts from the registration.
 - Fees: `null_not_available`. The tape has no fee column, so every figure is
   before fees and is never shown as net of fees.
+
+## Membership provenance — stale, explicitly flagged
+
+`var/factors/walkforward_consistency.json` carries its own
+`data_version = sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a`
+(file SHA-256
+`sha256:b47d4999a305eeeff931380123a3bad76a52eaea6107cee1b80f9fd892322e63`),
+which is **older** than the current factor data version
+`sha256:0016d9222cd1486a375641514cb6ce1b5e829028a5355ba4b6c1d5a1272c7315`.
+The artifact therefore records `membership_stale: true`, and the note states it
+in the header and the limitations.
+
+The runner refuses this by default. These results were generated with
+`--allow-stale-membership`, so the cohorts describe the membership artifact as
+it exists, not a point-in-time selection over the current factor inputs. A
+default run exits non-zero and names the rebuild command:
+
+```bash
+uv run python scripts/walkforward_consistency.py
+```
 
 ## Metric definitions and denominators
 
@@ -45,9 +70,17 @@ byte-for-byte.
   (the peak series starts at the base capital), expressed in USD, as a
   percentage of the base capital, and as a percentage of the running peak.
 - Utilisation is the summed entry cost of open positions divided by realised
-  equity at that exit point. Peak utilisation is the maximum of that ratio; the
-  time-weighted mean weights each interval between event timestamps by its
-  duration.
+  equity at that same timestamp, sampled at **every entry and exit event
+  tick**, not only at exits. Equity is flat across an entry tick; open cost is
+  the state after all events at the tick. Peak utilisation is the maximum of
+  that ratio, so an entry-only tick can be the peak. The time-weighted mean
+  weights each interval between event timestamps by its duration.
+- An interval whose equity is zero or negative is excluded from both the
+  numerator and the denominator of the time-weighted mean, because the ratio
+  is undefined there. The number of excluded intervals is reported as
+  `intervals_skipped_nonpositive_equity` (zero in every cell below). A
+  zero-length interval carries no duration and is skipped without being
+  counted as skipped for non-positive equity.
 - Concurrency counts open positions after all events at a timestamp; at equal
   timestamps exits are applied before entries.
 - A daily row exists only for a UTC date with at least one exit. Its return is
@@ -55,6 +88,16 @@ byte-for-byte.
   exits are omitted, never interpolated; best and worst day read the daily rows
   only.
 - Unresolved exits are counted as trades and contribute zero net.
+
+## Correction against the previous artifact
+
+The previous run sampled utilisation only at exit timestamps, which understated
+the peak whenever open cost was highest at an entry. The corrected series
+samples every event tick; peak utilisation therefore rises slightly in every
+cell (for example cohort A `fixed_stake` 11.10 % → 11.12 %). The time-weighted
+mean already used event ticks and is unchanged in definition; its refreshed
+values are listed below. Per-trade rows, equity, drawdown and daily returns are
+unchanged.
 
 ## Cohort A — fixed_stake
 
@@ -67,8 +110,9 @@ byte-for-byte.
 | Max drawdown | 9,070.19 USD |
 | Max drawdown vs base | 9.07 % |
 | Max drawdown vs peak | 8.90 % |
-| Peak utilisation | 11.10 % |
+| Peak utilisation (all event ticks) | 11.12 % |
 | Time-weighted mean utilisation | 0.90 % |
+| Intervals skipped (equity <= 0) | 0 |
 | Peak concurrent positions | 100 |
 | Daily rows (UTC dates with exits) | 262 |
 | Best day return | 2.01 % |
@@ -85,8 +129,9 @@ byte-for-byte.
 | Max drawdown | 9,051.55 USD |
 | Max drawdown vs base | 9.05 % |
 | Max drawdown vs peak | 8.88 % |
-| Peak utilisation | 11.06 % |
+| Peak utilisation (all event ticks) | 11.08 % |
 | Time-weighted mean utilisation | 0.90 % |
+| Intervals skipped (equity <= 0) | 0 |
 | Peak concurrent positions | 100 |
 | Daily rows (UTC dates with exits) | 262 |
 | Best day return | 2.01 % |
@@ -106,8 +151,9 @@ selection made with hindsight and are not an out-of-sample result.
 | Max drawdown | 5,837.86 USD |
 | Max drawdown vs base | 5.84 % |
 | Max drawdown vs peak | 5.84 % |
-| Peak utilisation | 15.09 % |
+| Peak utilisation (all event ticks) | 15.11 % |
 | Time-weighted mean utilisation | 2.44 % |
+| Intervals skipped (equity <= 0) | 0 |
 | Peak concurrent positions | 65 |
 | Daily rows (UTC dates with exits) | 243 |
 | Best day return | 5.80 % |
@@ -127,8 +173,9 @@ selection made with hindsight and are not an out-of-sample result.
 | Max drawdown | 5,884.66 USD |
 | Max drawdown vs base | 5.88 % |
 | Max drawdown vs peak | 5.88 % |
-| Peak utilisation | 14.89 % |
+| Peak utilisation (all event ticks) | 14.91 % |
 | Time-weighted mean utilisation | 2.40 % |
+| Intervals skipped (equity <= 0) | 0 |
 | Peak concurrent positions | 65 |
 | Daily rows (UTC dates with exits) | 243 |
 | Best day return | 5.75 % |
@@ -143,33 +190,43 @@ selection made with hindsight and are not an out-of-sample result.
 
 The frozen `first_sell` exit policy carries no stop price, so
 `backend/data/copy_trade/sizing.py` returns `invalid_risk` for `risk_to_stop`.
-The cell is not simulated and no zero PnL is reported. This is a property of the
-frozen exit policy, not a data gap.
+The cell is accepted by `--sizing` and reported as `not_applicable`; it is not
+simulated and no zero PnL is reported. This is a property of the frozen exit
+policy, not a data gap.
 
 ## Artifacts and reproduction
 
 ```bash
-uv run python scripts/copy_trade_portfolio.py
+uv run python scripts/copy_trade_portfolio.py --allow-stale-membership
 uv run python scripts/copy_trade_portfolio.py --note-only
 uv run pytest tests/data/test_copy_trade_portfolio_runner.py -q
 scripts/test_domains.sh --domain data --fast
 ```
 
 The runner verifies the registration hash against the pinned value in the
-script, stamps the artifact with a `generated_from` block (code version, factor
-data version, event-frame and membership paths, registration digest), writes the
-artifact and trade parquet atomically, and renders the note from the artifact
-only. `--note-only` rejects an artifact whose registration digest differs from
-the pinned value or whose provenance block is incomplete.
+script, pins the sizing constants to the sizing registration, records the
+membership file's own data version and SHA-256 (failing closed on a mismatch
+unless `--allow-stale-membership` is passed), stamps the artifact with a
+`generated_from` block (code version, factor data version, event-frame and
+membership paths and digests, sizing pins and digest, registration digest),
+writes only under `<repo>/var/`, writes the artifact and trade parquet
+atomically, and renders the note from the artifact only. `--note-only` rejects
+an artifact whose registration digest differs from the pinned value or whose
+provenance block is incomplete.
 
 Observed hashes of this run (identical on a rerun):
 
-- `copy_trade_portfolio.json`: `a046a265b8c137809a52bd9bed3a5ea1fd0e1f68988fcc4cd39e874bacd90b68`
+- `copy_trade_portfolio.json`: `ba46f3436ce878b896c28d641f1a1210c45a1e56249e5ff98fd40e93aed335ab`
 - `copy_trade_portfolio_trades.parquet`: `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`
-- `copy_trade_portfolio_note.md`: `d8b16b4f180592b44f6dc61de6d64f6a832a212c067e17e27f2b8ab44b2487dd`
+- `copy_trade_portfolio_note.md`: `84a4cba54576c3e37a7558f193532afa6f27925d96ba4976e8c9fb83b3da537e`
 
 ## Limitations
 
+- **Membership stale:** the membership artifact was built from an older factor
+  data version than the current inputs. The cohorts describe that membership,
+  not a point-in-time selection over the current data; rebuild it with
+  `uv run python scripts/walkforward_consistency.py` before reading these cells
+  as current. The artifact records `membership_stale: true`.
 - Equity is realised only; open positions are never marked, so the final equity
   is the base capital plus realised net.
 - An unresolved exit books zero net by the frozen policy; it is counted and
@@ -177,6 +234,7 @@ Observed hashes of this run (identical on a rerun):
 - Fees are unavailable on the tape and stay `null`; every figure is before fees.
 - Daily rows cover dates with exits only; a date without an exit has no row and
   no return.
-- Utilisation and drawdown are exit-point observations of a historical
-  simulation, not continuous marks, forecasts or recommendations.
+- Utilisation, drawdown and daily returns are event-tick or exit-point
+  observations of a historical simulation, not continuous marks, forecasts or
+  recommendations.
 - Cohort B is a hindsight set and is never pooled with cohort A.

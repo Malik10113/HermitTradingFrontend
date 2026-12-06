@@ -152,12 +152,51 @@ def test_drawdown_exact_values() -> None:
 
 
 def test_utilisation_exact_values() -> None:
-    util = utilisation_series(equity_curve(fixture(), base_usd=BASE))
+    util = utilisation_series(fixture(), base_usd=BASE)
 
-    assert util[0]["utilization"] == pytest.approx(2000.0 / 100_200.0)
-    assert util[1]["utilization"] == pytest.approx(1500.0 / 100_100.0)
-    assert util[2]["utilization"] == 0.0
-    assert util[3]["utilization"] == 0.0
+    assert [row["ts"] for row in util] == [
+        T_JAN1_0000,
+        T_JAN1_0030,
+        T_JAN1_0100,
+        T_JAN1_0200,
+        T_JAN3_0000,
+        T_JAN4_0000,
+        T_JAN4_0030,
+        T_JAN5_0200,
+    ]
+    assert util[0]["utilization"] == pytest.approx(1000.0 / BASE)
+    assert util[1]["utilization"] == pytest.approx(3000.0 / BASE)
+    assert util[2]["utilization"] == pytest.approx(2000.0 / 100_200.0)
+    # An entry-only tick after A's exit: equity is flat at 100_200 but the open
+    # cost is 3_500, which is the true peak.
+    assert util[3]["utilization"] == pytest.approx(3500.0 / 100_200.0)
+    assert util[4]["utilization"] == pytest.approx(1500.0 / 100_100.0)
+    assert util[5]["utilization"] == 0.0
+    assert util[6]["utilization"] == pytest.approx(500.0 / 100_150.0)
+    assert util[7]["utilization"] == 0.0
+
+
+def test_entry_only_tick_can_be_the_utilisation_peak() -> None:
+    summary = summarise_portfolio(fixture(), base_usd=BASE)
+
+    # 3_500 open at 2026-01-01 02:00 beats every exit-point ratio.
+    assert summary["peak_utilization"] == pytest.approx(3500.0 / 100_200.0)
+    assert summary["peak_utilization"] > 2000.0 / 100_200.0
+
+
+def test_nonpositive_equity_intervals_are_counted_not_hidden() -> None:
+    trades = [
+        trade(0, T_JAN1_0000, T_JAN1_0100, 1000.0, -1500.0, kind="settlement"),
+        trade(1, T_JAN1_0200, T_JAN3_0000, 1000.0, 100.0, kind="settlement"),
+    ]
+
+    summary = summarise_portfolio(trades, base_usd=1000.0)
+
+    # The two intervals that start after the -1500 exit have equity -500/-400.
+    assert summary["intervals_skipped_nonpositive_equity"] == 2
+    assert summary["peak_utilization"] == pytest.approx(1.0)
+    # Only the [entry, exit) interval survives, at 1000/1000.
+    assert summary["time_weighted_mean_utilization"] == pytest.approx(1.0)
 
 
 # --- concurrency ------------------------------------------------------------
@@ -251,8 +290,10 @@ def test_summary_exact_values() -> None:
     assert summary["max_drawdown_pct_base"] == pytest.approx(0.1)
     assert summary["max_drawdown_pct_peak"] == pytest.approx(100.0 / 100_200.0 * 100.0)
     assert summary["peak_open_positions"] == 2
-    # Utilisation is reported at exit points only, so the peak is A's exit row.
-    assert summary["peak_utilization"] == pytest.approx(2000.0 / 100_200.0)
+    # Utilisation is sampled at every event tick, so the peak is C's entry-only
+    # tick at 3_500 open cost, not an exit row.
+    assert summary["peak_utilization"] == pytest.approx(3500.0 / 100_200.0)
+    assert summary["intervals_skipped_nonpositive_equity"] == 0
     assert summary["n_daily_rows"] == 4
 
     expected_twmu = (
@@ -328,6 +369,32 @@ def test_non_finite_cost_raises(value: float) -> None:
         concurrency_series([broken])
 
 
+@pytest.mark.parametrize("field", ["entry_ts", "exit_ts"])
+def test_non_integral_timestamp_is_rejected_not_truncated(field: str) -> None:
+    broken = fixture()[0].copy()
+    broken[field] = 1_767_225_600.5
+
+    with pytest.raises(ValueError, match=field):
+        summarise_portfolio([broken])
+
+
+@pytest.mark.parametrize("value", ["1767225600", True])
+def test_timestamp_string_or_bool_is_rejected(value: object) -> None:
+    broken = fixture()[0].copy()
+    broken["entry_ts"] = value
+
+    with pytest.raises(ValueError, match="entry_ts"):
+        equity_curve([broken])
+
+
+def test_integral_float_timestamp_is_accepted() -> None:
+    rows = [fixture()[0]]
+
+    assert equity_curve(rows)[0]["ts"] == T_JAN1_0100
+    integral = dict(rows[0], entry_ts=float(T_JAN1_0000), exit_ts=float(T_JAN1_0100))
+    assert equity_curve([integral])[0]["ts"] == T_JAN1_0100
+
+
 def test_empty_input_is_zero_and_none_never_nan() -> None:
     report = build_report([])
 
@@ -343,6 +410,7 @@ def test_empty_input_is_zero_and_none_never_nan() -> None:
         "peak_open_positions": 0,
         "peak_utilization": None,
         "time_weighted_mean_utilization": None,
+        "intervals_skipped_nonpositive_equity": 0,
         "n_daily_rows": 0,
     }
     assert report["equity_curve"] == []

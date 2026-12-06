@@ -1,0 +1,42 @@
+{
+  "capital": {
+    "base_usd": 100000.0,
+    "basis": "closed_trade_realized_net_pnl_only",
+    "open_positions_marked": false,
+    "source": "docs/copy_trade_sizing_sltp_preregistration_2026-12-04.json#sizing.bankroll"
+  },
+  "created_utc": "2026-12-06",
+  "empty_day_policy": "omit_dates_without_exits",
+  "fees": "null_not_available",
+  "matrix": {
+    "cohorts": [
+      "A",
+      "B"
+    ],
+    "delay_seconds": 30,
+    "exit_policy": "first_sell",
+    "profile": "frictionless",
+    "sizing_modes": [
+      "fixed_stake",
+      "fixed_fraction",
+      "risk_to_stop"
+    ]
+  },
+  "metrics": {
+    "concurrency": "open positions at every entry/exit event; exits before entries at equal ts",
+    "daily_returns": "UTC exit date; one row per date with at least one exit; dates without exits omitted",
+    "drawdown": [
+      "vs_base_bankroll",
+      "vs_running_peak"
+    ],
+    "equity": "base_usd + cumulative realised net of exits with exit_ts <= t; unresolved exits book zero",
+    "time_weighted_mean_utilisation": "sum(utilisation_i * duration_i) / sum(duration_i) over event intervals",
+    "utilisation": "sum(entry_cost_usd of open positions) / equity_t"
+  },
+  "purpose": "Portfolio reporting for copy-trade runs: realised equity, drawdown, utilisation, concurrency, daily returns. Diagnostic only; no profitability claim.",
+  "schema": "copy_trade_portfolio_preregistration_v1",
+  "status": "frozen",
+  "tie_break": "(exit_ts, wallet, token_id)",
+  "unresolved_policy": "counted_with_zero_net",
+  "value_column": "net_pnl_excl_fees_usd"
+}

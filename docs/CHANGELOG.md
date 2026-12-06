@@ -16,6 +16,72 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-06  Copy-trade portfolio reporting / realised equity, drawdown and utilisation
+
+- **Changed:** added `backend/data/copy_trade/portfolio.py` (realised equity path, max drawdown
+  against base and running peak, event-tick utilisation, concurrency, daily returns),
+  `scripts/copy_trade_portfolio.py` (registration-pinned runner, atomic JSON + trade parquet +
+  note, `--allow-stale-membership`, `--note-only`), the frozen registration
+  `docs/copy_trade_portfolio_preregistration_2026-12-06.json` (`sha256:7bb227c6…31c2d`), and
+  `docs/COPY_TRADE_PORTFOLIO_RESULTS_2026-12-06.md`. No engine path changed.
+- **Why:** after Stages 1–4 the matrix had per-trade nets but no portfolio path: no equity curve,
+  drawdown denominators, utilisation, concurrency or daily returns. The registration fixes those
+  definitions before the first run.
+- **Measured:** full run exit 0 in ~12–22 s; 4 evaluable cells plus 2 `risk_to_stop`
+  `not_applicable` (`no_stop_in_exit_policy`); 24,368 trade rows; JSON, parquet and note
+  byte-identical on repeated runs. Cohort A `fixed_stake`: final 92,962.22 USD, −7.04 % of base,
+  max drawdown 9,070.19 USD (9.07 % of base / 8.90 % of peak), peak utilisation 11.12 % at all
+  event ticks, time-weighted mean 0.90 %, peak concurrency 100. Cohort B `fixed_stake`
+  (hindsight): final 100,910.75 USD, +0.91 %, max drawdown 5,837.86 USD, peak utilisation
+  15.11 %. No profitability claim; fees null.
+- **Notes:** membership `var/factors/walkforward_consistency.json` is stale
+  (`sha256:044734f0…` against factor data version `sha256:73c737…`), so the artifact records
+  `membership_stale: true` and the run used `--allow-stale-membership`; a default run fails closed
+  and names `uv run python scripts/walkforward_consistency.py`. Equity is realised only; open
+  positions are never marked. Deterministic artifacts: `copy_trade_portfolio.json`
+  `226b4cd84620305a17ea7ce0b25106e24d00fd7a5c648f2ec493b0b1169f6beb`, note
+  `ffd65d4f985e7f4771a6e0296a652e721c4612e5350f6b4f479b984660460a2e`, trades parquet
+  `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`. Review 1 BLOCKed
+  exit-only utilisation, unchecked membership and claimed-but-absent sizing pins; review 2
+  BLOCKed incomplete cap/bankroll pinning; final review PASS. Commits `5d93067`, `7d16238`,
+  `d319aed`, `580e599`, `3612c78`, `f42908f`.
+
+---
+
+## 2026-12-06  Copy-trade entry filters / Stage 3 one-at-a-time bands
+
+- **Changed:** added `backend/data/copy_trade/entry_filters.py` (band matrix, expanding and
+  full-sample selection, Newey–West paired test, condition-clustered interval),
+  `backend/data/copy_trade/entry_filter_contracts.py` (frozen bands and display labels),
+  `scripts/copy_trade_entry_filters.py` (registration-pinned runner, atomic artifact + note,
+  `--note-only`), the frozen registration
+  `docs/copy_trade_entry_filter_preregistration_2026-12-06.json` (`sha256:be0d9f5d…d5ae3`), and
+  `docs/COPY_TRADE_ENTRY_FILTER_RESULTS_2026-12-06.md`. No engine path changed.
+- **Why:** Stage 3 of the 2026-12-04 research note asks whether one pre-signal band changes the
+  Stage 1 per-trade outcome distribution. Only `signal_price` and point-in-time
+  `wallet_settlement_roi` may be filtered; post-delay fields such as `copy_entry_vwap` are
+  leakage.
+- **Measured:** full run exit 0 in ~11 s; 42 cells; 85,057 Stage 1 rows; artifact and note
+  byte-identical on repeated runs. Cohort A at 30 s has no Holm-adjusted p below 0.05 in either
+  view (full-sample minima 0.1119 for `price_band`, 0.6314 for `wallet_roi`). Correcting the
+  expanding test changes the conclusion: five full-sample values are below 0.05, only two survive
+  after pairing selected months, both `price_band` at 10 s (`0.00 <= p < 0.10` 0.01717,
+  `0.90 <= p <= 1.00` 0.01894); `0.75 <= p < 0.90` at 10 s moves from 0.04897 to 0.9464. No
+  profitability claim; fees null.
+- **Notes:** Cohort B is a fixed hindsight wallet set with no chronological dimension, so it is
+  full-sample only and never pooled with A. `full_sample` is an in-sample upper bound; Holm
+  covers one family × cohort × delay, not the 42-cell grid. The largest band (`wallet_roi`
+  `0% <= ROI < 20%`) carries about 85 % of cohort A rows, and `price_band`
+  `0.50 <= p < 0.75` is negative at every delay. Deterministic artifacts:
+  `copy_trade_entry_filters.json`
+  `6080bf48ed194489dd7a04c3fdac8425f2b4142b159eb2be1768333ecc006a1c`, note
+  `6a6707990bcf8cb3bd37861b7b61fcad330b9d53ddb60b255f67169722a93e14` at `f42908f`; the results
+  doc quotes `312f9502…` from the fix commit `7a98020` because `generated_from.code_version` is
+  part of the artifact bytes, with identical cells. Commits `6d613ff`, `73e3acd`, `5c38d12`,
+  `1016c94`, `7a98020`.
+
+---
+
 ## 2026-12-05  Copy-trade exit-policy comparison / Stage 4
 
 - **Changed:** added the Stage 4 engine (wallet-exit policies `first_sell`, `reduction_full`,

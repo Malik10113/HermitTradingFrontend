@@ -36,6 +36,17 @@
       "tests": [
         "tests/data/test_copy_trade_entry_filter_grid.py"
       ]
+    },
+    "stop-policy": {
+      "owns": [
+        "backend/data/copy_trade/stop_policy.py",
+        "scripts/copy_trade_stop_policy.py",
+        "docs/copy_trade_stop_policy_preregistration_2026-12-06.json",
+        "docs/COPY_TRADE_STOP_POLICY_PREREGISTRATION_2026-12-06.md"
+      ],
+      "tests": [
+        "tests/data/test_copy_trade_stop_policy.py"
+      ]
     }
   }
 }

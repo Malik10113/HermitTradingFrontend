@@ -6,11 +6,11 @@ no claim of gain and is not a recommendation. No order was placed, no venue
 credential was used and no fund moved.
 
 Artifact: `var/factors/copy_trade_portfolio.json` (12,801,476 bytes, SHA-256
-`c49da7b9a38710b3ded8a603c2217cb26b989a671b716c901822141044275808`).
+`226b4cd84620305a17ea7ce0b25106e24d00fd7a5c648f2ec493b0b1169f6beb`).
 Per-trade rows: `var/factors/copy_trade_portfolio_trades.parquet` (24,368 rows,
 SHA-256 `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`).
 Note: `var/factors/copy_trade_portfolio_note.md` (SHA-256
-`eb9f1effe39ced76f8639baacbf829c12c6bbfe4373f192928221aab6385fadf`). All
+`ffd65d4f985e7f4771a6e0296a652e721c4612e5350f6b4f479b984660460a2e`). All
 three are generated and untracked; two consecutive reruns of the same command
 reproduced them byte-for-byte.
 
@@ -20,9 +20,9 @@ reproduced them byte-for-byte.
   canonical SHA-256
   `sha256:7bb227c61090661c9dc8453a562bc7c5117f9a170f8266253df99db844531c2d`.
 - Data version:
-  `sha256:0016d9222cd1486a375641514cb6ce1b5e829028a5355ba4b6c1d5a1272c7315`
+  `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`
   (hashed factor inputs). Code version of the observed run:
-  `3612c780b12f9976965827b3cfd0704f41939816`. Event frame:
+  `f42908fadc97f3bd3bed6aec2c515222b5ef0b89`. Event frame:
   `var/factors/trader_tape_events.parquet`; membership:
   `var/factors/walkforward_consistency.json`.
 - Cohorts: A (point-in-time consistency cohort) and B (hindsight set, not a
@@ -55,7 +55,7 @@ reproduced them byte-for-byte.
 (file SHA-256
 `sha256:b47d4999a305eeeff931380123a3bad76a52eaea6107cee1b80f9fd892322e63`),
 which is **older** than the current factor data version
-`sha256:0016d9222cd1486a375641514cb6ce1b5e829028a5355ba4b6c1d5a1272c7315`.
+`sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`.
 The artifact therefore records `membership_stale: true`, and the note states it
 in the header and the limitations.
 
@@ -227,9 +227,9 @@ pinned value or whose provenance block is incomplete.
 
 Observed hashes of this run (identical on a rerun):
 
-- `copy_trade_portfolio.json`: `c49da7b9a38710b3ded8a603c2217cb26b989a671b716c901822141044275808`
+- `copy_trade_portfolio.json`: `226b4cd84620305a17ea7ce0b25106e24d00fd7a5c648f2ec493b0b1169f6beb`
 - `copy_trade_portfolio_trades.parquet`: `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`
-- `copy_trade_portfolio_note.md`: `eb9f1effe39ced76f8639baacbf829c12c6bbfe4373f192928221aab6385fadf`
+- `copy_trade_portfolio_note.md`: `ffd65d4f985e7f4771a6e0296a652e721c4612e5350f6b4f479b984660460a2e`
 
 ## Limitations
 

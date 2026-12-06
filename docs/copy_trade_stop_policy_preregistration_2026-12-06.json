@@ -1,0 +1,79 @@
+{
+  "schema": "copy_trade_stop_policy_preregistration_v1",
+  "id": "copy-trade-stop-policy-2026-12-06",
+  "created_utc": "2026-12-06",
+  "status": "frozen",
+  "purpose": "Stage 5 diagnostic: stop-only exit policies layered on the mirrored wallet exits, reported with realised-equity portfolio metrics on common entries. Not a profitability, effectiveness or tradeability claim.",
+  "inputs": {
+    "event_frame": "var/factors/trader_tape_events.parquet",
+    "membership": "var/factors/walkforward_consistency.json",
+    "membership_data_version": "sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a",
+    "factor_data_version": "sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2"
+  },
+  "execution": {
+    "profile": "conservative",
+    "fill_model": "first_fill_past",
+    "take_bps": null,
+    "sizing": "fixed_stake",
+    "fixed_stake_usd": 1000.0,
+    "position_policy": "permanent",
+    "base_capital_usd": 100000.0,
+    "stops_are_fixed_at_entry_vwap": true,
+    "no_trailing_stop": true,
+    "no_partial_stop": true
+  },
+  "policies": [
+    {"id": "first_sell_none", "wallet_exit_policy": "first_sell", "stop_bps": null},
+    {"id": "first_sell_stop_500", "wallet_exit_policy": "first_sell", "stop_bps": 500},
+    {"id": "first_sell_stop_1000", "wallet_exit_policy": "first_sell", "stop_bps": 1000},
+    {"id": "first_sell_stop_2000", "wallet_exit_policy": "first_sell", "stop_bps": 2000},
+    {"id": "hold_none", "wallet_exit_policy": "hold_to_settlement", "stop_bps": null},
+    {"id": "hold_stop_500", "wallet_exit_policy": "hold_to_settlement", "stop_bps": 500},
+    {"id": "hold_stop_1000", "wallet_exit_policy": "hold_to_settlement", "stop_bps": 1000},
+    {"id": "hold_stop_2000", "wallet_exit_policy": "hold_to_settlement", "stop_bps": 2000}
+  ],
+  "delays_seconds": [10, 30],
+  "cohorts": {
+    "A": {"role": "primary", "label": "Experiment C consistency cohort (point-in-time)"},
+    "B": {"role": "descriptive", "label": "hindsight set, not a tradeable selector"}
+  },
+  "comparison": {
+    "basis": "common_entry_intersection",
+    "common_set": "signals entered by every policy at the same cohort and delay",
+    "portfolio_metrics_on": "common entries only",
+    "all_entry_numbers": "reported as an entry sample, not the like-for-like comparison",
+    "primary_contrast": "each stop width vs the same wallet exit with no stop",
+    "multiplicity": "none: descriptive contrast, no hypothesis test"
+  },
+  "metrics": [
+    "n",
+    "net_pnl_excl_fees_usd",
+    "mean_pnl_usd",
+    "win_rate",
+    "exit_mix",
+    "final_equity_usd",
+    "total_return_pct",
+    "max_drawdown_usd",
+    "max_drawdown_pct_base",
+    "max_drawdown_pct_peak",
+    "peak_utilization",
+    "time_weighted_mean_utilization",
+    "peak_open_positions",
+    "n_daily_rows",
+    "unresolved"
+  ],
+  "fees": "null_not_available",
+  "missing_data_policy": {
+    "unresolved_outcome": "counted_not_zeroed",
+    "no_signal_time_holding": "not_applicable_for_these_policies",
+    "limit_unfilled": "not_applicable_with_first_fill_past"
+  },
+  "forbidden_claims": [
+    "profitable",
+    "significant",
+    "effective",
+    "works",
+    "tradeable",
+    "should be traded"
+  ]
+}

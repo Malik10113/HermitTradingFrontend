@@ -178,3 +178,7 @@ note from the artifact.
    still absent.
 3. A fee source and a scheduled match end would change the holding and settlement comparison; add
    them as a new registration, never by editing this one.
+4. **Stop-only follow-up (2026-12-06).** `docs/COPY_TRADE_STOP_POLICY_RESULTS_2026-12-06.md`
+   layers fixed 5/10/20 % stops on `first_sell` and `hold_to_settlement` and reports realised
+   drawdown and utilisation on common entries. On Cohort A at 30 s every stop lowers drawdown and
+   the mirrored-sell net loss; at 10 s the net effect is roughly neutral. Descriptive only.

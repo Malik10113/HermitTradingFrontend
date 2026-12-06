@@ -16,6 +16,28 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-06  Copy-trade stop-only policies with portfolio drawdown
+
+- **Changed:** added the frozen registration
+  `docs/copy_trade_stop_policy_preregistration_2026-12-06.json`
+  (`sha256:5b227e52…6154`), `backend/data/copy_trade/stop_policy.py` (stop-only policies,
+  per-trade rows, common-entry intersection, portfolio mapping),
+  `scripts/copy_trade_stop_policy.py` (pinned runner + note), `tests/data/test_copy_trade_stop_policy.py`,
+  the `stop-policy` group, and `docs/COPY_TRADE_STOP_POLICY_RESULTS_2026-12-06.md`. Stage 4 links it.
+- **Why:** Stage 2 tested stop/take pairs and Stage 4 tested wallet exits without stops, so the
+  portfolio diagnostic had no protective exit. This tests stop-only policies (no take) on both
+  wallet anchors and reports realised drawdown/utilisation on common entries.
+- **Measured:** eight policies x 2 delays x 2 cohorts; `first_sell_none` fills 10,597 at 30 s and
+  `hold_none` 9,211, matching Stage 4's all-entry counts. Cohort A 30 s common entries 8,881:
+  `first_sell` net −4,568.17 / DD 9,116.13 becomes −2,796.23 / 3,137.01 at the 5 % stop,
+  −3,714.24 / 5,846.95 at 10 %, −2,993.72 / 5,267.72 at 20 %. At 10 s (8,906) stops cut DD by
+  1,854–3,092 and are roughly net-neutral. `hold_stop_2000` at 30 s is −984.16 / 5,119.39 vs
+  `hold_none` −888.32 / 7,988.06. Cohort B is mixed and hindsight-only. Artifact
+  `325b9a94…bcb0`, note `69bc5945…657d`; reruns byte-identical. `--group stop-policy` 10 passed.
+- **Notes:** descriptive common-entry contrast, no hypothesis test, no multiplicity correction,
+  fees null, equity realised-only. Peak utilisation rises with stops because earlier exits free
+  slots and the equity denominator falls; that is not a risk-reduction claim.
+
 ## 2026-12-06  Entry filters: grid-wide multiplicity and market-holdout replication
 
 - **Changed:** added the frozen registration

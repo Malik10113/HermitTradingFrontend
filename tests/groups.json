@@ -41,11 +41,15 @@
       "owns": [
         "backend/data/copy_trade/stop_policy.py",
         "scripts/copy_trade_stop_policy.py",
+        "scripts/copy_trade_stop_policy_v2.py",
         "docs/copy_trade_stop_policy_preregistration_2026-12-06.json",
-        "docs/COPY_TRADE_STOP_POLICY_PREREGISTRATION_2026-12-06.md"
+        "docs/COPY_TRADE_STOP_POLICY_PREREGISTRATION_2026-12-06.md",
+        "docs/copy_trade_stop_policy_v2_preregistration_2026-12-06.json",
+        "docs/COPY_TRADE_STOP_POLICY_V2_PREREGISTRATION_2026-12-06.md"
       ],
       "tests": [
-        "tests/data/test_copy_trade_stop_policy.py"
+        "tests/data/test_copy_trade_stop_policy.py",
+        "tests/data/test_copy_trade_stop_policy_v2.py"
       ]
     }
   }

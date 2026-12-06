@@ -16,6 +16,30 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-06  Entry filters: grid-wide multiplicity and market-holdout replication
+
+- **Changed:** added the frozen registration
+  `docs/copy_trade_entry_filter_grid_preregistration_2026-12-06.json`
+  (`sha256:0256dce2…8768`), `backend/data/copy_trade/entry_filter_grid.py` (family
+  flattening, Holm/BH correction, deterministic condition split, frozen-cell replay),
+  `scripts/copy_trade_entry_filter_grid.py` (pinned deterministic runner + note),
+  `tests/data/test_copy_trade_entry_filter_grid.py`, the `entry-filter-grid` test group, and
+  `docs/COPY_TRADE_ENTRY_FILTER_GRID_RESULTS_2026-12-06.md`. Stage 3 results link the follow-up.
+- **Why:** Stage 3 Holm-corrected only inside each family × cohort × delay cell, so its two
+  10 s `price_band` survivors were uncorrected for the 42-cell search and untested on held-out
+  markets. The registration fixes both families and the replication rule before the corrected
+  run.
+- **Measured:** grid-wide Holm over 154 evaluable spec tests (231 listed; 77 cohort-B nulls
+  excluded) rejects 0; cell-minima Holm rejects 0; BH q=0.05 rejects 0. The two survivors have
+  grid Holm p 0.440716 and 0.575916, BH q 0.194498. On the condition-hash holdout (41,307 rows,
+  1,993 conditions) both keep the sign but are not distinguishable from baseline: paired mean
+  73.34 and 260.85 USD/month vs 905.32 and 1,028.06 full-sample, raw p 0.7776 and 0.2931,
+  within-cell Holm 1.0 → `sign_only`. A rerun reproduced the artifact and note byte-for-byte;
+  `--group entry-filter-grid` 13 passed.
+- **Notes:** post-selection holdout, cohort membership reuses the tape, paired differences are
+  relative to the same-cell baseline, and fees stay null. No profitability or tradeability
+  claim. Artifact `d4c229b6…cdd7`, note `4aba63c3…3a64`.
+
 ## 2026-12-06  Portfolio membership provenance matches the frozen Stage 1 pin
 
 - **Changed:** `scripts/copy_trade_portfolio.py` now asserts the membership artifact's

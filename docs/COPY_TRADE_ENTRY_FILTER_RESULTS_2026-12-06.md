@@ -334,7 +334,10 @@ this note and stores `null` in the artifact; the baseline block also carries `n_
   two of the five full-sample sub-0.05 values remain below 0.05 — both `price_band` at 10 s
   (`0.00 <= p < 0.10` 0.01717, `0.90 <= p <= 1.00` 0.01894) — and neither repeats at a
   neighbouring delay. Holm is applied inside a cell, not across the 42-cell grid, so even
-  those two are not corrected for the grid-wide search.
+  those two are not corrected for the grid-wide search. A registered follow-up
+  (`docs/COPY_TRADE_ENTRY_FILTER_GRID_RESULTS_2026-12-06.md`) corrects the whole grid: neither
+  survives (grid Holm p 0.4407 and 0.5759; BH q 0.1945), and neither reaches the within-cell
+  threshold on held-out markets (holdout p 0.7776 and 0.2931).
 - **Zero-resolved groups are `null`, not zero.** No cohort-A band or baseline at these delays
   has zero resolved rows, but the library and note now represent that case explicitly rather
   than summing an empty list to `0.00`; a zero-resolved baseline reports `n_resolved: 0` and

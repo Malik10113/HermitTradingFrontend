@@ -140,8 +140,11 @@ def fake_matrix(monkeypatch, script):
     def fake_prepare(*, event_frame, membership):
         return {"A": _cohort("A"), "B": _cohort("B")}, {}
 
-    def fake_cell(cohort, sizing_mode, *, delay_s):
+    def fake_cell(cohort, sizing_mode, *, delay_s, sizing):
         assert delay_s == 30
+        # The runner hands every cell the loaded registration, caps included.
+        assert sizing["caps"]["max_position_fraction"] == 0.05
+        assert sizing["caps"]["token_usd"] == 5_000.0
         return _cell_rows(cohort.cohort_id, sizing_mode)
 
     monkeypatch.setattr(script, "prepare_cohorts", fake_prepare)
@@ -264,6 +267,15 @@ def test_artifact_shape_and_matrix(fake_matrix, tmp_path):
         "fraction": 0.01,
         "risk_fraction": 0.005,
         "fill_model": "wallet_only",
+        "caps": {
+            "max_position_fraction": 0.05,
+            "signal_notional_fraction": 0.05,
+            "token_usd": 5_000.0,
+            "market_usd": 10_000.0,
+            "total_open_cost_usd": 50_000.0,
+            "max_concurrent_positions": 100,
+        },
+        "bankroll": {"base_usd": 100_000.0},
     }
     assert HASH_TOKEN.fullmatch(generated["sizing_registration_sha256"])
     assert artifact["capital"] == {
@@ -441,6 +453,120 @@ def test_sizing_registration_mismatch_exits_nonzero(
     assert not (_out_dir(tmp_path) / "portfolio.json").exists()
 
 
+def _drifted_sizing(script, tmp_path, mutate) -> Path:
+    spec = json.loads(script.SIZING_REGISTRATION.read_text(encoding="utf-8"))
+    mutate(spec["sizing"])
+    altered = tmp_path / "drifted_sizing.json"
+    altered.write_text(json.dumps(spec), encoding="utf-8")
+    return altered
+
+
+def test_drifted_token_cap_is_rejected_before_simulation(
+    fake_matrix, tmp_path, monkeypatch, capsys
+):
+    def boom(**kwargs):  # pragma: no cover - must never run
+        raise AssertionError("drifted cap still read data")
+
+    monkeypatch.setattr(fake_matrix, "prepare_cohorts", boom)
+    altered = _drifted_sizing(
+        fake_matrix, tmp_path, lambda s: s["caps"].__setitem__("token_usd", 6_000.0)
+    )
+    monkeypatch.setattr(fake_matrix, "SIZING_REGISTRATION", altered)
+
+    assert _run(fake_matrix, tmp_path) == 2
+    captured = capsys.readouterr()
+    assert "sizing.caps.token_usd" in captured.err
+    assert not (_out_dir(tmp_path) / "portfolio.json").exists()
+
+
+def test_drifted_bankroll_is_rejected_before_simulation(
+    fake_matrix, tmp_path, monkeypatch, capsys
+):
+    def boom(**kwargs):  # pragma: no cover - must never run
+        raise AssertionError("drifted bankroll still read data")
+
+    monkeypatch.setattr(fake_matrix, "prepare_cohorts", boom)
+    altered = _drifted_sizing(
+        fake_matrix,
+        tmp_path,
+        lambda s: s["bankroll"].__setitem__("base_usd", 50_000.0),
+    )
+    monkeypatch.setattr(fake_matrix, "SIZING_REGISTRATION", altered)
+
+    assert _run(fake_matrix, tmp_path) == 2
+    captured = capsys.readouterr()
+    assert "sizing.bankroll.base_usd" in captured.err
+    assert not (_out_dir(tmp_path) / "portfolio.json").exists()
+
+
+class _Prints:
+    def reset(self) -> None:
+        pass
+
+
+def _synthetic_cohort(cohort_id: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        cohort_id=cohort_id,
+        signal_frame=None,
+        prints=_Prints(),
+        sells=None,
+        paths=None,
+    )
+
+
+def test_cell_trades_uses_every_registered_sizing_and_cap_value(script, monkeypatch):
+    captured: dict = {}
+
+    def fake_simulate(**kwargs):
+        captured.update(kwargs)
+        return {"trades": [], "profiles": {"frictionless": {"_trade_rows": {}}}}
+
+    monkeypatch.setattr(script.sltp, "simulate", fake_simulate)
+    sizing = {
+        "fixed_stake_usd": 1_000.0,
+        "fraction": 0.01,
+        "risk_fraction": 0.005,
+        "fill_model": "wallet_only",
+        "caps": {
+            "max_position_fraction": 0.07,
+            "signal_notional_fraction": 0.09,
+            "token_usd": 5_000.0,
+            "market_usd": 10_000.0,
+            "total_open_cost_usd": 50_000.0,
+            "max_concurrent_positions": 100,
+        },
+        "bankroll": {"base_usd": 100_000.0},
+    }
+    assert (
+        script.cell_trades(
+            _synthetic_cohort("A"), "fixed_stake", delay_s=30, sizing=sizing
+        )
+        == []
+    )
+    spec = captured["sizing"]
+    # 0.07 / 0.09 differ from the dataclass defaults, so the values can only
+    # have come from the registration handed to the cell.
+    assert spec.max_position_fraction == 0.07
+    assert spec.signal_notional_fraction == 0.09
+    assert spec.fixed_stake_usd == 1_000.0
+    assert spec.fraction == 0.01
+    assert spec.risk_fraction == 0.005
+
+
+def test_cell_trades_defaults_to_the_pinned_registration(script, monkeypatch):
+    captured: dict = {}
+
+    def fake_simulate(**kwargs):
+        captured.update(kwargs)
+        return {"trades": [], "profiles": {"frictionless": {"_trade_rows": {}}}}
+
+    monkeypatch.setattr(script.sltp, "simulate", fake_simulate)
+    assert script.cell_trades(_synthetic_cohort("A"), "fixed_fraction", delay_s=30) == []
+    spec = captured["sizing"]
+    assert spec.max_position_fraction == 0.05
+    assert spec.signal_notional_fraction == 0.05
+
+
 # ---------------------------------------------------------------------------
 # Determinism and note
 # ---------------------------------------------------------------------------
@@ -504,6 +630,20 @@ def test_note_only_rejects_a_missing_provenance_block(fake_matrix, tmp_path):
     assert note.read_bytes() == before
 
 
+def test_note_only_rejects_sizing_without_caps(fake_matrix, tmp_path):
+    assert _run(fake_matrix, tmp_path) == 0
+    out = _out_dir(tmp_path)
+    artifact = _artifact(tmp_path)
+    del artifact["generated_from"]["sizing"]["caps"]
+    (out / "portfolio.json").write_text(
+        json.dumps(artifact, sort_keys=True), encoding="utf-8"
+    )
+    note = out / "note.md"
+    before = note.read_bytes()
+    assert fake_matrix.main(["--note-only"] + _paths(tmp_path)) == 2
+    assert note.read_bytes() == before
+
+
 def test_note_has_no_claim_wording(fake_matrix, tmp_path):
     assert _run(fake_matrix, tmp_path) == 0
     prose = HASH_TOKEN.sub("", (_out_dir(tmp_path) / "note.md").read_text(encoding="utf-8"))
@@ -530,6 +670,9 @@ def test_note_covers_every_cell_and_the_boundary(fake_matrix, tmp_path):
     assert "Membership data version: `" + FACTOR_VERSION + "`" in note
     assert "intervals_skipped_nonpositive_equity" in note
     assert "Sizing pins: fixed stake 1,000.00 USD" in note
+    assert "Cap pins: max position 5.00 % of bankroll" in note
+    assert "token 5,000.00 USD" in note
+    assert "bankroll 100,000.00 USD" in note
 
 
 # ---------------------------------------------------------------------------

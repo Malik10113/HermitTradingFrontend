@@ -5,12 +5,12 @@ output only: this document reports what the registered metrics measured, makes
 no claim of gain and is not a recommendation. No order was placed, no venue
 credential was used and no fund moved.
 
-Artifact: `var/factors/copy_trade_portfolio.json` (12,801,272 bytes, SHA-256
-`ba46f3436ce878b896c28d641f1a1210c45a1e56249e5ff98fd40e93aed335ab`).
+Artifact: `var/factors/copy_trade_portfolio.json` (12,801,476 bytes, SHA-256
+`c49da7b9a38710b3ded8a603c2217cb26b989a671b716c901822141044275808`).
 Per-trade rows: `var/factors/copy_trade_portfolio_trades.parquet` (24,368 rows,
 SHA-256 `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`).
 Note: `var/factors/copy_trade_portfolio_note.md` (SHA-256
-`84a4cba54576c3e37a7558f193532afa6f27925d96ba4976e8c9fb83b3da537e`). All
+`eb9f1effe39ced76f8639baacbf829c12c6bbfe4373f192928221aab6385fadf`). All
 three are generated and untracked; two consecutive reruns of the same command
 reproduced them byte-for-byte.
 
@@ -22,7 +22,7 @@ reproduced them byte-for-byte.
 - Data version:
   `sha256:0016d9222cd1486a375641514cb6ce1b5e829028a5355ba4b6c1d5a1272c7315`
   (hashed factor inputs). Code version of the observed run:
-  `580e599c0a72424b5e6a3fbd7662f0c4a8551cc7`. Event frame:
+  `3612c780b12f9976965827b3cfd0704f41939816`. Event frame:
   `var/factors/trader_tape_events.parquet`; membership:
   `var/factors/walkforward_consistency.json`.
 - Cohorts: A (point-in-time consistency cohort) and B (hindsight set, not a
@@ -36,7 +36,15 @@ reproduced them byte-for-byte.
   `sha256:89a99b738cd31612900d341f71fe636e9ff37b5a6a6878e8789e9f1517a7bdb1`)
   and recorded in `generated_from.sizing`: `fixed_stake_usd` = 1,000.00,
   `fraction` = 0.01, `risk_fraction` = 0.005, `fill_model` = `wallet_only`.
-  The runner fails closed if any constant drifts from the registration.
+- Cap and bankroll pins, from the same registration and recorded in
+  `generated_from.sizing.caps` / `generated_from.sizing.bankroll`:
+  `max_position_fraction` = 0.05 of bankroll,
+  `signal_notional_fraction` = 0.05 of the signal's notional, `token_usd` =
+  5,000.00, `market_usd` = 10,000.00, `total_open_cost_usd` = 50,000.00,
+  `max_concurrent_positions` = 100, `bankroll.base_usd` = 100,000.00.
+  The runner fails closed, before any simulation, if any of these values, the
+  three sizing values, the fill model, or `model.PAPER_BANKROLL_USD` versus
+  `sltp.BASE_BANKROLL_USD` drifts from the registration.
 - Fees: `null_not_available`. The tape has no fee column, so every figure is
   before fees and is never shown as net of fees.
 
@@ -204,21 +212,24 @@ scripts/test_domains.sh --domain data --fast
 ```
 
 The runner verifies the registration hash against the pinned value in the
-script, pins the sizing constants to the sizing registration, records the
-membership file's own data version and SHA-256 (failing closed on a mismatch
-unless `--allow-stale-membership` is passed), stamps the artifact with a
+script, pins the sizing values, fill model, position-percent and
+signal-notional caps, absolute token/market/total-open-cost caps, the
+concurrent-position cap and the bankroll to the sizing registration (failing
+closed on any drift), records the membership file's own data version and
+SHA-256 (failing closed on a mismatch unless `--allow-stale-membership` is
+passed), stamps the artifact with a
 `generated_from` block (code version, factor data version, event-frame and
-membership paths and digests, sizing pins and digest, registration digest),
-writes only under `<repo>/var/`, writes the artifact and trade parquet
-atomically, and renders the note from the artifact only. `--note-only` rejects
-an artifact whose registration digest differs from the pinned value or whose
-provenance block is incomplete.
+membership paths and digests, sizing and cap pins, bankroll and registration
+digests), writes only under `<repo>/var/`, writes the artifact and trade
+parquet atomically, and renders the note from the artifact only.
+`--note-only` rejects an artifact whose registration digest differs from the
+pinned value or whose provenance block is incomplete.
 
 Observed hashes of this run (identical on a rerun):
 
-- `copy_trade_portfolio.json`: `ba46f3436ce878b896c28d641f1a1210c45a1e56249e5ff98fd40e93aed335ab`
+- `copy_trade_portfolio.json`: `c49da7b9a38710b3ded8a603c2217cb26b989a671b716c901822141044275808`
 - `copy_trade_portfolio_trades.parquet`: `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`
-- `copy_trade_portfolio_note.md`: `84a4cba54576c3e37a7558f193532afa6f27925d96ba4976e8c9fb83b3da537e`
+- `copy_trade_portfolio_note.md`: `eb9f1effe39ced76f8639baacbf829c12c6bbfe4373f192928221aab6385fadf`
 
 ## Limitations
 

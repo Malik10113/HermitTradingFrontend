@@ -16,6 +16,21 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-06  Feature test groups for the fast inner loop
+
+- **Changed:** `tests/groups.json` binds a leaf feature to the exact test files that cover it;
+  `scripts/test_domains.sh --group <name>` runs only those files, and `--changed` / `--module`
+  prefer a group while still mapping every ungrouped path to its domain. `scripts/test_groups.py`
+  validates the manifest; `TESTING.md` documents the rules.
+- **Why:** a leaf change ran the whole 73-file data domain (164 s) for a three-file feature.
+  Groups cut the inner loop to seconds without weakening the `--all` gate.
+- **Measured:** `scripts/test_domains.sh --all` green (e2e skipped as unconfigured); tooling suite
+  53 tests. `--group entry-filters` 3.6 s, `--group portfolio` 1.8 s versus `--domain data --fast`
+  164 s. `--changed` on a mixed change selected `group:entry-filters tooling`.
+- **Notes:** shared modules (`sltp.py`, `model.py`, `backend/engine/`) stay ungrouped so their
+  changes still run the domain. An unknown group, a missing test file, a duplicate path, or a path
+  outside the repo exits `2`, never a silent pass.
+
 ## 2026-12-06  Copy-trade portfolio reporting / realised equity, drawdown and utilisation
 
 - **Changed:** added `backend/data/copy_trade/portfolio.py` (realised equity path, max drawdown

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -410,3 +411,128 @@ def test_module_mapping_on_a_real_checkout_file(tmp_path):
     assert "rule: module-import" in result.stdout
     assert "data" in _selected(result.stdout, MODULE_PREFIX)
     assert "tests/data" in log.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Feature test groups (`tests/groups.json`, `scripts/test_groups.py`).
+#
+# Groups are the inner loop: a leaf feature change runs the few test files that
+# cover it, not the whole domain. Ungrouped paths keep the domain mapping.
+# ---------------------------------------------------------------------------
+
+GROUPS_PREFIX = "Groups for changed paths:"
+
+
+def _make_group_repo(tmp_path: Path) -> Path:
+    """A throwaway repo with one feature group and two candidate test files."""
+    repo = _make_repo(tmp_path)
+    (repo / "dashboard").mkdir()
+    (repo / "dashboard" / "feature.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "tests" / "data").mkdir(parents=True)
+    (repo / "tests" / "data" / "test_feature.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    (repo / "tests" / "data" / "test_other.py").write_text(
+        "def test_other():\n    assert True\n", encoding="utf-8"
+    )
+    (repo / "tests" / "groups.json").write_text(
+        json.dumps(
+            {
+                "schema": "test_groups_v1",
+                "groups": {
+                    "feature": {
+                        "owns": ["dashboard/feature.py"],
+                        "tests": ["tests/data/test_feature.py"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "group fixture")
+    return repo
+
+
+def test_group_runs_only_listed_tests(tmp_path):
+    repo = _make_group_repo(tmp_path)
+    env, log = _sandbox_env(repo, tmp_path)
+
+    result = _run("--group", "feature", env=env)
+
+    assert result.returncode == 0
+    assert _summary(result.stdout)["passed"] == ["group:feature"]
+    calls = log.read_text(encoding="utf-8")
+    assert "tests/data/test_feature.py" in calls
+    assert "test_other.py" not in calls
+    assert "pytest tests/data -q" not in calls
+
+
+def test_unknown_group_is_blocked(tmp_path):
+    repo = _make_group_repo(tmp_path)
+    env, _log = _sandbox_env(repo, tmp_path)
+
+    result = _run("--group", "nope", env=env)
+
+    assert result.returncode == 2
+    assert "unknown group 'nope'" in result.stderr
+
+
+def test_group_with_missing_test_is_blocked(tmp_path):
+    repo = _make_group_repo(tmp_path)
+    manifest = repo / "tests" / "groups.json"
+    document = json.loads(manifest.read_text(encoding="utf-8"))
+    document["groups"]["feature"]["tests"] = ["tests/data/test_gone.py"]
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    env, _log = _sandbox_env(repo, tmp_path)
+
+    result = _run("--group", "feature", env=env)
+
+    assert result.returncode == 2
+    assert "tests/data/test_gone.py" in result.stderr
+
+
+def test_changed_prefers_a_group(tmp_path):
+    repo = _make_group_repo(tmp_path)
+    env, log = _sandbox_env(repo, tmp_path)
+    (repo / "dashboard" / "feature.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    result = _run("--changed", "--since", "master", env=env)
+
+    assert result.returncode == 0
+    assert _selected(result.stdout, GROUPS_PREFIX) == ["feature"]
+    assert _selected(result.stdout, SELECTED_PREFIX) == []
+    assert _summary(result.stdout)["passed"] == ["group:feature"]
+    assert "test_feature.py" in log.read_text(encoding="utf-8")
+
+
+def test_changed_mixed_group_and_ungrouped(tmp_path):
+    repo = _make_group_repo(tmp_path)
+    env, log = _sandbox_env(repo, tmp_path)
+    (repo / "dashboard" / "feature.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (repo / "backend" / "data" / "ungrouped.py").write_text("OTHER = 1\n", encoding="utf-8")
+
+    result = _run("--changed", "--since", "master", env=env)
+
+    assert "feature" in _selected(result.stdout, GROUPS_PREFIX)
+    assert "data" in _selected(result.stdout, SELECTED_PREFIX)
+    summary = _summary(result.stdout)
+    assert "group:feature" in summary["passed"]
+    assert "data" in summary["passed"]
+    calls = log.read_text(encoding="utf-8")
+    assert "test_feature.py" in calls
+    assert "pytest tests/data -q" in calls
+
+
+def test_module_in_a_group_uses_the_group(tmp_path):
+    repo = _make_group_repo(tmp_path)
+    env, log = _sandbox_env(repo, tmp_path)
+
+    result = _run("--module", "dashboard/feature.py", env=env)
+
+    assert result.returncode == 0
+    assert "rule: group" in result.stdout
+    assert _summary(result.stdout)["passed"] == ["group:feature"]
+    calls = log.read_text(encoding="utf-8")
+    assert "test_feature.py" in calls
+    assert "test_other.py" not in calls

@@ -2,6 +2,7 @@
 # Domain-scoped test runner. See TESTING.md.
 #
 #   scripts/test_domains.sh --changed [--since <ref>] [--fast]
+#   scripts/test_domains.sh --group <name> [--group <name> ...]
 #   scripts/test_domains.sh --module <path> [--fast]
 #   scripts/test_domains.sh --domain engine [--jobs N|auto]
 #   scripts/test_domains.sh --all [--jobs auto]
@@ -13,6 +14,7 @@ set -uo pipefail
 # override (mirroring the `HTF_E2E_*` precedent) so the harness tests can drive
 # a throwaway git repo; production runs use the script's own parent.
 REPO_ROOT="${HTF_REPO_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$REPO_ROOT" || { echo "cannot enter repo root: $REPO_ROOT" >&2; exit 2; }
 
 ALL_DOMAINS=(data indicators engine api frontend e2e tooling)
@@ -23,6 +25,9 @@ SELECTED=()
 # on a topic branch still counts as "changed" until it is merged/pushed.
 SINCE="origin/master"
 MODULE_PATH=""
+GROUPS_FILE="${HTF_TEST_GROUPS:-tests/groups.json}"
+GROUPS_SCRIPT="$SCRIPT_DIR/test_groups.py"
+SELECTED_GROUPS=()
 JOBS=""
 PYTEST_XDIST_ARGS=()
 
@@ -45,6 +50,12 @@ while (($#)); do
       shift
       [[ $# -gt 0 ]] || usage
       MODULE_PATH="$1"
+      ;;
+    --group)
+      MODE=group
+      shift
+      [[ $# -gt 0 ]] || usage
+      SELECTED_GROUPS+=("$1")
       ;;
     --jobs)
       shift
@@ -212,6 +223,48 @@ module_domains() {
   with_dependents "${list[@]}"
 }
 
+# --- feature test groups ---------------------------------------------------
+# A group binds a feature's own files to the exact test files that cover it.
+# `--group` runs those files; a group-aware `--changed`/`--module` prefers a
+# group and falls back to the domain mapping for every ungrouped path.
+
+group_tests() {
+  python3 "$GROUPS_SCRIPT" --file "$GROUPS_FILE" tests "$1"
+}
+
+group_owner() {
+  python3 "$GROUPS_SCRIPT" --file "$GROUPS_FILE" map "$1" | cut -f2-
+}
+
+# Return 0 when the group exists and its manifest entry is valid. The helper
+# writes the reason (unknown group, missing test, bad manifest) to stderr.
+group_is_valid() {
+  group_tests "$1" >/dev/null
+}
+
+run_group() {
+  local name="$1"
+  local -a files=() args=(-q)
+  local f failed=0
+  mapfile -t files < <(group_tests "$name" 2>/dev/null)
+  if ((${#files[@]} == 0)); then
+    echo "   BLOCKED: group '$name' lists no tests"
+    return 2
+  fi
+  for f in "${files[@]}"; do
+    if [[ ! -f "$f" ]]; then
+      echo "   BLOCKED: group '$name' lists missing test: $f"
+      return 2
+    fi
+  done
+  echo "== group: $name"
+  if [[ $FAST -eq 1 ]]; then
+    args+=(-x --no-header -m "not slow")
+  fi
+  (uv run pytest "${files[@]}" "${args[@]}" ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || failed=1
+  return $failed
+}
+
 # Roots the Playwright runner scans for specs. `frontend/e2e` is what the runner
 # actually globs (`cd frontend && npx playwright test`, testDir "./e2e");
 # `tests/e2e` is an extra root kept so a spec moved there is still detected.
@@ -338,28 +391,101 @@ case "$MODE" in
     mapfile -t CHANGED_PATHS <<< "$CHANGED_OUT"
     echo "== changed paths (--since $SINCE):"
     printed=0
+    PATHS=()
     for f in ${CHANGED_PATHS[@]+"${CHANGED_PATHS[@]}"}; do
       [[ -n "$f" ]] || continue
       echo "  $f"
+      PATHS+=("$f")
       printed=1
     done
     [[ $printed -eq 1 ]] || echo "  (none)"
-    mapfile -t SELECTED < <(printf '%s\n' "${CHANGED_PATHS[@]}" | domains_for_files)
+
+    UNGROUPED=()
+    if ((${#PATHS[@]})) && [[ -f "$GROUPS_FILE" ]]; then
+      GROUP_MAP="$(python3 "$GROUPS_SCRIPT" --file "$GROUPS_FILE" map "${PATHS[@]}")" || {
+        echo "invalid test-group manifest: $GROUPS_FILE" >&2
+        exit 2
+      }
+      declare -A SEEN_GROUPS=()
+      while IFS=$'\t' read -r path group; do
+        [[ -n "$path" ]] || continue
+        if [[ "$group" == "-" ]]; then
+          UNGROUPED+=("$path")
+        elif [[ -z "${SEEN_GROUPS[$group]+x}" ]]; then
+          SEEN_GROUPS[$group]=1
+          SELECTED_GROUPS+=("$group")
+        fi
+      done <<< "$GROUP_MAP"
+    else
+      UNGROUPED=(${PATHS[@]+"${PATHS[@]}"})
+    fi
+
+    if ((${#UNGROUPED[@]})); then
+      mapfile -t SELECTED < <(printf '%s\n' "${UNGROUPED[@]}" | domains_for_files)
+    else
+      SELECTED=()
+    fi
+    echo "Groups for changed paths: ${SELECTED_GROUPS[*]:-none}"
     echo "Domains for changed paths: ${SELECTED[*]:-none}"
     ;;
   module)
-    MODULE_OUT="$(module_domains "$MODULE_PATH")"
-    MODULE_RULE="${MODULE_OUT%%$'\n'*}"
-    mapfile -t SELECTED < <(printf '%s\n' "$MODULE_OUT" | tail -n +2)
-    echo "== module $MODULE_PATH (rule: $MODULE_RULE)"
-    echo "Domains for module: ${SELECTED[*]:-none}"
+    SELECTED=()
+    if [[ -f "$GROUPS_FILE" ]]; then
+      GROUP_LINE="$(group_owner "$MODULE_PATH")" || {
+        echo "invalid test-group manifest: $GROUPS_FILE" >&2
+        exit 2
+      }
+    else
+      GROUP_LINE="-"
+    fi
+    if [[ -n "$GROUP_LINE" && "$GROUP_LINE" != "-" ]]; then
+      SELECTED_GROUPS=("$GROUP_LINE")
+      echo "== module $MODULE_PATH (rule: group)"
+      echo "Groups for module: $GROUP_LINE"
+    else
+      MODULE_OUT="$(module_domains "$MODULE_PATH")"
+      MODULE_RULE="${MODULE_OUT%%$'\n'*}"
+      mapfile -t SELECTED < <(printf '%s\n' "$MODULE_OUT" | tail -n +2)
+      echo "== module $MODULE_PATH (rule: $MODULE_RULE)"
+      echo "Domains for module: ${SELECTED[*]:-none}"
+    fi
+    ;;
+  group)
+    SELECTED=()
+    if [[ ! -f "$GROUPS_FILE" ]]; then
+      echo "BLOCKED: test-group manifest absent: $GROUPS_FILE" >&2
+      exit 2
+    fi
+    declare -A SEEN_GROUPS=()
+    DEDUPED_GROUPS=()
+    for g in "${SELECTED_GROUPS[@]}"; do
+      if ! group_is_valid "$g"; then
+        exit 2
+      fi
+      if [[ -z "${SEEN_GROUPS[$g]+x}" ]]; then
+        SEEN_GROUPS[$g]=1
+        DEDUPED_GROUPS+=("$g")
+      fi
+    done
+    SELECTED_GROUPS=("${DEDUPED_GROUPS[@]}")
+    echo "Groups: ${SELECTED_GROUPS[*]}"
     ;;
   all)
+    SELECTED_GROUPS=()
     SELECTED=("${ALL_DOMAINS[@]}")
     ;;
 esac
 
-[[ ${#SELECTED[@]} -gt 0 ]] || { echo "nothing to run: no domain selected (see the mapping above)"; exit 0; }
+if ((${#SELECTED_GROUPS[@]})); then
+  for g in "${SELECTED_GROUPS[@]}"; do
+    group_is_valid "$g" || exit 2
+  done
+fi
+
+if ((${#SELECTED[@]} == 0 && ${#SELECTED_GROUPS[@]} == 0)); then
+  echo "nothing to run: no domain or group selected (see the mapping above)"
+  exit 0
+fi
 
 [[ -z "$JOBS" ]] || echo "== pytest parallelism: -n $JOBS"
 
@@ -368,6 +494,15 @@ PASSED=()
 BLOCKED=()
 FAILED=()
 SKIPPED=()
+for g in "${SELECTED_GROUPS[@]}"; do
+  run_group "$g"
+  result=$?
+  case "$result" in
+    0) PASSED+=("group:$g") ;;
+    1) FAILED+=("group:$g"); STATUS=1 ;;
+    2) BLOCKED+=("group:$g"); [[ $STATUS -eq 0 ]] && STATUS=2 ;;
+  esac
+done
 for d in "${SELECTED[@]}"; do
   run_domain "$d"
   result=$?

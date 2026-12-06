@@ -1,0 +1,30 @@
+{
+  "schema": "test_groups_v1",
+  "groups": {
+    "entry-filters": {
+      "owns": [
+        "backend/data/copy_trade/entry_filter_contracts.py",
+        "backend/data/copy_trade/entry_filters.py",
+        "scripts/copy_trade_entry_filters.py",
+        "docs/copy_trade_entry_filter_preregistration_2026-12-06.json"
+      ],
+      "tests": [
+        "tests/data/test_copy_trade_entry_filter_contract.py",
+        "tests/data/test_copy_trade_entry_filters.py",
+        "tests/data/test_copy_trade_entry_filters_runner.py"
+      ]
+    },
+    "portfolio": {
+      "owns": [
+        "backend/data/copy_trade/portfolio.py",
+        "scripts/copy_trade_portfolio.py",
+        "docs/copy_trade_portfolio_preregistration_2026-12-06.json"
+      ],
+      "tests": [
+        "tests/data/test_copy_trade_portfolio_preregistration.py",
+        "tests/data/test_copy_trade_portfolio.py",
+        "tests/data/test_copy_trade_portfolio_runner.py"
+      ]
+    }
+  }
+}

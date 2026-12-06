@@ -160,6 +160,18 @@ Findings:
   band that looks flat alone may interact with another. A combination study
   needs its own multiplicity plan.
 
+## Follow-up: feature test groups
+
+- `tests/groups.json` plus `scripts/test_groups.py` add a `--group` mode to
+  `scripts/test_domains.sh`; `--changed` and `--module` prefer a group and fall
+  back to the domain mapping for every ungrouped path. Groups are seeded for
+  `entry-filters` and `portfolio`.
+- Measured: the data domain `--fast` run is 164 s; `--group entry-filters` is
+  3.6 s and `--group portfolio` 1.8 s. `--all` remains the 206 s pre-push gate.
+- Accepted risk: a stale group can under-select. The tooling suite validates
+  that every listed file exists, that no path appears twice, and that shared
+  engine modules stay ungrouped; `--all` remains mandatory before push.
+
 ## Next step
 
 Start a fresh session to rebuild the stale membership artifact and rerun the

@@ -1,0 +1,379 @@
+"""Portfolio reporting metrics for copy-trade runs.
+
+Pure functions only: no I/O, no clock, no randomness.  The runner feeds these
+functions the resolved trade records of a copy-trade run and gets the realised
+equity, drawdown, utilisation, concurrency and daily-return series described by
+``docs/copy_trade_portfolio_preregistration_2026-12-06.json``.
+
+Conventions frozen there and repeated here:
+
+* Only **closed** trades move equity.  Equity at ``t`` is
+  ``base_usd + sum(realized_net_usd for exits with exit_ts <= t)``; open
+  positions are never marked.
+* An unresolved exit books zero net but still closes its position at
+  ``exit_ts``.
+* Events at the same timestamp are applied exits first, then entries; ties are
+  broken by ``(wallet, token_id)`` so the output is deterministic.
+* A date without an exit produces no daily row; nothing is interpolated.
+* Fees are not available on the tape, so no fee is invented here either.
+
+Every function accepts an in-memory sequence of trade mappings with at least
+:data:`REQUIRED_TRADE_KEYS`.  A missing key or a non-finite net/cost raises
+``ValueError`` rather than silently emitting a plausible number.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Any, Final
+
+REQUIRED_TRADE_KEYS: Final[tuple[str, ...]] = (
+    "trade_index",
+    "entry_ts",
+    "exit_ts",
+    "entry_cost_usd",
+    "realized_net_usd",
+    "exit_kind",
+    "wallet",
+    "token_id",
+)
+
+UNRESOLVED: Final[str] = "unresolved"
+
+__all__ = [
+    "REQUIRED_TRADE_KEYS",
+    "build_report",
+    "concurrency_series",
+    "daily_returns",
+    "drawdown_series",
+    "equity_curve",
+    "summarise_portfolio",
+    "utilisation_series",
+]
+
+
+def _validated(trades: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return canonical trade dicts, validating the frozen input contract."""
+
+    rows: list[dict[str, Any]] = []
+    for position, trade in enumerate(trades):
+        if not isinstance(trade, Mapping):
+            raise ValueError(f"trade[{position}] must be a mapping, got {type(trade).__name__}")
+        for key in REQUIRED_TRADE_KEYS:
+            if key not in trade:
+                raise ValueError(f"trade[{position}] is missing required key {key!r}")
+        net = float(trade["realized_net_usd"])
+        cost = float(trade["entry_cost_usd"])
+        if not math.isfinite(net):
+            raise ValueError(
+                f"trade[{position}] realized_net_usd must be finite, got {trade['realized_net_usd']!r}"
+            )
+        if not math.isfinite(cost):
+            raise ValueError(
+                f"trade[{position}] entry_cost_usd must be finite, got {trade['entry_cost_usd']!r}"
+            )
+        rows.append(
+            {
+                "_pos": position,
+                "trade_index": trade["trade_index"],
+                "entry_ts": int(trade["entry_ts"]),
+                "exit_ts": int(trade["exit_ts"]),
+                "entry_cost_usd": cost,
+                "realized_net_usd": net,
+                "exit_kind": str(trade["exit_kind"]),
+                "wallet": str(trade["wallet"]),
+                "token_id": str(trade["token_id"]),
+            }
+        )
+    return rows
+
+
+def _events_by_ts(rows: Sequence[Mapping[str, Any]]) -> dict[int, dict[str, list[dict[str, Any]]]]:
+    """Bucket entries and exits by timestamp."""
+
+    events: dict[int, dict[str, list[dict[str, Any]]]] = {}
+    for row in rows:
+        events.setdefault(int(row["entry_ts"]), {"entries": [], "exits": []})["entries"].append(row)
+        events.setdefault(int(row["exit_ts"]), {"entries": [], "exits": []})["exits"].append(row)
+    for bucket in events.values():
+        bucket["entries"].sort(key=lambda r: (r["wallet"], r["token_id"], r["_pos"]))
+        bucket["exits"].sort(key=lambda r: (r["wallet"], r["token_id"], r["_pos"]))
+    return events
+
+
+def _exit_order(row: Mapping[str, Any]) -> tuple[str, str, int]:
+    return (str(row["wallet"]), str(row["token_id"]), int(row["_pos"]))
+
+
+def _equity_curve(rows: Sequence[Mapping[str, Any]], base_usd: float) -> list[dict[str, Any]]:
+    """Build the exit-point equity curve from validated rows."""
+
+    events = _events_by_ts(rows)
+    open_cost: dict[int, float] = {}
+    closed: set[int] = set()
+    cumulative = 0.0
+    curve: list[dict[str, Any]] = []
+
+    for ts in sorted(events):
+        bucket = events[ts]
+        # Exits first: a position closed at this timestamp is not open after it,
+        # and an unresolved exit still closes with zero booked net.
+        for row in bucket["exits"]:
+            pos = int(row["_pos"])
+            if pos in open_cost:
+                del open_cost[pos]
+            else:
+                closed.add(pos)
+        cumulative += sum(float(row["realized_net_usd"]) for row in bucket["exits"])
+        # Then entries: a trade whose exit was already processed stays closed.
+        for row in bucket["entries"]:
+            pos = int(row["_pos"])
+            if pos in closed:
+                continue
+            open_cost[pos] = float(row["entry_cost_usd"])
+
+        open_cost_usd = math.fsum(open_cost.values())
+        open_positions = len(open_cost)
+        for row in bucket["exits"]:
+            curve.append(
+                {
+                    "ts": ts,
+                    "equity_usd": base_usd + cumulative,
+                    "realized_net_usd": float(row["realized_net_usd"]),
+                    "cumulative_net_usd": cumulative,
+                    "open_cost_usd": open_cost_usd,
+                    "open_positions": open_positions,
+                }
+            )
+    return curve
+
+
+def _base_from_curve(curve: Sequence[Mapping[str, Any]]) -> float:
+    first = curve[0]
+    return float(first["equity_usd"]) - float(first["cumulative_net_usd"])
+
+
+def equity_curve(
+    trades: Sequence[Mapping[str, Any]], *, base_usd: float = 100_000.0
+) -> list[dict[str, Any]]:
+    """One row per exit event, ascending by ``(exit_ts, wallet, token_id)``.
+
+    ``equity_usd`` and ``cumulative_net_usd`` include every exit stamped at the
+    same ``ts``; ``open_cost_usd``/``open_positions`` are the state after all
+    events at ``ts`` (exits then entries).
+    """
+
+    return _equity_curve(_validated(trades), float(base_usd))
+
+
+def drawdown_series(curve: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Drawdown against the running peak, whose first value is the base equity."""
+
+    if not curve:
+        return []
+    base = _base_from_curve(curve)
+    peak = base
+    out: list[dict[str, Any]] = []
+    for point in curve:
+        equity = float(point["equity_usd"])
+        peak = max(peak, equity)
+        drawdown = peak - equity
+        out.append(
+            {
+                "ts": int(point["ts"]),
+                "equity_usd": equity,
+                "peak_equity_usd": peak,
+                "drawdown_usd": drawdown,
+                "drawdown_pct_base": (drawdown / base * 100.0) if base > 0.0 else None,
+                "drawdown_pct_peak": (drawdown / peak * 100.0) if peak > 0.0 else None,
+            }
+        )
+    return out
+
+
+def utilisation_series(curve: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Open cost as a fraction of realised equity at every exit point."""
+
+    out: list[dict[str, Any]] = []
+    for point in curve:
+        equity = float(point["equity_usd"])
+        open_cost = float(point["open_cost_usd"])
+        out.append(
+            {
+                "ts": int(point["ts"]),
+                "equity_usd": equity,
+                "open_cost_usd": open_cost,
+                "utilization": (open_cost / equity) if equity > 0.0 else None,
+            }
+        )
+    return out
+
+
+def _concurrency(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    events = _events_by_ts(rows)
+    open_cost: dict[int, float] = {}
+    closed: set[int] = set()
+    out: list[dict[str, Any]] = []
+    for ts in sorted(events):
+        bucket = events[ts]
+        for row in bucket["exits"]:
+            pos = int(row["_pos"])
+            if pos in open_cost:
+                del open_cost[pos]
+            else:
+                closed.add(pos)
+        for row in bucket["entries"]:
+            pos = int(row["_pos"])
+            if pos in closed:
+                continue
+            open_cost[pos] = float(row["entry_cost_usd"])
+        out.append(
+            {
+                "ts": ts,
+                "open_positions": len(open_cost),
+                "open_cost_usd": math.fsum(open_cost.values()),
+            }
+        )
+    return out
+
+
+def concurrency_series(trades: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Open position count and cost after all events at each timestamp."""
+
+    return _concurrency(_validated(trades))
+
+
+def daily_returns(curve: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """UTC-calendar-date returns; dates without an exit are omitted."""
+
+    if not curve:
+        return []
+    out: list[dict[str, Any]] = []
+    start_equity = _base_from_curve(curve)
+    current_date: str | None = None
+    end_equity = start_equity
+    n_exits = 0
+    for point in curve:
+        date = datetime.fromtimestamp(int(point["ts"]), tz=timezone.utc).date().isoformat()
+        if date != current_date:
+            if current_date is not None:
+                out.append(_daily_row(current_date, start_equity, end_equity, n_exits))
+                start_equity = end_equity
+            current_date = date
+            end_equity = float(point["equity_usd"])
+            n_exits = 1
+        else:
+            end_equity = float(point["equity_usd"])
+            n_exits += 1
+    if current_date is not None:
+        out.append(_daily_row(current_date, start_equity, end_equity, n_exits))
+    return out
+
+
+def _daily_row(date: str, start: float, end: float, n_exits: int) -> dict[str, Any]:
+    net_pnl = end - start
+    return {
+        "date": date,
+        "start_equity_usd": start,
+        "end_equity_usd": end,
+        "net_pnl_usd": net_pnl,
+        "return_pct": (net_pnl / start * 100.0) if start > 0.0 else None,
+        "n_exits": n_exits,
+    }
+
+
+def _mean_utilization(
+    rows: Sequence[Mapping[str, Any]], concurrency: Sequence[Mapping[str, Any]], base_usd: float
+) -> float | None:
+    """Duration-weighted mean utilisation over the concurrency event ticks."""
+
+    if len(concurrency) < 2:
+        return None
+    exits = sorted(
+        (int(row["exit_ts"]), float(row["realized_net_usd"]))
+        for row in rows
+    )
+    weighted = 0.0
+    total_duration = 0
+    cumulative = 0.0
+    pointer = 0
+    for i in range(len(concurrency) - 1):
+        ts = int(concurrency[i]["ts"])
+        while pointer < len(exits) and exits[pointer][0] <= ts:
+            cumulative += exits[pointer][1]
+            pointer += 1
+        equity = base_usd + cumulative
+        if equity <= 0.0:
+            continue
+        duration = int(concurrency[i + 1]["ts"]) - ts
+        if duration <= 0:
+            continue
+        utilization = float(concurrency[i]["open_cost_usd"]) / equity
+        weighted += utilization * duration
+        total_duration += duration
+    if total_duration == 0:
+        return None
+    return weighted / total_duration
+
+
+def _summary(rows: Sequence[Mapping[str, Any]], base_usd: float) -> dict[str, Any]:
+    curve = _equity_curve(rows, base_usd)
+    concurrency = _concurrency(rows)
+    drawdown = drawdown_series(curve)
+    utilisation = utilisation_series(curve)
+    daily = daily_returns(curve)
+
+    total_net = math.fsum(float(row["realized_net_usd"]) for row in rows)
+    max_drawdown_usd = max((row["drawdown_usd"] for row in drawdown), default=None)
+    pct_base_values = [
+        row["drawdown_pct_base"] for row in drawdown if row["drawdown_pct_base"] is not None
+    ]
+    pct_peak_values = [
+        row["drawdown_pct_peak"] for row in drawdown if row["drawdown_pct_peak"] is not None
+    ]
+    utilization_values = [
+        row["utilization"] for row in utilisation if row["utilization"] is not None
+    ]
+    peak_positions = max((row["open_positions"] for row in concurrency), default=0)
+
+    return {
+        "base_usd": base_usd,
+        "n_trades": len(rows),
+        "n_unresolved": sum(1 for row in rows if row["exit_kind"] == UNRESOLVED),
+        "final_equity_usd": base_usd + total_net,
+        "total_return_pct": (total_net / base_usd * 100.0) if base_usd > 0.0 else None,
+        "max_drawdown_usd": max_drawdown_usd,
+        "max_drawdown_pct_base": max(pct_base_values, default=None),
+        "max_drawdown_pct_peak": max(pct_peak_values, default=None),
+        "peak_open_positions": peak_positions,
+        "peak_utilization": max(utilization_values, default=None),
+        "time_weighted_mean_utilization": _mean_utilization(rows, concurrency, base_usd),
+        "n_daily_rows": len(daily),
+    }
+
+
+def summarise_portfolio(
+    trades: Sequence[Mapping[str, Any]], *, base_usd: float = 100_000.0
+) -> dict[str, Any]:
+    """Headline portfolio metrics for a resolved copy-trade run."""
+
+    return _summary(_validated(trades), float(base_usd))
+
+
+def build_report(
+    trades: Sequence[Mapping[str, Any]], *, base_usd: float = 100_000.0
+) -> dict[str, Any]:
+    """Summary plus every series, computed from one validated input."""
+
+    rows = _validated(trades)
+    curve = _equity_curve(rows, float(base_usd))
+    return {
+        "summary": _summary(rows, float(base_usd)),
+        "equity_curve": curve,
+        "drawdown": drawdown_series(curve),
+        "utilisation": utilisation_series(curve),
+        "concurrency": _concurrency(rows),
+        "daily_returns": daily_returns(curve),
+    }

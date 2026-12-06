@@ -96,6 +96,26 @@ def test_registration_bands_equal_the_module_constants():
     assert spec["families"]["wallet_roi"]["field"] == contracts.FILTER_FIELD["wallet_roi"]
 
 
+def test_every_registered_band_has_a_matching_display_label():
+    spec = _spec()
+    registered = [
+        entry["label"]
+        for family in contracts.FILTER_FAMILIES
+        for entry in spec["families"][family]["bands"]
+    ]
+    assert set(contracts.DISPLAY_LABEL) == set(registered)
+
+    # The display text restates the implemented membership: every band is
+    # ``low <= x < high`` except the last price band, which is closed right.
+    assert contracts.DISPLAY_LABEL["p000_010"] == "0.00 <= p < 0.10"
+    assert contracts.DISPLAY_LABEL["p090_100"] == "0.90 <= p <= 1.00"
+    assert contracts.DISPLAY_LABEL["roi_le_m20"] == "ROI < -20%"
+    assert contracts.DISPLAY_LABEL["roi_m20_000"] == "-20% <= ROI < 0%"
+    assert contracts.DISPLAY_LABEL["roi_000_020"] == "0% <= ROI < 20%"
+    assert contracts.DISPLAY_LABEL["roi_020_050"] == "20% <= ROI < 50%"
+    assert contracts.DISPLAY_LABEL["roi_gt_050"] == "ROI >= 50%"
+
+
 def test_price_bands_tile_the_unit_interval_and_close_at_one():
     bands = contracts.PRICE_BANDS
     assert bands[0][1] == 0.0

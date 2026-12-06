@@ -13,7 +13,8 @@ Library: `backend/data/copy_trade/entry_filters.py`. Runner:
 
 Source: the Stage 1 attribution artifact `var/factors/copy_trade_entry_attribution.json`
 (Stage 1 registration `sha256:c8190d4a3b76670aa5da68262bd3304f64a5f746a9efbc12f2c38fc735ff3206`)
-and its trade rows `var/factors/copy_trade_entry_attribution_trades.parquet`.
+and its trade rows `var/factors/copy_trade_entry_attribution_trades.parquet`
+(85,057 rows, `sha256:d6802c4534402643ae634275085141102fec307c412add9adc359d90ae4f5ba1`).
 Runner data version: `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`.
 
 This is a diagnostic comparison with no profitability claim.
@@ -24,24 +25,33 @@ One filter family at a time — never a combination — is applied to the Stage 
 sample. Each family splits the rows into registered bands and the same rows form the
 per-cohort/delay baseline. Every cell is `family × cohort × delay × mode`:
 
-- **Bands.** `price_band` on `signal_price` (pre-decision):
-  `p000_010` `[0.00, 0.10)`, `p010_025` `[0.10, 0.25)`, `p025_050` `[0.25, 0.50)`,
-  `p050_075` `[0.50, 0.75)`, `p075_090` `[0.75, 0.90)`, `p090_100` `[0.90, 1.00]`.
+- **Bands.** The frozen ids are stable keys; the labels below restate the implemented
+  membership, `low <= x < high` (the final price band is closed right).
+  `price_band` on `signal_price` (pre-decision):
+  `p000_010` `0.00 <= p < 0.10`, `p010_025` `0.10 <= p < 0.25`,
+  `p025_050` `0.25 <= p < 0.50`, `p050_075` `0.50 <= p < 0.75`,
+  `p075_090` `0.75 <= p < 0.90`, `p090_100` `0.90 <= p <= 1.00`.
   `wallet_roi` on the point-in-time wallet `wallet_settlement_roi`:
-  `roi_le_m20` `(-inf, -0.20)`, `roi_m20_000` `[-0.20, 0.00)`, `roi_000_020` `[0.00, 0.20)`,
-  `roi_020_050` `[0.20, 0.50)`, `roi_gt_050` `[0.50, inf)`.
+  `roi_le_m20` `ROI < -20%`, `roi_m20_000` `-20% <= ROI < 0%`,
+  `roi_000_020` `0% <= ROI < 20%`, `roi_020_050` `20% <= ROI < 50%`,
+  `roi_gt_050` `ROI >= 50%`.
 - **Modes.** `full_sample` nets every row of the band in sample (an in-sample upper bound).
   `expanding` decides a month on months strictly before it: a month is selected when those
   prior months hold at least 10 rows and a positive cumulative net; the first month is always
-  `insufficient_prior`.
+  `insufficient_prior`. A `(cohort, mode)` pair that the registration does not list is rejected
+  by the library, not only by the runner.
 - **Matching.** A row with a missing/non-finite filter value is `unknown_feature`; a row whose
   `wallet_insufficient_history` flag is set is `insufficient_history`. Both are excluded and
-  counted. Unresolved outcomes are counted and excluded from net, never zeroed.
-- **Test.** Each band's monthly net is paired with the baseline's monthly net over months
-  present on both sides, lag 0 (Newey-West); raw p-values are Holm-adjusted **within the cell**
-  (family × cohort × delay), which is the registered multiplicity family.
+  counted. Unresolved outcomes are counted and excluded from net, never zeroed; a month or band
+  with no resolved row reports `null`, never `0.00`.
+- **Test.** Each band's monthly net is paired with the baseline's monthly net, lag 0
+  (Newey-West); raw p-values are Holm-adjusted **within the cell** (family × cohort × delay),
+  which is the registered multiplicity family. `full_sample` pairs every month present on both
+  sides; `expanding` pairs **only the months its walk-forward path selected** — the correction
+  this revision makes. The baseline is always every row of the same cohort and delay.
 - **Interval.** The clustered bootstrap interval resamples whole `condition_id` markets at the
-  registered 30 s delay, 1000 draws, seed 0.
+  registered 30 s delay, 1000 draws, seed 0. Its `n_boot`, `seed` and `alpha` are passed from
+  the frozen `BOOTSTRAP` constant, not defaulted at the call site.
 
 Cohort B is a fixed hindsight wallet set: every row has `decision_month == "all"`, so it has
 no chronological dimension. Only `full_sample` is registered for cohort B; requesting
@@ -49,17 +59,29 @@ no chronological dimension. Only `full_sample` is registered for cohort B; reque
 
 ## 2. Validation
 
+- The runner pins the Stage 3 registration hash at runtime and fails closed, naming
+  `docs/copy_trade_entry_filter_preregistration_2026-12-06.json`, if the document differs from
+  the frozen study.
 - The runner recomputes the Stage 1 registration hash from the Stage 1 registration document
   and compares it with the Stage 1 artifact; a mismatch, a missing artifact or missing trade
   rows exits non-zero and names `uv run python scripts/copy_trade_entry_attribution.py`.
+- It also records the trade parquet's SHA-256 and row count (85,057) and fails closed when the
+  parquet's row count differs from the count the Stage 1 artifact reports for the same cohort
+  set (85,057, summed from each cohort's per-delay `filled`).
 - 42 matrix cells written (2 families × {A: 2 modes, B: 1 mode} × 7 delays).
 - Two full runs produced byte-identical artifacts:
-  `copy_trade_entry_filters.json` → `6410895e2a95767b6ace85ff17ec729388fa6013d3d496c3024627f1138e4684`,
-  `copy_trade_entry_filters_note.md` → `e838b12edc13409cc17bb652dab03bc349deb3565ddc04cf0de22faed16e1b3f`.
-  The full run takes about 12 s.
+  `copy_trade_entry_filters.json` → `64bf39bc4232ae0d65aa6c45c0d5fd769dee8cedf33de12928754b852b9b5134`,
+  `copy_trade_entry_filters_note.md` → `e9f56fce3f89358da107fd76f5f4b069e9215b63e6d5596f87fc5139a5f64cb7`.
+  The full run takes about 11 s.
+- P-values are stored at ten decimal places, so a small p is not silently rounded to `0.0`;
+  other floats keep six.
 - `--note-only` re-renders the note from the artifact alone (same bytes) and reads no tape data.
-- Tests: `tests/data/test_copy_trade_entry_filters_runner.py` (offline, synthetic parquet;
-  fail-closed inputs, the cohort-B guard, byte-identical reruns and the note wording).
+- Tests: `tests/data/test_copy_trade_entry_filters.py` (the expanding p ignores an unselected
+  month while the full-sample p moves; zero-resolved nets are `null`; the cohort-mode gate;
+  bootstrap forwarding), `tests/data/test_copy_trade_entry_filters_runner.py` (offline,
+  synthetic parquet; fail-closed inputs, the frozen hash pin, the row-count check,
+  byte-identical reruns and display-label note wording) and
+  `tests/data/test_copy_trade_entry_filter_contract.py` (display labels and the frozen bands).
 
 ## 3. Full-sample band nets
 
@@ -71,7 +93,7 @@ band nets are not additive across a row.
 
 Cohort A
 
-| Delay s | Baseline net | p000_010 | p010_025 | p025_050 | p050_075 | p075_090 | p090_100 |
+| Delay s | Baseline net | 0.00 <= p < 0.10 | 0.10 <= p < 0.25 | 0.25 <= p < 0.50 | 0.50 <= p < 0.75 | 0.75 <= p < 0.90 | 0.90 <= p <= 1.00 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 0 | -5,971.65 | -324.85 (709) | -1,923.75 (1114) | 1,895.99 (2803) | -4,574.21 (3452) | -1,064.32 (1563) | 20.45 (874) |
 | 1 | -5,971.65 | -324.85 (709) | -1,923.75 (1114) | 1,895.99 (2803) | -4,574.21 (3452) | -1,064.32 (1563) | 20.45 (874) |
@@ -83,7 +105,7 @@ Cohort A
 
 Cohort B (hindsight, not a selector)
 
-| Delay s | Baseline net | p000_010 | p010_025 | p025_050 | p050_075 | p075_090 | p090_100 |
+| Delay s | Baseline net | 0.00 <= p < 0.10 | 0.10 <= p < 0.25 | 0.25 <= p < 0.50 | 0.50 <= p < 0.75 | 0.75 <= p < 0.90 | 0.90 <= p <= 1.00 |
 |---:|---:|---:|---:|---:|---:|---:|---:|
 | 0 | 1,296.25 | -38.83 (183) | 2,640.89 (177) | 4,378.78 (614) | -5,025.07 (431) | -660.26 (116) | 99.44 (39) |
 | 1 | 1,296.25 | -38.83 (183) | 2,640.89 (177) | 4,378.78 (614) | -5,025.07 (431) | -660.26 (116) | 99.44 (39) |
@@ -97,7 +119,7 @@ Cohort B (hindsight, not a selector)
 
 Cohort A
 
-| Delay s | Baseline net | roi_le_m20 | roi_m20_000 | roi_000_020 | roi_020_050 | roi_gt_050 |
+| Delay s | Baseline net | ROI < -20% | -20% <= ROI < 0% | 0% <= ROI < 20% | 20% <= ROI < 50% | ROI >= 50% |
 |---:|---:|---:|---:|---:|---:|---:|
 | 0 | -5,971.65 | 20.53 (22) | 425.83 (509) | -6,812.71 (8936) | 135.65 (754) | 260.02 (294) |
 | 1 | -5,971.65 | 20.53 (22) | 425.83 (509) | -6,812.71 (8936) | 135.65 (754) | 260.02 (294) |
@@ -109,7 +131,7 @@ Cohort A
 
 Cohort B (hindsight, not a selector)
 
-| Delay s | Baseline net | roi_le_m20 | roi_m20_000 | roi_000_020 | roi_020_050 | roi_gt_050 |
+| Delay s | Baseline net | ROI < -20% | -20% <= ROI < 0% | 0% <= ROI < 20% | 20% <= ROI < 50% | ROI >= 50% |
 |---:|---:|---:|---:|---:|---:|---:|
 | 0 | 1,296.25 | 343.50 (37) | -879.04 (35) | -1,204.10 (740) | 2,231.90 (474) | 902.69 (274) |
 | 1 | 1,296.25 | 343.50 (37) | -879.04 (35) | -1,204.10 (740) | 2,231.90 (474) | 902.69 (274) |
@@ -123,11 +145,11 @@ Cohort B (hindsight, not a selector)
 
 `$` net of the rows in months the expanding rule selected, with the selected row count in
 brackets. The 0 s and 1 s rows are identical because no print moves the entry inside one
-second. Cohort B has no expanding mode.
+second. Cohort B has no expanding mode. A selection with no resolved row would print `n/a`.
 
 ### price_band
 
-| Delay s | p000_010 | p010_025 | p025_050 | p050_075 | p075_090 | p090_100 |
+| Delay s | 0.00 <= p < 0.10 | 0.10 <= p < 0.25 | 0.25 <= p < 0.50 | 0.50 <= p < 0.75 | 0.75 <= p < 0.90 | 0.90 <= p <= 1.00 |
 |---:|---:|---:|---:|---:|---:|---:|
 | 0 | -48.85 (254) | -54.49 (224) | 1,101.57 (1653) | -462.51 (2382) | -764.80 (746) | -48.30 (802) |
 | 1 | -48.85 (254) | -54.49 (224) | 1,101.57 (1653) | -462.51 (2382) | -764.80 (746) | -48.30 (802) |
@@ -139,7 +161,7 @@ second. Cohort B has no expanding mode.
 
 ### wallet_roi
 
-| Delay s | roi_le_m20 | roi_m20_000 | roi_000_020 | roi_020_050 | roi_gt_050 |
+| Delay s | ROI < -20% | -20% <= ROI < 0% | 0% <= ROI < 20% | 20% <= ROI < 50% | ROI >= 50% |
 |---:|---:|---:|---:|---:|---:|
 | 0 | 9.15 (5) | -0.37 (243) | -1,561.50 (3884) | -979.38 (376) | 244.78 (279) |
 | 1 | 9.15 (5) | -0.37 (243) | -1,561.50 (3884) | -979.38 (376) | 244.78 (279) |
@@ -149,43 +171,75 @@ second. Cohort B has no expanding mode.
 | 20 | 8.60 (5) | -36.12 (225) | -2,477.62 (3222) | -1,024.39 (371) | 249.59 (276) |
 | 30 | 8.60 (5) | -41.34 (225) | -2,398.41 (3214) | -65.40 (330) | 230.57 (276) |
 
-## 5. Holm-adjusted p values (cohort A)
+## 5. Holm-adjusted paired p values (cohort A)
 
-Adjusted within each cell across that family's bands; `n/a` is never a zero. Cohort B has a
-single month, so the paired month test has one observation and reports no p value; the artifact
-shows it as `null`.
+Adjusted within each cell across that family's bands; `n/a` is never a zero. Each table cell
+is `full-sample p (Holm)` for the first matrix and `expanding p (Holm), with the number of
+months the expanding test paired in brackets` for the second. The baseline is the same
+all-rows cohort/delay series in both. Cohort B has a single month, so its paired test has one
+observation and reports no p value; the artifact shows `null`.
 
-### price_band
+### price_band — full sample
 
-| Delay s | p000_010 | p010_025 | p025_050 | p050_075 | p075_090 | p090_100 |
+| Delay s | 0.00 <= p < 0.10 | 0.10 <= p < 0.25 | 0.25 <= p < 0.50 | 0.50 <= p < 0.75 | 0.75 <= p < 0.90 | 0.90 <= p <= 1.00 |
 |---:|---:|---:|---:|---:|---:|---:|
 | 0 | 0.8699 | 0.8699 | 0.3351 | 0.8699 | 0.8699 | 0.8699 |
 | 1 | 0.8699 | 0.8699 | 0.3351 | 0.8699 | 0.8699 | 0.8699 |
 | 5 | 0.1110 | 0.1328 | 0.1110 | 0.3194 | 0.1110 | 0.1089 |
-| 10 | 0.0369 | 0.0538 | 0.0538 | 0.1882 | 0.0490 | 0.0324 |
+| 10 | 0.03694 | 0.05379 | 0.05379 | 0.1882 | 0.04897 | 0.03238 |
 | 15 | 0.3649 | 0.4780 | 0.1066 | 0.6269 | 0.4780 | 0.3649 |
 | 20 | 0.5403 | 0.5596 | 0.1683 | 0.7542 | 0.5596 | 0.5403 |
 | 30 | 0.8224 | 0.8224 | 0.1119 | 0.9255 | 0.8224 | 0.8224 |
 
-### wallet_roi
+### price_band — expanding (selected months)
 
-| Delay s | roi_le_m20 | roi_m20_000 | roi_000_020 | roi_020_050 | roi_gt_050 |
+| Delay s | 0.00 <= p < 0.10 | 0.10 <= p < 0.25 | 0.25 <= p < 0.50 | 0.50 <= p < 0.75 | 0.75 <= p < 0.90 | 0.90 <= p <= 1.00 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 1.000 (5) | 1.000 (3) | 1.000 (8) | 1.000 (7) | 1.000 (5) | 1.000 (10) |
+| 1 | 1.000 (5) | 1.000 (3) | 1.000 (8) | 1.000 (7) | 1.000 (5) | 1.000 (10) |
+| 5 | 0.2328 (6) | 0.5242 (4) | 0.4902 (6) | 0.2960 (5) | 0.5242 (5) | 0.1384 (10) |
+| 10 | 0.01717 (6) | 0.9464 (3) | 0.9464 (5) | 0.1831 (5) | 0.9464 (5) | 0.01894 (12) |
+| 15 | 1.000 (6) | 1.000 (2) | 0.3638 (9) | 1.000 (5) | 1.000 (4) | 0.3638 (12) |
+| 20 | 1.000 (3) | 0.8618 (2) | 0.5015 (8) | 0.2229 (5) | 1.000 (4) | 0.5015 (12) |
+| 30 | 0.9961 (5) | 0.8796 (2) | 0.5710 (8) | 0.1811 (5) | 0.9961 (4) | 0.6204 (12) |
+
+### wallet_roi — full sample
+
+| Delay s | ROI < -20% | -20% <= ROI < 0% | 0% <= ROI < 20% | 20% <= ROI < 50% | ROI >= 50% |
 |---:|---:|---:|---:|---:|---:|
 | 0 | 1.0000 | 1.0000 | 1.0000 | 0.6529 | 0.6529 |
 | 1 | 1.0000 | 1.0000 | 1.0000 | 0.6529 | 0.6529 |
-| 5 | 0.4699 | 0.4699 | 0.4827 | 0.0456 | 0.4699 |
-| 10 | 0.1791 | 0.1791 | 0.9878 | 0.0160 | 0.1791 |
+| 5 | 0.4699 | 0.4699 | 0.4827 | 0.04557 | 0.4699 |
+| 10 | 0.1791 | 0.1791 | 0.9878 | 0.01605 | 0.1791 |
 | 15 | 0.9654 | 0.9654 | 0.9654 | 0.2676 | 0.8315 |
 | 20 | 1.0000 | 1.0000 | 1.0000 | 0.4324 | 1.0000 |
 | 30 | 1.0000 | 1.0000 | 1.0000 | 0.7090 | 0.6314 |
 
-Five adjusted p values fall below 0.05 anywhere in cohort A, all in the 5 s or 10 s rows and
-none repeated at a neighbouring delay: `price_band` `p090_100` at 10 s (0.0324), `p000_010` at
-10 s (0.0369) and `p075_090` at 10 s (0.0490); `wallet_roi` `roi_020_050` at 5 s (0.0456) and
-10 s (0.0160). At 30 s nothing is below 0.05 in either
-family (minimum 0.1119 for `price_band`, 0.6314 for `wallet_roi`). The paired month count
-differs by band for `wallet_roi` because a narrow band is absent from some months: at 30 s
-`roi_le_m20` has 5 shared months, `roi_m20_000` 11, `roi_gt_050` 9, and the two mid bands 13.
+### wallet_roi — expanding (selected months)
+
+| Delay s | ROI < -20% | -20% <= ROI < 0% | 0% <= ROI < 20% | 20% <= ROI < 50% | ROI >= 50% |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 1.000 (2) | 1.000 (7) | 1.000 (5) | 0.6239 (6) | 0.6239 (8) |
+| 1 | 1.000 (2) | 1.000 (7) | 1.000 (5) | 0.6239 (6) | 0.6239 (8) |
+| 5 | 0.5505 (2) | 0.6814 (2) | 0.6852 (4) | 0.5505 (5) | 0.5505 (8) |
+| 10 | 0.6380 (2) | 0.7089 (2) | 0.7089 (3) | 0.2103 (6) | 0.1715 (8) |
+| 15 | 1.000 (2) | 1.000 (2) | 1.000 (4) | 0.5411 (6) | 0.7353 (8) |
+| 20 | 1.000 (2) | 1.000 (2) | 1.000 (4) | 0.2076 (6) | 1.000 (8) |
+| 30 | 1.000 (2) | 1.000 (2) | 1.000 (4) | 0.2379 (5) | 0.4203 (8) |
+
+The correction matters. The full-sample test finds five adjusted values below 0.05 anywhere
+in cohort A, all at 5 s or 10 s: `price_band` `0.00 <= p < 0.10` at 10 s (0.03694),
+`0.75 <= p < 0.90` at 10 s (0.04897) and `0.90 <= p <= 1.00` at 10 s (0.03238);
+`wallet_roi` `20% <= ROI < 50%` at 5 s (0.04557) and 10 s (0.01605). Under the expanding
+test only two survive: `price_band` `0.00 <= p < 0.10` at 10 s (0.01717) and
+`0.90 <= p <= 1.00` at 10 s (0.01894); `0.75 <= p < 0.90` at 10 s becomes 0.9464 and both
+`20% <= ROI < 50%` values become 0.5505 (5 s) and 0.2103 (10 s). At 30 s nothing is below
+0.05 in either view (full-sample minima 0.1119 for `price_band` and 0.6314 for `wallet_roi`;
+expanding minima 0.1811 and 0.2379). The paired month count differs by band because a narrow
+band is absent from some months and because the expanding path selects only a subset: at 30 s
+the full-sample test pairs 13 months for the mid `wallet_roi` bands, 11 for
+`-20% <= ROI < 0%`, 9 for `ROI >= 50%` and 5 for `ROI < -20%`, while the expanding test pairs
+between 2 and 12 months across the price bands and 2 and 8 across the ROI bands.
 
 ## 6. Clustered interval at 30 s
 
@@ -194,32 +248,33 @@ net per resolved trade. The interval is `null` when fewer than two markets are u
 
 | Cohort | Family | Band | n resolved | Mean net | CI low | CI high | Clusters | Unresolved |
 |---|---|---|---:|---:|---:|---:|---:|---:|
-| A | `price_band` | `p000_010` | 692 | -0.44 | -1.05 | 0.07 | 612 | 0 |
-| A | `price_band` | `p010_025` | 1115 | -1.66 | -4.19 | 0.73 | 922 | 0 |
-| A | `price_band` | `p025_050` | 2835 | 0.99 | -2.76 | 4.48 | 1844 | 1 |
-| A | `price_band` | `p050_075` | 3481 | -2.03 | -4.17 | -0.04 | 2105 | 2 |
-| A | `price_band` | `p075_090` | 1597 | -0.77 | -2.83 | 1.04 | 1221 | 0 |
-| A | `price_band` | `p090_100` | 870 | 0.07 | -0.23 | 0.32 | 710 | 0 |
-| A | `wallet_roi` | `roi_le_m20` | 24 | 1.20 | -0.91 | 3.27 | 22 | 0 |
-| A | `wallet_roi` | `roi_m20_000` | 509 | -0.17 | -3.24 | 2.44 | 453 | 0 |
-| A | `wallet_roi` | `roi_000_020` | 9018 | -0.71 | -1.92 | 0.54 | 3578 | 3 |
-| A | `wallet_roi` | `roi_020_050` | 748 | -1.85 | -8.63 | 4.70 | 639 | 0 |
-| A | `wallet_roi` | `roi_gt_050` | 291 | 0.86 | -1.05 | 3.39 | 243 | 0 |
-| B | `price_band` | `p000_010` | 179 | -0.45 | -2.40 | 0.87 | 174 | 0 |
-| B | `price_band` | `p010_025` | 176 | -0.04 | -14.86 | 15.84 | 150 | 0 |
-| B | `price_band` | `p025_050` | 614 | 8.78 | -9.46 | 28.63 | 450 | 0 |
-| B | `price_band` | `p050_075` | 428 | -9.58 | -31.35 | 12.02 | 378 | 0 |
-| B | `price_band` | `p075_090` | 116 | -5.03 | -24.97 | 9.32 | 113 | 0 |
-| B | `price_band` | `p090_100` | 39 | 2.61 | 0.72 | 4.98 | 39 | 0 |
-| B | `wallet_roi` | `roi_le_m20` | 36 | 8.04 | -33.42 | 57.78 | 35 | 0 |
-| B | `wallet_roi` | `roi_m20_000` | 34 | -25.91 | -94.94 | 16.08 | 33 | 0 |
-| B | `wallet_roi` | `roi_000_020` | 738 | -4.29 | -18.93 | 10.74 | 532 | 0 |
-| B | `wallet_roi` | `roi_020_050` | 474 | 7.67 | -7.84 | 23.74 | 365 | 0 |
-| B | `wallet_roi` | `roi_gt_050` | 270 | 3.13 | -6.24 | 13.57 | 222 | 0 |
+| A | `price_band` | `0.00 <= p < 0.10` | 692 | -0.44 | -1.05 | 0.07 | 612 | 0 |
+| A | `price_band` | `0.10 <= p < 0.25` | 1115 | -1.66 | -4.19 | 0.73 | 922 | 0 |
+| A | `price_band` | `0.25 <= p < 0.50` | 2835 | 0.99 | -2.76 | 4.48 | 1844 | 1 |
+| A | `price_band` | `0.50 <= p < 0.75` | 3481 | -2.03 | -4.17 | -0.04 | 2105 | 2 |
+| A | `price_band` | `0.75 <= p < 0.90` | 1597 | -0.77 | -2.83 | 1.04 | 1221 | 0 |
+| A | `price_band` | `0.90 <= p <= 1.00` | 870 | 0.07 | -0.23 | 0.32 | 710 | 0 |
+| A | `wallet_roi` | `ROI < -20%` | 24 | 1.20 | -0.91 | 3.27 | 22 | 0 |
+| A | `wallet_roi` | `-20% <= ROI < 0%` | 509 | -0.17 | -3.24 | 2.44 | 453 | 0 |
+| A | `wallet_roi` | `0% <= ROI < 20%` | 9018 | -0.71 | -1.92 | 0.54 | 3578 | 3 |
+| A | `wallet_roi` | `20% <= ROI < 50%` | 748 | -1.85 | -8.63 | 4.70 | 639 | 0 |
+| A | `wallet_roi` | `ROI >= 50%` | 291 | 0.86 | -1.05 | 3.39 | 243 | 0 |
+| B | `price_band` | `0.00 <= p < 0.10` | 179 | -0.45 | -2.40 | 0.87 | 174 | 0 |
+| B | `price_band` | `0.10 <= p < 0.25` | 176 | -0.04 | -14.86 | 15.84 | 150 | 0 |
+| B | `price_band` | `0.25 <= p < 0.50` | 614 | 8.78 | -9.46 | 28.63 | 450 | 0 |
+| B | `price_band` | `0.50 <= p < 0.75` | 428 | -9.58 | -31.35 | 12.02 | 378 | 0 |
+| B | `price_band` | `0.75 <= p < 0.90` | 116 | -5.03 | -24.97 | 9.32 | 113 | 0 |
+| B | `price_band` | `0.90 <= p <= 1.00` | 39 | 2.61 | 0.72 | 4.98 | 39 | 0 |
+| B | `wallet_roi` | `ROI < -20%` | 36 | 8.04 | -33.42 | 57.78 | 35 | 0 |
+| B | `wallet_roi` | `-20% <= ROI < 0%` | 34 | -25.91 | -94.94 | 16.08 | 33 | 0 |
+| B | `wallet_roi` | `0% <= ROI < 20%` | 738 | -4.29 | -18.93 | 10.74 | 532 | 0 |
+| B | `wallet_roi` | `20% <= ROI < 50%` | 474 | 7.67 | -7.84 | 23.74 | 365 | 0 |
+| B | `wallet_roi` | `ROI >= 50%` | 270 | 3.13 | -6.24 | 13.57 | 222 | 0 |
 
-At 30 s the only cohort-A interval that excludes zero is `price_band` `p050_075`, and it is
-negative (`[-4.17, -0.04]` per trade). Cohort B's `p090_100` interval also excludes zero
-(`[0.72, 4.98]`) but rests on 39 resolved trades in a hindsight set; it is not a finding.
+At 30 s the only cohort-A interval that excludes zero is `price_band` `0.50 <= p < 0.75`,
+and it is negative (`[-4.17, -0.04]` per trade). Cohort B's `0.90 <= p <= 1.00` interval also
+excludes zero (`[0.72, 4.98]`) but rests on 39 resolved trades in a hindsight set; it is not a
+finding.
 
 ## 7. Unresolved rows
 
@@ -240,35 +295,45 @@ negative (`[-4.17, -0.04]` per trade). Cohort B's `p090_100` interval also exclu
 | B | 20 | 1589 | 1589 | 0 |
 | B | 30 | 1587 | 1587 | 0 |
 
-Cohort A carries 3 unresolved positions at every delay (the `roi_000_020` band holds them at
-30 s); cohort B has none. Unresolved rows are counted in `n`, excluded from net and win rate,
-and never zeroed.
+Cohort A carries 3 unresolved positions at every delay (the `0% <= ROI < 20%` band holds them
+at 30 s); cohort B has none. Unresolved rows are counted in `n`, excluded from net and win
+rate, and never zeroed. A band or month with no resolved row prints `n/a` in this note and
+stores `null` in the artifact.
 
 ## 8. What the matrix shows
 
-- **The largest band carries the baseline.** `wallet_roi` `roi_000_020` holds about 85 % of
-  cohort A's rows and its full-sample net tracks the baseline: −6,401.17 of −7,591.25 at 30 s
-  and −12,119.86 of −12,143.69 at 10 s. Excluding it removes the sample, not just the loss.
-- **The mid-price band is the single largest drag.** `price_band` `p050_075` is negative at
-  every delay, between −4,574.21 and −7,238.34, and −7,054.74 at 30 s. `p090_100` is small
-  and positive at every delay (+20.45 to +90.85 in sample) but its 30 s interval
-  (`[-0.23, 0.32]`) straddles zero.
-- **`p025_050` is not stable across delays.** Full-sample net is positive at 0 s and 1 s
-  (both 1,895.99), 15 s (856.02), 20 s (1,690.61) and 30 s (2,793.31), and negative at 5 s
-  (−834.18) and 10 s (−1,714.74). Expanding selected net swings from +1,101.57 at 0 s to −3,202.83 at 10 s and
-  +1,685.31 at 30 s.
-- **`wallet_roi` `roi_gt_050` is the only band positive at every delay** in both views:
+- **The largest band carries the baseline.** `wallet_roi` `0% <= ROI < 20%` holds about 85 %
+  of cohort A's rows and its full-sample net tracks the baseline: −6,401.17 of −7,591.25 at
+  30 s and −12,119.86 of −12,143.69 at 10 s. Excluding it removes the sample, not just the
+  loss.
+- **The mid-price band is the single largest drag.** `price_band` `0.50 <= p < 0.75` is
+  negative at every delay, between −4,574.21 and −7,238.34, and −7,054.74 at 30 s.
+  `0.90 <= p <= 1.00` is small and positive at every delay (+20.45 to +90.85 in sample) but
+  its 30 s interval (`[-0.23, 0.32]`) straddles zero.
+- **`0.25 <= p < 0.50` is not stable across delays.** Full-sample net is positive at 0 s and
+  1 s (both 1,895.99), 15 s (856.02), 20 s (1,690.61) and 30 s (2,793.31), and negative at 5 s
+  (−834.18) and 10 s (−1,714.74). Expanding selected net swings from +1,101.57 at 0 s to
+  −3,202.83 at 10 s and +1,685.31 at 30 s.
+- **`wallet_roi` `ROI >= 50%` is the only band positive at every delay** in both views:
   full-sample +249.14 to +298.45, expanding +230.57 to +281.60; it is small (291 kept rows at
-  30 s), its 30 s interval is `[-1.05, 3.39]` per trade, and its Holm p at 30 s is 0.6314.
+  30 s), its 30 s interval is `[-1.05, 3.39]` per trade, and its full-sample Holm p at 30 s is
+  0.6314 (expanding 0.4203).
 - **Expanding selection shrinks the sample and never rescues the sign.** Every expanding
   selected net in cohort A lies between −3,202.83 and +1,685.31 and none is significant; the
   rule selects nothing in the first months and small slices afterwards.
-- **Nothing survives multiplicity at 30 s.** The five sub-0.05 Holm values are all at 5 s or
-  10 s and do not repeat at a neighbouring delay; Holm is applied inside a cell, not across
-  the 42-cell grid, so even those four are not corrected for the grid-wide search.
-- **Cohort B is hindsight.** `p025_050` is positive at every delay (2,238.61 to 5,392.82) and
-  `p050_075` negative at every delay, but the wallet set was chosen on full-period outcomes and
-  the single month gives no honest paired test. It is shown as a descriptive probe only.
+- **Correcting the expanding p changes the conclusion.** The earlier note labelled the
+  full-sample p as the expanding p. With the expanding test restricted to selected months, only
+  two of the five full-sample sub-0.05 values remain below 0.05 — both `price_band` at 10 s
+  (`0.00 <= p < 0.10` 0.01717, `0.90 <= p <= 1.00` 0.01894) — and neither repeats at a
+  neighbouring delay. Holm is applied inside a cell, not across the 42-cell grid, so even
+  those two are not corrected for the grid-wide search.
+- **Zero-resolved bands are `null`, not zero.** No cohort-A band at these delays has zero
+  resolved rows, but the library and note now represent that case explicitly rather than
+  summing an empty list to `0.00`.
+- **Cohort B is hindsight.** `0.25 <= p < 0.50` is positive at every delay (2,238.61 to
+  5,392.82) and `0.50 <= p < 0.75` negative at every delay, but the wallet set was chosen on
+  full-period outcomes and the single month gives no honest paired test. It is shown as a
+  descriptive probe only.
 
 ## 9. Limits
 
@@ -279,13 +344,16 @@ and never zeroed.
 - **`full_sample` is an in-sample upper bound**, not a selector that was available in real
   time; only `expanding` is a chronological decision rule, and it reads a coarse monthly
   aggregate.
+- **The expanding paired test is thin.** It pairs only the months the path selected (2–12 of
+  the 13 shared months, depending on band and delay), so its p-value rests on a small,
+  selection-dependent set; the full-sample p uses every shared month. Both are reported.
 - **One family at a time.** No combination of bands is tested; a filter that looks flat alone
   may still interact with another.
 - **Coarse bands, one execution profile.** The bands are registered ranges on the
   Conservative-profile entry, and the Stage 1 sample is one execution configuration with a
   permanent position policy.
-- **Unresolved rows** are counted and excluded from net, never zeroed; unresolved counts per
-  band are in the artifact and in the 30 s table.
+- **Unresolved rows** are counted and excluded from net, never zeroed; a group with no resolved
+  row reports `n/a`/`null`, not `0.00`.
 - **Multiplicity.** Holm covers the bands of one family within one cohort × delay cell; the 42
   cells are not jointly corrected, and the clustered intervals are not multiplicity-adjusted.
 - Trades inside one market are correlated; the interval clusters by `condition_id`, but the
@@ -297,9 +365,12 @@ and never zeroed.
 uv run python scripts/copy_trade_entry_filters.py
 uv run python scripts/copy_trade_entry_filters.py --cohort A --delay 30
 uv run python scripts/copy_trade_entry_filters.py --note-only
-uv run pytest tests/data/test_copy_trade_entry_filters_runner.py -q
+uv run pytest tests/data/test_copy_trade_entry_filter_contract.py tests/data/test_copy_trade_entry_filters.py tests/data/test_copy_trade_entry_filters_runner.py -q
 scripts/test_domains.sh --domain data --fast
 ```
 
-The full run takes about 12 s on the current tape. Artifact data version:
-`sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`.
+The full run takes about 11 s on the current tape. Artifact SHA-256:
+`64bf39bc4232ae0d65aa6c45c0d5fd769dee8cedf33de12928754b852b9b5134`; note SHA-256:
+`e9f56fce3f89358da107fd76f5f4b069e9215b63e6d5596f87fc5139a5f64cb7`;
+trade rows `sha256:d6802c4534402643ae634275085141102fec307c412add9adc359d90ae4f5ba1`;
+artifact data version `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`.

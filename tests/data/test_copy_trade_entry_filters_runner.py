@@ -162,6 +162,51 @@ def test_missing_stage1_artifact_exits_non_zero_naming_the_command(
     assert not inputs["output"].exists()
 
 
+def test_frozen_stage3_registration_hash_mismatch_fails_closed(
+    script, tmp_path, capsys, monkeypatch
+):
+    monkeypatch.setattr(script, "FROZEN_REGISTRATION_SHA256", "sha256:" + "00" * 32)
+    inputs = _stage1_inputs(tmp_path)
+    code = script.main(_args(inputs, "--cohort", "A", "--delay", "30"))
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "Stage 3 registration hash mismatch" in captured.err
+    assert "copy_trade_entry_filter_preregistration_2026-12-06.json" in captured.err
+    assert not inputs["output"].exists()
+
+
+def test_stage1_row_count_mismatch_fails_closed(script, tmp_path, capsys):
+    inputs = _stage1_inputs(tmp_path)
+    artifact = json.loads(inputs["stage1"].read_text(encoding="utf-8"))
+    artifact["diagnostics"] = {"rows_written": 999}
+    inputs["stage1"].write_text(json.dumps(artifact), encoding="utf-8")
+
+    code = script.main(_args(inputs, "--cohort", "A", "--delay", "30"))
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "reports 999" in captured.err
+    assert not inputs["output"].exists()
+
+
+def test_stage1_row_count_match_is_recorded(script, tmp_path):
+    inputs = _stage1_inputs(tmp_path)
+    artifact = json.loads(inputs["stage1"].read_text(encoding="utf-8"))
+    artifact["diagnostics"] = {"rows_written": 21}
+    inputs["stage1"].write_text(json.dumps(artifact), encoding="utf-8")
+
+    assert script.main(_args(inputs, "--cohort", "A", "--delay", "30")) == 0
+    written = json.loads(inputs["output"].read_text(encoding="utf-8"))
+    assert written["source"]["stage1_rows"] == 21
+    assert written["source"]["stage1_rows_source"] == "diagnostics.rows_written"
+    assert written["source"]["trades_rows"] == 21
+
+
+def test_clean_keeps_precision_on_small_p_values(script):
+    cleaned = script._clean({"p_raw": 1e-9, "net_pnl_usd": 1.23456789})
+    assert cleaned["p_raw"] == 1e-9
+    assert cleaned["net_pnl_usd"] == 1.234568
+
+
 def test_stage1_registration_hash_mismatch_fails_closed(
     script, tmp_path, capsys
 ):
@@ -265,16 +310,24 @@ def test_note_is_rendered_from_the_artifact_only(script, tmp_path, capsys):
     assert note.count(artifact["registration_sha256"]) == 1
     assert artifact["source"]["stage1_registration_sha256"] not in note
     assert artifact["source"]["data_version"] in note
-    assert "Holm" in note
+    assert artifact["source"]["trades_sha256"] in note
+    assert "Paired p (Holm)" in note
     assert "null_not_available" in note
     assert "hindsight" in note
     assert "clustered" in note.lower()
     assert "unresolved" in note.lower()
     assert FORBIDDEN.search(note) is None, FORBIDDEN.search(note).group(0)
 
-    # Every label in the grid comes from the artifact.
-    for label in ("p000_010", "p090_100", "roi_le_m20", "roi_gt_050"):
-        assert f"`{label}`" in note
+    # The grid prints display labels, never the frozen ids.
+    for display in (
+        "0.00 <= p < 0.10",
+        "0.90 <= p <= 1.00",
+        "ROI < -20%",
+        "ROI >= 50%",
+    ):
+        assert display in note
+    for raw_id in ("p000_010", "p090_100", "roi_le_m20", "roi_gt_050"):
+        assert raw_id not in note
 
     # --note-only re-renders exactly the same bytes without the inputs.
     inputs["trades"].unlink()

@@ -12,6 +12,7 @@ import math
 import pytest
 
 from backend.data.copy_trade import entry_filter_contracts as contracts
+from backend.data.copy_trade import entry_filters as library
 from backend.data.copy_trade.entry_filters import (
     FILTER_FIELD,
     SKIP_REASONS,
@@ -188,10 +189,52 @@ def test_unresolved_rows_are_counted_not_zeroed():
 
 def test_monthly_net_does_not_fabricate_an_empty_month():
     assert monthly_net([]) == []
-    # A month with only unresolved rows exists (it has trades) but nets zero.
+    # A month with only unresolved rows exists (it has trades) but has no net:
+    # ``None``, never a fabricated 0.0.
     assert monthly_net([_row(month="2026-03", net=None)]) == [
-        {"month": "2026-03", "n": 1, "n_resolved": 0, "net_pnl_usd": 0.0}
+        {"month": "2026-03", "n": 1, "n_resolved": 0, "net_pnl_usd": None}
     ]
+
+
+def test_zero_resolved_rows_have_no_net_mean_or_win_rate():
+    rows = [
+        _row(month="2026-01", condition="c1", net=None, exit_kind="unresolved"),
+        _row(month="2026-01", condition="c2", net=None, exit_kind="unresolved"),
+    ]
+    result = evaluate(rows, n_boot=100, seed=0)
+    assert result["n"] == 2
+    assert result["n_resolved"] == 0
+    assert result["unresolved"] == 2
+    assert result["net_pnl_usd"] is None
+    assert result["mean_pnl_usd"] is None
+    assert result["win_rate"] is None
+    assert result["clustered_ci"] is None
+    assert all(
+        entry["n_resolved"] == 0 and entry["net_pnl_usd"] is None
+        for entry in result["per_condition"]
+    )
+
+
+def test_per_condition_reports_its_own_resolved_count():
+    rows = [
+        _row(condition="c1", net=1.0),
+        _row(condition="c1", net=None, exit_kind="unresolved"),
+        _row(condition="c2", net=None, exit_kind="unresolved"),
+    ]
+    result = evaluate(rows, n_boot=100, seed=0)
+    by_condition = {entry["condition_id"]: entry for entry in result["per_condition"]}
+    assert by_condition["c1"] == {
+        "condition_id": "c1",
+        "n": 2,
+        "n_resolved": 1,
+        "net_pnl_usd": 1.0,
+    }
+    assert by_condition["c2"] == {
+        "condition_id": "c2",
+        "n": 1,
+        "n_resolved": 0,
+        "net_pnl_usd": None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +285,9 @@ def test_selected_net_is_stable_when_the_selected_month_is_never_chosen():
 
     assert clean["selected_months"] == []
     assert dirty["selected_months"] == []
-    assert clean["selected_net_pnl_usd"] == dirty["selected_net_pnl_usd"] == 0.0
+    # Nothing selected has no net: ``None``, not a fabricated 0.0.
+    assert clean["selected_net_pnl_usd"] is None
+    assert dirty["selected_net_pnl_usd"] is None
     assert clean["selected_n"] == dirty["selected_n"] == 0
     feb = next(m for m in clean["months"] if m["month"] == "2026-02")
     assert feb["selected"] is False
@@ -260,6 +305,25 @@ def test_first_month_is_insufficient_prior_and_selection_carries_forward():
     assert (mar["selected"], mar["reason"]) == (True, None)
     assert path["selected_months"] == ["2026-02", "2026-03"]
     assert path["selected_n"] == 8
+
+
+def test_unresolved_month_counts_rows_but_not_a_positive_net():
+    rows = _leak_rows({"2026-01": 2.0}) + [
+        _row(month="2026-02", condition=f"2026-02-c{index}", net=None)
+        for index in range(4)
+    ]
+    spec = specs_for_family("price_band")[0]
+    path = select_specs(rows, mode="expanding", spec=spec, min_selection_trades=3)
+    feb = next(month for month in path["months"] if month["month"] == "2026-02")
+    assert feb["n"] == 4
+    assert feb["n_resolved"] == 0
+    assert feb["net_pnl_usd"] is None
+    # February is selected on January alone; its own missing net adds nothing.
+    assert feb["selected"] is True
+    # Only February is selected, and every selected row is unresolved: the
+    # selected net is ``None``, never a fabricated zero.
+    assert path["selected_months"] == ["2026-02"]
+    assert path["selected_net_pnl_usd"] is None
 
 
 def test_full_sample_selects_every_month_in_sample():
@@ -399,12 +463,136 @@ def test_run_matrix_paired_test_is_none_below_two_shared_months():
         _row(month="2026-01", condition="c1", net=1.0),
         _row(month="2026-01", condition="c2", net=-0.5),
     ]
-    cell = run_matrix(rows, family="price_band", cohort="A", delay_s=30, mode="expanding")
+    cell = run_matrix(rows, family="price_band", cohort="A", delay_s=30, mode="full_sample")
     priced = next(spec for spec in cell["specs"] if spec["label"] == "p000_010")
     assert priced["paired"]["n"] == 1
     assert priced["paired"]["p_two_sided"] is None
     assert priced["p_raw"] is None
     assert priced["p_adj"] is None
+
+
+def _paired_month_rows(april_band_net: float = 10.0) -> list[dict]:
+    """Four months: February and March selected, April never selected."""
+
+    monthly = {
+        "2026-01": (1.0, 1.0),
+        "2026-02": (2.0, 3.0),
+        "2026-03": (-3.0, 1.0),
+        "2026-04": (april_band_net, 5.0),
+    }
+    rows: list[dict] = []
+    for month, (band_net, other_net) in monthly.items():
+        # The band under test (price 0.05) has four rows; the out-of-band rows
+        # make the band's monthly net differ from the baseline's.
+        for index in range(4):
+            rows.append(
+                _row(
+                    month=month,
+                    condition=f"{month}-band{index % 2}",
+                    price=0.05,
+                    net=band_net,
+                )
+            )
+        for index in range(2):
+            rows.append(
+                _row(
+                    month=month,
+                    condition=f"{month}-other{index % 2}",
+                    price=0.5,
+                    net=other_net,
+                )
+            )
+    return rows
+
+
+def _mutate_out_of_band_month(rows: list[dict], month: str, net: float) -> list[dict]:
+    """Change only the rows outside the tested band in ``month``.
+
+    The paired difference is the baseline minus the band, so mutating a kept
+    row moves both sides equally; an out-of-band row moves the baseline only.
+    """
+
+    mutated = [dict(row) for row in rows]
+    for row in mutated:
+        if row["decision_month"] == month and row["signal_price"] == 0.5:
+            row["net_pnl_excl_fees_usd"] = net
+    return mutated
+
+
+def test_expanding_paired_p_ignores_unselected_months():
+    clean_rows = _paired_month_rows()
+    dirty_rows = _mutate_out_of_band_month(clean_rows, "2026-04", 50.0)
+    clean = run_matrix(
+        clean_rows,
+        family="price_band",
+        cohort="A",
+        delay_s=30,
+        mode="expanding",
+        min_selection_trades=3,
+    )
+    dirty = run_matrix(
+        dirty_rows,
+        family="price_band",
+        cohort="A",
+        delay_s=30,
+        mode="expanding",
+        min_selection_trades=3,
+    )
+    full_clean = run_matrix(
+        clean_rows,
+        family="price_band",
+        cohort="A",
+        delay_s=30,
+        mode="full_sample",
+    )
+    full_dirty = run_matrix(
+        dirty_rows,
+        family="price_band",
+        cohort="A",
+        delay_s=30,
+        mode="full_sample",
+    )
+
+    def priced(cell):
+        return next(spec for spec in cell["specs"] if spec["label"] == "p000_010")
+
+    expanding_clean = priced(clean)
+    expanding_dirty = priced(dirty)
+    assert expanding_clean["walk_forward"]["months"][-1]["month"] == "2026-04"
+    assert expanding_clean["walk_forward"]["months"][-1]["selected"] is False
+    assert expanding_clean["paired_months"] == ["2026-02", "2026-03"]
+    assert expanding_clean["p_raw"] is not None
+    assert expanding_clean["p_raw"] == expanding_dirty["p_raw"]
+
+    # The full-sample test reads every shared month, so the same mutation
+    # moves its p-value.
+    assert priced(full_clean)["paired_months"] == [
+        "2026-01",
+        "2026-02",
+        "2026-03",
+        "2026-04",
+    ]
+    assert priced(full_clean)["p_raw"] != priced(full_dirty)["p_raw"]
+
+
+def test_run_matrix_forwards_the_registered_bootstrap(monkeypatch):
+    calls: list[dict] = []
+    real_evaluate = library.evaluate
+
+    def spy(rows, **kwargs):
+        calls.append(kwargs)
+        return real_evaluate(rows, **kwargs)
+
+    monkeypatch.setattr(library, "evaluate", spy)
+    run_matrix(_matrix_rows(), family="wallet_roi", cohort="A", delay_s=30, mode="full_sample")
+    assert calls, "evaluate was never called"
+    for kwargs in calls:
+        assert kwargs == {"n_boot": 1000, "seed": 0, "alpha": 0.05}
+
+
+def test_run_matrix_rejects_cohort_b_with_expanding():
+    with pytest.raises(ValueError, match="not registered for cohort 'B'"):
+        run_matrix([], family="price_band", cohort="B", delay_s=30, mode="expanding")
 
 
 def test_run_matrix_keeps_null_nets_out_of_the_resolved_count():
@@ -419,7 +607,11 @@ def test_run_matrix_keeps_null_nets_out_of_the_resolved_count():
     assert cell["baseline"]["net_pnl_usd"] == pytest.approx(1.0)
     assert any(spec["evaluated"]["unresolved"] >= 1 for spec in cell["specs"])
     for spec in cell["specs"]:
-        assert math.isfinite(spec["evaluated"]["net_pnl_usd"])
+        evaluated = spec["evaluated"]
+        if evaluated["n_resolved"]:
+            assert math.isfinite(evaluated["net_pnl_usd"])
+        else:
+            assert evaluated["net_pnl_usd"] is None
 
 
 def test_run_matrix_rejects_an_unknown_family():

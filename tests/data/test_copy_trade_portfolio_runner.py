@@ -32,6 +32,9 @@ T_JAN1_0130 = 1767231000
 T_JAN3_0000 = 1767398400
 BASE = 100_000.0
 FACTOR_VERSION = "sha256:" + "ab" * 32
+FROZEN_MEMBERSHIP_VERSION = (
+    "sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a"
+)
 STALE_VERSION = "sha256:" + "cd" * 32
 VAR_ROOT = Path(config.ROOT) / "var"
 PYTEST_OUTPUT = VAR_ROOT / "factors" / "_pytest"
@@ -67,7 +70,7 @@ def _out_dir(path: Path) -> Path:
     return out
 
 
-def _membership(out: Path, version: str = FACTOR_VERSION) -> Path:
+def _membership(out: Path, version: str = FROZEN_MEMBERSHIP_VERSION) -> Path:
     path = out / "membership.json"
     path.write_text(
         json.dumps(
@@ -155,7 +158,9 @@ def fake_matrix(monkeypatch, script):
     return script
 
 
-def _paths(path: Path, *, membership_version: str = FACTOR_VERSION) -> list[str]:
+def _paths(
+    path: Path, *, membership_version: str = FROZEN_MEMBERSHIP_VERSION
+) -> list[str]:
     out = _out_dir(path)
     return [
         "--output",
@@ -174,7 +179,7 @@ def _run(
     path: Path,
     extra: list[str] | None = None,
     *,
-    membership_version: str = FACTOR_VERSION,
+    membership_version: str = FROZEN_MEMBERSHIP_VERSION,
 ) -> int:
     return script.main(_paths(path, membership_version=membership_version) + list(extra or []))
 
@@ -248,6 +253,7 @@ def test_artifact_shape_and_matrix(fake_matrix, tmp_path):
         "event_frame_path",
         "membership_path",
         "membership_data_version",
+        "membership_expected_data_version",
         "membership_sha256",
         "membership_stale",
         "registration_sha256",
@@ -259,9 +265,15 @@ def test_artifact_shape_and_matrix(fake_matrix, tmp_path):
     assert generated["registration_sha256"] == fake_matrix.FROZEN_REGISTRATION_SHA256
     assert generated["event_frame_path"].endswith("trader_tape_events.parquet")
     assert generated["membership_path"].endswith("membership.json")
-    assert generated["membership_data_version"] == FACTOR_VERSION
+    assert generated["membership_data_version"] == FROZEN_MEMBERSHIP_VERSION
+    assert (
+        generated["membership_expected_data_version"] == FROZEN_MEMBERSHIP_VERSION
+    )
     assert HASH_TOKEN.fullmatch(generated["membership_sha256"])
     assert generated["membership_stale"] is False
+    # The frozen panel version is a different namespace from the factor inputs;
+    # their inequality is expected and is never treated as staleness.
+    assert generated["factor_data_version"] != generated["membership_data_version"]
     assert generated["sizing"] == {
         "fixed_stake_usd": 1_000.0,
         "fraction": 0.01,
@@ -372,13 +384,27 @@ def test_stale_membership_fails_closed_without_the_flag(fake_matrix, tmp_path, c
     assert code == 2
     captured = capsys.readouterr()
     assert STALE_VERSION in captured.err
-    assert FACTOR_VERSION in captured.err
-    assert "walkforward_consistency.py" in captured.err
+    assert FROZEN_MEMBERSHIP_VERSION in captured.err
+    assert "Stage 1 feasibility registration" in captured.err
     assert "--allow-stale-membership" in captured.err
     out = _out_dir(tmp_path)
     assert not (out / "portfolio.json").exists()
     assert not (out / "trades.parquet").exists()
     assert not (out / "note.md").exists()
+
+
+def test_frozen_membership_pin_matches_the_stage1_registration(script):
+    stage1_path = (
+        Path(config.ROOT)
+        / "docs"
+        / "copy_trade_feasibility_preregistration_v2_2026-12-03.json"
+    )
+    stage1 = json.loads(stage1_path.read_text(encoding="utf-8"))
+    assert (
+        stage1["data"]["membership_artifact_data_version"]
+        == script.FROZEN_MEMBERSHIP_DATA_VERSION
+        == FROZEN_MEMBERSHIP_VERSION
+    )
 
 
 def test_stale_membership_is_recorded_and_flagged_when_allowed(
@@ -396,10 +422,13 @@ def test_stale_membership_is_recorded_and_flagged_when_allowed(
     artifact = _artifact(tmp_path)
     generated = artifact["generated_from"]
     assert generated["membership_data_version"] == STALE_VERSION
+    assert (
+        generated["membership_expected_data_version"] == FROZEN_MEMBERSHIP_VERSION
+    )
     assert generated["membership_stale"] is True
     note = (_out_dir(tmp_path) / "note.md").read_text(encoding="utf-8")
-    assert "Membership stale: **yes**" in note
-    assert "walkforward_consistency.py" in note
+    assert "Membership equals the frozen Stage 1 artifact: **no**" in note
+    assert "membership_stale" in note
 
 
 def test_output_outside_var_is_rejected_before_any_write(
@@ -666,8 +695,9 @@ def test_note_covers_every_cell_and_the_boundary(fake_matrix, tmp_path):
     assert "Data version: `" + FACTOR_VERSION + "`" in note
     assert "Code version: `test-code-version`" in note
     assert "trader_tape_events.parquet" in note
-    assert "Membership stale: no" in note
-    assert "Membership data version: `" + FACTOR_VERSION + "`" in note
+    assert "Membership equals the frozen Stage 1 artifact: yes" in note
+    assert "Membership data version: `" + FROZEN_MEMBERSHIP_VERSION + "`" in note
+    assert "Frozen Stage 1 membership version: `" + FROZEN_MEMBERSHIP_VERSION + "`" in note
     assert "intervals_skipped_nonpositive_equity" in note
     assert "Sizing pins: fixed stake 1,000.00 USD" in note
     assert "Cap pins: max position 5.00 % of bankroll" in note

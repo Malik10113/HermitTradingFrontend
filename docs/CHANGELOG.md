@@ -16,6 +16,32 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-06  Portfolio membership provenance matches the frozen Stage 1 pin
+
+- **Changed:** `scripts/copy_trade_portfolio.py` now asserts the membership artifact's
+  `data_version` against the frozen Experiment C version pinned in
+  `docs/copy_trade_feasibility_preregistration_v2_2026-12-03.json`
+  (`sha256:044734f0…`) instead of `factor_data_version()`. The artifact records
+  `membership_expected_data_version`, and the note states that the panel version
+  (`walk_forward_cohorts_v3`) deliberately differs from the factor-input version
+  (`trader_factors_v2`). `docs/COPY_TRADE_PORTFOLIO_RESULTS_2026-12-06.md` and the runner's
+  reproduction command are updated; `tests/data/test_copy_trade_portfolio_runner.py` pins the
+  Stage 1 value and adds a drift test.
+- **Why:** the previous guard compared two different version namespaces. The artifact
+  `sha256:044734f0…` was already the frozen, byte-identical membership file
+  (`b47d4999…`); a rebuild would reproduce the same panel version, so the default run could
+  never pass and the "rebuild" advice was wrong. Stage 1 states Cohort A is frozen and never
+  recomputed.
+- **Measured:** `scripts/test_domains.sh --group portfolio` 70 passed; default
+  `uv run python scripts/copy_trade_portfolio.py` exit 0 with `membership_stale: false`;
+  a second run reproduced JSON, note and trades byte-for-byte. Metrics are unchanged (cohort A
+  `fixed_stake` final 92,962.22 USD, −7.04 %, drawdown 9,070.19 USD; cohort B
+  `fixed_stake` 100,910.75 USD, +0.91 %); 24,368 trade rows. New JSON
+  `60308616…92f4`, note `c87a596e…27b6`; trades parquet unchanged `6f2fa989…8592`.
+- **Notes:** a membership artifact that is not the frozen Cohort A file still fails closed;
+  `--allow-stale-membership` remains the explicit opt-in that records `membership_stale: true`.
+  No engine, data or registration file changed.
+
 ## 2026-12-06  Sharded review with per-shard fixes
 
 - **Changed:** the `/parallel` review is split into a semantics shard (registrations/contracts),
@@ -64,11 +90,14 @@ measured. Keep entries short enough to scan; link the commit or PR.
   event ticks, time-weighted mean 0.90 %, peak concurrency 100. Cohort B `fixed_stake`
   (hindsight): final 100,910.75 USD, +0.91 %, max drawdown 5,837.86 USD, peak utilisation
   15.11 %. No profitability claim; fees null.
-- **Notes:** membership `var/factors/walkforward_consistency.json` is stale
-  (`sha256:044734f0…` against factor data version `sha256:73c737…`), so the artifact records
-  `membership_stale: true` and the run used `--allow-stale-membership`; a default run fails closed
-  and names `uv run python scripts/walkforward_consistency.py`. Equity is realised only; open
-  positions are never marked. Deterministic artifacts: `copy_trade_portfolio.json`
+- **Notes:** membership `var/factors/walkforward_consistency.json` is the frozen Experiment C
+  artifact (`sha256:044734f0…`, file `b47d4999…`). That version uses the
+  `walk_forward_cohorts_v3` panel namespace and is deliberately different from factor data
+  version `sha256:73c737…` (`trader_factors_v2`); the Stage 1 registration records the
+  difference. The first implementation misread that difference as staleness and used
+  `--allow-stale-membership`; corrected by the membership-provenance entry above. Equity is
+  realised only; open positions are never marked. Deterministic artifacts:
+  `copy_trade_portfolio.json`
   `226b4cd84620305a17ea7ce0b25106e24d00fd7a5c648f2ec493b0b1169f6beb`, note
   `ffd65d4f985e7f4771a6e0296a652e721c4612e5350f6b4f479b984660460a2e`, trades parquet
   `6f2fa9896a96a1a4c80e32c916dcca3a3a3a13608133268c2ca3870b97318592`. Review 1 BLOCKed

@@ -190,6 +190,12 @@ Start a fresh session to rebuild the stale membership artifact and rerun the
 portfolio, which removes the one known provenance caveat from the completed
 diagnostic.
 
+> Corrected 2026-12-06 (`docs/SESSION_MASTER_2026-12-06_MEMBERSHIP_PROVENANCE.md`):
+> the membership artifact is the frozen Experiment C file and is current for
+> its own `walk_forward_cohorts_v3` source set. It is not stale; the earlier
+> guard compared it to the `trader_factors_v2` factor namespace. Do not rebuild
+> it — Cohort A is frozen by the Stage 1 registration.
+
 ## Session boundary
 
 Both objectives are complete and the artifacts and docs are on `master`. Do not

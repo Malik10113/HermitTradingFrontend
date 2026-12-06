@@ -22,6 +22,8 @@ remember it.
 scripts/test_domains.sh --changed
 scripts/test_domains.sh --changed --fast
 scripts/test_domains.sh --changed --since origin/master
+scripts/test_domains.sh --group entry-filters
+scripts/test_domains.sh --group entry-filters --fast
 scripts/test_domains.sh --module backend/data/factors/tape.py
 scripts/test_domains.sh --domain engine
 scripts/test_domains.sh --domain data --jobs auto
@@ -32,14 +34,64 @@ scripts/test_domains.sh --all
 `HEAD`, plus untracked files, so a change committed on a topic branch still
 counts until it is pushed/merged. An unresolvable `--since` is a bad usage and
 exits `2` (`cannot resolve --since ref: <ref>`); it is never reported as an
-empty selection.
+empty selection. Changed paths that belong to a feature group run that group;
+the rest keep the domain mapping.
 
 `--module <path>` selects the domains whose tests import that module (the path
 becomes a dotted module name, e.g. `backend/data/factors/tape.py` →
 `backend.data.factors.tape`, and `tests/` is scanned for it), then adds the
 dependents. The output names the rule that fired: `module-import` when a test
 imports the module, `domain-fallback` when none does and the owning glob
-decides instead.
+decides instead. If the path is owned by a feature group, the group wins and
+the output says `rule: group`.
+
+## Feature groups: the fast inner loop
+
+A domain is the safety net, not the per-edit unit. `tests/groups.json` binds a
+leaf feature's source files to the exact test files that cover it:
+
+```json
+{
+  "schema": "test_groups_v1",
+  "groups": {
+    "entry-filters": {
+      "owns": [
+        "backend/data/copy_trade/entry_filter_contracts.py",
+        "backend/data/copy_trade/entry_filters.py",
+        "scripts/copy_trade_entry_filters.py"
+      ],
+      "tests": [
+        "tests/data/test_copy_trade_entry_filter_contract.py",
+        "tests/data/test_copy_trade_entry_filters.py",
+        "tests/data/test_copy_trade_entry_filters_runner.py"
+      ]
+    }
+  }
+}
+```
+
+Then:
+
+```bash
+scripts/test_domains.sh --group entry-filters          # only those three files
+scripts/test_domains.sh --group entry-filters --fast   # -x, skip @slow
+scripts/test_domains.sh --changed                      # groups first, domains for the rest
+```
+
+Rules for groups:
+
+- A group is a **leaf feature**, not a shared engine module. `sltp.py`,
+  `model.py`, `backend/engine/`, and anything many features import stay
+  ungrouped on purpose: their changes must run the domain.
+- `--changed` and `--module` prefer a group and fall back to the normal domain
+  mapping for every ungrouped path, so a mixed change still runs both.
+- An unknown group, a group whose test file is missing, a duplicate path, or a
+  path outside the repo is **blocked** (exit `2`), never a silent pass.
+- `--all` ignores groups and remains the pre-push / pre-merge gate.
+- The manifest is validated by the tooling suite; validate by hand with
+  `python3 scripts/test_groups.py --file tests/groups.json validate`.
+- Add a group only when its test set is small, fast, and genuinely covers the
+  feature; a stale group that misses a test is a false-green risk.
 
 `--jobs N|auto` forwards `-n N` / `-n auto` to pytest-xdist. With no `--jobs`,
 **no `-n` flag is passed at all** — the default is the historical serial
@@ -61,6 +113,9 @@ selected check is blocked). The final summary lists
 a pass.
 
 ## Minimal per-edit run: `scripts/dev_check.sh`
+
+Groups are the first choice for a leaf feature; `dev_check.sh` is the
+file-level fallback when no group covers the change.
 
 Domain scoping is the floor; when only one module changed, run its own tests:
 

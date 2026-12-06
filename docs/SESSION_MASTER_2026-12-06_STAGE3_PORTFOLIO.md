@@ -172,6 +172,18 @@ Findings:
   that every listed file exists, that no path appears twice, and that shared
   engine modules stay ungrouped; `--all` remains mandatory before push.
 
+## Follow-up: sharded review
+
+- `/parallel` review is now sharded into semantics, docs and per-feature
+  shards (`scripts/review_shards.mjs plan`). A shard's validated blocker or
+  major starts its fix atom immediately while the other shards keep reviewing;
+  findings are JSONL, deduped and routed by `review_shards.mjs findings`.
+- Reviewers run the shard's `--group` tests, never the domain; `--all` stays
+  the master's integration gate. Each fix is re-reviewed on its own diff only.
+- Measured: 13 new node tests, tooling 53 tests, `--all` green. Accepted risk:
+  a shard can under-select if its file list is stale; the semantics shard and
+  the master's `--all` gate cover the contract and integration layers.
+
 ## Next step
 
 Start a fresh session to rebuild the stale membership artifact and rerun the

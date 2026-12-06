@@ -16,6 +16,21 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-06  Sharded review with per-shard fixes
+
+- **Changed:** the `/parallel` review is split into a semantics shard (registrations/contracts),
+  a docs shard, and one shard per feature (`scripts/review_shards.mjs plan`). Each reviewer
+  writes findings JSONL; a validated `blocker`/`major` starts a fix atom for that shard while the
+  other shards keep reviewing. `review_shards.mjs findings` validates, dedupes by `path:line`, and
+  prints the routing. The tooling domain now runs every skill `test_*.mjs`.
+- **Why:** a whole-diff reviewer returns once, so every fix waited for the slowest full read;
+  the 1206-1507 run spent roughly 50–70 of 164 minutes in review/fix cycles.
+- **Measured:** 13 new node tests; tooling 53 tests; `scripts/test_domains.sh --all` green (one
+  timing-sensitive frontend run failed once and passed on rerun; no code change touched it).
+- **Notes:** `trail check` reports four keyword conflicts on the skill docs; they are false
+  positives (the diff keeps briefs/reports out of reviewer context and explicitly does not wait
+  for a stalled executor).
+
 ## 2026-12-06  Feature test groups for the fast inner loop
 
 - **Changed:** `tests/groups.json` binds a leaf feature to the exact test files that cover it;

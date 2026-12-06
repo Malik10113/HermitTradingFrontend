@@ -343,14 +343,13 @@ run_domain() {
       ;;
     tooling)
       # The vendored /parallel skill ships its own zero-dependency node tests;
-      # they gate the plan checker and the in-flight watchdog.
+      # they gate the plan checker, the watchdog and the review sharder.
       local skill=".opencode/skills/parallel/scripts"
-      if [[ -f "$skill/test_plan_check.mjs" ]]; then
-        node "$skill/test_plan_check.mjs" || failed=1
-      fi
-      if [[ -f "$skill/test_watch_run.mjs" ]]; then
-        node "$skill/test_watch_run.mjs" || failed=1
-      fi
+      local test_file
+      for test_file in "$skill"/test_*.mjs; do
+        [[ -e "$test_file" ]] || continue
+        node "$test_file" || failed=1
+      done
       if [[ -d "tests/tooling" ]] && find "tests/tooling" -name 'test_*.py' -o -name '*_test.py' | grep -q .; then
         if [[ $FAST -eq 1 ]]; then
           pytest_domain "tests/tooling" -q -x --no-header -m 'not slow' || failed=1

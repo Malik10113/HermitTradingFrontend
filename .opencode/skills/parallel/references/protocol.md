@@ -392,26 +392,77 @@ merged until the slowest report arrived, then ~95 s of serial integration ran at
 that a harness which returns all subagent results in one batch degenerates this step back into
 a batch: the queue only helps when reports stream in.
 
-## Phase 6 — Review a wave, clean context only
+## Phase 6 — Review a wave, sharded, clean context only
 
-After a wave's integrations are green, dispatch exactly one reviewer: a `subagent` call with
-`agent: reviewer`, `description: "<wave> review"`, and a `prompt` naming the base commit.
+The review is sharded so a confirmed blocker can start its fix while the other shards are
+still being read. One reviewer per shard, each clean-context.
 
-- Input: `git diff <BASE>..HEAD`, the frozen acceptance script, and the feature intent in one
-  line. **Not** the briefs, **not** the executor reports, **not** the ledger.
-- Output: findings with `path:line`, severity (`blocker` / `major` / `minor` / `nit`), and a
-  verdict. No edits, no merges, no new files.
-- `blocker` or `major` → route as a new atom under the owning feature. `minor`/`nit` → record as
-  accepted risk in the ledger, do not fix inside the review.
-- One cycle per wave. Do not re-review the same diff, and do not loop the reviewer against the
-  fix; the next wave's review covers the fix.
-- Carry the reviewer's `unpinned` list forward: behaviour the diff decided that no test pins.
-  Either add a test in the fixing atom or record the choice as intentional.
+### 6.1 Partition the review
 
-Why clean context: an implementer's tests encode the implementer's assumptions. Both seam
-defects observed in the measured run — an unspecified percentile timestamp and an invented
-dual-mode restore — were invisible to author-written tests and would have been caught
-immediately by a reader who only saw the diff and the acceptance script.
+```sh
+node scripts/review_shards.mjs plan --plan /tmp/opencode/parallel/<run>/plan.tsv
+```
+
+It emits a `semantics` shard (registrations/contracts), a `docs` shard, and one shard per
+feature, split at `--max-files` (default 8). The semantics shard runs first or alongside; it
+owns the contract clauses the feature shards depend on. Add `--semantics <substring>` for a
+project-specific contract path, `--include-docs` to fold docs into its feature.
+
+### 6.2 Dispatch one reviewer per shard, in parallel
+
+`agent: reviewer`, `description: "<run>/<shard> review"`, and a brief naming the frozen
+`BASE..HEAD` and only that shard's files. The reviewer:
+
+- sees `git diff <BASE>..<HEAD> -- <shard files>`, the frozen acceptance script, and the
+  feature intent in one line — **not** the briefs, reports, or ledger;
+- writes findings as JSONL to `reports/<shard>-findings.jsonl` and returns the `REVIEW` block;
+- runs only `scripts/test_domains.sh --group <group> --fast` (or the named pytest files),
+  never `--domain`, `--changed` or `--all`; the master owns the integration gate.
+
+### 6.3 Route each shard as it returns — do not wait for the wave
+
+For each shard report, validate and dedupe:
+
+```sh
+node scripts/review_shards.mjs findings /tmp/opencode/parallel/<run>/reports/<shard>-findings.jsonl
+```
+
+- `blocker`/`major` → **dispatch one fix atom for that shard immediately**, from the frozen
+  reviewed HEAD in its own worktree. The brief cites the finding ids and `path:line`, names
+  the `acceptance` check as the atom's gate, and writes only the finding paths. Other shards
+  keep reviewing while this fix runs.
+- `minor`/`nit` → ledger as accepted risk after the wave; do not expand the fix.
+- `unpinned` → add the test in the fixing atom or record the choice as intentional.
+- `PARTIAL`/`BLOCK` with no valid finding → reviewer defect; log and drop the verdict.
+- One owner per path. A finding that spans shards routes to the shard owning the contract;
+  never let two fix atoms write the same path.
+
+### 6.4 Re-review only the fix diff
+
+After a shard's fix merges, dispatch one reviewer on `<fix-base>..<fix-head>` for that shard
+only. One cycle; do not re-review the original shard. If the fix introduces a new blocker,
+that is the next shard's finding, not a loop against the reviewer.
+
+### Why this shape
+
+In the measured 1206-1507 run a single whole-diff reviewer plus serial fix waves spent
+roughly 50–70 min of the 164-minute run in review/fix cycles: nothing could start until the
+slowest full-diff read finished, and every finding paid a fresh round trip. Sharding removes
+both: shards read in parallel, and the first confirmed blocker starts its fix while the rest
+of the diff is still under review. The semantics shard is deliberately first because
+contract-level findings (units, denominators, hindsight, pins) are the ones that invalidate a
+whole feature and are cheapest to fix before the code shards report.
+
+### Guardrails
+
+- Freeze the reviewed commit; fixes branch from it. A reviewer never reviews a moving HEAD.
+- Cap each shard's budget in the brief. An overrun returns `PARTIAL`; it never blocks another
+  shard's fix.
+- The reviewer's findings file is the only durable output; never paste a transcript or the
+  full report into a fix brief.
+- `minor`/`nit` never spawn a fix inside the review; they are batched or accepted.
+- Carry the shard's `unpinned` list forward until it is tested or declared intentional.
+
 
 ## Phase 7 — Progress reports
 
@@ -463,7 +514,8 @@ ledger.
 - **Working context vs. persistent state:** keep detailed state on disk (`ledger.json`,
   `briefs/`, `reports/`, `diffs/`, and `docs/SESSION_MASTER_*.md`). In the conversation
   transcript, carry only compact task state; give executors only their scoped brief; give
-  reviewers only `git diff <BASE>..HEAD` and the acceptance criteria.
+  reviewers only the frozen `<BASE>..<HEAD>` diff for their shard, the acceptance criteria, and
+  the findings file.
 - **No redundant file reads:** never re-read unchanged files or reconstruct code understanding
   that a recon agent or implementer already established. Review concise `git diff` / `git show
   --stat` output and acceptance results; use `trail ask`, `trail grep`, `trail callers`, and

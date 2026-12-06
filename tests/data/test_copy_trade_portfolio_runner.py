@@ -112,6 +112,11 @@ def fake_matrix(monkeypatch, script):
 
     monkeypatch.setattr(script, "prepare_cohorts", fake_prepare)
     monkeypatch.setattr(script, "cell_trades", fake_cell)
+    # Provenance is injected: the unit suite never hashes the sibling data.
+    monkeypatch.setattr(
+        script, "factor_data_version", lambda: "sha256:" + "ab" * 32
+    )
+    monkeypatch.setattr(script, "code_version", lambda: "test-code-version")
     return script
 
 
@@ -184,6 +189,7 @@ def test_artifact_shape_and_matrix(fake_matrix, tmp_path):
     assert set(artifact) == {
         "schema",
         "registration_sha256",
+        "generated_from",
         "capital",
         "matrix",
         "cells",
@@ -191,6 +197,19 @@ def test_artifact_shape_and_matrix(fake_matrix, tmp_path):
     }
     assert artifact["schema"] == "copy_trade_portfolio_v1"
     assert artifact["registration_sha256"] == fake_matrix.FROZEN_REGISTRATION_SHA256
+    generated = artifact["generated_from"]
+    assert set(generated) == {
+        "code_version",
+        "factor_data_version",
+        "event_frame_path",
+        "membership_path",
+        "registration_sha256",
+    }
+    assert generated["code_version"] == "test-code-version"
+    assert generated["factor_data_version"] == "sha256:" + "ab" * 32
+    assert generated["registration_sha256"] == fake_matrix.FROZEN_REGISTRATION_SHA256
+    assert generated["event_frame_path"].endswith("trader_tape_events.parquet")
+    assert generated["membership_path"].endswith("walkforward_consistency.json")
     assert artifact["capital"] == {
         "base_usd": BASE,
         "basis": "closed_trade_realized_net_pnl_only",
@@ -311,6 +330,19 @@ def test_note_only_rejects_a_wrong_digest(fake_matrix, tmp_path):
     assert note.read_bytes() == before
 
 
+def test_note_only_rejects_a_missing_provenance_block(fake_matrix, tmp_path):
+    assert _run(fake_matrix, tmp_path) == 0
+    artifact = _artifact(tmp_path)
+    del artifact["generated_from"]
+    (tmp_path / "portfolio.json").write_text(
+        json.dumps(artifact, sort_keys=True), encoding="utf-8"
+    )
+    note = tmp_path / "note.md"
+    before = note.read_bytes()
+    assert fake_matrix.main(["--note-only"] + _paths(tmp_path)) == 2
+    assert note.read_bytes() == before
+
+
 def test_note_has_no_claim_wording(fake_matrix, tmp_path):
     assert _run(fake_matrix, tmp_path) == 0
     prose = HASH_TOKEN.sub("", (tmp_path / "note.md").read_text(encoding="utf-8"))
@@ -330,6 +362,9 @@ def test_note_covers_every_cell_and_the_boundary(fake_matrix, tmp_path):
     assert "hindsight set" in note
     assert "before fees" in note
     assert "not a recommendation" in note
+    assert "Data version: `sha256:" + "ab" * 32 + "`" in note
+    assert "Code version: `test-code-version`" in note
+    assert "trader_tape_events.parquet" in note
 
 
 # ---------------------------------------------------------------------------

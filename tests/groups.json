@@ -51,6 +51,17 @@
         "tests/data/test_copy_trade_stop_policy.py",
         "tests/data/test_copy_trade_stop_policy_v2.py"
       ]
+    },
+    "sizing-model": {
+      "owns": [
+        "backend/data/copy_trade/sizing_model.py",
+        "scripts/copy_trade_sizing_model.py",
+        "docs/copy_trade_sizing_model_preregistration_2026-12-07.json",
+        "docs/COPY_TRADE_SIZING_MODEL_PREREGISTRATION_2026-12-07.md"
+      ],
+      "tests": [
+        "tests/data/test_copy_trade_sizing_model.py"
+      ]
     }
   }
 }

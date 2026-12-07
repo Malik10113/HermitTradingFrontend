@@ -79,7 +79,7 @@ class SizingSpec:
     fraction: float = 0.01
     risk_fraction: float = 0.005
     max_position_fraction: float = 0.05
-    signal_notional_fraction: float = 0.05
+    signal_notional_fraction: float | None = 0.05
 
 
 @dataclass(frozen=True)

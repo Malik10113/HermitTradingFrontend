@@ -56,6 +56,7 @@ def size_position(
     market_used_usd: float,
     cash_usd: float,
     spec: SizingSpec,
+    fraction_override: float | None = None,
 ) -> SizingDecision:
     """Size one copy trade from signal-time information only.
 
@@ -76,7 +77,11 @@ def size_position(
 
     entry = float(entry_price)
 
-    if spec.mode == "fixed_stake":
+    if fraction_override is not None:
+        if not _finite(fraction_override) or float(fraction_override) <= 0.0:
+            return _invalid()
+        raw = float(fraction_override) * float(bankroll_usd)
+    elif spec.mode == "fixed_stake":
         raw = float(spec.fixed_stake_usd)
     elif spec.mode == "fixed_fraction":
         raw = float(spec.fraction) * float(bankroll_usd)
@@ -91,18 +96,22 @@ def size_position(
         shares = float(spec.risk_fraction) * float(bankroll_usd) / (entry - stop)
         raw = shares * entry
         risk_per_share: float | None = entry - stop
-    if spec.mode != "risk_to_stop":
+    if spec.mode != "risk_to_stop" or fraction_override is not None:
         risk_per_share = None
 
     pre_cap = raw
     caps: list[float] = [
         float(spec.max_position_fraction) * float(bankroll_usd),
-        float(spec.signal_notional_fraction) * float(signal_notional_usd),
         TOKEN_CAP_USD - float(token_used_usd),
         MARKET_CAP_USD - float(market_used_usd),
         TOTAL_OPEN_COST_CAP_USD - float(open_cost_usd),
         float(cash_usd),
     ]
+    if spec.signal_notional_fraction is not None:
+        caps.insert(
+            1,
+            float(spec.signal_notional_fraction) * float(signal_notional_usd),
+        )
     capped = False
     for limit in caps:
         if limit < pre_cap:

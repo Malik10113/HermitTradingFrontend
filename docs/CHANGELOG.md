@@ -16,6 +16,27 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-07  Two-stage risk sizer: fractional Kelly + volatility/liquidity overlay
+
+- **Changed:** added the frozen registration
+  `docs/copy_trade_risk_sizer_preregistration_2026-12-07.json`
+  (`sha256:20ea837c…76ce`), `backend/data/copy_trade/risk_sizer.py` (hierarchical
+  wallet-win-rate q, fractional Kelly, fixed-horizon volatility × liquidity overlay),
+  `scripts/copy_trade_risk_sizer.py`, `tests/data/test_copy_trade_risk_sizer.py`, the
+  `risk-sizer` group, and `docs/COPY_TRADE_RISK_SIZER_RESULTS_2026-12-07.md`.
+- **Why:** the ridge model had no out-of-sample return signal; this tests a risk-based
+  Stage 1 (fractional Kelly from a wallet-calibrated probability) plus a Stage 2 risk overlay,
+  as requested.
+- **Measured:** six OOS months. Kelly-only: −1.29 % at 10 s and −2.80 % at 30 s; Kelly + overlay:
+  −15.14 % / −30.75 %, drawdown up to 69,523.83. Fixed stake: +14.71 % / +27.93 %. Simple
+  vol-only: +11.70 % / +16.16 %. The Kelly stage skipped 2,252 / 2,349 signals as no-edge;
+  mean q ≈ 0.52; ~39 % of signals had no sigma and used overlay 1.0. Artifact
+  `6b31a080…c57c`, note `949d4e2a…552e`; reruns byte-identical; `--group risk-sizer` 10 passed.
+- **Notes:** `q` is a wallet win-rate proxy, not a calibrated settlement probability. The
+  scheduled-end column is null for every row, so the overlay uses a fixed 60-minute horizon
+  (the horizon cancels in the prior-median ratio) and omits the time component. Six OOS months,
+  one tape, before fees; no profitability claim.
+
 ## 2026-12-07  Expanding-window ridge sizing model with the signal cap removed
 
 - **Changed:** added the frozen registration

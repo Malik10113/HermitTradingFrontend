@@ -1,0 +1,123 @@
+{
+  "schema": "copy_trade_risk_sizer_preregistration_v1",
+  "id": "copy-trade-risk-sizer-2026-12-07",
+  "created_utc": "2026-12-07",
+  "status": "frozen",
+  "purpose": "Two-stage copy-trade sizer: wallet-calibrated fractional Kelly as the baseline bet, then a volatility/liquidity/time risk overlay. Signal-notional cap removed. Out-of-sample replay only; no profitability or tradeability claim.",
+  "inputs": {
+    "stage1_trades": "var/factors/copy_trade_entry_attribution_trades.parquet",
+    "stage1_trades_sha256": "sha256:d6802c4534402643ae634275085141102fec307c412add9adc359d90ae4f5ba1",
+    "stage1_trades_rows": 85057,
+    "event_frame": "var/factors/trader_tape_events.parquet",
+    "membership": "var/factors/walkforward_consistency.json",
+    "membership_data_version": "sha256:044734f0ce390844356a68730eaa27bbaab7e424297e50b022c01e8aca808c5a",
+    "factor_data_version": "sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2"
+  },
+  "stage1_baseline": {
+    "name": "fractional_kelly_wallet_calibrated_hierarchical",
+    "price_buckets": [
+      [0.0, 0.1],
+      [0.1, 0.25],
+      [0.25, 0.5],
+      [0.5, 0.75],
+      [0.75, 0.9],
+      [0.9, 1.0]
+    ],
+    "prior_history": "closed trades of the same wallet in the same price bucket whose exit_ts is strictly before the signal_ts",
+    "history_delay": "the evaluated delay only, so one signal is not counted at several delays",
+    "resolved_only": true,
+    "win": "net_pnl_excl_fees_usd > 0",
+    "smoothing": {
+      "wallet_bucket": "(wins + k * pooled_rate) / (n + k)",
+      "pooled_rate": "(pooled_wins + alpha * signal_price) / (pooled_n + alpha)",
+      "k": 20.0,
+      "alpha": 10.0,
+      "no_wallet_history": "pooled_rate",
+      "no_pooled_history": "signal_price",
+      "q_clip": [0.0, 1.0]
+    },
+    "full_kelly": "max(0, (q - signal_price) / (1 - signal_price))",
+    "fractional_kelly": 0.25,
+    "skip_if": "q <= signal_price",
+    "note": "Two-level empirical-Bayes smoothing: a thin wallet-bucket sample is pulled toward the pooled bucket rate, and a thin pooled sample is pulled toward the market price. q is the probability that a copy trade of this wallet in this bucket is profitable, not the token's settlement probability."
+  },
+  "stage2_risk_overlay": {
+    "horizon_minutes": 60,
+    "horizon_basis": "the Stage 1 rows have no scheduled-end source (time_to_scheduled_end_s is null for every row), so the horizon is fixed at 60 minutes and recorded; no time-to-end is invented",
+    "move": "sigma_price * sqrt(horizon_minutes)",
+    "prior_window": "prior decision months only",
+    "vol_overlay": "clip(prior_median_move / move, 0.25, 2.0)",
+    "liquidity_overlay": "0.5 + 0.5 * min(1, token_volume_60m_usd / prior_median_volume)",
+    "time_overlay": null,
+    "combined": "vol_overlay * liquidity_overlay",
+    "final_fraction": "clip(stage1_fraction * combined, 0, 0.05)",
+    "missing": "a missing sigma uses overlay 1.0 and is counted; time-to-end is unavailable and never imputed"
+  },
+  "controls": [
+    {"id": "fixed_stake_1000", "sizing_mode": "fixed_stake", "fixed_stake_usd": 1000.0},
+    {"id": "fixed_fraction_2pct", "sizing_mode": "fixed_fraction", "fraction": 0.02},
+    {"id": "kelly_only", "sizing_mode": "fraction_override", "rule": "stage1 only"},
+    {"id": "kelly_risk_overlay", "sizing_mode": "fraction_override", "rule": "stage1 * stage2"},
+    {"id": "vol_only", "sizing_mode": "fraction_override", "rule": "clip(0.02 * prior_median_sigma / sigma, 0.005, 0.05)"}
+  ],
+  "execution": {
+    "profile": "conservative",
+    "fill_model": "wallet_only",
+    "exit_policy": "first_sell",
+    "stop_bps": null,
+    "take_bps": null,
+    "position_policy": "permanent",
+    "base_capital_usd": 100000.0,
+    "delays_seconds": [10, 30],
+    "caps": {
+      "max_position_fraction": 0.05,
+      "signal_notional_fraction": null,
+      "token_usd": 5000.0,
+      "market_usd": 10000.0,
+      "total_open_cost_usd": 50000.0,
+      "max_concurrent_positions": 100
+    }
+  },
+  "evaluation": {
+    "period": "the six out-of-sample months 2026-01, 2026-02, 2026-03, 2026-04, 2026-05 and 2026-08, starting fresh at 100,000 USD",
+    "months": ["2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-08"],
+    "engine_replay": true,
+    "universe": "signals present in the Stage 1 attribution rows for the same delay and month",
+    "metrics": [
+      "n",
+      "skipped_no_edge",
+      "gross_pnl_usd",
+      "slippage_usd",
+      "fees_usd_null",
+      "net_pnl_excl_fees_usd",
+      "final_equity_usd",
+      "total_return_pct",
+      "max_drawdown_usd",
+      "max_drawdown_pct_base",
+      "max_drawdown_pct_peak",
+      "turnover",
+      "average_position_usd",
+      "average_position_pct_bankroll",
+      "median_fraction",
+      "peak_utilization",
+      "peak_open_positions",
+      "cap_reasons",
+      "monthly_path"
+    ]
+  },
+  "no_leakage": [
+    "q uses only closed trades whose exit_ts is strictly before the signal_ts",
+    "the risk-overlay medians use only prior decision months",
+    "no evaluation month enters its own prior-median window",
+    "missing risk inputs are neutral (overlay 1.0) and counted, never imputed from a future print"
+  ],
+  "fees": "null_not_available",
+  "forbidden_claims": [
+    "profitable",
+    "significant",
+    "effective",
+    "works",
+    "tradeable",
+    "should be traded"
+  ]
+}

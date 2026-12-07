@@ -68,7 +68,9 @@
         "backend/data/copy_trade/risk_sizer.py",
         "scripts/copy_trade_risk_sizer.py",
         "docs/copy_trade_risk_sizer_preregistration_2026-12-07.json",
-        "docs/COPY_TRADE_RISK_SIZER_PREREGISTRATION_2026-12-07.md"
+        "docs/COPY_TRADE_RISK_SIZER_PREREGISTRATION_2026-12-07.md",
+        "docs/copy_trade_risk_sizer_full_delays_preregistration_2026-12-07.json",
+        "docs/COPY_TRADE_RISK_SIZER_FULL_DELAYS_PREREGISTRATION_2026-12-07.md"
       ],
       "tests": [
         "tests/data/test_copy_trade_risk_sizer.py"

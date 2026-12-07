@@ -16,6 +16,23 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-07  Full delay stack for the two-stage risk sizer
+
+- **Changed:** added the full-delay registration
+  `docs/copy_trade_risk_sizer_full_delays_preregistration_2026-12-07.json`
+  (`sha256:296c3628…d6a5`), the full-delay registration note and
+  `docs/COPY_TRADE_RISK_SIZER_FULL_DELAYS_RESULTS_2026-12-07.md`. The runner now accepts either
+  pinned risk-sizer registration; Stage 1/2 definitions, controls and execution are unchanged.
+- **Why:** the two-delay study (10 s and 30 s) was a scope choice, not a property of the data; the
+  full stack is 0, 1, 5, 10, 15, 20, 30 s (0/1 identical by whole-second timestamps).
+- **Measured:** Kelly-only returns +6.84 % (0/1 s), −17.67 % (5 s), −1.29 % (10 s), +24.71 %
+  (15 s), +25.73 % (20 s), −2.80 % (30 s); Kelly + overlay is negative at four delays and never
+  has the smallest drawdown. Fixed 1,000 USD is positive at every delay; fixed 2 % is best at
+  15/20 s. Artifact `fd70a82c…c2fb`, note `e7d233a9…a9ad`; reruns byte-identical;
+  `--group risk-sizer` 11 passed.
+- **Notes:** every delay reported, none selected as best. Six OOS months, one tape, before fees;
+  no profitability claim.
+
 ## 2026-12-07  Two-stage risk sizer: fractional Kelly + volatility/liquidity overlay
 
 - **Changed:** added the frozen registration

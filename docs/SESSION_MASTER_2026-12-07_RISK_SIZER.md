@@ -98,3 +98,24 @@ and are counted.
 ## Session boundary
 
 Complete after the docs push. Start a fresh session for a different question.
+
+## Follow-up: full delay stack
+
+The two-delay study was a scope choice. A new registration
+(`sha256:296c3628…d6a5`) repeats the same design at 0, 1, 5, 10, 15, 20 and
+30 s; 0/1 are identical by whole-second timestamps. Every delay is reported.
+
+| Delay | Fixed 1k | Fixed 2 % | Kelly | Kelly + overlay | Vol-only |
+|---:|---:|---:|---:|---:|---:|
+| 0/1 s | +28.69 % | +23.34 % | +6.84 % | −14.82 % | +7.26 % |
+| 5 s | +17.37 % | +3.13 % | −17.67 % | −30.89 % | +1.07 % |
+| 10 s | +14.71 % | +12.15 % | −1.29 % | −15.14 % | +11.70 % |
+| 15 s | +19.20 % | +29.89 % | +24.71 % | +3.96 % | +19.71 % |
+| 20 s | +28.56 % | +29.54 % | +25.73 % | +14.86 % | +20.78 % |
+| 30 s | +27.93 % | +9.42 % | −2.80 % | −30.75 % | +16.16 % |
+
+Findings: the two-delay result was not representative; Kelly-only changes sign
+by delay. The overlay is negative at four delays and never has the smallest
+drawdown. Fixed sizing is the only family positive at every delay. No delay is
+selected as best. Artifact `fd70a82c…c2fb`, note `e7d233a9…a9ad`; 11 tests;
+reruns byte-identical.

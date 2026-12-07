@@ -237,3 +237,54 @@ def test_default_spec_matches_registration() -> None:
         spec.signal_notional_fraction
         == sizing_json["caps"]["signal_notional_fraction"]
     )
+
+
+def test_signal_notional_cap_can_be_removed_for_a_registered_study() -> None:
+    spec = SizingSpec(
+        mode="fixed_fraction", fraction=0.02, signal_notional_fraction=None
+    )
+    decision = sizing.size_position(
+        entry_price=ENTRY,
+        stop_price=None,
+        signal_notional_usd=1.0,
+        bankroll_usd=BANKROLL,
+        open_cost_usd=0.0,
+        token_used_usd=0.0,
+        market_used_usd=0.0,
+        cash_usd=BANKROLL,
+        spec=spec,
+    )
+    assert decision.size_usd == pytest.approx(2_000.0)
+
+
+def test_fraction_override_sets_the_size_before_the_remaining_caps() -> None:
+    spec = SizingSpec(
+        mode="fixed_fraction", fraction=0.02, signal_notional_fraction=None
+    )
+    decision = sizing.size_position(
+        entry_price=ENTRY,
+        stop_price=None,
+        signal_notional_usd=1.0,
+        bankroll_usd=BANKROLL,
+        open_cost_usd=0.0,
+        token_used_usd=0.0,
+        market_used_usd=0.0,
+        cash_usd=BANKROLL,
+        spec=spec,
+        fraction_override=0.03,
+    )
+    assert decision.size_usd == pytest.approx(3_000.0)
+    capped = sizing.size_position(
+        entry_price=ENTRY,
+        stop_price=None,
+        signal_notional_usd=1.0,
+        bankroll_usd=BANKROLL,
+        open_cost_usd=0.0,
+        token_used_usd=0.0,
+        market_used_usd=0.0,
+        cash_usd=BANKROLL,
+        spec=spec,
+        fraction_override=0.10,
+    )
+    assert capped.size_usd == pytest.approx(5_000.0)
+    assert capped.reason == "capped"

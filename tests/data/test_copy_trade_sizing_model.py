@@ -1,0 +1,244 @@
+"""Offline tests for the expanding-window ridge sizing model."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import math
+import shutil
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from backend import config
+from backend.data.copy_trade.sizing_model import (
+    FEATURES,
+    build_rows,
+    fit_ridge,
+    monthly_fractions,
+    predict_ridge,
+    target_of,
+    vol_only_fractions,
+)
+
+VAR_ROOT = Path(config.ROOT) / "var"
+PYTEST_OUTPUT = VAR_ROOT / "factors" / "_pytest_sizing_model"
+
+
+def _load_script():
+    path = Path(config.ROOT) / "scripts" / "copy_trade_sizing_model.py"
+    spec = importlib.util.spec_from_file_location("htf_sizing_model", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def script():
+    return _load_script()
+
+
+@pytest.fixture(autouse=True)
+def _clean_pytest_outputs():
+    yield
+    shutil.rmtree(PYTEST_OUTPUT, ignore_errors=True)
+
+
+def _row(month: str, *, wallet="w1", token=1, signal_ts=100, cost=100.0, net=10.0) -> dict:
+    return {
+        "cohort": "A",
+        "delay_seconds": 10,
+        "wallet": wallet,
+        "token_id": token,
+        "signal_ts": signal_ts,
+        "decision_month": month,
+        "signal_price": 0.5,
+        "entry_cost_usd": cost,
+        "net_pnl_excl_fees_usd": net,
+        "token_volume_60m_usd": 1000.0,
+        "signal_size_to_volume": 0.1,
+        "time_to_scheduled_end_s": 3600.0,
+        "wallet_settlement_roi_shrunk": 0.05,
+        "wallet_brier": 0.2,
+        "prior_buys_same_token": 2.0,
+    }
+
+
+def test_target_is_per_dollar_and_missing_values_are_excluded():
+    assert target_of({"entry_cost_usd": 100.0, "net_pnl_excl_fees_usd": 10.0}) == pytest.approx(0.1)
+    assert target_of({"entry_cost_usd": 0.0, "net_pnl_excl_fees_usd": 10.0}) is None
+    assert target_of({"entry_cost_usd": 100.0, "net_pnl_excl_fees_usd": None}) is None
+
+
+def test_build_rows_attaches_features_and_handles_missing_sigma():
+    rows = [_row("2025-01"), _row("2025-01", wallet="w2", token=2, signal_ts=200)]
+    sigma = {("w1", 1, 100): 0.5}
+    built = build_rows(rows, sigma_by_key=sigma, delay_s=10)
+    assert len(built) == 2
+    first = built[0]
+    assert set(first["features"]) == set(FEATURES)
+    assert first["features"]["sigma_logit_60m"] == pytest.approx(0.5)
+    assert first["features"]["sigma_missing"] == 0.0
+    second = built[1]
+    assert second["features"]["sigma_logit_60m"] is None
+    assert second["features"]["sigma_missing"] == 1.0
+    assert second["features"]["logit_signal_price"] == pytest.approx(0.0)
+
+
+def test_ridge_recovers_a_linear_signal():
+    rng = np.random.default_rng(7)
+    rows = []
+    for index in range(200):
+        x = float(rng.normal())
+        rows.append(
+            {
+                "month": "2025-01",
+                "key": ("w", index, index),
+                "target": 0.05 + 0.02 * x,
+                "features": {
+                    "sigma_logit_60m": x,
+                    "log1p_token_volume_60m_usd": 0.0,
+                    "signal_size_to_volume": 0.0,
+                    "time_to_scheduled_end_hours": 0.0,
+                    "logit_signal_price": 0.0,
+                    "wallet_settlement_roi_shrunk": 0.0,
+                    "wallet_brier": 0.0,
+                    "prior_buys_same_token": 0.0,
+                    "sigma_missing": 0.0,
+                    "time_to_end_missing": 0.0,
+                },
+            }
+        )
+    model = fit_ridge(rows, alpha=1.0, lower_quantile=0.0, upper_quantile=1.0)
+    predictions = predict_ridge(model, rows)
+    assert np.corrcoef(predictions, [row["target"] for row in rows])[0, 1] > 0.99
+    assert model["weights"][0] > 0.0
+
+
+def _features(sigma: float, price: float = 0.5) -> dict:
+    return {
+        "sigma_logit_60m": sigma,
+        "log1p_token_volume_60m_usd": 1.0,
+        "signal_size_to_volume": 0.1,
+        "time_to_scheduled_end_hours": 1.0,
+        "logit_signal_price": math.log(price / (1.0 - price)),
+        "wallet_settlement_roi_shrunk": 0.05,
+        "wallet_brier": 0.2,
+        "prior_buys_same_token": 2.0,
+        "sigma_missing": 0.0,
+        "time_to_end_missing": 0.0,
+    }
+
+
+def _monthly_rows() -> list[dict]:
+    rows = []
+    for month_index, month in enumerate(
+        ["2025-01", "2025-02", "2025-03", "2025-04"]
+    ):
+        for index in range(4):
+            rows.append(
+                {
+                    "month": month,
+                    "key": ("w", month_index * 10 + index, month_index * 100 + index),
+                    "target": 0.01 * (index + 1) + 0.001 * month_index,
+                    "features": _features(0.1 * (index + 1)),
+                }
+            )
+    return rows
+
+
+def test_monthly_fit_never_reads_the_evaluation_month():
+    rows = _monthly_rows()
+    first = monthly_fractions(
+        rows,
+        alpha=1.0,
+        base_fraction=0.02,
+        k=0.5,
+        min_fraction=0.005,
+        max_fraction=0.05,
+        min_training_months=2,
+        min_training_rows=4,
+    )
+    assert first["oos_months"] == ["2025-03", "2025-04"]
+    # Change only the last month's target; its own fit must not move.
+    altered = [
+        {**row, "target": 0.9} if row["month"] == "2025-04" else row for row in rows
+    ]
+    second = monthly_fractions(
+        altered,
+        alpha=1.0,
+        base_fraction=0.02,
+        k=0.5,
+        min_fraction=0.005,
+        max_fraction=0.05,
+        min_training_months=2,
+        min_training_rows=4,
+    )
+    april = [entry for entry in first["coefficients"] if entry["month"] == "2025-04"][0]
+    april_after = [entry for entry in second["coefficients"] if entry["month"] == "2025-04"][0]
+    assert april == april_after
+    for key, value in first["fractions"].items():
+        if key[2] >= 300:  # April keys are 300+
+            assert second["fractions"][key] == pytest.approx(value)
+
+
+def test_vol_only_uses_the_prior_median_sigma():
+    rows = _monthly_rows()
+    fractions = vol_only_fractions(
+        rows,
+        base_fraction=0.02,
+        min_fraction=0.005,
+        max_fraction=0.05,
+        min_training_months=2,
+    )
+    assert fractions
+    for value in fractions.values():
+        assert 0.005 <= value <= 0.05
+
+
+def test_registration_pin_and_tamper(script, tmp_path):
+    _, digest = script._load_registration(script.DEFAULT_REGISTRATION)
+    assert digest == script.FROZEN_REGISTRATION_SHA256
+    spec = json.loads(script.DEFAULT_REGISTRATION.read_text(encoding="utf-8"))
+    spec["model"]["alpha"] = 2.0
+    altered = tmp_path / "altered.json"
+    altered.write_text(json.dumps(spec), encoding="utf-8")
+    with pytest.raises(script.RunnerError, match="hash mismatch"):
+        script._load_registration(altered)
+
+
+def test_override_list_falls_back_to_base_for_unknown_keys(script):
+    import polars as pl
+
+    frame = pl.DataFrame(
+        {
+            "wallet": ["w1", "w2"],
+            "token_id": [1, 2],
+            "timestamp": [100, 200],
+        }
+    )
+    values, missing = script._override_list(
+        frame, {("w1", 1, 100): 0.03}, base_fraction=0.02
+    )
+    assert values == [0.03, 0.02]
+    assert missing == 1
+
+
+def test_note_only_rejects_a_foreign_artifact(script, tmp_path):
+    foreign = tmp_path / "foreign.json"
+    foreign.write_text(
+        json.dumps({"schema": "copy_trade_sizing_model_v1", "registration_sha256": "sha256:" + "33" * 32}),
+        encoding="utf-8",
+    )
+    out = PYTEST_OUTPUT / "foreign"
+    out.mkdir(parents=True, exist_ok=True)
+    assert (
+        script.main(
+            ["--note-only", "--output", str(foreign), "--note", str(out / "note.md")]
+        )
+        == 2
+    )

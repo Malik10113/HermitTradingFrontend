@@ -269,6 +269,7 @@ def simulate(
     adaptive: Sequence[AdaptiveSignal] | None = None,
     position_policy: str = "permanent",
     wallet_positions: Sequence[float | None] | None = None,
+    fraction_overrides: Sequence[float | None] | None = None,
 ) -> dict[str, Any]:
     """Run one ``(delay, sizing, exit)`` configuration.
 
@@ -294,6 +295,11 @@ def simulate(
         raise ValueError(
             "wallet positions must match the signal frame height: "
             f"{len(wallet_positions)} != {signals.height}"
+        )
+    if fraction_overrides is not None and len(fraction_overrides) != signals.height:
+        raise ValueError(
+            "fraction overrides must match the signal frame height: "
+            f"{len(fraction_overrides)} != {signals.height}"
         )
     if exit_spec.wallet_exit_policy != "first_sell" and wallet_positions is None:
         raise ValueError(
@@ -406,6 +412,9 @@ def simulate(
             market_used_usd=market_used.get(condition_codes[index], 0.0),
             cash_usd=cash,
             spec=sizing,
+            fraction_override=(
+                None if fraction_overrides is None else fraction_overrides[index]
+            ),
         )
         if decision.size_usd <= 0.0:
             if decision.reason == "invalid_risk":

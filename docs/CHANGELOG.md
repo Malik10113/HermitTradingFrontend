@@ -16,6 +16,27 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-07  Expanding-window ridge sizing model with the signal cap removed
+
+- **Changed:** added the frozen registration
+  `docs/copy_trade_sizing_model_preregistration_2026-12-07.json`
+  (`sha256:878f8a93…88e3`), `backend/data/copy_trade/sizing_model.py` (point-in-time
+  features, winsorised ridge fit, monthly expanding predictions, frozen fraction map),
+  `scripts/copy_trade_sizing_model.py`, `tests/data/test_copy_trade_sizing_model.py`, the
+  `sizing-model` group, and `docs/COPY_TRADE_SIZING_MODEL_RESULTS_2026-12-07.md`. The engine
+  now accepts a per-signal fraction override and `signal_notional_fraction=None` (cap removed);
+  defaults are unchanged.
+- **Why:** the user asked to unfix the 5 % signal-notional cap and size dynamically from market
+  conditions with a model trained on an expanding match window.
+- **Measured:** six out-of-sample months (2026-01…05, 08). The ridge model's OOS R² is negative
+  (−0.0090 at 10 s, −0.0115 at 30 s); it underperforms fixed stake (+8.88 % vs +14.71 % at 10 s;
+  −2.36 % vs +27.93 % at 30 s) and fixed fraction at 30 s. Vol-only also underperforms. Cap
+  removal raises average position from ~19 to 394–569 USD and turnover from ~1.7× to 7.8–9.1×.
+  Artifact `bbd3dc5b…e6c1`, note `75308d8b…2197`; reruns byte-identical; `--group sizing-model`
+  8 passed.
+- **Notes:** one model family, one feature set, six OOS months, before fees; negative R² is the
+  headline. No profitability claim. The cap removal is a capacity assumption, not a result.
+
 ## 2026-12-06  Stop-only v2: risk-to-stop sizing and the full metric set
 
 - **Changed:** added the frozen v2 registration

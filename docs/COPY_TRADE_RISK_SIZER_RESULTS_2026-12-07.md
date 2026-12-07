@@ -116,3 +116,12 @@ scripts/test_domains.sh --group risk-sizer
 
 The runner pins the registration, the Stage 1 trade-row file, the membership
 data version and the factor data version, and fails closed on a mismatch.
+
+## Full-delay follow-up
+
+`docs/COPY_TRADE_RISK_SIZER_FULL_DELAYS_RESULTS_2026-12-07.md` repeats the same
+design at **0, 1, 5, 10, 15, 20 and 30 s** under a new registration. The
+two-delay result was not representative: Kelly-only is positive at 0/1, 15 and
+20 s and negative at 5, 10 and 30 s; the overlay is negative at four delays and
+never has the smallest drawdown. Fixed sizing is the only family positive at
+every delay. No delay is selected as best.

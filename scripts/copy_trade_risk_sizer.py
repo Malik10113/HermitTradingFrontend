@@ -63,6 +63,12 @@ ARTIFACT_SCHEMA = "copy_trade_risk_sizer_v1"
 FROZEN_REGISTRATION_SHA256 = (
     "sha256:20ea837ce06c22b0fe93d626377d1e02bd253e096f061fb73cec81b1e5c176ce"
 )
+REGISTRATION_PINS = {
+    "copy_trade_risk_sizer_preregistration_2026-12-07.json": FROZEN_REGISTRATION_SHA256,
+    "copy_trade_risk_sizer_full_delays_preregistration_2026-12-07.json": (
+        "sha256:296c362820754c81b46d85c94fa6cc15afb64ecc10dbb7d20e74f8b82ff3d6a5"
+    ),
+}
 STAGE1_REGISTRATION_SHA256 = (
     "sha256:c8190d4a3b76670aa5da68262bd3304f64a5f746a9efbc12f2c38fc735ff3206"
 )
@@ -124,10 +130,16 @@ def _load_registration(path: Path) -> tuple[dict[str, Any], str]:
     if spec.get("status") != "frozen":
         raise RunnerError(f"registration {path} is not frozen")
     digest = SM.BASE._prefixed(preregistration_hash(spec))
-    if digest != FROZEN_REGISTRATION_SHA256:
+    expected = REGISTRATION_PINS.get(Path(path).name)
+    if expected is None:
+        raise RunnerError(
+            f"unregistered study file {Path(path).name!r}; known registrations are "
+            f"{sorted(REGISTRATION_PINS)}"
+        )
+    if digest != expected:
         raise RunnerError(
             f"registration hash mismatch for {_display_path(Path(path))}: "
-            f"{digest!r} != pinned {FROZEN_REGISTRATION_SHA256!r}"
+            f"{digest!r} != pinned {expected!r}"
         )
     return spec, digest
 
@@ -615,11 +627,11 @@ def note_only(args: argparse.Namespace) -> int:
         raise RunnerError(
             f"artifact {args.output} has schema {schema!r}, expected {ARTIFACT_SCHEMA!r}"
         )
-    if artifact.get("registration_sha256") != FROZEN_REGISTRATION_SHA256:
+    if artifact.get("registration_sha256") not in REGISTRATION_PINS.values():
         raise RunnerError(
             f"artifact {args.output} carries registration digest "
-            f"{artifact.get('registration_sha256')!r} != pinned "
-            f"{FROZEN_REGISTRATION_SHA256!r}; refusing to render a note"
+            f"{artifact.get('registration_sha256')!r} != a pinned registration; "
+            "refusing to render a note"
         )
     for key in ("inputs", "stage1", "stage2", "execution", "cohort", "delays", "fees", "generated_from"):
         if key not in artifact:

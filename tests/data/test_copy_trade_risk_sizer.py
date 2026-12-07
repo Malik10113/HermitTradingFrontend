@@ -193,7 +193,7 @@ def test_registration_pin_and_tamper(script, tmp_path):
     assert digest == script.FROZEN_REGISTRATION_SHA256
     spec = json.loads(script.DEFAULT_REGISTRATION.read_text(encoding="utf-8"))
     spec["stage1_baseline"]["smoothing"]["k"] = 5.0
-    altered = tmp_path / "altered.json"
+    altered = tmp_path / script.DEFAULT_REGISTRATION.name
     altered.write_text(json.dumps(spec), encoding="utf-8")
     with pytest.raises(script.RunnerError, match="hash mismatch"):
         script._load_registration(altered)
@@ -218,3 +218,12 @@ def test_note_only_rejects_a_foreign_artifact(script, tmp_path):
         )
         == 2
     )
+
+
+def test_full_delay_registration_is_pinned_and_has_all_delays(script):
+    path = Path(config.ROOT) / "docs" / (
+        "copy_trade_risk_sizer_full_delays_preregistration_2026-12-07.json"
+    )
+    spec, digest = script._load_registration(path)
+    assert digest == script.REGISTRATION_PINS[path.name]
+    assert spec["execution"]["delays_seconds"] == [0, 1, 5, 10, 15, 20, 30]

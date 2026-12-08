@@ -211,6 +211,26 @@ def test_tape_fill_past_the_window_is_rejected() -> None:
     assert result[5] is True
 
 
+def test_tape_fill_at_the_resolution_second_is_rejected() -> None:
+    # The resolution second is not tradeable, so a fill whose final print lands
+    # exactly on it is a missed exit, never a sell stamped at settlement.
+    row = _row(window_end=1_000, resolved_ts=300)
+
+    result = _resolve_exit(
+        row,
+        shares=1.0,
+        entry_fill_ts=100,
+        sells=_sells((200, 0.5, 10.0)),
+        prints=_prints((250, 0.5, 0.05), (300, 0.5, 10.0)),
+        delay=0,
+    )
+
+    assert result[1] == "settlement"
+    assert result[0] == 300
+    assert result[4] == 1.0
+    assert result[5] is True
+
+
 def test_tape_missing_resolution_keeps_window_semantics() -> None:
     row = _row(window_end=1_000, resolved_ts=None)
 

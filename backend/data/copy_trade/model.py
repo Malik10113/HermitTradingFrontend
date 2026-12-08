@@ -939,7 +939,9 @@ def _resolve_exit(
             raw_exit, sold_shares, _used, _first_ts, last_ts = walked
             # Only bound the fill when the market actually resolved: without a
             # resolution stamp the historical window semantics are unchanged.
-            if resolution is None or int(last_ts) <= effective_end:
+            # ``effective_end`` is exclusive (``first_after`` is bounded by it),
+            # so a print at the resolution second is not tradeable either.
+            if resolution is None or int(last_ts) < effective_end:
                 return (
                     int(last_ts),
                     "sell",

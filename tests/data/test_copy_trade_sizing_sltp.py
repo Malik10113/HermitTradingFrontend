@@ -1835,6 +1835,70 @@ def test_wallet_sell_after_resolution_is_not_an_exit() -> None:
     assert trade["exit_ts"] == 6_000
 
 
+def _wallet_exit_with_prints(
+    sell_ts: int, fills: list[tuple[int, float, float]]
+) -> list[dict[str, Any]]:
+    """Entry at 1,001, a wallet sell at ``sell_ts`` and explicit filling prints."""
+
+    return [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _sell(ts=sell_ts, price=0.50, cost=600.0),
+        *(_print(ts=ts, price=price, cost=cost) for ts, price, cost in fills),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sell_ts", "trigger_counted"),
+    [(5_999, True), (6_000, False), (6_001, False)],
+)
+def test_wallet_sell_boundary_is_the_second_before_resolution(
+    sell_ts: int, trigger_counted: bool
+) -> None:
+    # ``SellIndex.first_after`` is exclusive, so the bound handed to it must be
+    # the resolution second itself: a sell one second earlier counts, one at or
+    # after resolution does not.  A copy cannot fill inside ``(sell_ts,
+    # resolved_ts - 1]`` when the sell sits one second before resolution, so the
+    # boundary is visible as the trigger being counted (a missed exit) rather
+    # than as a completed wallet sell.
+    result = _run(
+        _wallet_exit_with_prints(sell_ts, [(6_000, 0.45, 90_000.0)]),
+        [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=6_000)],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["sell_missed"] is trigger_counted
+    assert trade["shares_sold"] == 0.0
+    assert trade["shares_settled"] == pytest.approx(trade["shares"])
+    assert trade["exit_ts"] == 6_000
+
+
+def test_wallet_exit_fills_up_to_the_second_before_resolution() -> None:
+    signal = [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=6_000)]
+
+    filled = _run(_wallet_exit_with_prints(5_998, [(5_999, 0.45, 90_000.0)]), signal)
+    trade = filled["trades"][0]
+    assert trade["exit_kind"] == "wallet_sell"
+    assert trade["shares_sold"] == pytest.approx(trade["shares"])
+    assert trade["shares_settled"] == 0.0
+    assert trade["exit_ts"] == 5_999
+    assert _exit_price(filled) == pytest.approx(0.45)
+
+    # A walk whose final print lands on the resolution second is not an exit:
+    # the first print only covers part of the order, so the walk reaches 6,000.
+    straddled = _run(
+        _wallet_exit_with_prints(
+            5_998, [(5_999, 0.45, 90.0), (6_000, 0.45, 90_000.0)]
+        ),
+        signal,
+    )
+    trade = straddled["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["sell_missed"] is True
+    assert trade["shares_sold"] == 0.0
+    assert trade["shares_settled"] == pytest.approx(trade["shares"])
+    assert trade["exit_ts"] == 6_000
+
+
 def test_stop_trigger_after_resolution_is_not_used() -> None:
     events = [
         _print(ts=1_001, price=0.60, cost=100_000.0),

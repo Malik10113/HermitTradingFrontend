@@ -820,6 +820,67 @@ def test_vectorised_and_loop_helpers_agree_on_edges() -> None:
         assert vector == loop, (stamps, values)
 
 
+def test_vectorised_and_loop_helpers_agree_on_float_stamps() -> None:
+    import numpy as np
+
+    from backend.data.copy_trade.exits import _first_trigger_scan, _first_trigger_vector
+
+    # Non-integral float stamps: the scan truncates with ``int(times[i])``, so
+    # the vector path must use the same truncation for its entry bound.  The
+    # 100.9 print is a crossing price, which makes a missing truncation visible.
+    cases = [
+        (np.array([100.0, 100.9, 101.0, 101.5]), np.array([0.10, 0.90, 0.10, 0.95])),
+        (np.array([100.0, 100.4, 100.9]), np.array([0.10, 0.60, 0.55])),
+        (
+            np.array([100.0, 100.25, 101.75, 102.5, 103.125]),
+            np.array([0.90, 0.95, 0.10, 0.60, 0.20]),
+        ),
+        (np.array([100.5, 100.99]), np.array([0.90, 0.95])),
+        (np.array([101.5]), np.array([0.60])),
+    ]
+    for stamps, values in cases:
+        loop = _first_trigger_scan(
+            times=stamps,
+            prices=values,
+            start=0,
+            entry_fill_ts=100,
+            stop=0.50,
+            take=0.80,
+            fill_model="trigger_limit",
+        )
+        vector = _first_trigger_vector(
+            stamps=stamps,
+            values=values,
+            start=0,
+            entry_fill_ts=100,
+            stop=0.50,
+            take=0.80,
+            fill_model="trigger_limit",
+        )
+        reference = _reference_trigger(
+            stamps,
+            values,
+            start=0,
+            entry=100,
+            stop=0.50,
+            take=0.80,
+            model="trigger_limit",
+        )
+        assert vector == loop == reference, (stamps, values)
+
+    # A sub-second print after the entry second is not eligible even when it
+    # crosses the take: 100.9 truncates to the entry second.
+    assert _raw_trigger(
+        [100.0, 100.9, 101.0],
+        [0.10, 0.95, 0.90],
+        start=0,
+        entry=100,
+        stop=None,
+        take=0.80,
+        model="trigger_limit",
+    ) == ("take_profit", 2)
+
+
 # ---------------------------------------------------------------------------
 # Stage 4 net-exposure reduction trigger (experimental, beside the gross one)
 # ---------------------------------------------------------------------------
@@ -973,6 +1034,11 @@ def test_net_reduction_rejects_a_non_positive_threshold() -> None:
     for bad in (0.0, -0.1, math.nan):
         with pytest.raises(ValueError):
             _net([110], [0.60], [-1000.0], threshold=bad)
+    # Validation runs before the ``Q0`` guard, so a missing or invalid baseline
+    # cannot mask a malformed threshold.
+    for missing in (None, 0.0, -5.0, math.nan):
+        with pytest.raises(ValueError):
+            _net([110], [0.60], [-1000.0], at_signal=missing, threshold=0.0)
     # The caller validates the upper bound; above 1.0 the capped fraction can
     # never reach it, so the function simply does not trigger.
     assert _net([110], [0.60], [-1000.0], threshold=1.5) is None
@@ -981,6 +1047,15 @@ def test_net_reduction_rejects_a_non_positive_threshold() -> None:
 def test_net_reduction_rejects_misaligned_lengths() -> None:
     with pytest.raises(ValueError, match="3 times, 2 prices, 2 deltas"):
         _net([110, 120, 130], [0.60, 0.55], [-10.0, -10.0], threshold=0.5)
+    # Length validation also precedes the ``Q0`` guard.
+    with pytest.raises(ValueError, match="3 times, 2 prices, 2 deltas"):
+        _net(
+            [110, 120, 130],
+            [0.60, 0.55],
+            [-10.0, -10.0],
+            at_signal=None,
+            threshold=0.5,
+        )
 
 
 def test_net_reduction_is_repeatable_and_does_not_mutate_inputs() -> None:

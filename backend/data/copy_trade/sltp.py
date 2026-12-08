@@ -721,17 +721,22 @@ def _resolve_exit(
     )
     # A resolved market can no longer be traded: no print, wallet sell or
     # protective trigger at or after the resolution stamp may produce an exit.
-    # Every index bound below is inclusive, so the last readable second is the
-    # one strictly before resolution; an unknown resolution leaves the window
-    # bound untouched.  Only the exit search is bounded — the settlement stamp
-    # keeps the original ``resolved_ts`` / ``window_end`` pair.
-    effective_end = (
-        int(window_end)
-        if resolved_ts is None
-        else min(int(window_end), int(resolved_ts) - 1)
+    # An unknown resolution leaves the window bound untouched.  The two bounds
+    # below carry each consumer's own semantics: ``SellIndex.first_after`` is
+    # exclusive (``after_ts < ts < before_ts``) while the path, the sell scans,
+    # the reduction trigger, ``scan_exit`` and the post-walk guards are
+    # inclusive, so the last readable second is the one strictly before
+    # resolution.  Only the exit search is bounded — the settlement stamp keeps
+    # the original ``resolved_ts`` / ``window_end`` pair.
+    resolved = None if resolved_ts is None else int(resolved_ts)
+    inclusive_end = (
+        int(window_end) if resolved is None else min(int(window_end), resolved - 1)
+    )
+    exclusive_end = (
+        int(window_end) if resolved is None else min(int(window_end), resolved)
     )
     path = (
-        price_paths.path(token_id, after_ts=entry_fill_ts, end_ts=effective_end)
+        price_paths.path(token_id, after_ts=entry_fill_ts, end_ts=inclusive_end)
         if protective
         else None
     ) or PricePath(times=(), prices=(), notionals=(), start=0)
@@ -741,7 +746,7 @@ def _resolve_exit(
         wallet_sell: tuple[int, float] | None = None
     elif policy in ("reduction_full", "reduction_proportional"):
         eligible = sells.sells_between(
-            wallet, token_id, after_ts=entry_fill_ts, before_ts=effective_end
+            wallet, token_id, after_ts=entry_fill_ts, before_ts=inclusive_end
         )
         trigger = select_reduction_trigger(
             times=[row[0] for row in eligible],
@@ -750,7 +755,7 @@ def _resolve_exit(
             at_signal_shares=wallet_position,
             threshold=float(exit_spec.wallet_reduction_threshold),
             after_ts=entry_fill_ts,
-            before_ts=effective_end,
+            before_ts=inclusive_end,
         )
         if trigger is None:
             wallet_sell = None
@@ -759,7 +764,7 @@ def _resolve_exit(
             reduction_fraction = float(trigger[2])
     else:
         wallet_sell = sells.first_after(
-            wallet, token_id, after_ts=entry_fill_ts, before_ts=effective_end
+            wallet, token_id, after_ts=entry_fill_ts, before_ts=exclusive_end
         )
     decision = scan_exit(
         price_path=path,
@@ -769,7 +774,7 @@ def _resolve_exit(
         wallet_sell=wallet_sell,
         settlement_price=settlement_price if settlement_known else None,
         settlement_known=settlement_known,
-        evaluation_end=effective_end,
+        evaluation_end=inclusive_end,
         spec=exit_spec,
     )
 
@@ -820,7 +825,7 @@ def _resolve_exit(
             return _to_settlement(result, shares, settlement_known, window_end,
                                   entry_fill_ts, resolved_ts, kind=None)
         vwap, sold, used, _first_ts, last_ts = walked
-        if int(last_ts) > int(effective_end):
+        if int(last_ts) > int(inclusive_end):
             # The walk reached beyond the evaluation window: the exit is not
             # available and no print after the window may price it.
             _record_exit_target(
@@ -899,7 +904,7 @@ def _resolve_exit(
             return _to_settlement(result, shares, settlement_known, window_end,
                                   entry_fill_ts, resolved_ts, kind=None)
         vwap, sold, used, _first_ts, last_ts = walked
-        if int(last_ts) > int(effective_end):
+        if int(last_ts) > int(inclusive_end):
             # A fill that only completes after the window is not an exit.
             result["sell_missed"] = True
             _record_exit_target(

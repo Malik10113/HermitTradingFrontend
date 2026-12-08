@@ -29,7 +29,9 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
+from backend.data import versions
 from backend.data.copy_trade import model
+from backend.data.copy_trade.research import cache
 from backend.data.factors.preregistration import preregistration_hash
 from backend.data.versions import factor_data_version
 
@@ -230,13 +232,82 @@ def validate_versions(
 # ---------------------------------------------------------------------------
 
 
-def load_events(
+LOADER_VERSION = "copy_trade_load_events_v1"
+CACHE_ROOT = Path(config.VAR_DIR) / "cache" / "copy_trade"
+
+_DISABLED_CACHE_VALUES = {"0", "false", "off", "no"}
+
+
+def _cache_root() -> Path:
+    override = os.environ.get("HTF_COPY_TRADE_CACHE_ROOT")
+    return Path(override) if override else CACHE_ROOT
+
+
+def _cache_enabled() -> bool:
+    value = os.environ.get("HTF_COPY_TRADE_CACHE", "")
+    return value.strip().lower() not in _DISABLED_CACHE_VALUES
+
+
+def _load_events_key(
+    *, event_frame: Path, wallets: list[str]
+) -> tuple[str, str]:
+    """The cache key and the dataset version it was derived from."""
+
+    dataset_version = versions.compute_version(
+        [(event_frame, None)], builder_version=LOADER_VERSION
+    )
+    key = cache.cache_key(
+        namespace="feasibility.load_events",
+        dataset_version=dataset_version,
+        schema_version=LOADER_VERSION,
+        inputs={"columns": list(model.EVENT_COLUMNS), "wallets": sorted(wallets)},
+    )
+    return key, dataset_version
+
+
+def _counts_frame(n_conditions: int, unusable_buys: int, unusable_sells: int) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "n_conditions": [int(n_conditions)],
+            "unusable_buys": [int(unusable_buys)],
+            "unusable_sells": [int(unusable_sells)],
+        },
+        schema={
+            "n_conditions": pl.Int64,
+            "unusable_buys": pl.Int64,
+            "unusable_sells": pl.Int64,
+        },
+    )
+
+
+def _read_cached_events(root: Path, key: str) -> tuple[pl.DataFrame, pl.DataFrame, int, int, int] | None:
+    """Unpack a cache entry, treating anything unexpected as a plain miss."""
+
+    frames = cache.read_prepared(root, key)
+    if frames is None or set(frames) != {"buys", "sells", "counts"}:
+        return None
+    counts = frames["counts"]
+    if counts.height != 1 or list(counts.columns) != [
+        "n_conditions",
+        "unusable_buys",
+        "unusable_sells",
+    ]:
+        return None
+    row = counts.row(0)
+    return (
+        frames["buys"],
+        frames["sells"],
+        int(row[0]),
+        int(row[1]),
+        int(row[2]),
+    )
+
+
+def _compute_events(
     *,
     event_frame: Path,
     wallets: list[str],
 ) -> tuple[pl.DataFrame, pl.DataFrame, int, int, int]:
-    """Load BUY prints and the copied wallets' SELL legs, with token ids."""
-
     columns = list(model.EVENT_COLUMNS)
     relevant = (
         pl.scan_parquet(event_frame)
@@ -264,6 +335,60 @@ def load_events(
     if sells.height and (sells["condition_code"] < 0).any():
         raise ValueError("a copied-wallet SELL has a condition outside the token mapping")
     return buys, sells, len(condition_ids), unusable_buys, unusable_sells
+
+
+def load_events(
+    *,
+    event_frame: Path,
+    wallets: list[str],
+) -> tuple[pl.DataFrame, pl.DataFrame, int, int, int]:
+    """Load BUY prints and the copied wallets' SELL legs, with token ids.
+
+    Prepared frames are memoised by data version, column set and wallet list.
+    The cache is an optimisation only: any read or write failure falls back to
+    the uncached computation, so it can never fail a study.
+    """
+
+    if not _cache_enabled():
+        return _compute_events(event_frame=event_frame, wallets=wallets)
+
+    root = _cache_root()
+    try:
+        key, dataset_version = _load_events_key(
+            event_frame=event_frame, wallets=wallets
+        )
+    except Exception:  # noqa: BLE001 - a broken key is only a missed shortcut
+        return _compute_events(event_frame=event_frame, wallets=wallets)
+    try:
+        cached = _read_cached_events(root, key)
+    except Exception:  # noqa: BLE001 - a broken entry is only a missed shortcut
+        cached = None
+    if cached is not None:
+        return cached
+
+    result = _compute_events(event_frame=event_frame, wallets=wallets)
+    buys, sells, n_conditions, unusable_buys, unusable_sells = result
+    try:
+        cache.write_prepared(
+            root,
+            key,
+            frames={
+                "buys": buys,
+                "sells": sells,
+                "counts": _counts_frame(n_conditions, unusable_buys, unusable_sells),
+            },
+            meta={
+                "event_frame": str(event_frame),
+                "dataset_version": dataset_version,
+            },
+        )
+    except Exception:  # noqa: BLE001 - a failed write costs a recomputation only
+        return result
+    try:
+        cache.prune(root)
+    except Exception:  # noqa: BLE001 - pruning is best-effort
+        pass
+    return result
 
 
 # ---------------------------------------------------------------------------

@@ -19,7 +19,6 @@ from backend import config
 
 STAGES = [
     "load_events",
-    "prepare_events",
     "print_index",
     "sell_index",
     "price_path_index",
@@ -29,7 +28,17 @@ STAGES = [
 ]
 WALLET_A = "0x" + "aa" * 20
 WALLET_B = "0x" + "bb" * 20
-TOP_LEVEL_KEYS = {"schema", "events_path", "sample", "environment", "stages", "counts"}
+TOP_LEVEL_KEYS = {
+    "schema",
+    "events_path",
+    "sample",
+    "inputs",
+    "code_version",
+    "environment",
+    "stages",
+    "counts",
+}
+INPUT_KEYS = {"events_bytes", "events_sha256"}
 ENVIRONMENT_KEYS = {"python", "platform", "cpu_count"}
 
 
@@ -187,7 +196,10 @@ def test_profile_writes_every_stage(script, events_path, tmp_path):
     artifact = json.loads(output.read_text(encoding="utf-8"))
     assert artifact["schema"] == "copy_trade_profile.v1"
     assert artifact["sample"] == 5
+    # Seven real components, in pipeline order: the loader prepares, so there is
+    # no separate preparation stage.
     assert [stage["stage"] for stage in artifact["stages"]] == STAGES
+    assert len(STAGES) == 7
     assert all(stage["seconds"] >= 0 for stage in artifact["stages"])
     for name in ("prints", "sells", "conditions", "tokens", "trades"):
         assert isinstance(artifact["counts"][name], int)
@@ -214,6 +226,26 @@ def test_profile_is_deterministic_in_shape(script, events_path, tmp_path):
     ]
     assert left["counts"] == right["counts"]
     assert left["environment"] == right["environment"]
+    # Input provenance and code provenance are stable for the same tape and the
+    # same checkout; only the measured seconds may differ.
+    assert left["inputs"] == right["inputs"]
+    assert left["code_version"] == right["code_version"]
+    assert left["events_path"] == right["events_path"]
+
+
+def test_profile_records_input_and_code_provenance(script, events_path, tmp_path):
+    output = tmp_path / "bench.json"
+    assert _run(script, events_path, output, "--sample", "5") == 0
+
+    artifact = json.loads(output.read_text(encoding="utf-8"))
+    inputs = artifact["inputs"]
+    assert set(inputs) == INPUT_KEYS
+    assert inputs["events_bytes"] == events_path.stat().st_size
+    assert len(inputs["events_sha256"]) == 64
+    int(inputs["events_sha256"], 16)  # exactly 64 hex characters
+    assert set(artifact["code_version"]) == {"git_sha"}
+    sha = artifact["code_version"]["git_sha"]
+    assert sha is None or (isinstance(sha, str) and len(sha) == 40)
 
 
 def test_profile_artifact_records_no_wall_clock(script, events_path, tmp_path):
@@ -231,8 +263,9 @@ def test_profile_artifact_records_no_wall_clock(script, events_path, tmp_path):
         "trades",
     }
     assert set(artifact["stages"][0]) == {"stage", "seconds"}
+    # The tape lives outside the repository, so its path is recorded as given.
+    assert artifact["events_path"] == str(events_path)
     assert Path(artifact["events_path"]).is_absolute()
-    assert artifact["events_path"] == str(events_path.resolve())
 
 
 def test_profile_rejects_a_missing_events_file(script, tmp_path, capsys):
@@ -248,4 +281,21 @@ def test_profile_rejects_a_missing_events_file(script, tmp_path, capsys):
 def test_profile_requires_a_positive_sample(script, events_path, tmp_path):
     output = tmp_path / "bench.json"
     assert _run(script, events_path, output, "--sample", "0") == 2
+    assert not output.exists()
+
+
+def test_profile_reports_an_unwritable_output_without_a_traceback(
+    script, events_path, tmp_path, capsys
+):
+    # A parent that is a regular file can never hold the artifact: the write is
+    # guarded like the read, so it is one stderr line and exit 2.
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("occupied", encoding="utf-8")
+    output = blocker / "bench.json"
+    assert _run(script, events_path, output, "--sample", "5") == 2
+
+    captured = capsys.readouterr()
+    assert captured.err.strip() == f"copy_trade_profile: cannot write artifact: {output}"
+    assert "Traceback" not in captured.err
+    assert "Traceback" not in captured.out
     assert not output.exists()

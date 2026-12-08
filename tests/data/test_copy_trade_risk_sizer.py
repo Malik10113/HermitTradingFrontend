@@ -232,6 +232,7 @@ def test_full_delay_registration_is_pinned_and_has_all_delays(script):
 
 
 # --- _sigma_by_signal: one estimate per unique (token, second, price) ----------
+# The memo dedupes computation only; the reason tally counts every cohort row.
 
 #: Deterministic prints: token 7 is quoted four times before the 2_000 s signal,
 #: token 9 only once before its 1_500 s signal (one collapsed observation).
@@ -295,8 +296,9 @@ def test_sigma_by_signal_memoises_duplicate_market_history(script, monkeypatch):
     assert calls == [(2000, 0.55)]
     assert values[("w1", 7, 2000)] == values[("w2", 7, 2000)]
     assert values[("w1", 7, 2000)]["price"] > 0.0
-    # The reason is tallied once for the unique key, not once per wallet.
-    assert reasons == {"missing_tau": 1}
+    # The reason is tallied once per cohort row, so the duplicate wallet counts
+    # in the same bucket it would have reached by computing its own estimate.
+    assert reasons == {"missing_tau": 2}
 
 
 def test_sigma_by_signal_distinguishes_signal_prices(script, monkeypatch):
@@ -316,7 +318,7 @@ def test_sigma_by_signal_distinguishes_signal_prices(script, monkeypatch):
     assert set(values) == {("w1", 7, 2000), ("w2", 7, 2000)}
 
 
-def test_sigma_by_signal_reason_counts_match_unique_keys(script, monkeypatch):
+def test_sigma_by_signal_reason_counts_tally_every_cohort_row(script, monkeypatch):
     calls = _counting_estimates(script, monkeypatch)
     single_values, single_reasons = script._sigma_by_signal(
         _stub_cohort([_signal("w1", 7, 2000, 0.55), _signal("w3", 9, 1500, 0.61)])
@@ -337,7 +339,14 @@ def test_sigma_by_signal_reason_counts_match_unique_keys(script, monkeypatch):
     # Duplicate wallets reuse both estimates; only the unique keys are computed.
     assert len(duplicate_calls) == 2
     assert single_reasons == {"insufficient_history": 1, "missing_tau": 1}
-    assert duplicate_reasons == single_reasons
+    # The memo saves computation only: the tally is per cohort signal row, so a
+    # cache hit lands in the bucket its freshly computed estimate would have.
+    assert duplicate_reasons == {"insufficient_history": 2, "missing_tau": 2}
+    assert sum(duplicate_reasons.values()) == 4
+    # Same buckets as the single-wallet cohort, scaled by the row multiplicity:
+    # two wallets sharing a key change the count, never the reason itself.
+    for reason, count in single_reasons.items():
+        assert duplicate_reasons[reason] == 2 * count
     assert duplicate_values[("w1", 7, 2000)] == single_values[("w1", 7, 2000)]
     assert duplicate_values[("w4", 9, 1500)] == single_values[("w3", 9, 1500)]
 

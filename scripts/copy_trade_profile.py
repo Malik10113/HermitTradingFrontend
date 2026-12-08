@@ -9,9 +9,16 @@ lookups and bounded exit scans, and finally feeds the synthetic trade rows
 produced by those scans through :func:`backend.data.copy_trade.portfolio.build_report`.
 
 Diagnostic only: no order, no venue credential, and no profitability,
-effectiveness or tradeability claim.  The artifact records measured seconds and
-nothing that changes between two identical runs on the same host: no timestamp,
-no hostname, no elapsed wall-clock date.
+effectiveness or tradeability claim.  The artifact records measured seconds,
+the tape's byte count and SHA-256, the checkout's git SHA, and nothing that
+changes between two identical runs on the same host: no timestamp, no hostname,
+no elapsed wall-clock date.
+
+On the ``load_events`` stage: :func:`scripts.copy_trade_feasibility.load_events`
+already returns prepared frames (``prepare_events`` plus ``add_token_ids`` run
+inside it), so the tape scan and the preparation are one measured component.
+There is deliberately no separate preparation stage, because no pipeline
+performs one.
 
 On the ``portfolio_report`` stage: the trade rows are a *profiling harness*, not
 a backtest.  Each row is built from a real exit decision produced by
@@ -28,10 +35,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
 import platform
+import subprocess
 import sys
 import time
 from collections.abc import Iterator, Sequence
@@ -54,9 +63,13 @@ DEFAULT_SAMPLE = 500
 DEFAULT_OUTPUT = ROOT / "var" / "benchmarks" / "copy_trade_profile.json"
 
 #: Frozen stage order: every stage is present in the artifact, always.
+#:
+#: ``load_events`` covers the whole event read: the bounded SELL-wallet scan
+#: plus :func:`scripts.copy_trade_feasibility.load_events`, which already runs
+#: ``prepare_events`` and ``add_token_ids`` on the frames it returns.  There is
+#: no separate preparation stage, because no pipeline performs one.
 STAGES: tuple[str, ...] = (
     "load_events",
-    "prepare_events",
     "print_index",
     "sell_index",
     "price_path_index",
@@ -129,6 +142,46 @@ def _environment() -> dict[str, Any]:
     }
 
 
+def _display_path(path: Path) -> str:
+    """Repository-relative when the file lives inside it, else the path as given."""
+
+    candidate = Path(path)
+    try:
+        return candidate.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(candidate)
+
+
+def _tape_inputs(path: Path) -> dict[str, Any]:
+    """Byte count and SHA-256 of the tape, streamed in bounded 1 MiB chunks."""
+
+    digest = hashlib.sha256()
+    total = 0
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+            total += len(chunk)
+    return {"events_bytes": total, "events_sha256": digest.hexdigest()}
+
+
+def _code_version() -> dict[str, Any]:
+    """The checkout's HEAD, or ``null`` when git cannot answer for it."""
+
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"git_sha": None}
+    sha = completed.stdout.strip()
+    return {"git_sha": sha or None}
+
+
 def run_profile(*, events_path: Path, sample: int = DEFAULT_SAMPLE) -> dict[str, Any]:
     """Profile every stage once, bounded by ``sample``, and return the artifact."""
 
@@ -139,25 +192,16 @@ def run_profile(*, events_path: Path, sample: int = DEFAULT_SAMPLE) -> dict[str,
 
     with _stage(stages, "load_events"):
         wallets = _sell_wallets(events_path, sample)
+        # ``load_events`` prepares the frames itself (``prepare_events`` plus
+        # ``add_token_ids``); the profiler must not prepare them a second time.
         buys, sells, n_conditions, _unusable_buys, _unusable_sells = (
             FEASIBILITY.load_events(event_frame=events_path, wallets=wallets)
         )
 
-    with _stage(stages, "prepare_events"):
-        condition_ids = (
-            sorted(
-                set(buys["condition_id"].to_list())
-                | set(sells["condition_id"].to_list())
-            )
-            if buys.height or sells.height
-            else []
-        )
-        prepared = model.add_token_ids(
-            model.prepare_events(buys), condition_ids=condition_ids
-        )
-
     with _stage(stages, "print_index"):
-        prints = model.PrintIndex(prepared if prepared.height else buys)
+        # A tape with no usable BUY print never reaches this line: the loader
+        # rejects it, so the empty case is not a stage the artifact can hold.
+        prints = model.PrintIndex(buys)
 
     with _stage(stages, "sell_index"):
         # A tape with no copied-wallet sells builds an empty index; that is a
@@ -221,8 +265,10 @@ def run_profile(*, events_path: Path, sample: int = DEFAULT_SAMPLE) -> dict[str,
 
     return {
         "schema": SCHEMA,
-        "events_path": str(Path(events_path).resolve()),
+        "events_path": _display_path(events_path),
         "sample": int(sample),
+        "inputs": _tape_inputs(events_path),
+        "code_version": _code_version(),
         "environment": _environment(),
         "stages": stages,
         "counts": {
@@ -304,18 +350,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     events = Path(args.events)
     if not events.is_file():
         return _fail(f"cannot read events: {events}")
+    output = Path(args.output)
+    artifact: dict[str, Any] | None = None
     try:
         artifact = run_profile(events_path=events, sample=int(args.sample))
+        _write(output, artifact)
     except (OSError, ValueError, _POLARS_ERROR):
-        # A missing, corrupt or unusable tape is a bad argument, not a crash:
-        # one line on stderr and exit 2, never a traceback.
-        return _fail(f"cannot read events: {events}")
+        # A missing, corrupt or unusable tape and an unwritable output are bad
+        # arguments, not crashes: one line on stderr and exit 2, never a
+        # traceback.
+        if artifact is None:
+            return _fail(f"cannot read events: {events}")
+        return _fail(f"cannot write artifact: {output}")
 
-    output = Path(args.output)
-    _write(output, artifact)
-    sys.stdout.write(
-        f"copy_trade_profile: {len(artifact['stages'])} stages -> {output}\n"
-    )
+    stages = artifact["stages"]
+    sys.stdout.write(f"copy_trade_profile: {len(stages)} stages -> {output}\n")
     return 0
 
 

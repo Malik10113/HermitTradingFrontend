@@ -401,7 +401,6 @@ def _summary_from(
     rows: Sequence[Mapping[str, Any]],
     base_usd: float,
     *,
-    curve: Sequence[Mapping[str, Any]],
     concurrency: Sequence[Mapping[str, Any]],
     drawdown: Sequence[Mapping[str, Any]],
     utilisation: Sequence[Mapping[str, Any]],
@@ -448,7 +447,6 @@ def _summary(rows: Sequence[Mapping[str, Any]], base_usd: float) -> dict[str, An
     return _summary_from(
         rows,
         base_usd,
-        curve=curve,
         concurrency=concurrency,
         drawdown=drawdown_series(curve),
         utilisation=_utilisation_from(rows, concurrency, base_usd),
@@ -483,7 +481,6 @@ def build_report(
         "summary": _summary_from(
             rows,
             base,
-            curve=curve,
             concurrency=concurrency,
             drawdown=drawdown,
             utilisation=utilisation,

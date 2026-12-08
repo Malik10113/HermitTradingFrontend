@@ -179,8 +179,9 @@ def _sigma_by_signal(cohort: Any) -> tuple[dict[tuple[str, int, int], dict[str, 
     reasons: dict[str, int] = {}
     # Several wallets can copy the same (token, signal second) at the same price;
     # the market history is then identical, so the estimate is computed once per
-    # unique key and reused.  The cache is local to this call: the result for a
-    # key never changes, and the artifact stays byte-identical.
+    # unique key and reused.  The cache only saves the computation: the tally
+    # below still counts every cohort signal row, so a cache hit is counted in
+    # exactly the bucket its own estimate would have produced.
     estimates: dict[tuple[int, int, float], Any] = {}
     for signal in cohort.signals.iter_rows(named=True):
         token_id = int(signal["token_id"])
@@ -203,9 +204,10 @@ def _sigma_by_signal(cohort: Any) -> tuple[dict[tuple[str, int, int], dict[str, 
                 spec=spec,
             )
             estimates[key] = estimate
-            # One tally entry per unique key, not per cohort signal.
-            reason = str(estimate.reason or "none")
-            reasons[reason] = reasons.get(reason, 0) + 1
+        # One tally entry per cohort row, hit or miss alike, so the reason
+        # counts describe the cohort rather than its unique keys.
+        reason = str(estimate.reason or "none")
+        reasons[reason] = reasons.get(reason, 0) + 1
         values[(str(signal["wallet"]), token_id, signal_ts)] = {
             "logit": float(estimate.sigma_logit),
             "price": float(estimate.sigma_price),

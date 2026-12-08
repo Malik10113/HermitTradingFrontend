@@ -1,17 +1,20 @@
-"""Tests for :meth:`PrintIndex.window_before`.
+"""Tests for :meth:`PrintIndex.window_before` and the tape exit resolver.
 
 Synthetic in-memory fixtures only: no ``var/``, no network.
 """
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import polars as pl
 
-from backend.data.copy_trade.model import PrintIndex
+from backend.data.copy_trade.model import PrintIndex, SellIndex, _resolve_exit
 
 TOKEN_A = 11
 TOKEN_B = 22
+WALLET = "0xwallet"
 
 
 def _index() -> tuple[pl.DataFrame, PrintIndex]:
@@ -111,3 +114,130 @@ def test_empty_window_returns_empty_arrays() -> None:
     assert times.size == 0
     assert prices.size == 0
     assert notionals.size == 0
+
+
+def _sells(*prints: tuple[int, float, float]) -> SellIndex:
+    return SellIndex(
+        pl.DataFrame(
+            {
+                "wallet": [WALLET] * len(prints),
+                "token_id": [TOKEN_A] * len(prints),
+                "timestamp": [ts for ts, _price, _cost in prints],
+                "exec_price": [price for _ts, price, _cost in prints],
+                "cost_usd": [cost for _ts, _price, cost in prints],
+            }
+        )
+    )
+
+
+def _prints(*prints: tuple[int, float, float]) -> PrintIndex:
+    return PrintIndex(
+        pl.DataFrame(
+            {
+                "token_id": [TOKEN_A] * len(prints),
+                "timestamp": [ts for ts, _price, _cost in prints],
+                "exec_price": [price for _ts, price, _cost in prints],
+                "cost_usd": [cost for _ts, _price, cost in prints],
+            }
+        )
+    )
+
+
+def _row(**overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "wallet": WALLET,
+        "token_id": TOKEN_A,
+        "window_end": 1_000,
+        "resolved_ts": None,
+        "token_settlement": 0.0,
+        "settlement_known": True,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_tape_sell_at_resolution_is_not_an_exit() -> None:
+    row = _row(window_end=500, resolved_ts=300)
+
+    result = _resolve_exit(
+        row,
+        shares=2.0,
+        entry_fill_ts=100,
+        sells=_sells((300, 0.5, 10.0)),
+        prints=_prints((350, 0.5, 10.0)),
+        delay=0,
+    )
+
+    assert result[1] == "settlement"
+    assert result[0] == 300
+    assert result[4] == 2.0
+    assert result[5] is False
+
+
+def test_tape_sell_after_resolution_is_not_an_exit() -> None:
+    row = _row(window_end=500, resolved_ts=300)
+
+    result = _resolve_exit(
+        row,
+        shares=2.0,
+        entry_fill_ts=100,
+        sells=_sells((301, 0.5, 10.0)),
+        prints=_prints((350, 0.5, 10.0)),
+        delay=0,
+    )
+
+    assert result[1] == "settlement"
+    assert result[0] == 300
+    assert result[4] == 2.0
+    assert result[5] is False
+
+
+def test_tape_fill_past_the_window_is_rejected() -> None:
+    row = _row(window_end=1_000, resolved_ts=300)
+
+    result = _resolve_exit(
+        row,
+        shares=1.0,
+        entry_fill_ts=100,
+        sells=_sells((200, 0.5, 10.0)),
+        # The cheapest path only completes the order at 350, after resolution.
+        prints=_prints((250, 0.5, 0.05), (350, 0.5, 10.0)),
+        delay=0,
+    )
+
+    assert result[1] == "settlement"
+    assert result[0] == 300
+    assert result[4] == 1.0
+    assert result[5] is True
+
+
+def test_tape_missing_resolution_keeps_window_semantics() -> None:
+    row = _row(window_end=1_000, resolved_ts=None)
+
+    result = _resolve_exit(
+        row,
+        shares=2.0,
+        entry_fill_ts=100,
+        sells=_sells((250, 0.5, 10.0)),
+        prints=_prints((260, 0.5, 10.0)),
+        delay=0,
+    )
+
+    assert result[1] == "sell"
+    assert result[0] == 260
+    assert result[3] == 260
+    assert result[4] == 2.0
+    assert result[5] is False
+
+    # Without a resolution stamp a fill that lands past ``window_end`` keeps its
+    # historical behaviour: it is still recognised as a sell.
+    late = _resolve_exit(
+        row,
+        shares=2.0,
+        entry_fill_ts=100,
+        sells=_sells((250, 0.5, 10.0)),
+        prints=_prints((1_500, 0.5, 10.0)),
+        delay=0,
+    )
+    assert late[1] == "sell"
+    assert late[0] == 1_500

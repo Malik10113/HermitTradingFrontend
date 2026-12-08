@@ -7,7 +7,9 @@ import json
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import polars as pl
 import pytest
 
 from backend import config
@@ -227,3 +229,115 @@ def test_full_delay_registration_is_pinned_and_has_all_delays(script):
     spec, digest = script._load_registration(path)
     assert digest == script.REGISTRATION_PINS[path.name]
     assert spec["execution"]["delays_seconds"] == [0, 1, 5, 10, 15, 20, 30]
+
+
+# --- _sigma_by_signal: one estimate per unique (token, second, price) ----------
+
+#: Deterministic prints: token 7 is quoted four times before the 2_000 s signal,
+#: token 9 only once before its 1_500 s signal (one collapsed observation).
+_PRINTS = {
+    7: ([1000, 1060, 1200, 1800], [0.40, 0.44, 0.42, 0.50]),
+    9: ([1400, 1500], [0.61, 0.62]),
+}
+
+
+class _StubPrints:
+    """Read-only stand-in for the tape's ``window_before`` slice."""
+
+    def window_before(self, token_id, *, since_ts, until_ts):
+        times, prices = _PRINTS.get(int(token_id), ([], []))
+        picked = [(t, p) for t, p in zip(times, prices) if since_ts <= t < until_ts]
+        return (
+            [t for t, _ in picked],
+            [p for _, p in picked],
+            [0.0 for _ in picked],
+        )
+
+
+def _stub_cohort(signals: list[dict]) -> SimpleNamespace:
+    frame = pl.DataFrame(
+        {
+            "wallet": [row["wallet"] for row in signals],
+            "token_id": [int(row["token_id"]) for row in signals],
+            "timestamp": [int(row["timestamp"]) for row in signals],
+            "signal_price": [float(row["signal_price"]) for row in signals],
+        }
+    )
+    return SimpleNamespace(signals=frame, prints=_StubPrints())
+
+
+def _counting_estimates(script, monkeypatch) -> list[tuple[int, float]]:
+    calls: list[tuple[int, float]] = []
+    real = script.estimate_volatility
+
+    def wrapper(*args, **kwargs):
+        calls.append((int(kwargs["signal_ts"]), float(kwargs["price"])))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(script, "estimate_volatility", wrapper)
+    return calls
+
+
+def _signal(wallet: str, token: int, ts: int, price: float) -> dict:
+    return {"wallet": wallet, "token_id": token, "timestamp": ts, "signal_price": price}
+
+
+def test_sigma_by_signal_memoises_duplicate_market_history(script, monkeypatch):
+    calls = _counting_estimates(script, monkeypatch)
+    cohort = _stub_cohort(
+        [
+            _signal("w1", 7, 2000, 0.55),
+            _signal("w2", 7, 2000, 0.55),
+        ]
+    )
+    values, reasons = script._sigma_by_signal(cohort)
+    # One wallet's duplicate must reuse the other's estimate object.
+    assert calls == [(2000, 0.55)]
+    assert values[("w1", 7, 2000)] == values[("w2", 7, 2000)]
+    assert values[("w1", 7, 2000)]["price"] > 0.0
+    # The reason is tallied once for the unique key, not once per wallet.
+    assert reasons == {"missing_tau": 1}
+
+
+def test_sigma_by_signal_distinguishes_signal_prices(script, monkeypatch):
+    calls = _counting_estimates(script, monkeypatch)
+    cohort = _stub_cohort(
+        [
+            _signal("w1", 7, 2000, 0.55),
+            _signal("w2", 7, 2000, 0.80),
+        ]
+    )
+    values, reasons = script._sigma_by_signal(cohort)
+    # Same token and second, different signal price: two distinct estimates.
+    assert calls == [(2000, 0.55), (2000, 0.80)]
+    assert values[("w1", 7, 2000)]["price"] != values[("w2", 7, 2000)]["price"]
+    # Two unique keys, so the reason is tallied twice.
+    assert reasons == {"missing_tau": 2}
+    assert set(values) == {("w1", 7, 2000), ("w2", 7, 2000)}
+
+
+def test_sigma_by_signal_reason_counts_match_unique_keys(script, monkeypatch):
+    calls = _counting_estimates(script, monkeypatch)
+    single_values, single_reasons = script._sigma_by_signal(
+        _stub_cohort([_signal("w1", 7, 2000, 0.55), _signal("w3", 9, 1500, 0.61)])
+    )
+    single_calls = list(calls)
+    duplicate_values, duplicate_reasons = script._sigma_by_signal(
+        _stub_cohort(
+            [
+                _signal("w1", 7, 2000, 0.55),
+                _signal("w2", 7, 2000, 0.55),
+                _signal("w3", 9, 1500, 0.61),
+                _signal("w4", 9, 1500, 0.61),
+            ]
+        )
+    )
+    duplicate_calls = calls[len(single_calls):]
+    assert len(single_calls) == 2
+    # Duplicate wallets reuse both estimates; only the unique keys are computed.
+    assert len(duplicate_calls) == 2
+    assert single_reasons == {"insufficient_history": 1, "missing_tau": 1}
+    assert duplicate_reasons == single_reasons
+    assert duplicate_values[("w1", 7, 2000)] == single_values[("w1", 7, 2000)]
+    assert duplicate_values[("w4", 9, 1500)] == single_values[("w3", 9, 1500)]
+

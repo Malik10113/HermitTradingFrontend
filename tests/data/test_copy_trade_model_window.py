@@ -261,3 +261,45 @@ def test_tape_missing_resolution_keeps_window_semantics() -> None:
     )
     assert late[1] == "sell"
     assert late[0] == 1_500
+
+
+def test_tape_fill_at_window_end_is_kept_when_resolution_is_later() -> None:
+    # ``window_end`` is inclusive for a print: a fill whose final print lands
+    # exactly on it is inside the evaluation window, even when the market
+    # resolves much later.  Only the resolution stamp is exclusive.
+    row = _row(window_end=1_000, resolved_ts=5_000)
+
+    result = _resolve_exit(
+        row,
+        shares=1.0,
+        entry_fill_ts=100,
+        sells=_sells((200, 0.5, 10.0)),
+        prints=_prints((1_000, 0.5, 10.0)),
+        delay=0,
+    )
+
+    assert result[1] == "sell"
+    assert result[0] == 1_000
+    assert result[3] == 1_000
+    assert result[4] == 1.0
+    assert result[5] is False
+
+
+def test_tape_fill_after_window_end_with_a_resolution_stamp_is_rejected() -> None:
+    # The mirror case: one second past ``window_end`` is outside the window, so
+    # the position is held to settlement and the miss is recorded.
+    row = _row(window_end=1_000, resolved_ts=5_000)
+
+    result = _resolve_exit(
+        row,
+        shares=1.0,
+        entry_fill_ts=100,
+        sells=_sells((200, 0.5, 10.0)),
+        prints=_prints((1_001, 0.5, 10.0)),
+        delay=0,
+    )
+
+    assert result[1] == "settlement"
+    assert result[0] == 5_000
+    assert result[4] == 1.0
+    assert result[5] is True

@@ -130,3 +130,31 @@ optimising" rule applied to the review's own recommendation.
   recomputed inline; the exact-value tests carry the equivalence claim.
 - `include_excursion` and the net-exposure trigger are unreachable from the runners until the
   registrations above exist.
+
+## 8. Follow-up: prepared-data cache and the early-trigger bound
+
+Added after the first pass, both result-neutral.
+
+**`backend/data/copy_trade/research/cache.py` + `load_events` wiring.** Prepared event frames are
+stored under `var/cache/copy_trade/` in a directory keyed by
+`H(schema, namespace, dataset version, loader version, columns, sorted wallet list)`, written
+atomically (temp directory + `os.replace`) and pruned to 128 entries / 2 GiB by directory mtime.
+The key uses a stat-only fingerprint of the tape (`path, size, mtime_ns`), deliberately not a
+DuckDB count/min/max scan, because paying for a second scan to decide whether to skip the first
+defeats the cache. `HTF_COPY_TRADE_CACHE=0` disables it and `HTF_COPY_TRADE_CACHE_ROOT` relocates
+it; a corrupt, partial or unwritable entry falls back to the uncached path and never fails a run.
+
+Measured on the real tape with one 50-wallet cohort: **miss 9.25 s, hit 1.50 s, entry 94 MB** —
+the hit still reads 94 MB of prepared frames, so that is the floor, not the earlier 3.6 s scan
+figure (the full cohort load includes `prepare_events` + `add_token_ids`, which the cache also
+skips). This is a per-process saving, not a per-configuration one: the cache removes the load cost
+from a repeat run, and does not touch the `simulate` loop that dominates an 861-configuration
+study.
+
+**`_first_trigger` early-trigger bound.** The vector path now evaluates the take mask only up to
+the stop index. Measured on the real ndarray path with an immediate stop trigger: **821 µs →
+690 µs** (1.20×, median of 300 interleaved A/B pairs). The no-trigger case is unchanged (~0.98×,
+still 170–360× faster than the Python loop). The previously quoted 22 ms regression was a
+Python-list input artefact: `np.asarray` conversion dominates there both before and after. The
+remaining floor is the monotonicity check and two masks, which the frozen contract does not allow
+touching.

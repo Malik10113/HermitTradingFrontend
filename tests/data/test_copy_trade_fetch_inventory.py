@@ -500,3 +500,64 @@ def test_out_of_range_rps_exits_two(tmp_path, capsys, rps):
     captured = capsys.readouterr()
     assert "--rps" in captured.err
     assert "Traceback" not in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Default transport
+# ---------------------------------------------------------------------------
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict) -> None:
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+
+def test_default_transport_names_the_tool_and_asks_for_json(monkeypatch):
+    """The edge rejects the default urllib agent with a 403, so the UA is explicit."""
+
+    seen: list[object] = []
+
+    def fake_urlopen(request, timeout=None):
+        seen.append(request)
+        return _FakeResponse({"data": {}})
+
+    monkeypatch.setattr(SCRIPT.urlrequest, "urlopen", fake_urlopen)
+    payload = SCRIPT._default_transport()("/status", {})
+    assert payload == {"data": {}}
+    assert len(seen) == 1
+    headers = {key.lower(): value for key, value in seen[0].header_items()}
+    assert headers["user-agent"] == SCRIPT.USER_AGENT
+    assert headers["accept"] == "application/json"
+    assert seen[0].full_url.startswith(SCRIPT.API_BASE)
+
+
+def test_snapshot_rows_without_a_wallet_field_keep_the_request_wallet(tmp_path):
+    """The live snapshot row carries no address; it must not be dropped."""
+
+    activity, snapshots = _fixture()
+    stripped = {
+        day: [
+            {key: value for key, value in row.items() if key not in ("proxy_wallet", "wallet")}
+            for row in rows
+        ]
+        for day, rows in snapshots.items()
+    }
+    api = FakeAPI(activity, stripped)
+    membership = _membership(tmp_path, [W1, W2])
+    out_dir = tmp_path / "out"
+
+    assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}"), api) == 0
+
+    snap = _read(out_dir / "snapshots.parquet")
+    assert snap.height == 4
+    assert set(snap["wallet"].to_list()) == {W1, W2}
+    assert set(snap["date"].to_list()) == {D1, D2}

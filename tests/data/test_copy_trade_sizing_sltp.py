@@ -1782,3 +1782,129 @@ def test_excursion_is_optional() -> None:
     assert totals["mae_avg"] is None
 
     assert _without_excursion(skipped) == _without_excursion(default)
+
+
+# ---------------------------------------------------------------------------
+# Resolution bounds every exit search
+# ---------------------------------------------------------------------------
+
+
+def _wallet_exit_events(sell_ts: int) -> list[dict[str, Any]]:
+    """Entry at 1,001, a wallet sell, and the buy print that fills it."""
+
+    return [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _sell(ts=sell_ts, price=0.50, cost=600.0),
+        _print(ts=sell_ts + 1, price=0.45, cost=90_000.0),
+    ]
+
+
+def test_wallet_sell_at_resolution_is_not_an_exit() -> None:
+    # The same print resolves one second earlier in the first run: a market
+    # that has resolved cannot trade, so only the first run may exit.
+    before = _run(
+        _wallet_exit_events(5_000),
+        [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=6_000)],
+    )
+    at = _run(
+        _wallet_exit_events(5_000),
+        [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=5_000)],
+    )
+
+    exited = before["trades"][0]
+    assert exited["exit_kind"] == "wallet_sell"
+    assert exited["shares_sold"] == pytest.approx(exited["shares"])
+    assert exited["exit_ts"] == 5_001
+
+    settled = at["trades"][0]
+    assert settled["exit_kind"] == "settlement"
+    assert settled["shares_sold"] == 0.0
+    assert settled["shares_settled"] == pytest.approx(settled["shares"])
+    assert settled["exit_ts"] == 5_000
+
+
+def test_wallet_sell_after_resolution_is_not_an_exit() -> None:
+    result = _run(
+        _wallet_exit_events(6_001),
+        [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=6_000)],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["shares_sold"] == 0.0
+    assert trade["shares_settled"] == pytest.approx(trade["shares"])
+    assert trade["exit_ts"] == 6_000
+
+
+def test_stop_trigger_after_resolution_is_not_used() -> None:
+    events = [
+        _print(ts=1_001, price=0.60, cost=100_000.0),
+        # 0.50 crosses the 10 % stop (0.54) five seconds after resolution.
+        _print(ts=6_005, price=0.50, cost=100_000.0),
+    ]
+    spec = ExitSpec(stop_bps=1_000, take_bps=None, fill_model="first_fill_past")
+    unbounded = _run(events, [_signal(ts=1_000, price=0.60, resolved_ts=None)],
+                     exit_spec=spec)
+    bounded = _run(
+        events,
+        [_signal(ts=1_000, price=0.60, settlement=1.0, resolved_ts=6_000)],
+        exit_spec=spec,
+    )
+
+    # Without a resolution stamp the window still bounds the search, so the
+    # stop fires: the fixture really does contain a crossing print.
+    assert unbounded["trades"][0]["exit_kind"] == "stop_loss"
+    assert unbounded["trades"][0]["exit_ts"] == 6_005
+
+    trade = bounded["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["shares_sold"] == 0.0
+    assert trade["exit_ts"] == 6_000
+
+
+def test_missing_resolution_keeps_the_window_behaviour() -> None:
+    # ``resolved_ts=None`` must reproduce the window-bounded result exactly:
+    # the sell sits well inside ``window_end`` (11,000), so it still exits.
+    result = _run(
+        _wallet_exit_events(5_000),
+        [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=None)],
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "wallet_sell"
+    assert trade["shares_sold"] == pytest.approx(trade["shares"])
+    assert trade["shares_settled"] == 0.0
+    assert trade["exit_ts"] == 5_001
+    assert _exit_price(result) == pytest.approx(0.45)
+
+
+def test_reduction_trigger_after_resolution_is_not_used() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _sell(ts=6_001, price=0.50, cost=600.0),
+        _print(ts=6_002, price=0.48, cost=100_000.0),
+    ]
+    spec = _policy("reduction_full", 0.5)
+    unbounded = _run(
+        events,
+        [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=None)],
+        exit_spec=spec,
+        wallet_positions=[WALLET_SHARES],
+    )
+    bounded = _run(
+        events,
+        [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=6_000)],
+        exit_spec=spec,
+        wallet_positions=[WALLET_SHARES],
+    )
+
+    # The 60 % sell does qualify for the 50 % threshold inside the window.
+    qualified = unbounded["trades"][0]
+    assert qualified["exit_kind"] == "wallet_sell"
+    assert qualified["wallet_reduction_fraction"] == pytest.approx(0.6)
+
+    trade = bounded["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["shares_sold"] == 0.0
+    assert trade["shares_settled"] == pytest.approx(trade["shares"])
+    assert trade["wallet_reduction_fraction"] is None
+    assert trade["exit_ts"] == 6_000
+

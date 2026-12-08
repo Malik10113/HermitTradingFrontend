@@ -16,6 +16,20 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-08  Copy-trade programme review for external audit
+
+- **Changed:** added `docs/COPY_TRADE_PROGRAMME_REVIEW_2026-12-08.md`, a
+  self-contained review of the copy-trade line: data provenance and defects, simulation
+  model, method discipline, every stage's findings, what works, what does not, code/artifact
+  map, reproduction commands, and questions for an external reviewer.
+- **Why:** the programme spans twelve stage documents and several negative results; an
+  external AI needs one coherent account of what was tested and what the evidence supports.
+- **Measured:** not applicable — synthesis of committed results, with the exact data versions
+  and artifact hashes quoted.
+- **Notes:** no new run and no profitability claim. The review records the missing
+  conversion/merge ledger as the main validity threat and recommends a reconciled ledger plus
+  new out-of-sample data over another grid or model variant.
+
 ## 2026-12-07  Full delay stack for the two-stage risk sizer
 
 - **Changed:** added the full-delay registration

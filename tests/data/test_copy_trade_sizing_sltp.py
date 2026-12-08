@@ -194,6 +194,7 @@ def _run(
     adaptive: list[sltp.AdaptiveSignal] | None = None,
     position_policy: str = "permanent",
     wallet_positions: list[float | None] | None = None,
+    include_excursion: bool = True,
 ) -> dict[str, Any]:
     signal_frame, prints, sells, paths = _build(events, signals)
     return sltp.simulate(
@@ -209,6 +210,7 @@ def _run(
         adaptive=adaptive,
         position_policy=position_policy,
         wallet_positions=wallet_positions,
+        include_excursion=include_excursion,
     )
 
 
@@ -1657,3 +1659,126 @@ def test_reduction_runs_are_equal_and_inputs_unmutated() -> None:
     assert (prints.times == print_arrays[0]).all()
     assert (prints.prices == print_arrays[1]).all()
     assert (prints.notionals == print_arrays[2]).all()
+
+
+# ---------------------------------------------------------------------------
+# Evaluation-only work: price paths and excursions
+# ---------------------------------------------------------------------------
+
+
+def _resolve_for_path_tests(
+    *,
+    exit_spec: ExitSpec,
+    stop_price: float | None = None,
+    take_price: float | None = None,
+) -> dict[str, Any]:
+    """Run one ``_resolve_exit`` against the reduction fixture at its entry."""
+
+    events = [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _print(ts=1_005, price=0.44, cost=100_000.0),
+        _sell(ts=1_010, price=0.50, cost=600.0),
+    ]
+    signal_frame, prints, sells, paths = _build(events, _reduction_signals())
+    return sltp._resolve_exit(
+        wallet=WALLET,
+        token_id=signal_frame.token_ids[0],
+        shares=1_000.0,
+        entry_fill_ts=1_001,
+        entry_price=0.50,
+        stop_price=stop_price,
+        take_price=take_price,
+        settlement_price=1.0,
+        settlement_known=True,
+        resolved_ts=50_000,
+        window_end=11_000,
+        delay_s=0,
+        exit_spec=exit_spec,
+        prints=prints,
+        sells=sells,
+        price_paths=paths,
+        counters={},
+    )
+
+
+def test_hold_to_settlement_does_not_build_a_price_path() -> None:
+    original = sltp.PricePathIndex.path
+
+    def _forbid(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a non-protective exit must not build a price path")
+
+    sltp.PricePathIndex.path = _forbid  # type: ignore[method-assign]
+    try:
+        result = _resolve_for_path_tests(exit_spec=_policy("hold_to_settlement"))
+    finally:
+        sltp.PricePathIndex.path = original  # type: ignore[method-assign]
+
+    assert result["exit_kind"] == "settlement"
+    assert result["shares_sold"] == 0.0
+    assert result["shares_settled"] == pytest.approx(1_000.0)
+    assert result["sell_price"] is None
+    assert result["exit_ts"] == 50_000
+
+
+def test_protective_exit_still_builds_the_path() -> None:
+    original = sltp.PricePathIndex.path
+    calls: list[tuple[int, int, int]] = []
+
+    def _record(
+        self: sltp.PricePathIndex, token_id: int, *, after_ts: int, end_ts: int
+    ) -> Any:
+        calls.append((int(token_id), int(after_ts), int(end_ts)))
+        return original(self, token_id, after_ts=after_ts, end_ts=end_ts)
+
+    sltp.PricePathIndex.path = _record  # type: ignore[method-assign]
+    try:
+        result = _resolve_for_path_tests(
+            exit_spec=_policy("hold_to_settlement", stop_bps=1_000,
+                              fill_model="first_fill_past"),
+            stop_price=0.45,
+        )
+    finally:
+        sltp.PricePathIndex.path = original  # type: ignore[method-assign]
+
+    assert calls == [(0, 1_001, 11_000)]
+    assert result["exit_kind"] == "stop_loss"
+    assert result["exit_ts"] == 1_005
+
+
+def _without_excursion(result: dict[str, Any]) -> dict[str, Any]:
+    """Copy a result with the excursion-only fields removed."""
+
+    stripped = copy.deepcopy(result)
+    for trade in stripped["trades"]:
+        trade.pop("mfe_price", None)
+        trade.pop("mae_price", None)
+    for block in stripped["profiles"].values():
+        block["totals"].pop("mfe_avg", None)
+        block["totals"].pop("mae_avg", None)
+    return stripped
+
+
+def test_excursion_is_optional() -> None:
+    events = [
+        _print(ts=1_001, price=0.50, cost=100_000.0),
+        _print(ts=1_011, price=0.60, cost=100_000.0),
+        _print(ts=1_012, price=0.40, cost=100_000.0),
+    ]
+    signals = _reduction_signals()
+    default = _run(events, signals)
+    skipped = _run(events, signals, include_excursion=False)
+
+    trade = default["trades"][0]
+    assert trade["exit_kind"] == "settlement"
+    assert trade["mfe_price"] == pytest.approx(0.60)
+    assert trade["mae_price"] == pytest.approx(0.40)
+    assert default["profiles"]["frictionless"]["totals"]["mfe_avg"] is not None
+
+    skipped_trade = skipped["trades"][0]
+    assert skipped_trade["mfe_price"] is None
+    assert skipped_trade["mae_price"] is None
+    totals = skipped["profiles"]["frictionless"]["totals"]
+    assert totals["mfe_avg"] is None
+    assert totals["mae_avg"] is None
+
+    assert _without_excursion(skipped) == _without_excursion(default)

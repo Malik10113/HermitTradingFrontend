@@ -1,0 +1,502 @@
+"""Offline tests for the wallet-inventory fetcher.
+
+The Data API is replaced by a canned transport and ``sleep`` is a recorder, so
+nothing here touches the network or waits.  The fetcher is exercised through
+``main`` so the CLI contract -- plan, resume, retry accounting, partial runs and
+deterministic artifacts -- is what is tested.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from backend import config
+from backend.data.copy_trade.onchain import ACTIVITY_COLUMNS, SNAPSHOT_COLUMNS
+
+W1 = "0x" + "1" * 40
+W2 = "0x" + "2" * 40
+D1 = "2024-08-31"
+D2 = "2024-09-30"
+
+
+def _load_script():
+    path = Path(config.ROOT) / "scripts" / "fetch_wallet_inventory.py"
+    spec = importlib.util.spec_from_file_location("htf_fetch_wallet_inventory", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+SCRIPT = _load_script()
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+def _page(rows, next_cursor):
+    return {
+        "data": rows,
+        "pagination": {
+            "limit": 1000,
+            "offset": 0,
+            "has_more": next_cursor is not None,
+            "next_cursor": next_cursor,
+        },
+    }
+
+
+def _activity_row(wallet, ts, *, kind="TRADE", token="111", tx=None, **extra):
+    row = {
+        "proxy_wallet": wallet,
+        "timestamp": ts,
+        "type": kind,
+        "condition_id": "0xcondition",
+        "asset": token,
+        "side": "BUY",
+        "size": 10.0,
+        "usdc_size": 5.5,
+        "price": 0.55,
+        "outcome_index": 0,
+        "transaction_hash": tx or f"0x{ts:064x}",
+        "event_slug": "event-slug",
+        "title": "Event title",
+        # Fields without a canonical column must be dropped, never stored.
+        "bio": "drop me",
+        "icon": "drop me",
+        "name": "drop me",
+    }
+    row.update(extra)
+    return row
+
+
+def _snapshot_row(wallet, asset, size=1.0, **extra):
+    row = {
+        "proxy_wallet": wallet,
+        "asset": asset,
+        "condition_id": "0xcondition",
+        "outcome": "Yes",
+        "size": size,
+        "avg_price": 0.5,
+        "cost_basis": 0.5,
+        "value": 0.5,
+        "logo": "drop me",
+    }
+    row.update(extra)
+    return row
+
+
+STATUS = {
+    "computed_at": 1725000000,
+    "age_seconds": 12,
+    "serving": {"activity": "ok", "positions": "ok"},
+    "ingestion": {"lag_seconds": 3},
+}
+
+
+class FakeAPI:
+    """Canned pages, keyed by ``(path, user, cursor)``; no sockets, no clock."""
+
+    def __init__(self, activity, snapshots, *, status=None, errors=None, interrupt_after=None):
+        self.activity = activity
+        self.snapshots = snapshots
+        self.status = STATUS if status is None else status
+        self.errors = {key: list(value) for key, value in (errors or {}).items()}
+        self.interrupt_after = interrupt_after
+        self.calls: list[tuple[str, dict]] = []
+
+    def __call__(self, path, params):
+        params = dict(params)
+        self.calls.append((path, params))
+        if self.interrupt_after is not None and len(self.calls) > self.interrupt_after:
+            raise RuntimeError("transport interrupted")
+        if path == "/status":
+            return {"data": dict(self.status)}
+        if path == "/activity":
+            wallet = params["user"]
+            cursor = params.get("cursor")
+            pending = self.errors.get(("activity", wallet, cursor))
+            if pending:
+                raise pending.pop(0)
+            return _resolve(self.activity[wallet], cursor, "activity", wallet)
+        if path == "/positions/snapshot":
+            key = (params["user"], params["date"])
+            cursor = params.get("cursor")
+            pending = self.errors.get(("snapshot", key[0], key[1], cursor))
+            if pending:
+                raise pending.pop(0)
+            return _resolve(self.snapshots[key], cursor, "snapshot", key)
+        raise AssertionError(f"unexpected path {path!r}")
+
+
+def _resolve(pages, cursor, kind, key):
+    if cursor is None:
+        return pages[0]
+    for earlier, later in zip(pages, pages[1:]):
+        if earlier["pagination"]["next_cursor"] == cursor:
+            return later
+    raise AssertionError(f"unknown {kind} cursor {cursor!r} for {key!r}")
+
+
+def _fixture(*, two_wallets=True):
+    activity = {
+        W1: [
+            _page(
+                [
+                    _activity_row(W1, 1725000000),
+                    _activity_row(W1, 1725000060, tx="0x" + "a" * 64),
+                ],
+                "activity-W1-1",
+            ),
+            _page(
+                [_activity_row(W1, 1725000120, kind="MERGE", tx="0x" + "b" * 64)],
+                None,
+            ),
+        ],
+        W2: [
+            _page(
+                [
+                    _activity_row(W2, 1725000180, tx="0x" + "c" * 64),
+                    _activity_row(W2, 1725000240, kind="REDEEM", tx="0x" + "d" * 64),
+                ],
+                "activity-W2-1",
+            ),
+            _page([_activity_row(W2, 1725000300, tx="0x" + "e" * 64)], None),
+        ],
+    }
+    snapshots = {
+        (W1, D1): [_page([_snapshot_row(W1, "111"), _snapshot_row(W1, "222")], None)],
+        (W1, D2): [_page([], None)],
+        (W2, D1): [_page([_snapshot_row(W2, "333")], "snapshot-W2-1"), _page([], None)],
+        (W2, D2): [_page([_snapshot_row(W2, "444")], None)],
+    }
+    if not two_wallets:
+        activity = {W1: activity[W1]}
+        snapshots = {key: value for key, value in snapshots.items() if key[0] == W1}
+    return activity, snapshots
+
+
+def _membership(tmp_path, wallets):
+    path = tmp_path / "walkforward_consistency.json"
+    path.write_text(
+        json.dumps(
+            {
+                "memberships": {
+                    "A": {"2024-08": [wallets[0]], "2024-09": [wallets[0]]},
+                    "B": {"2024-09": [wallets[-1]]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _argv(membership, out_dir, dates):
+    return [
+        "--membership",
+        str(membership),
+        "--out-dir",
+        str(out_dir),
+        "--dates",
+        dates,
+    ]
+
+
+def _noop(_seconds):
+    return None
+
+
+def _run(script, argv, api, *, sleeps=None):
+    return script.main(
+        argv,
+        transport=api,
+        sleep=(sleeps.append if sleeps is not None else _noop),
+    )
+
+
+def _read(path):
+    return pl.read_parquet(path)
+
+
+# ---------------------------------------------------------------------------
+# Happy path
+# ---------------------------------------------------------------------------
+
+
+def test_fetch_writes_canonical_parquet_and_manifest(tmp_path):
+    activity, snapshots = _fixture()
+    api = FakeAPI(activity, snapshots)
+    membership = _membership(tmp_path, [W1, W2])
+    out_dir = tmp_path / "out"
+
+    assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}"), api) == 0
+
+    frame = _read(out_dir / "activity.parquet")
+    assert frame.columns == list(ACTIVITY_COLUMNS)
+    assert frame.height == 6
+    assert frame["wallet"].to_list() == [W1, W1, W1, W2, W2, W2]
+    assert frame["timestamp"].to_list() == sorted(frame["timestamp"].to_list())
+    assert "bio" not in frame.columns and "proxy_wallet" not in frame.columns
+
+    snap = _read(out_dir / "snapshots.parquet")
+    assert snap.columns == list(SNAPSHOT_COLUMNS)
+    assert snap.height == 4
+    assert snap["date"].to_list() == sorted(snap["date"].to_list())
+    assert snap["asset"].to_list() == ["111", "222", "333", "444"]
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert set(manifest) == {
+        "schema",
+        "api",
+        "params",
+        "wallets",
+        "requests",
+        "files",
+        "fetched_at",
+        "data_version",
+    }
+    assert manifest["schema"] == SCRIPT.FETCH_SCHEMA
+    assert manifest["api"] == {"base": SCRIPT.API_BASE, "status": STATUS}
+    assert set(manifest["params"]) == {
+        "start",
+        "dates",
+        "rps",
+        "membership",
+        "variant",
+        "max_wallets",
+    }
+    assert manifest["params"]["start"] == 1
+    assert manifest["params"]["dates"] == [D1, D2]
+    assert manifest["params"]["rps"] == 15
+    assert manifest["params"]["variant"] is None
+    assert manifest["params"]["max_wallets"] is None
+    assert set(manifest["wallets"]) == {"count", "sha256"}
+    assert manifest["wallets"]["count"] == 2
+    assert set(manifest["requests"]) == {
+        "activity_pages",
+        "snapshot_pages",
+        "retries",
+        "failed",
+    }
+    assert manifest["requests"]["activity_pages"] == 4
+    assert manifest["requests"]["snapshot_pages"] == 5
+    assert manifest["requests"]["retries"] == 0
+    assert manifest["requests"]["failed"] == []
+    assert set(manifest["files"]) == {"activity.parquet", "snapshots.parquet"}
+    for record in manifest["files"].values():
+        assert set(record) == {"rows", "bytes", "sha256"}
+    assert manifest["files"]["activity.parquet"]["rows"] == 6
+    assert manifest["files"]["snapshots.parquet"]["rows"] == 4
+    assert isinstance(manifest["fetched_at"], str) and manifest["fetched_at"].endswith("Z")
+    assert len(manifest["data_version"]) == 64
+
+    # The checkpoint records a clean finish and the same counters.
+    checkpoint = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+    assert checkpoint["current"] is None
+    assert checkpoint["completed_wallets"] == [W1, W2]
+
+
+def test_data_version_is_stable_across_identical_runs(tmp_path):
+    membership = _membership(tmp_path, [W1, W2])
+    manifests = []
+    for name in ("one", "two"):
+        activity, snapshots = _fixture()
+        out_dir = tmp_path / name
+        api = FakeAPI(activity, snapshots)
+        assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}"), api) == 0
+        manifests.append(json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")))
+
+    first, second = manifests
+    assert first["data_version"] == second["data_version"]
+    assert first["files"] == second["files"]
+
+
+def test_duplicate_rows_are_dropped(tmp_path):
+    activity, snapshots = _fixture(two_wallets=False)
+    duplicate = dict(activity[W1][0]["data"][0])
+    activity[W1][0]["data"].append(duplicate)
+    api = FakeAPI(activity, snapshots)
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+
+    assert _run(SCRIPT, _argv(membership, out_dir, D1), api) == 0
+    assert _read(out_dir / "activity.parquet").height == 3
+
+
+# ---------------------------------------------------------------------------
+# Throttling and retries
+# ---------------------------------------------------------------------------
+
+
+def test_429_retries_once_and_honours_retry_after(tmp_path):
+    activity, snapshots = _fixture(two_wallets=False)
+    error = SCRIPT.TransportError(429, "slow down", retry_after=1.0)
+    api = FakeAPI(activity, snapshots, errors={("activity", W1, None): [error]})
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    sleeps: list[float] = []
+
+    assert _run(SCRIPT, _argv(membership, out_dir, D1), api, sleeps=sleeps) == 0
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["requests"]["retries"] == 1
+    assert manifest["requests"]["failed"] == []
+    assert any(delay >= 1.0 for delay in sleeps)
+
+
+def test_wallet_failing_five_times_is_skipped_then_partial_is_allowed(tmp_path):
+    membership = _membership(tmp_path, [W1, W2])
+
+    activity, snapshots = _fixture()
+    failing = [
+        SCRIPT.TransportError(500, "boom") for _ in range(SCRIPT.MAX_ATTEMPTS)
+    ]
+    api = FakeAPI(activity, snapshots, errors={("activity", W2, None): failing})
+    out_dir = tmp_path / "strict"
+    assert _run(SCRIPT, _argv(membership, out_dir, D1), api) == 1
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["requests"]["failed"] == [W2]
+    allowed = _read(out_dir / "activity.parquet")
+    assert allowed["wallet"].unique().to_list() == [W1]
+    assert _read(out_dir / "snapshots.parquet")["wallet"].unique().to_list() == [W1]
+
+    activity, snapshots = _fixture()
+    failing = [SCRIPT.TransportError(500, "boom") for _ in range(SCRIPT.MAX_ATTEMPTS)]
+    api = FakeAPI(activity, snapshots, errors={("activity", W2, None): failing})
+    out_dir = tmp_path / "partial"
+    argv = _argv(membership, out_dir, D1) + ["--allow-partial"]
+    assert _run(SCRIPT, argv, api) == 0
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["requests"]["failed"] == [W2]
+    assert _read(out_dir / "activity.parquet")["wallet"].unique().to_list() == [W1]
+
+
+# ---------------------------------------------------------------------------
+# Resume
+# ---------------------------------------------------------------------------
+
+
+def test_resume_skips_completed_wallet_and_continues_mid_wallet(tmp_path):
+    membership = _membership(tmp_path, [W1, W2])
+
+    # Uninterrupted reference run.
+    activity, snapshots = _fixture()
+    reference_dir = tmp_path / "reference"
+    reference = FakeAPI(activity, snapshots)
+    assert _run(SCRIPT, _argv(membership, reference_dir, D1), reference) == 0
+    expected_activity = _read(reference_dir / "activity.parquet").height
+    expected_snapshots = _read(reference_dir / "snapshots.parquet").height
+
+    # First run: status, W1 activity (x2), W1 snapshot, W2 activity page 1; the
+    # sixth call (W2's second activity page) interrupts the process.
+    activity, snapshots = _fixture()
+    interrupted_dir = tmp_path / "interrupted"
+    interrupting = FakeAPI(activity, snapshots, interrupt_after=5)
+    assert _run(SCRIPT, _argv(membership, interrupted_dir, D1), interrupting) == 1
+
+    checkpoint = json.loads(
+        (interrupted_dir / "checkpoint.json").read_text(encoding="utf-8")
+    )
+    assert checkpoint["completed_wallets"] == [W1]
+    assert checkpoint["current"] == {
+        "wallet": W2,
+        "phase": "activity",
+        "cursor": "activity-W2-1",
+        "date": None,
+    }
+
+    # Second run: W1 is never fetched again and W2 starts at its stored cursor.
+    activity, snapshots = _fixture()
+    resumed = FakeAPI(activity, snapshots)
+    argv = _argv(membership, interrupted_dir, D1) + ["--resume"]
+    assert _run(SCRIPT, argv, resumed) == 0
+
+    assert not [params for path, params in resumed.calls if params.get("user") == W1]
+    w2_activity = [
+        params
+        for path, params in resumed.calls
+        if path == "/activity" and params.get("user") == W2
+    ]
+    assert w2_activity[0]["cursor"] == "activity-W2-1"
+    assert _read(interrupted_dir / "activity.parquet").height == expected_activity
+    assert _read(interrupted_dir / "snapshots.parquet").height == expected_snapshots
+
+    manifest = json.loads(
+        (interrupted_dir / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["requests"]["failed"] == []
+    assert manifest["data_version"] == json.loads(
+        (reference_dir / "manifest.json").read_text(encoding="utf-8")
+    )["data_version"]
+
+
+# ---------------------------------------------------------------------------
+# Plan and input failures
+# ---------------------------------------------------------------------------
+
+
+def test_dry_run_prints_plan_and_writes_nothing(tmp_path, capsys):
+    membership = _membership(tmp_path, [W1, W2])
+    out_dir = tmp_path / "out"
+    argv = _argv(membership, out_dir, f"{D1},{D2}") + ["--dry-run"]
+
+    assert _run(SCRIPT, argv, FakeAPI(*_fixture())) == 0
+
+    printed = capsys.readouterr().out
+    assert "wallets: 2" in printed
+    assert f"date: {D1}" in printed
+    assert "estimated_pages: 6" in printed
+    assert "dry_run: true" in printed
+    assert not out_dir.exists()
+
+
+def test_missing_membership_exits_two_with_one_line(tmp_path, capsys):
+    out_dir = tmp_path / "out"
+    argv = [
+        "--membership",
+        str(tmp_path / "absent.json"),
+        "--out-dir",
+        str(out_dir),
+    ]
+    assert _run(SCRIPT, argv, FakeAPI(*_fixture())) == 2
+    captured = capsys.readouterr()
+    assert captured.err.count("\n") == 1
+    assert "Traceback" not in captured.err
+    assert "not found" in captured.err
+    assert not out_dir.exists()
+
+
+def test_malformed_wallet_list_exits_two(tmp_path, capsys):
+    wallets_path = tmp_path / "wallets.json"
+    wallets_path.write_text(json.dumps(["not-a-wallet"]), encoding="utf-8")
+    argv = [
+        "--wallets",
+        str(wallets_path),
+        "--out-dir",
+        str(tmp_path / "out"),
+    ]
+    assert _run(SCRIPT, argv, FakeAPI(*_fixture())) == 2
+    captured = capsys.readouterr()
+    assert captured.err.count("\n") == 1
+    assert "malformed" in captured.err
+
+
+@pytest.mark.parametrize("rps", ["0", "25"])
+def test_out_of_range_rps_exits_two(tmp_path, capsys, rps):
+    membership = _membership(tmp_path, [W1])
+    argv = _argv(membership, tmp_path / "out", D1) + ["--rps", rps]
+    assert _run(SCRIPT, argv, FakeAPI(*_fixture())) == 2
+    captured = capsys.readouterr()
+    assert "--rps" in captured.err
+    assert "Traceback" not in captured.err

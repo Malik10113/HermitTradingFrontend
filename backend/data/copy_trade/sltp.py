@@ -270,6 +270,7 @@ def simulate(
     position_policy: str = "permanent",
     wallet_positions: Sequence[float | None] | None = None,
     fraction_overrides: Sequence[float | None] | None = None,
+    include_excursion: bool = True,
 ) -> dict[str, Any]:
     """Run one ``(delay, sizing, exit)`` configuration.
 
@@ -282,6 +283,8 @@ def simulate(
     fixed-grid engine byte-identical.  ``position_policy`` is ``"permanent"``
     (one position per ``(wallet, token)`` for the whole run) or ``"reentry"``
     (a new position may open after the previous one closed).
+    ``include_excursion`` builds the per-trade MFE/MAE path; it is evaluation-
+    only output, so a caller that never reads it can skip the second path scan.
     """
 
     if position_policy not in ("permanent", "reentry"):
@@ -519,9 +522,12 @@ def simulate(
         if stop_price is not None and entry_price > stop_price:
             risk_usd = held_shares * (entry_price - stop_price)
 
-        mfe_price, mae_price = _excursion(
-            price_paths, token_id, entry_fill_ts, resolved["exit_ts"], entry_price
-        )
+        if include_excursion:
+            mfe_price, mae_price = _excursion(
+                price_paths, token_id, entry_fill_ts, resolved["exit_ts"], entry_price
+            )
+        else:
+            mfe_price, mae_price = None, None
 
         if resolved["exit_kind"] == "unresolved":
             # The v2 rule: an unresolved position books zero proceeds and zero
@@ -705,8 +711,18 @@ def _resolve_exit(
     """Resolve one position's exit and walk the shared pool for the quantity."""
 
     policy = exit_spec.wallet_exit_policy
-    path = price_paths.path(
-        token_id, after_ts=entry_fill_ts, end_ts=window_end
+    # ``scan_exit`` returns before reading the path unless a protective level is
+    # active, so the alias-only path view is built only when it is consumed.
+    # Non-finite levels count as absent, matching its ``_level`` helper.
+    stop_active = stop_price is not None and math.isfinite(float(stop_price))
+    take_active = take_price is not None and math.isfinite(float(take_price))
+    protective = exit_spec.fill_model != "wallet_only" and (
+        stop_active or take_active
+    )
+    path = (
+        price_paths.path(token_id, after_ts=entry_fill_ts, end_ts=window_end)
+        if protective
+        else None
     ) or PricePath(times=(), prices=(), notionals=(), start=0)
     reduction_fraction: float | None = None
     if policy == "hold_to_settlement":

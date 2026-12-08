@@ -812,3 +812,73 @@ def test_load_events_counts_unusable_prints(tmp_path, script) -> None:
     assert conditions == 1
     assert unusable_buys == 1
     assert unusable_sells == 1
+
+
+def _single_scan_fixture(tmp_path) -> tuple[Path, str]:
+    wallet = model.COHORT_B_WALLETS[0]
+    timestamp = _epoch("2025-06-01T12:00:00Z")
+    frame = _frame(
+        [
+            _event(wallet=OTHER, condition="c1", timestamp=timestamp, cost=100.0),
+            _event(wallet=OTHER, condition="c1", timestamp=timestamp + 1, price=0.0, cost=100.0),
+            _event(wallet=wallet, condition="c1", timestamp=timestamp + 2, cost=40.0),
+            _event(wallet=wallet, condition="c1", side="SELL", timestamp=timestamp + 3, cost=50.0),
+            _event(wallet=OTHER, condition="c2", side="SELL", timestamp=timestamp + 4, cost=60.0),
+            _event(wallet=wallet, condition="c1", side="SELL", token="MAYBE", timestamp=timestamp + 5, cost=50.0),
+            _event(wallet=wallet, condition="c3", timestamp=timestamp + 6, cost=30.0),
+        ]
+    )
+    path = tmp_path / "events.parquet"
+    frame.write_parquet(path)
+    return path, wallet
+
+
+def test_load_events_scans_the_parquet_once(tmp_path, script, monkeypatch) -> None:
+    path, wallet = _single_scan_fixture(tmp_path)
+    real_scan = pl.scan_parquet
+    calls: list[Any] = []
+
+    def counting_scan(*args, **kwargs):
+        calls.append(args[0] if args else kwargs.get("source"))
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "scan_parquet", counting_scan)
+    script.load_events(event_frame=path, wallets=[wallet])
+    assert calls == [path]
+
+
+def test_load_events_single_scan_matches_two_scan_reference(tmp_path, script) -> None:
+    path, wallet = _single_scan_fixture(tmp_path)
+    buys, sells, conditions, unusable_buys, unusable_sells = script.load_events(
+        event_frame=path, wallets=[wallet]
+    )
+
+    columns = list(model.EVENT_COLUMNS)
+    raw_buys = (
+        pl.scan_parquet(path)
+        .select(columns)
+        .filter(pl.col("side") == "BUY")
+        .collect()
+    )
+    raw_sells = (
+        pl.scan_parquet(path)
+        .select(columns)
+        .filter((pl.col("side") == "SELL") & pl.col("wallet").is_in([wallet]))
+        .collect()
+    )
+    reference_conditions = sorted(
+        set(raw_buys["condition_id"].to_list())
+        | set(raw_sells["condition_id"].to_list())
+    )
+    reference_buys = model.add_token_ids(
+        model.prepare_events(raw_buys), condition_ids=reference_conditions
+    )
+    reference_sells = model.add_token_ids(
+        model.prepare_events(raw_sells), condition_ids=reference_conditions
+    )
+
+    assert buys.equals(reference_buys)
+    assert sells.equals(reference_sells)
+    assert conditions == len(reference_conditions)
+    assert unusable_buys == raw_buys.height - reference_buys.height
+    assert unusable_sells == raw_sells.height - reference_sells.height

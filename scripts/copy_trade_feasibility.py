@@ -238,18 +238,17 @@ def load_events(
     """Load BUY prints and the copied wallets' SELL legs, with token ids."""
 
     columns = list(model.EVENT_COLUMNS)
-    raw_buys = (
+    relevant = (
         pl.scan_parquet(event_frame)
         .select(columns)
-        .filter(pl.col("side") == "BUY")
+        .filter(
+            (pl.col("side") == "BUY")
+            | ((pl.col("side") == "SELL") & pl.col("wallet").is_in(wallets))
+        )
         .collect()
     )
-    raw_sells = (
-        pl.scan_parquet(event_frame)
-        .select(columns)
-        .filter((pl.col("side") == "SELL") & pl.col("wallet").is_in(wallets))
-        .collect()
-    )
+    raw_buys = relevant.filter(pl.col("side") == "BUY")
+    raw_sells = relevant.filter(pl.col("side") == "SELL")
     if raw_buys.height == 0:
         raise ValueError("event frame has no BUY rows")
     condition_ids = sorted(

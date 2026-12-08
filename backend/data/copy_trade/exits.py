@@ -306,15 +306,12 @@ def select_net_reduction_trigger(
     missing, non-finite or non-positive ``Q0`` means the threshold is never
     reached.  ``threshold <= 0`` (or non-finite) is invalid input and raises
     ``ValueError``; a threshold above ``1.0`` is left to the caller's validation
-    and simply never triggers because the fraction is capped.  Pure: no clock,
-    no mutation of the inputs, no I/O.
+    and simply never triggers because the fraction is capped.  Input validation
+    (lengths, then ``threshold``) runs before the ``Q0`` guard, so a missing
+    baseline never masks a malformed call.  Pure: no clock, no mutation of the
+    inputs, no I/O.
     """
 
-    if at_signal_position is None:
-        return None
-    baseline = float(at_signal_position)
-    if not math.isfinite(baseline) or baseline <= _EXPOSURE_EPS:
-        return None
     if not (len(times) == len(prices) == len(deltas)):
         raise ValueError(
             "net reduction trigger inputs must align: "
@@ -326,6 +323,12 @@ def select_net_reduction_trigger(
         raise ValueError(
             f"net reduction threshold must be greater than 0, got {threshold!r}"
         )
+
+    if at_signal_position is None:
+        return None
+    baseline = float(at_signal_position)
+    if not math.isfinite(baseline) or baseline <= _EXPOSURE_EPS:
+        return None
 
     position = baseline
     for index in range(len(times)):

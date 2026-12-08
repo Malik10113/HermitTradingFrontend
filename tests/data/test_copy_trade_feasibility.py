@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +38,16 @@ def _load_script():
 @pytest.fixture(scope="module")
 def script():
     return _load_script()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cache_root(tmp_path_factory, monkeypatch):
+    """Keep every test's prepared-frame cache inside pytest's tmp tree."""
+
+    root = tmp_path_factory.mktemp("copy_trade_cache") / "copy_trade"
+    monkeypatch.setenv("HTF_COPY_TRADE_CACHE_ROOT", str(root))
+    monkeypatch.delenv("HTF_COPY_TRADE_CACHE", raising=False)
+    return root
 
 
 def _epoch(text: str) -> int:
@@ -882,3 +893,125 @@ def test_load_events_single_scan_matches_two_scan_reference(tmp_path, script) ->
     assert conditions == len(reference_conditions)
     assert unusable_buys == raw_buys.height - reference_buys.height
     assert unusable_sells == raw_sells.height - reference_sells.height
+
+
+# ---------------------------------------------------------------------------
+# Prepared-frame cache
+# ---------------------------------------------------------------------------
+
+
+def _counting_scan(monkeypatch) -> list[Any]:
+    real_scan = pl.scan_parquet
+    calls: list[Any] = []
+
+    def counting_scan(*args, **kwargs):
+        calls.append(args[0] if args else kwargs.get("source"))
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "scan_parquet", counting_scan)
+    return calls
+
+
+def _entry_dirs(root: Path) -> list[Path]:
+    return sorted(path for path in root.glob("*/*") if path.is_dir())
+
+
+def test_load_events_second_call_hits_the_cache(tmp_path, script, monkeypatch) -> None:
+    path, wallet = _single_scan_fixture(tmp_path)
+    calls = _counting_scan(monkeypatch)
+
+    first = script.load_events(event_frame=path, wallets=[wallet])
+    second = script.load_events(event_frame=path, wallets=[wallet])
+
+    assert calls == [path]
+    assert first[0].equals(second[0])
+    assert first[1].equals(second[1])
+    assert first[2:] == second[2:]
+
+
+def test_load_events_cache_key_follows_wallets_and_file(tmp_path, script, monkeypatch) -> None:
+    path, wallet = _single_scan_fixture(tmp_path)
+    other = model.COHORT_B_WALLETS[1]
+    root = Path(os.environ["HTF_COPY_TRADE_CACHE_ROOT"])
+    calls = _counting_scan(monkeypatch)
+
+    script.load_events(event_frame=path, wallets=[wallet])
+    assert len(calls) == 1
+    assert len(_entry_dirs(root)) == 1
+
+    script.load_events(event_frame=path, wallets=[wallet])
+    assert len(calls) == 1
+    assert len(_entry_dirs(root)) == 1
+
+    script.load_events(event_frame=path, wallets=[other])
+    assert len(calls) == 2
+    assert len(_entry_dirs(root)) == 2
+
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+    script.load_events(event_frame=path, wallets=[wallet])
+    assert len(calls) == 3
+    assert len(_entry_dirs(root)) == 3
+
+
+def test_load_events_cache_disabled_by_env(tmp_path, script, monkeypatch) -> None:
+    path, wallet = _single_scan_fixture(tmp_path)
+    root = Path(os.environ["HTF_COPY_TRADE_CACHE_ROOT"])
+    monkeypatch.setenv("HTF_COPY_TRADE_CACHE", "OFF")
+    calls = _counting_scan(monkeypatch)
+
+    script.load_events(event_frame=path, wallets=[wallet])
+    script.load_events(event_frame=path, wallets=[wallet])
+
+    assert len(calls) == 2
+    assert list(root.glob("*/*")) == []
+
+
+def test_load_events_survives_a_corrupt_entry(tmp_path, script, monkeypatch) -> None:
+    path, wallet = _single_scan_fixture(tmp_path)
+    root = Path(os.environ["HTF_COPY_TRADE_CACHE_ROOT"])
+    calls = _counting_scan(monkeypatch)
+
+    reference = script.load_events(event_frame=path, wallets=[wallet])
+    entries = _entry_dirs(root)
+    assert len(entries) == 1
+    meta = entries[0] / "meta.json"
+    meta.write_text('{"schema": "copy_trade_prepared', encoding="utf-8")
+
+    result = script.load_events(event_frame=path, wallets=[wallet])
+
+    assert len(calls) == 2
+    assert result[0].equals(reference[0])
+    assert result[1].equals(reference[1])
+    assert result[2:] == reference[2:]
+    assert json.loads(meta.read_text(encoding="utf-8"))["schema"] == "copy_trade_prepared_cache_v1"
+    assert len(_entry_dirs(root)) == 1
+
+
+def test_load_events_survives_an_unwritable_cache_root(tmp_path, script, monkeypatch) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("HTF_COPY_TRADE_CACHE_ROOT", str(blocker / "cache"))
+    path, wallet = _single_scan_fixture(tmp_path)
+    expected = script._compute_events(event_frame=path, wallets=[wallet])
+    calls = _counting_scan(monkeypatch)
+
+    result = script.load_events(event_frame=path, wallets=[wallet])
+
+    assert len(calls) == 1
+    assert result[0].equals(expected[0])
+    assert result[1].equals(expected[1])
+    assert result[2:] == expected[2:]
+
+
+def test_load_events_cache_miss_still_validates(tmp_path, script, monkeypatch) -> None:
+    timestamp = _epoch("2025-06-01T12:00:00Z")
+    frame = _frame(
+        [_event(wallet=OTHER, side="SELL", condition="c1", timestamp=timestamp, cost=10.0)]
+    )
+    path = tmp_path / "events.parquet"
+    frame.write_parquet(path)
+    _counting_scan(monkeypatch)
+
+    with pytest.raises(ValueError, match="no BUY rows"):
+        script.load_events(event_frame=path, wallets=[model.COHORT_B_WALLETS[0]])

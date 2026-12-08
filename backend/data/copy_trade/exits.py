@@ -31,6 +31,8 @@ from __future__ import annotations
 import math
 from typing import Sequence
 
+import numpy as np
+
 from backend.data.copy_trade.sltp_contracts import (
     FILL_MODELS,
     ExitDecision,
@@ -276,7 +278,50 @@ def _first_trigger(
     take: float | None,
     fill_model: str,
 ) -> tuple[str | None, int | None]:
-    """First stop/take print strictly after the entry fill; stop wins a tie."""
+    """First stop/take print strictly after the entry fill; stop wins a tie.
+
+    Ascending ``times`` (the ``PricePath`` case) take a vectorised scan; any
+    other sequence falls back to the one-print-at-a-time loop so unsorted input
+    keeps its historical answer.  Both paths use the exact comparison operators
+    of :func:`_hits_stop` / :func:`_hits_take`, so the chosen index and kind are
+    identical.
+    """
+
+    stamps = np.asarray(times)
+    if stamps.size == 0:
+        return None, None
+    if not bool(np.all(stamps[1:] >= stamps[:-1])):
+        return _first_trigger_scan(
+            times=times,
+            prices=prices,
+            start=start,
+            entry_fill_ts=entry_fill_ts,
+            stop=stop,
+            take=take,
+            fill_model=fill_model,
+        )
+    return _first_trigger_vector(
+        stamps=stamps,
+        values=np.asarray(prices, dtype=float),
+        start=start,
+        entry_fill_ts=entry_fill_ts,
+        stop=stop,
+        take=take,
+        fill_model=fill_model,
+    )
+
+
+def _first_trigger_scan(
+    *,
+    times,
+    prices,
+    start: int,
+    entry_fill_ts: int,
+    stop: float | None,
+    take: float | None,
+    fill_model: str,
+) -> tuple[str | None, int | None]:
+    """Reference loop: the historical scan, kept for unsorted sequences."""
 
     first = max(0, int(start))
     for index in range(first, len(times)):
@@ -291,6 +336,56 @@ def _first_trigger(
         if take is not None and _hits_take(price, take, fill_model):
             return "take_profit", index
     return None, None
+
+
+def _stamp_keys(stamps):
+    """Comparison keys with the same truncation as ``int(times[index])``."""
+
+    if np.issubdtype(stamps.dtype, np.integer):
+        return stamps
+    return np.trunc(stamps)
+
+
+def _first_trigger_vector(
+    *,
+    stamps,
+    values,
+    start: int,
+    entry_fill_ts: int,
+    stop: float | None,
+    take: float | None,
+    fill_model: str,
+) -> tuple[str | None, int | None]:
+    """Vectorised scan over ascending ``stamps``; stop still wins a tie."""
+
+    first = int(np.searchsorted(_stamp_keys(stamps), int(entry_fill_ts), side="right"))
+    first = max(first, int(start), 0)
+    window = values[first:]
+    finite = np.isfinite(window)
+
+    stop_index: int | None = None
+    if stop is not None:
+        if fill_model == "trigger_limit":
+            mask = finite & (window <= stop)
+        else:
+            mask = finite & (window < stop)
+        if bool(mask.any()):
+            stop_index = first + int(mask.argmax())
+
+    take_index: int | None = None
+    if take is not None:
+        if fill_model == "trigger_limit":
+            mask = finite & (window >= take)
+        else:
+            mask = finite & (window > take)
+        if bool(mask.any()):
+            take_index = first + int(mask.argmax())
+
+    if stop_index is None and take_index is None:
+        return None, None
+    if take_index is None or (stop_index is not None and stop_index <= take_index):
+        return "stop_loss", stop_index
+    return "take_profit", take_index
 
 
 def _limit_stop_fill_index(

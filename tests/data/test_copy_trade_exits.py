@@ -544,3 +544,272 @@ def test_sell_index_skips_unusable_prices_and_shares() -> None:
     assert index.sells_between("w", 0, after_ts=0, before_ts=1_000) == (
         (130, pytest.approx(0.40), pytest.approx(10.0)),
     )
+
+
+# ---------------------------------------------------------------------------
+# Vectorised trigger scan: identical answers to the one-print-at-a-time loop
+# ---------------------------------------------------------------------------
+
+
+def _reference_trigger(
+    times,
+    prices,
+    *,
+    start: int,
+    entry: int,
+    stop: float | None,
+    take: float | None,
+    model: str,
+) -> tuple[str | None, int | None]:
+    """An independent restatement of the frozen scan semantics."""
+
+    for index in range(max(0, start), len(times)):
+        if int(times[index]) <= entry:
+            continue
+        price = float(prices[index])
+        if not math.isfinite(price):
+            continue
+        if stop is not None:
+            hit = price <= stop if model == "trigger_limit" else price < stop
+            if hit:
+                return "stop_loss", index
+        if take is not None:
+            hit = price >= take if model == "trigger_limit" else price > take
+            if hit:
+                return "take_profit", index
+    return None, None
+
+
+def _raw_trigger(
+    times,
+    prices,
+    *,
+    start: int,
+    entry: int,
+    stop: float | None,
+    take: float | None,
+    model: str,
+) -> tuple[str | None, int | None]:
+    from backend.data.copy_trade.exits import _first_trigger
+
+    return _first_trigger(
+        times=times,
+        prices=prices,
+        start=start,
+        entry_fill_ts=entry,
+        stop=stop,
+        take=take,
+        fill_model=model,
+    )
+
+
+def test_vectorised_scan_matches_reference_on_seeded_random_paths() -> None:
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    models = ("trigger_limit", "first_fill_past", "wallet_only")
+    for case in range(200):
+        model = models[case % len(models)]
+        length = int(rng.integers(0, 40))
+        # Ascending integer stamps around the entry second, plus duplicate
+        # seconds; ``int`` stamps are the ``PricePath`` case.
+        times = 95 + np.cumsum(rng.integers(0, 4, size=length, dtype=np.int64))
+        base = rng.uniform(0.0, 1.0, size=length)
+        if length:
+            poison = rng.integers(0, 12, size=length)
+            base[poison == 0] = np.nan
+            base[poison == 1] = np.inf
+            base[poison == 2] = -np.inf
+        prices = base
+        stop = None if case % 4 == 1 else float(rng.uniform(0.05, 0.95))
+        take = None if case % 4 == 2 else float(rng.uniform(0.05, 0.95))
+        start = int(rng.integers(-3, 6))
+        entry = 100
+        expected = _reference_trigger(
+            times,
+            prices,
+            start=start,
+            entry=entry,
+            stop=stop,
+            take=take,
+            model=model,
+        )
+        assert (
+            _raw_trigger(
+                times,
+                prices,
+                start=start,
+                entry=entry,
+                stop=stop,
+                take=take,
+                model=model,
+            )
+            == expected
+        ), (case, model, times, prices, stop, take, start)
+
+
+def test_stop_wins_when_one_print_satisfies_both_levels() -> None:
+    # Equality hits both levels under ``trigger_limit``; the stop must win.
+    times = [110, 120]
+    prices = [0.50, 0.10]
+    assert _raw_trigger(
+        times,
+        prices,
+        start=0,
+        entry=100,
+        stop=0.50,
+        take=0.50,
+        model="trigger_limit",
+    ) == ("stop_loss", 0)
+    # Strict model: 0.50 < 0.60 is a stop and 0.50 > 0.40 is a take.
+    assert _raw_trigger(
+        times,
+        prices,
+        start=0,
+        entry=100,
+        stop=0.60,
+        take=0.40,
+        model="first_fill_past",
+    ) == ("stop_loss", 0)
+    # Earlier take only wins when the stop is not hit at that print.
+    assert _raw_trigger(
+        [110, 120],
+        [0.90, 0.10],
+        start=0,
+        entry=100,
+        stop=0.50,
+        take=0.80,
+        model="trigger_limit",
+    ) == ("take_profit", 0)
+
+
+def test_print_exactly_at_entry_is_skipped() -> None:
+    times = [95, 100, 100, 101, 102]
+    prices = [0.10, 0.10, 0.10, 0.40, 0.10]
+    # Prints at or before the entry second never trigger; ``start=0`` too.
+    assert _raw_trigger(
+        times,
+        prices,
+        start=0,
+        entry=100,
+        stop=0.50,
+        take=None,
+        model="trigger_limit",
+    ) == ("stop_loss", 3)
+    # Duplicate second at the trigger is not skipped: 101 > 100.
+    assert _raw_trigger(
+        [100, 101, 101],
+        [0.10, 0.10, 0.10],
+        start=0,
+        entry=100,
+        stop=0.50,
+        take=None,
+        model="trigger_limit",
+    ) == ("stop_loss", 1)
+    # Negative ``start`` clamps to the first element.
+    assert _raw_trigger(
+        times,
+        prices,
+        start=-2,
+        entry=100,
+        stop=0.50,
+        take=None,
+        model="trigger_limit",
+    ) == ("stop_loss", 3)
+
+
+def test_non_finite_prices_are_skipped_not_hits() -> None:
+    times = [110, 120, 130, 140]
+    prices = [math.nan, math.inf, -math.inf, 0.10]
+    assert _raw_trigger(
+        times,
+        prices,
+        start=0,
+        entry=100,
+        stop=0.50,
+        take=None,
+        model="trigger_limit",
+    ) == ("stop_loss", 3)
+    # A non-finite print cannot satisfy a take either.
+    assert _raw_trigger(
+        [110, 120],
+        [math.nan, math.inf],
+        start=0,
+        entry=100,
+        stop=None,
+        take=0.50,
+        model="trigger_limit",
+    ) == (None, None)
+
+
+def test_unsorted_times_keep_the_reference_answer() -> None:
+    times = [130, 110, 120]
+    prices = [0.10, 0.90, 0.95]
+    expected = _reference_trigger(
+        times,
+        prices,
+        start=0,
+        entry=100,
+        stop=0.50,
+        take=0.80,
+        model="trigger_limit",
+    )
+    assert expected == ("stop_loss", 0)  # first print in stored order wins
+    assert (
+        _raw_trigger(
+            times,
+            prices,
+            start=0,
+            entry=100,
+            stop=0.50,
+            take=0.80,
+            model="trigger_limit",
+        )
+        == expected
+    )
+    # A descending path indexed from ``start=1`` also agrees with the loop.
+    assert (
+        _raw_trigger(
+            [200, 150, 140],
+            [0.55, 0.10, 0.60],
+            start=1,
+            entry=100,
+            stop=0.50,
+            take=0.50,
+            model="trigger_limit",
+        )
+        == ("stop_loss", 1)
+    )
+
+
+def test_vectorised_and_loop_helpers_agree_on_edges() -> None:
+    import numpy as np
+
+    from backend.data.copy_trade.exits import _first_trigger_scan, _first_trigger_vector
+
+    cases = [
+        (np.array([], dtype=np.int64), np.array([], dtype=float)),
+        (np.array([100], dtype=np.int64), np.array([0.10])),
+        (np.array([100, 101], dtype=np.int64), np.array([0.90, 0.90])),
+        (np.array([101, 102, 103], dtype=np.int64), np.array([0.10, 0.60, 0.10])),
+    ]
+    for stamps, values in cases:
+        loop = _first_trigger_scan(
+            times=stamps,
+            prices=values,
+            start=0,
+            entry_fill_ts=100,
+            stop=0.50,
+            take=0.80,
+            fill_model="trigger_limit",
+        )
+        vector = _first_trigger_vector(
+            stamps=stamps,
+            values=values,
+            start=0,
+            entry_fill_ts=100,
+            stop=0.50,
+            take=0.80,
+            fill_model="trigger_limit",
+        )
+        assert vector == loop, (stamps, values)

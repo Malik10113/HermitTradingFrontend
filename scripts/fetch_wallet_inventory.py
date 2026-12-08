@@ -1,0 +1,994 @@
+#!/usr/bin/env python3
+"""Fetch wallet activity and snapshot checkpoints from Polymarket's Data API v2.
+
+The on-chain ledger (:mod:`backend.data.copy_trade.onchain`) replays a wallet's
+``/v2/activity`` history and reconciles it against end-of-day
+``/v2/positions/snapshot`` checkpoints.  This script performs that fetch:
+resumable, rate limited, deterministic and free of network calls in tests --
+the HTTP call is an injectable ``transport(path, params) -> dict``.
+
+Usage:
+    uv run python scripts/fetch_wallet_inventory.py --membership <path>
+    uv run python scripts/fetch_wallet_inventory.py --wallets <path> --dry-run
+    uv run python scripts/fetch_wallet_inventory.py --membership <path> --resume
+
+Research only: no orders, no venue credentials, no profitability claim.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+from datetime import date as Date
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib import error as urlerror
+from urllib import parse as urlparse
+from urllib import request as urlrequest
+
+import polars as pl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend.data.copy_trade.onchain import (  # noqa: E402
+    ACTIVITY_COLUMNS,
+    ACTIVITY_SCHEMA,
+    SNAPSHOT_COLUMNS,
+    SNAPSHOT_SCHEMA,
+)
+
+__all__ = [
+    "API_BASE",
+    "FETCH_SCHEMA",
+    "MAX_ATTEMPTS",
+    "RETRY_BACKOFF",
+    "TransportError",
+    "_RateLimiter",
+    "_fetch_activity",
+    "_fetch_snapshots",
+    "_load_wallets",
+    "_month_end_dates",
+    "_write_outputs",
+    "main",
+    "run",
+]
+
+ROOT = Path(__file__).resolve().parents[1]
+
+API_BASE = "https://data-api.polymarket.com/v2"
+FETCH_SCHEMA = "copy_trade_onchain_fetch_v1"
+CHECKPOINT_SCHEMA = "copy_trade_onchain_checkpoint_v1"
+
+DEFAULT_OUT_DIR = ROOT / "var" / "onchain"
+DEFAULT_MEMBERSHIP = ROOT / "var" / "factors" / "walkforward_consistency.json"
+
+ACTIVITY_PATH = "/activity"
+SNAPSHOT_PATH = "/positions/snapshot"
+STATUS_PATH = "/status"
+
+ACTIVITY_LIMIT = 1000
+SNAPSHOT_LIMIT = 1000
+MAX_ATTEMPTS = 5
+#: Backoff between attempts, indexed by the attempt that just failed.
+RETRY_BACKOFF: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0)
+RETRY_AFTER_CAP_S = 60.0
+REQUEST_TIMEOUT_S = 30.0
+
+MIN_RPS = 1
+MAX_RPS = 20
+DEFAULT_RPS = 15
+
+#: Default checkpoint window: the last day of every month from 2024-08 to
+#: 2026-10 inclusive (the study's activity window).
+WINDOW_START = (2024, 8)
+WINDOW_END = (2026, 10)
+
+ADDRESS_RE = re.compile(r"^0x[0-9a-f]{40}$")
+
+_ACTIVITY_DTYPES: Mapping[str, pl.DataType] = {
+    "wallet": pl.Utf8,
+    "timestamp": pl.Int64,
+    "type": pl.Utf8,
+    "condition_id": pl.Utf8,
+    "token_id": pl.Utf8,
+    "side": pl.Utf8,
+    "size": pl.Float64,
+    "usdc_size": pl.Float64,
+    "price": pl.Float64,
+    "outcome_index": pl.Int64,
+    "transaction_hash": pl.Utf8,
+    "event_slug": pl.Utf8,
+    "title": pl.Utf8,
+}
+
+_SNAPSHOT_DTYPES: Mapping[str, pl.DataType] = {
+    "wallet": pl.Utf8,
+    "date": pl.Utf8,
+    "asset": pl.Utf8,
+    "condition_id": pl.Utf8,
+    "outcome": pl.Utf8,
+    "size": pl.Float64,
+    "avg_price": pl.Float64,
+    "cost_basis": pl.Float64,
+    "value": pl.Float64,
+}
+
+#: Raw API field -> canonical column.  The first name that is present wins; the
+#: sibling loader renames ``proxy_wallet`` to ``wallet`` and treats the snapshot
+#: ``asset`` as the token id, so both spellings are accepted here.
+_ACTIVITY_ALIASES: Mapping[str, tuple[str, ...]] = {
+    "wallet": ("wallet", "proxy_wallet", "proxyWallet"),
+    "timestamp": ("timestamp",),
+    "type": ("type",),
+    "condition_id": ("condition_id", "conditionId"),
+    "token_id": ("token_id", "asset"),
+    "side": ("side",),
+    "size": ("size",),
+    "usdc_size": ("usdc_size", "usdcSize"),
+    "price": ("price",),
+    "outcome_index": ("outcome_index", "outcomeIndex"),
+    "transaction_hash": ("transaction_hash", "transactionHash"),
+    "event_slug": ("event_slug", "eventSlug"),
+    "title": ("title",),
+}
+
+_SNAPSHOT_ALIASES: Mapping[str, tuple[str, ...]] = {
+    "wallet": ("wallet", "proxy_wallet", "proxyWallet"),
+    "date": ("date",),
+    "asset": ("asset", "token_id"),
+    "condition_id": ("condition_id", "conditionId"),
+    "outcome": ("outcome",),
+    "size": ("size",),
+    "avg_price": ("avg_price", "avgPrice"),
+    "cost_basis": ("cost_basis", "costBasis"),
+    "value": ("value",),
+}
+
+class TransportError(RuntimeError):
+    """A failed HTTP exchange, carrying the status and the ``Retry-After`` hint."""
+
+    def __init__(self, status: int, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(f"HTTP {status}: {message}")
+        self.status = int(status)
+        self.retry_after = retry_after
+
+
+class UsageError(RuntimeError):
+    """A bad invocation: reported as one stderr line and exit ``2``."""
+
+
+# ---------------------------------------------------------------------------
+# Transport
+# ---------------------------------------------------------------------------
+
+
+def _retry_after_seconds(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return max(float(str(value).strip()), 0.0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _default_transport(
+    base: str = API_BASE, *, timeout: float = REQUEST_TIMEOUT_S
+) -> Callable[[str, Mapping[str, Any]], dict[str, Any]]:
+    """``urllib`` transport; the only place in this module that opens a socket."""
+
+    def transport(path: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        query = urlparse.urlencode(
+            {key: value for key, value in params.items() if value is not None}
+        )
+        url = f"{base}{path}" + (f"?{query}" if query else "")
+        try:
+            with urlrequest.urlopen(url, timeout=timeout) as response:
+                body = response.read()
+        except urlerror.HTTPError as exc:  # pragma: no cover - real network only
+            header = exc.headers.get("Retry-After") if exc.headers else None
+            raise TransportError(
+                exc.code, str(exc.reason or "http error"), retry_after=_retry_after_seconds(header)
+            ) from None
+        except urlerror.URLError as exc:  # pragma: no cover - real network only
+            raise TransportError(0, str(exc.reason)) from None
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:  # pragma: no cover
+            raise TransportError(0, f"invalid JSON: {exc}") from None
+        if not isinstance(payload, dict):
+            raise TransportError(0, "response is not a JSON object")
+        return payload
+
+    return transport
+
+
+class _RateLimiter:
+    """One shared token bucket across every endpoint (``rps`` requests/second)."""
+
+    def __init__(
+        self,
+        rps: int,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not MIN_RPS <= int(rps) <= MAX_RPS:
+            raise ValueError(f"rps must be between {MIN_RPS} and {MAX_RPS}")
+        self._interval = 1.0 / float(rps)
+        self._sleep = sleep
+        self._clock = clock
+        self._next = float("-inf")
+
+    def acquire(self) -> None:
+        now = self._clock()
+        wait = self._next - now
+        if wait > 0:
+            self._sleep(wait)
+            now = self._clock()
+        self._next = max(now, self._next) + self._interval
+
+    def sleep(self, seconds: float) -> None:
+        if seconds > 0:
+            self._sleep(seconds)
+            self._next = max(self._next, self._clock() + self._interval)
+
+
+def _request(
+    transport: Callable[[str, Mapping[str, Any]], dict[str, Any]],
+    limiter: _RateLimiter,
+    counters: dict[str, Any],
+    path: str,
+    params: Mapping[str, Any],
+) -> dict[str, Any]:
+    """One API call through the limiter, retried up to ``MAX_ATTEMPTS`` times."""
+
+    last: TransportError | None = None
+    for attempt in range(MAX_ATTEMPTS):
+        limiter.acquire()
+        try:
+            return transport(path, dict(params))
+        except TransportError as exc:
+            last = exc
+            if attempt + 1 >= MAX_ATTEMPTS:
+                break
+            counters["retries"] = int(counters.get("retries", 0)) + 1
+            delay = RETRY_BACKOFF[attempt]
+            if exc.status == 429 and exc.retry_after is not None:
+                delay = max(min(exc.retry_after, RETRY_AFTER_CAP_S), delay)
+            limiter.sleep(delay)
+    assert last is not None
+    raise last
+
+
+def _payload_rows(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    rows = payload.get("data")
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise TransportError(0, "'data' is not a list")
+    return [row for row in rows if isinstance(row, Mapping)]
+
+
+def _next_cursor(payload: Mapping[str, Any]) -> str | None:
+    pagination = payload.get("pagination")
+    if not isinstance(pagination, Mapping):
+        return None
+    cursor = pagination.get("next_cursor")
+    return str(cursor) if cursor else None
+
+
+# ---------------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------------
+
+
+def _display_path(path: Path) -> str:
+    candidate = Path(path)
+    try:
+        return candidate.resolve().relative_to(ROOT).as_posix()
+    except (OSError, ValueError):
+        return candidate.as_posix()
+
+
+def _read_json(path: Path, what: str) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise UsageError(f"{what} not found: {path}") from None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise UsageError(f"{what} is not readable JSON: {path} ({exc})") from None
+
+
+def _clean_wallet(value: Any) -> str:
+    if not isinstance(value, str):
+        raise UsageError("wallet list entries must be 0x-prefixed hex strings")
+    wallet = value.strip().lower()
+    if not ADDRESS_RE.fullmatch(wallet):
+        raise UsageError(f"malformed wallet address: {value!r}")
+    return wallet
+
+
+def _membership_wallets(payload: Any, variant: str | None) -> list[str]:
+    if not isinstance(payload, Mapping):
+        raise UsageError("membership file must hold a JSON object")
+    memberships = payload.get("memberships")
+    if not isinstance(memberships, Mapping):
+        raise UsageError("membership file has no 'memberships' object")
+    if variant is not None:
+        if variant not in memberships:
+            raise UsageError(f"membership has no variant named {variant!r}")
+        variants: Iterable[Any] = [memberships[variant]]
+    else:
+        variants = memberships.values()
+    wallets: set[str] = set()
+    for months in variants:
+        if not isinstance(months, Mapping):
+            raise UsageError("membership months must be an object of wallet lists")
+        for month_wallets in months.values():
+            if not isinstance(month_wallets, list):
+                raise UsageError("membership month entries must be wallet lists")
+            wallets.update(_clean_wallet(item) for item in month_wallets)
+    return sorted(wallets)
+
+
+def _load_wallets(
+    *,
+    membership: Path | None,
+    variant: str | None,
+    wallets_path: Path | None,
+) -> list[str]:
+    """Lowercased, deduplicated, sorted wallet set."""
+
+    if wallets_path is not None:
+        payload = _read_json(Path(wallets_path), "wallet list")
+        if not isinstance(payload, list):
+            raise UsageError(f"wallet list must be a JSON array: {wallets_path}")
+        return sorted({_clean_wallet(item) for item in payload})
+    if membership is None:
+        raise UsageError("--membership is required unless --wallets is given")
+    payload = _read_json(Path(membership), "membership file")
+    wallets = _membership_wallets(payload, variant)
+    if not wallets:
+        raise UsageError(f"membership file selected no wallets: {membership}")
+    return wallets
+
+
+def _month_end_dates(
+    start: tuple[int, int] = WINDOW_START, end: tuple[int, int] = WINDOW_END
+) -> list[str]:
+    """Last day of every month in the closed window, ISO-8601 ``YYYY-MM-DD``."""
+
+    dates: list[str] = []
+    year, month = start
+    while (year, month) <= end:
+        last = calendar.monthrange(year, month)[1]
+        dates.append(Date(year, month, last).isoformat())
+        if month == 12:
+            year, month = year + 1, 1
+        else:
+            month += 1
+    return dates
+
+
+def _parse_dates(raw: str | None) -> list[str]:
+    if raw is None:
+        return _month_end_dates()
+    dates: list[str] = []
+    for part in raw.split(","):
+        text = part.strip()
+        if not text:
+            continue
+        try:
+            dates.append(Date.fromisoformat(text).isoformat())
+        except ValueError:
+            raise UsageError(f"invalid --dates entry: {part!r}") from None
+    if not dates:
+        raise UsageError("--dates selected no dates")
+    return sorted(set(dates))
+
+
+# ---------------------------------------------------------------------------
+# Staging
+# ---------------------------------------------------------------------------
+
+
+class _Staging:
+    """Per-wallet JSONL staging, flushed before the checkpoint advances."""
+
+    def __init__(self, root: Path, wallet: str) -> None:
+        self.root = root
+        self.wallet = wallet
+        self.activity = root / f"activity-{wallet}.jsonl"
+        self.snapshots = root / f"snapshots-{wallet}.jsonl"
+
+    def reset(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        for path in (self.activity, self.snapshots):
+            path.unlink(missing_ok=True)
+
+    def append(self, path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+        if not rows:
+            # Touch the file so a completed wallet with no rows is still a marker.
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(exist_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write("".join(json.dumps(dict(row), sort_keys=True) + "\n" for row in rows))
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Fetch
+# ---------------------------------------------------------------------------
+
+
+def _fetch_activity(
+    transport: Callable[[str, Mapping[str, Any]], dict[str, Any]],
+    limiter: _RateLimiter,
+    counters: dict[str, Any],
+    wallet: str,
+    *,
+    cursor: str | None,
+    on_page: Callable[[list[Mapping[str, Any]], str | None], None],
+) -> None:
+    """Full history (``start=1``), oldest first, following ``next_cursor``."""
+
+    while True:
+        params: dict[str, Any] = {
+            "user": wallet,
+            "limit": ACTIVITY_LIMIT,
+            "start": 1,
+            "sort_direction": "ASC",
+        }
+        if cursor is not None:
+            params["cursor"] = cursor
+        payload = _request(transport, limiter, counters, ACTIVITY_PATH, params)
+        rows = _payload_rows(payload)
+        counters["activity_pages"] = int(counters.get("activity_pages", 0)) + 1
+        cursor = _next_cursor(payload)
+        on_page(rows, cursor)
+        if cursor is None:
+            return
+
+
+def _fetch_snapshots(
+    transport: Callable[[str, Mapping[str, Any]], dict[str, Any]],
+    limiter: _RateLimiter,
+    counters: dict[str, Any],
+    wallet: str,
+    dates: Sequence[str],
+    *,
+    start_index: int = 0,
+    cursor: str | None = None,
+    on_page: Callable[[str, list[Mapping[str, Any]], str | None], None],
+) -> None:
+    """One request per ``(wallet, date)`` plus cursor pages."""
+
+    for index in range(start_index, len(dates)):
+        day = dates[index]
+        page_cursor = cursor if index == start_index else None
+        while True:
+            params: dict[str, Any] = {
+                "user": wallet,
+                "date": day,
+                "limit": SNAPSHOT_LIMIT,
+            }
+            if page_cursor is not None:
+                params["cursor"] = page_cursor
+            payload = _request(transport, limiter, counters, SNAPSHOT_PATH, params)
+            rows = _payload_rows(payload)
+            counters["snapshot_pages"] = int(counters.get("snapshot_pages", 0)) + 1
+            page_cursor = _next_cursor(payload)
+            on_page(day, rows, page_cursor)
+            if page_cursor is None:
+                break
+
+
+# ---------------------------------------------------------------------------
+# Deterministic files
+# ---------------------------------------------------------------------------
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    temporary.write_bytes(payload)
+    os.replace(temporary, path)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    frame.write_parquet(temporary)
+    os.replace(temporary, path)
+
+
+def _pick(row: Mapping[str, Any], aliases: Sequence[str]) -> Any:
+    for name in aliases:
+        if name in row and row[name] is not None:
+            return row[name]
+    return None
+
+
+def _coerce(value: Any, dtype: pl.DataType) -> Any:
+    if value is None:
+        return None
+    if dtype == pl.Utf8:
+        return str(value)
+    if dtype == pl.Int64:
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, float):
+            return int(round(value))
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+    if dtype == pl.Float64:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+    raise TypeError(f"unsupported dtype: {dtype}")
+
+
+def _canonical_frame(
+    rows: Sequence[Mapping[str, Any]],
+    columns: Sequence[str],
+    aliases: Mapping[str, tuple[str, ...]],
+    dtypes: Mapping[str, pl.DataType],
+) -> pl.DataFrame:
+    data: dict[str, list[Any]] = {column: [] for column in columns}
+    for row in rows:
+        for column in columns:
+            data[column].append(_coerce(_pick(row, aliases[column]), dtypes[column]))
+    return pl.DataFrame(data, schema={column: dtypes[column] for column in columns})
+
+
+def _normalise_activity(rows: Sequence[Mapping[str, Any]]) -> pl.DataFrame:
+    frame = _canonical_frame(rows, ACTIVITY_COLUMNS, _ACTIVITY_ALIASES, _ACTIVITY_DTYPES)
+    return frame.unique(maintain_order=True).sort(
+        ["wallet", "timestamp", "type", "transaction_hash", "token_id"],
+        nulls_last=True,
+    )
+
+
+def _normalise_snapshots(rows: Sequence[Mapping[str, Any]]) -> pl.DataFrame:
+    frame = _canonical_frame(rows, SNAPSHOT_COLUMNS, _SNAPSHOT_ALIASES, _SNAPSHOT_DTYPES)
+    return frame.unique(maintain_order=True).sort(
+        ["wallet", "date", "asset"], nulls_last=True
+    )
+
+
+def _file_record(path: Path, rows: int) -> dict[str, Any]:
+    payload = path.read_bytes()
+    return {"rows": int(rows), "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+
+
+def _wallet_digest(wallets: Sequence[str]) -> str:
+    return hashlib.sha256("\n".join(wallets).encode("utf-8")).hexdigest()
+
+
+def _data_version(wallets_sha: str, dates: Sequence[str], activity_sha: str, snapshot_sha: str) -> str:
+    material = "\n".join([wallets_sha, ",".join(sorted(dates)), activity_sha, snapshot_sha])
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+
+
+def _plan_lines(wallets: Sequence[str], dates: Sequence[str], out_dir: Path) -> list[str]:
+    activity_pages = len(wallets)
+    snapshot_pages = len(wallets) * len(dates)
+    lines = [
+        f"wallets: {len(wallets)}",
+        f"dates: {len(dates)}",
+    ]
+    lines.extend(f"date: {day}" for day in dates)
+    lines.extend(
+        [
+            f"estimated_activity_pages: {activity_pages}",
+            f"estimated_snapshot_pages: {snapshot_pages}",
+            f"estimated_pages: {activity_pages + snapshot_pages}",
+            f"out_dir: {_display_path(out_dir)}",
+            "dry_run: true",
+        ]
+    )
+    return lines
+
+
+def _checkpoint_payload(
+    *,
+    wallets: Sequence[str],
+    dates: Sequence[str],
+    completed: Sequence[str],
+    current: Mapping[str, Any] | None,
+    counters: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        "schema": CHECKPOINT_SCHEMA,
+        "wallets_sha256": _wallet_digest(wallets),
+        "dates": list(dates),
+        "completed_wallets": list(completed),
+        "current": dict(current) if current is not None else None,
+        "requests": {
+            "activity_pages": int(counters.get("activity_pages", 0)),
+            "snapshot_pages": int(counters.get("snapshot_pages", 0)),
+            "retries": int(counters.get("retries", 0)),
+            "failed": list(counters.get("failed", [])),
+        },
+    }
+
+
+def _write_outputs(
+    out_dir: Path,
+    *,
+    staging: Path,
+    wallets: Sequence[str],
+    dates: Sequence[str],
+    membership: str | None,
+    variant: str | None,
+    max_wallets: int | None,
+    rps: int,
+    status: Mapping[str, Any],
+    counters: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Assemble the staging rows into the canonical parquet pair and manifest."""
+
+    wallet_set = set(wallets)
+    activity_rows: list[dict[str, Any]] = []
+    snapshot_rows: list[dict[str, Any]] = []
+    if staging.exists():
+        for path in sorted(staging.iterdir()):
+            if not path.is_file() or not path.name.endswith(".jsonl"):
+                continue
+            is_activity = path.name.startswith("activity-")
+            aliases = _ACTIVITY_ALIASES if is_activity else _SNAPSHOT_ALIASES
+            for row in _read_jsonl(path):
+                wallet = _pick(row, aliases["wallet"])
+                if not isinstance(wallet, str) or wallet.lower() not in wallet_set:
+                    continue
+                if is_activity:
+                    activity_rows.append(row)
+                else:
+                    snapshot_rows.append(row)
+
+    activity = _normalise_activity(activity_rows)
+    snapshots = _normalise_snapshots(snapshot_rows)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    activity_path = out_dir / "activity.parquet"
+    snapshot_path = out_dir / "snapshots.parquet"
+    _atomic_write_parquet(activity_path, activity)
+    _atomic_write_parquet(snapshot_path, snapshots)
+
+    activity_file = _file_record(activity_path, activity.height)
+    snapshot_file = _file_record(snapshot_path, snapshots.height)
+    wallets_sha = _wallet_digest(wallets)
+    manifest = {
+        "schema": FETCH_SCHEMA,
+        "api": {"base": API_BASE, "status": dict(status)},
+        "params": {
+            "start": 1,
+            "dates": list(dates),
+            "rps": int(rps),
+            "membership": membership,
+            "variant": variant,
+            "max_wallets": max_wallets,
+        },
+        "wallets": {"count": len(wallets), "sha256": wallets_sha},
+        "requests": {
+            "activity_pages": int(counters.get("activity_pages", 0)),
+            "snapshot_pages": int(counters.get("snapshot_pages", 0)),
+            "retries": int(counters.get("retries", 0)),
+            "failed": list(counters.get("failed", [])),
+        },
+        "files": {
+            "activity.parquet": activity_file,
+            "snapshots.parquet": snapshot_file,
+        },
+        "fetched_at": _utc_now(),
+        "data_version": _data_version(
+            wallets_sha, dates, activity_file["sha256"], snapshot_file["sha256"]
+        ),
+    }
+    _atomic_write_json(out_dir / "manifest.json", manifest)
+    _atomic_write_json(
+        out_dir / "checkpoint.json",
+        _checkpoint_payload(
+            wallets=wallets,
+            dates=dates,
+            completed=[wallet for wallet in wallets if wallet not in counters.get("failed", [])],
+            current=None,
+            counters=counters,
+        ),
+    )
+    return manifest
+
+
+def run(
+    args: argparse.Namespace,
+    *,
+    transport: Callable[[str, Mapping[str, Any]], dict[str, Any]] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    out_dir = Path(args.out_dir)
+    membership_path = Path(args.membership) if args.membership else None
+    wallets_path = Path(args.wallets) if args.wallets else None
+    wallets = _load_wallets(
+        membership=membership_path, variant=args.variant, wallets_path=wallets_path
+    )
+    if args.max_wallets is not None:
+        wallets = wallets[: args.max_wallets]
+    dates = _parse_dates(args.dates)
+
+    if args.dry_run:
+        for line in _plan_lines(wallets, dates, out_dir):
+            print(line)
+        return 0
+
+    limiter = _RateLimiter(args.rps, sleep=sleep)
+    transport = transport if transport is not None else _default_transport()
+    staging = out_dir / ".staging"
+
+    counters: dict[str, Any] = {
+        "activity_pages": 0,
+        "snapshot_pages": 0,
+        "retries": 0,
+        "failed": [],
+    }
+    completed: list[str] = []
+    current: dict[str, Any] | None = None
+    wallets_sha = _wallet_digest(wallets)
+
+    checkpoint_path = out_dir / "checkpoint.json"
+    resume = False
+    if args.resume and checkpoint_path.exists():
+        try:
+            previous = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            previous = {}
+        if (
+            isinstance(previous, Mapping)
+            and previous.get("wallets_sha256") == wallets_sha
+            and list(previous.get("dates") or []) == list(dates)
+        ):
+            resume = True
+            completed = [str(w) for w in previous.get("completed_wallets") or []]
+            resumed_current = previous.get("current")
+            current = dict(resumed_current) if isinstance(resumed_current, Mapping) else None
+            resumed_requests = previous.get("requests")
+            if isinstance(resumed_requests, Mapping):
+                counters["activity_pages"] = int(resumed_requests.get("activity_pages") or 0)
+                counters["snapshot_pages"] = int(resumed_requests.get("snapshot_pages") or 0)
+                counters["retries"] = int(resumed_requests.get("retries") or 0)
+                counters["failed"] = [str(w) for w in resumed_requests.get("failed") or []]
+    if not resume:
+        completed = []
+        current = None
+        if staging.exists():
+            for path in staging.iterdir():
+                if path.is_file():
+                    path.unlink()
+        counters["failed"] = []
+
+    # The status block is advisory metadata; fetch it once before the wallet loop.
+    status_payload = _request(transport, limiter, counters, STATUS_PATH, {})
+    status = status_payload.get("data")
+    if not isinstance(status, Mapping):
+        status = {}
+
+    def save_checkpoint() -> None:
+        _atomic_write_json(
+            checkpoint_path,
+            _checkpoint_payload(
+                wallets=wallets,
+                dates=dates,
+                completed=completed,
+                current=current,
+                counters=counters,
+            ),
+        )
+
+    save_checkpoint()
+
+    failed: list[str] = list(counters["failed"])
+    for wallet in wallets:
+        if wallet in completed:
+            continue
+        store = _Staging(staging, wallet)
+        resuming_wallet = bool(current and current.get("wallet") == wallet)
+        if not resuming_wallet:
+            store.reset()
+            current = {"wallet": wallet, "phase": "activity", "cursor": None, "date": None}
+            save_checkpoint()
+
+        def activity_sink(
+            rows: list[Mapping[str, Any]],
+            next_cursor: str | None,
+            *,
+            _wallet: str = wallet,
+            _store: _Staging = store,
+        ) -> None:
+            nonlocal current
+            _store.append(_store.activity, rows)
+            current = {"wallet": _wallet, "phase": "activity", "cursor": next_cursor, "date": None}
+            save_checkpoint()
+
+        def snapshot_sink(
+            day: str,
+            rows: list[Mapping[str, Any]],
+            next_cursor: str | None,
+            *,
+            _wallet: str = wallet,
+            _store: _Staging = store,
+        ) -> None:
+            nonlocal current
+            tagged = []
+            for row in rows:
+                record = dict(row)
+                record.setdefault("date", day)
+                tagged.append(record)
+            _store.append(_store.snapshots, tagged)
+            current = {"wallet": _wallet, "phase": "snapshots", "date": day, "cursor": next_cursor}
+            save_checkpoint()
+
+        phase = "activity"
+        activity_cursor: str | None = None
+        snapshot_index = 0
+        snapshot_cursor: str | None = None
+        if resuming_wallet and current is not None:
+            phase = str(current.get("phase") or "activity")
+            if phase == "activity":
+                activity_cursor = current.get("cursor")
+            else:
+                stored_date = current.get("date")
+                snapshot_cursor = current.get("cursor")
+                if stored_date in dates:
+                    snapshot_index = dates.index(stored_date)
+                else:
+                    snapshot_index = 0
+                    snapshot_cursor = None
+
+        try:
+            if phase == "activity":
+                _fetch_activity(
+                    transport,
+                    limiter,
+                    counters,
+                    wallet,
+                    cursor=activity_cursor,
+                    on_page=activity_sink,
+                )
+            _fetch_snapshots(
+                transport,
+                limiter,
+                counters,
+                wallet,
+                dates,
+                start_index=snapshot_index,
+                cursor=snapshot_cursor,
+                on_page=snapshot_sink,
+            )
+        except TransportError:
+            store.reset()
+            if wallet not in failed:
+                failed.append(wallet)
+            current = None
+            counters["failed"] = list(failed)
+            save_checkpoint()
+            continue
+
+        completed.append(wallet)
+        if wallet in failed:
+            failed.remove(wallet)
+        counters["failed"] = list(failed)
+        current = None
+        save_checkpoint()
+
+    counters["failed"] = list(failed)
+    manifest = _write_outputs(
+        out_dir,
+        staging=staging,
+        wallets=wallets,
+        dates=dates,
+        membership=_display_path(membership_path) if membership_path else None,
+        variant=args.variant,
+        max_wallets=args.max_wallets,
+        rps=args.rps,
+        status=status,
+        counters=counters,
+    )
+    if not failed and staging.exists():
+        for path in staging.iterdir():
+            if path.is_file():
+                path.unlink()
+        try:
+            staging.rmdir()
+        except OSError:
+            pass
+    _ = manifest
+    if failed and not args.allow_partial:
+        return 1
+    return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fetch_wallet_inventory.py",
+        description="Fetch Polymarket wallet activity and snapshot checkpoints.",
+    )
+    parser.add_argument("--membership", default=None, help="membership JSON (variant -> months -> wallets)")
+    parser.add_argument("--variant", default=None, help="one membership variant (default: all)")
+    parser.add_argument("--wallets", default=None, help="JSON file holding a list of 0x wallets")
+    parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help="output directory")
+    parser.add_argument("--dates", default=None, help="comma-separated YYYY-MM-DD snapshot dates")
+    parser.add_argument("--max-wallets", type=int, default=None, help="cap the wallet set")
+    parser.add_argument("--rps", type=int, default=DEFAULT_RPS, help="requests per second (1..20)")
+    parser.add_argument("--resume", action="store_true", help="continue from checkpoint.json")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")
+    parser.add_argument("--allow-partial", action="store_true", help="exit 0 when a wallet failed")
+    return parser
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    transport: Callable[[str, Mapping[str, Any]], dict[str, Any]] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if not MIN_RPS <= args.rps <= MAX_RPS:
+        print(f"error: --rps must be between {MIN_RPS} and {MAX_RPS}", file=sys.stderr)
+        return 2
+    if args.max_wallets is not None and args.max_wallets < 1:
+        print("error: --max-wallets must be >= 1", file=sys.stderr)
+        return 2
+    try:
+        return run(args, transport=transport, sleep=sleep)
+    except UsageError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except TransportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # interrupted mid-wallet: checkpoint is already saved
+        print(f"error: interrupted: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

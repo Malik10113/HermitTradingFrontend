@@ -231,20 +231,18 @@ def drawdown_series(curve: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def utilisation_series(
-    trades: Sequence[Mapping[str, Any]], *, base_usd: float
+def _utilisation_from(
+    rows: Sequence[Mapping[str, Any]],
+    concurrency: Sequence[Mapping[str, Any]],
+    base_usd: float,
 ) -> list[dict[str, Any]]:
-    """Open cost as a fraction of realised equity at every event tick.
+    """Utilisation rows from already-validated rows and their concurrency series.
 
-    Ticks are every distinct entry and exit timestamp, matching
-    :func:`concurrency_series`; equity is the base capital plus the cumulative
-    realised net of exits at or before the tick, so it is flat across entry-only
-    ticks.  An interval whose equity is non-positive yields ``None`` rather than
-    a fabricated ratio.
+    The single implementation behind :func:`utilisation_series`; callers that
+    already hold the concurrency series (the report builder) pass it in rather
+    than walk the events a second time.
     """
 
-    rows = _validated(trades)
-    concurrency = _concurrency(rows)
     exit_events = sorted(
         (int(row["exit_ts"]), float(row["realized_net_usd"])) for row in rows
     )
@@ -267,6 +265,22 @@ def utilisation_series(
             }
         )
     return out
+
+
+def utilisation_series(
+    trades: Sequence[Mapping[str, Any]], *, base_usd: float
+) -> list[dict[str, Any]]:
+    """Open cost as a fraction of realised equity at every event tick.
+
+    Ticks are every distinct entry and exit timestamp, matching
+    :func:`concurrency_series`; equity is the base capital plus the cumulative
+    realised net of exits at or before the tick, so it is flat across entry-only
+    ticks.  An interval whose equity is non-positive yields ``None`` rather than
+    a fabricated ratio.
+    """
+
+    rows = _validated(trades)
+    return _utilisation_from(rows, _concurrency(rows), base_usd)
 
 
 def _concurrency(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -383,13 +397,19 @@ def _mean_utilization(
     return weighted / total_duration, skipped_nonpositive_equity
 
 
-def _summary(rows: Sequence[Mapping[str, Any]], base_usd: float) -> dict[str, Any]:
-    curve = _equity_curve(rows, base_usd)
-    concurrency = _concurrency(rows)
-    drawdown = drawdown_series(curve)
-    utilisation = utilisation_series(rows, base_usd=base_usd)
-    daily = daily_returns(curve)
-    twmu, skipped_nonpositive_equity = _mean_utilization(rows, concurrency, base_usd)
+def _summary_from(
+    rows: Sequence[Mapping[str, Any]],
+    base_usd: float,
+    *,
+    curve: Sequence[Mapping[str, Any]],
+    concurrency: Sequence[Mapping[str, Any]],
+    drawdown: Sequence[Mapping[str, Any]],
+    utilisation: Sequence[Mapping[str, Any]],
+    daily: Sequence[Mapping[str, Any]],
+    twmu: float | None,
+    skipped_nonpositive_equity: int,
+) -> dict[str, Any]:
+    """Headline metrics from already-computed series (no recomputation)."""
 
     total_net = math.fsum(float(row["realized_net_usd"]) for row in rows)
     max_drawdown_usd = max((row["drawdown_usd"] for row in drawdown), default=None)
@@ -421,6 +441,23 @@ def _summary(rows: Sequence[Mapping[str, Any]], base_usd: float) -> dict[str, An
     }
 
 
+def _summary(rows: Sequence[Mapping[str, Any]], base_usd: float) -> dict[str, Any]:
+    curve = _equity_curve(rows, base_usd)
+    concurrency = _concurrency(rows)
+    twmu, skipped_nonpositive_equity = _mean_utilization(rows, concurrency, base_usd)
+    return _summary_from(
+        rows,
+        base_usd,
+        curve=curve,
+        concurrency=concurrency,
+        drawdown=drawdown_series(curve),
+        utilisation=_utilisation_from(rows, concurrency, base_usd),
+        daily=daily_returns(curve),
+        twmu=twmu,
+        skipped_nonpositive_equity=skipped_nonpositive_equity,
+    )
+
+
 def summarise_portfolio(
     trades: Sequence[Mapping[str, Any]], *, base_usd: float = 100_000.0
 ) -> dict[str, Any]:
@@ -432,15 +469,31 @@ def summarise_portfolio(
 def build_report(
     trades: Sequence[Mapping[str, Any]], *, base_usd: float = 100_000.0
 ) -> dict[str, Any]:
-    """Summary plus every series, computed from one validated input."""
+    """Summary plus every series, each computed exactly once."""
 
+    base = float(base_usd)
     rows = _validated(trades)
-    curve = _equity_curve(rows, float(base_usd))
+    curve = _equity_curve(rows, base)
+    concurrency = _concurrency(rows)
+    drawdown = drawdown_series(curve)
+    utilisation = _utilisation_from(rows, concurrency, base)
+    daily = daily_returns(curve)
+    twmu, skipped_nonpositive_equity = _mean_utilization(rows, concurrency, base)
     return {
-        "summary": _summary(rows, float(base_usd)),
+        "summary": _summary_from(
+            rows,
+            base,
+            curve=curve,
+            concurrency=concurrency,
+            drawdown=drawdown,
+            utilisation=utilisation,
+            daily=daily,
+            twmu=twmu,
+            skipped_nonpositive_equity=skipped_nonpositive_equity,
+        ),
         "equity_curve": curve,
-        "drawdown": drawdown_series(curve),
-        "utilisation": utilisation_series(rows, base_usd=float(base_usd)),
-        "concurrency": _concurrency(rows),
-        "daily_returns": daily_returns(curve),
+        "drawdown": drawdown,
+        "utilisation": utilisation,
+        "concurrency": concurrency,
+        "daily_returns": daily,
     }

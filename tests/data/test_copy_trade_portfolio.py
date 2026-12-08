@@ -20,6 +20,7 @@ import math
 
 import pytest
 
+from backend.data.copy_trade import portfolio as portfolio_module
 from backend.data.copy_trade.portfolio import (
     REQUIRED_TRADE_KEYS,
     build_report,
@@ -325,6 +326,80 @@ def test_report_shape_and_determinism() -> None:
     assert first["equity_curve"] == equity_curve(fixture(), base_usd=BASE)
     assert first["concurrency"] == concurrency_series(fixture())
     assert_finite_tree(first)
+
+
+def test_build_report_computes_each_series_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One validation and one computation per series, not three of each."""
+
+    names = (
+        "_validated",
+        "_equity_curve",
+        "_concurrency",
+        "_utilisation_from",
+        "drawdown_series",
+        "daily_returns",
+        "_mean_utilization",
+        "_summary_from",
+        "utilisation_series",
+    )
+    counts = dict.fromkeys(names, 0)
+    invoked = dict.fromkeys(names, 0)
+    originals = {name: getattr(portfolio_module, name) for name in names}
+
+    def counting(name: str):
+        def wrapper(*args: object, **kwargs: object):
+            counts[name] += 1
+            result = originals[name](*args, **kwargs)
+            invoked[name] += 1
+            return result
+
+        return wrapper
+
+    for name in names:
+        monkeypatch.setattr(portfolio_module, name, counting(name))
+
+    report = portfolio_module.build_report(fixture(), base_usd=BASE)
+
+    expected = dict.fromkeys(names, 1)
+    # Utilisation comes from the shared concurrency series, not a second walk.
+    expected["utilisation_series"] = 0
+    assert counts == expected
+    assert invoked == expected
+    assert report == build_report(fixture(), base_usd=BASE)
+
+
+def nontrivial_trades() -> list[dict[str, object]]:
+    """The hand-computed fixture plus a same-timestamp exit/entry tie."""
+
+    return [
+        *fixture(),
+        trade(4, T_JAN4_0000, T_JAN5_0200, 250.0, -25.0, kind="settlement"),
+        trade(5, T_JAN5_0200, T_JAN5_0200, 900.0, 0.0, kind="unresolved"),
+        trade(6, T_JAN3_0000, T_JAN4_0000, 1200.0, 40.0, kind="settlement"),
+    ]
+
+
+def test_build_report_matches_the_public_series_helpers() -> None:
+    trades = nontrivial_trades()
+    report = build_report(trades, base_usd=BASE)
+
+    rows = portfolio_module._validated(trades)
+    curve = portfolio_module._equity_curve(rows, BASE)
+
+    assert report["equity_curve"] == curve
+    assert curve == equity_curve(trades, base_usd=BASE)
+    assert report["concurrency"] == concurrency_series(trades)
+    assert report["utilisation"] == utilisation_series(trades, base_usd=BASE)
+    assert report["daily_returns"] == daily_returns(curve)
+    assert report["drawdown"] == drawdown_series(curve)
+
+
+def test_summarise_portfolio_matches_build_report_summary() -> None:
+    trades = nontrivial_trades()
+
+    assert summarise_portfolio(trades, base_usd=BASE) == build_report(
+        trades, base_usd=BASE
+    )["summary"]
 
 
 # --- validation and empty input --------------------------------------------

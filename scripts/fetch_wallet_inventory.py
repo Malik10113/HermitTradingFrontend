@@ -79,7 +79,9 @@ MAX_ATTEMPTS = 5
 #: Backoff between attempts, indexed by the attempt that just failed.
 RETRY_BACKOFF: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0)
 RETRY_AFTER_CAP_S = 60.0
-REQUEST_TIMEOUT_S = 30.0
+REQUEST_TIMEOUT_S = 60.0
+#: The edge answers 403 to the default urllib agent; name the tool instead.
+USER_AGENT = "hermit-research/1.0 (local personal research; data-api v2)"
 
 MIN_RPS = 1
 MAX_RPS = 20
@@ -188,8 +190,14 @@ def _default_transport(
             {key: value for key, value in params.items() if value is not None}
         )
         url = f"{base}{path}" + (f"?{query}" if query else "")
+        # The API's edge rejects the default ``Python-urllib/x.y`` agent with a
+        # 403, so the request names the tool and asks for JSON explicitly.
+        request = urlrequest.Request(
+            url,
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        )
         try:
-            with urlrequest.urlopen(url, timeout=timeout) as response:
+            with urlrequest.urlopen(request, timeout=timeout) as response:
                 body = response.read()
         except urlerror.HTTPError as exc:  # pragma: no cover - real network only
             header = exc.headers.get("Retry-After") if exc.headers else None
@@ -860,6 +868,10 @@ def run(
             for row in rows:
                 record = dict(row)
                 record.setdefault("date", day)
+                # Snapshot rows carry no wallet of their own: the address is the
+                # request anchor, so it is stamped here or every row is dropped
+                # when the staging files are assembled.
+                record.setdefault("wallet", _wallet)
                 tagged.append(record)
             _store.append(_store.snapshots, tagged)
             current = {"wallet": _wallet, "phase": "snapshots", "date": day, "cursor": next_cursor}
@@ -902,12 +914,18 @@ def run(
                 cursor=snapshot_cursor,
                 on_page=snapshot_sink,
             )
-        except TransportError:
-            store.reset()
+        except TransportError as exc:
+            # Keep the staged pages and the cursor: a page is only appended after
+            # it was received in full, so a resume continues mid-wallet instead
+            # of re-downloading a wallet that may already hold a million rows.
             if wallet not in failed:
                 failed.append(wallet)
-            current = None
             counters["failed"] = list(failed)
+            counters["interrupted"] = {
+                "wallet": wallet,
+                "phase": str(current.get("phase")) if current else None,
+                "error": str(exc),
+            }
             save_checkpoint()
             continue
 

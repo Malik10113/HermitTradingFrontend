@@ -914,10 +914,15 @@ def _resolve_exit(
     window_end = int(row["window_end"]) if row.get("window_end") is not None else entry_fill_ts
     if window_end <= entry_fill_ts:
         window_end = entry_fill_ts + 1
+    # A wallet sell at or after the market's resolution is not an exit: the
+    # token was already settled.  Bound the search by the earlier of the two.
+    effective_end = (
+        window_end if resolution is None else min(window_end, int(resolution))
+    )
 
     sell_missed = False
     sell = sells.first_after(
-        wallet, token_id, after_ts=entry_fill_ts, before_ts=window_end
+        wallet, token_id, after_ts=entry_fill_ts, before_ts=effective_end
     )
     if sell is not None:
         sell_ts, sell_price = sell
@@ -932,9 +937,20 @@ def _resolve_exit(
         )
         if walked is not None:
             raw_exit, sold_shares, _used, _first_ts, last_ts = walked
-            return int(last_ts), "sell", float(raw_exit), int(last_ts), float(sold_shares), False
-        # A sell that cannot be filled is recorded as a missed exit and the
-        # position is held to settlement, never priced at a fabricated print.
+            # Only bound the fill when the market actually resolved: without a
+            # resolution stamp the historical window semantics are unchanged.
+            if resolution is None or int(last_ts) <= effective_end:
+                return (
+                    int(last_ts),
+                    "sell",
+                    float(raw_exit),
+                    int(last_ts),
+                    float(sold_shares),
+                    False,
+                )
+        # A sell that cannot be filled inside the evaluation window is recorded
+        # as a missed exit and the position is held to settlement, never priced
+        # at a fabricated print.
         sell_missed = True
     if known and settlement is not None and math.isfinite(float(settlement)):
         stamp = int(resolution) if resolution is not None else window_end

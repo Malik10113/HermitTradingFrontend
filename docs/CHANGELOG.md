@@ -16,6 +16,29 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-08  Copy-trade exit boundary, net-exposure trigger and simulation performance
+
+- **Changed:** stored the external code review
+  (`docs/COPY_TRADE_CODE_REVIEW_2026-12-08.md`) and implemented its performance and
+  correctness items: NumPy-masked stop/take scans (loop fallback for unsorted input),
+  price paths built only for protective exits, an optional MFE/MAE scan, a single-pass
+  portfolio report, one Parquet scan in the feasibility loader, a memoised volatility
+  estimate, resolution-time bounds in both exit resolvers, a net-exposure reduction
+  trigger beside the unchanged gross baseline, and `scripts/copy_trade_profile.py`
+  writing a stage-timing JSON. Results and measurements:
+  `docs/COPY_TRADE_PERFORMANCE_RESULTS_2026-12-08.md`.
+- **Why:** the review's first three items were one exit-boundary bug, one signal-semantics
+  bug and an unmeasured simulator; the sparse print reset it ranked fourth is refuted by
+  measurement (full reset 3.61 ms vs +1.21 µs per consumed print and 11.89 ms per sparse
+  reset), so it was not merged.
+- **Measured:** profiler on `var/factors/trader_tape_events.parquet`: 7,780,757 prints,
+  `load_events` 3.59 s, `print_index` 1.87 s, `sell_index` 0.80 s, sampled stages < 3 ms.
+  `scripts/test_domains.sh --all` green (e2e skipped: no built app).
+- **Notes:** no strategy result was produced and no stored artifact was regenerated.
+  Re-running a resolved-market study will select different exits at or after resolution;
+  the net-exposure trigger is not wired into any runner until a policy name and a frozen
+  registration exist. The on-chain inventory ledger stays blocked on data provenance.
+
 ## 2026-12-08  Copy-trade programme review for external audit
 
 - **Changed:** added `docs/COPY_TRADE_PROGRAMME_REVIEW_2026-12-08.md`, a

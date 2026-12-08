@@ -1,0 +1,132 @@
+# Copy-trade — implementation performance and exit-boundary programme (2026-12-08)
+
+> Follow-on implementation of `docs/COPY_TRADE_CODE_REVIEW_2026-12-08.md`. Nothing here is a
+> profitability, significance, effectiveness or tradeability claim: no strategy result was
+> produced, no order was placed and no fund moved. This document records what the code now does,
+> what was measured, and what the evidence refuted.
+
+## 1. What landed
+
+| Commit | Change |
+| --- | --- |
+| `e6344f2` | `docs/COPY_TRADE_CODE_REVIEW_2026-12-08.md` — the external review stored as a repo document |
+| `80f501b` | `exits._first_trigger` scans stop/take with NumPy masks (vector path + preserved loop fallback for unsorted input) |
+| `56a8230` | `sltp._resolve_exit` builds a `PricePath` only when a protective level is active; `simulate(include_excursion=…)` makes the MFE/MAE scan optional (default `True`, artifact-neutral) |
+| `46a1c4e` | `portfolio.build_report` computes each series once and derives the summary from the same series |
+| `4d71744` | `copy_trade_feasibility.load_events` reads the event tape with one Parquet scan instead of two |
+| `fa04c97` | `copy_trade_risk_sizer._sigma_by_signal` memoises duplicate volatility estimates |
+| `04673c4` | `sltp._resolve_exit` bounds every exit search at the market resolution time |
+| `1640f36` | `model._resolve_exit` (tape path) bounds the sell search at resolution and rejects a fill whose final print is outside the evaluation window |
+| `d3937ab` | `exits.select_net_reduction_trigger` + `exits.classify_exposure_change` — net-exposure reduction beside the gross baseline |
+| `62c4114` | `scripts/copy_trade_profile.py` — bounded stage profiler writing `copy_trade_profile.v1` JSON |
+| `675445e` | resolution bounds aligned per API (`first_after` is exclusive, the rest inclusive) + float-stamp parity + trigger validation order |
+| `829f9e4` | volatility memo no longer re-scopes `sigma_reasons`; profiler drops the double-charged stage, gains input/code provenance and a display path |
+| `dc10b2a` | tape resolver separates the window bound (`> window_end`) from the resolution bound (`>= resolved_ts`) |
+
+## 2. Measured on the real tape
+
+`scripts/copy_trade_profile.py --events var/factors/trader_tape_events.parquet --sample 200`
+(warm page cache, one machine, one run; seconds are wall clock, not a benchmark contract):
+
+| Stage | Seconds | What it covers |
+| --- | --- | --- |
+| `load_events` | 3.59 | single Parquet scan + `prepare_events` + `add_token_ids` (7,780,757 BUY prints, 411,136 SELL prints, 5,988 conditions, 11,921 tokens) |
+| `print_index` | 1.87 | sort + token slice table for the print pool |
+| `sell_index` | 0.80 | wallet/token grouping for sells |
+| `price_path_index` | 0.002 | path index construction |
+| `window_lookups` | 0.002 | 200 `window_before` calls |
+| `exit_scans` | 0.001 | 200 `scan_exit` calls |
+| `portfolio_report` | 0.0001 | `build_report` over the sample |
+
+Artifact: `var/benchmarks/copy_trade_profile.json` (gitignored), recording the tape's byte count and
+SHA-256, the checkout SHA, and the stage list. This is the benchmark instrumentation the review asked for;
+on-wiring the remaining research runners into it remains open work (§5).
+
+Before the single-scan change the loader scanned the same 496 MB file twice. The scanner itself is
+not the cost here: data loading and the two index sorts are, which is why the next performance
+work belongs in cached prepared frames, not in micro-optimising the simulation loop.
+
+`_first_trigger` (review item 2.3): a 500k-print path with no trigger went from ~171 ms to ~3.6 ms
+(≈47×) and a late trigger from ~1.7 ms to ~0.03 ms in the executor's measurement; an immediate
+trigger on the same path is slower than the old loop (22 ms vs 0.6 ms) because the masks cover the
+whole slice. Real paths are thousands of prints, not 500k, and the no-trigger case is the common
+one, so the trade is favourable as written. Bounding the take mask at the stop index would remove
+the regression if profiling ever shows early triggers dominating.
+
+## 3. Refuted: sparse `PrintIndex.reset()`
+
+The review's item 2.1 (and its priority rank 4) proposed tracking consumed prints and restoring only
+those, replacing the full `np.copyto`. Measured on a 7,791,455-print pool (62 MB), which is the real
+`PrintIndex` size:
+
+| Operation | Measured |
+| --- | --- |
+| full `np.copyto` reset | 3.61 ms |
+| tracked single-print write | 1.63 µs vs 0.42 µs plain → **+1.21 µs per consumed print** |
+| sparse reset after 200,000 touched prints | 11.89 ms |
+
+Break-even is around 60,000 touched prints *before* counting the write-tracking overhead, which is
+already 73 ms at that point. The full reset is a 62 MB memcpy: cheap in absolute terms and paid once
+per configuration (861 configurations per sizing/SLTP cohort ≈ 3 s), while a replay consumes far
+more prints than it needs to reset. A prototype was implemented, benchmarked and discarded; the
+branch was not merged and no code from it remains. This is the review's own "profile before
+optimising" rule applied to the review's own recommendation.
+
+## 4. Correctness changes and their effect on existing artifacts
+
+- **Resolution boundary.** Both exit resolvers now stop searching at the market's resolution stamp:
+  a print, wallet sell or stop/take trigger at or after `resolved_ts` cannot exit. Bounds are matched
+  to each API's inclusive/exclusive convention (`sells_between`, `select_reduction_trigger`,
+  `scan_exit(evaluation_end=)` and `PricePathIndex.path(end_ts=)` are inclusive; `first_after` is
+  exclusive). With an unknown resolution stamp every path is byte-identical to before.
+- **Consequence for stored artifacts.** Any re-run of a study whose signals carry a `resolved_ts`
+  will now select different exits for prints at or after resolution. The committed artifacts remain
+  valid outputs of the code version recorded in their manifests; they must not be compared
+  one-to-one against a post-`04673c4` re-run. No stored artifact was regenerated in this programme.
+- **Net-exposure trigger.** `select_net_reduction_trigger` implements
+  `R_t = max(0, Q0 − Q_t)/Q0` over signed deltas, capped at 1.0, with `1e-12` tolerance, beside the
+  unchanged gross trigger. `classify_exposure_change` labels open/increase/hold/reduce/close/reverse.
+  It is **not wired** into `sltp` or any runner: doing so needs a new `wallet_exit_policy` name in
+  `sltp_contracts.py` and a frozen registration, which is the review's PR 4 work.
+- **Tape resolver.** `model._resolve_exit` now rejects a sell fill whose final print lands after
+  `window_end` (only when a resolution stamp exists) or at/after `resolved_ts`; a fill at exactly
+  `window_end` with a later resolution is kept.
+
+## 5. Not done (and why)
+
+1. **On-chain inventory ledger (review priority 1, PR 1).** No `TransferSingle`/`TransferBatch`,
+   `PositionSplit`/`PositionsMerge`, redemption or `PositionsConverted` data is registered in
+   `docs/DATA_REGISTER.md`, and nothing in `var/` or the sibling repo contains it. Building the
+   ledger without on-chain checkpoints would violate the "no invented numbers" boundary and could
+   not meet the acceptance criterion (balances reconcile against on-chain checkpoints). The blocker
+   is data provenance: register an on-chain event dataset first.
+2. **Net-exposure policy wiring and registration (PR 2/PR 4).** The primitive and its tests exist;
+   the policy name, `ExitSpec` validation and a pre-registered experiment do not.
+3. **`include_excursion=False` in production runs.** The flag is implemented and default-True, but
+   no runner passes `False` yet: the grid artifacts currently emit `mfe_avg`/`mae_avg`, so switching
+   the flag changes a schema the frozen studies pin. It needs its own registration decision.
+4. **Prepared-data cache (review 3.2)** and **consolidating the dynamic script imports (review 3)**.
+   Neither was attempted; the profiler now shows where the time goes (loading and sorting), which is
+   the evidence those changes need.
+5. **Markout / event-study and multi-wallet agreement (review §4).** Research work, not
+   infrastructure, and it depends on the ledger for exposure changes.
+
+## 6. Verification
+
+- `scripts/test_domains.sh --all`: data, indicators, engine, api, frontend, tooling pass; e2e
+  skipped (no built app), the pre-existing operator-skip path.
+- Determinism: `build_report`/`summarise_portfolio`/`utilisation_series` produce byte-identical keys
+  and values against `78bf19d` over 0/1/3/17/200-trade fixtures; `load_events` matches the literal
+  two-scan reference on rows, order, dtypes and unusable counts; the volatility memo reproduces the
+  pre-change per-row reason tally.
+- `_first_trigger` vector/scan parity fuzzed over 20,000 cases (int and float stamps, NaN/inf,
+  unsorted, negative start, duplicate stamps) with zero mismatches.
+
+## 7. Review findings accepted as risk
+
+- `classify_exposure_change` labels a position opened short from flat as `"reverse"`; documented and
+  intentional (a flat book has no side to open from).
+- The call-counting portfolio test proves each helper is invoked once, not that no series is
+  recomputed inline; the exact-value tests carry the equivalence claim.
+- `include_excursion` and the net-exposure trigger are unreachable from the runners until the
+  registrations above exist.

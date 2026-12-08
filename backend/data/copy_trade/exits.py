@@ -486,23 +486,36 @@ def _first_trigger_vector(
     first = int(np.searchsorted(_stamp_keys(stamps), int(entry_fill_ts), side="right"))
     first = max(first, int(start), 0)
     window = values[first:]
-    finite = np.isfinite(window)
 
     stop_index: int | None = None
+    stop_finite = None
     if stop is not None:
+        stop_finite = np.isfinite(window)
         if fill_model == "trigger_limit":
-            mask = finite & (window <= stop)
+            mask = stop_finite & (window <= stop)
         else:
-            mask = finite & (window < stop)
+            mask = stop_finite & (window < stop)
         if bool(mask.any()):
             stop_index = first + int(mask.argmax())
 
     take_index: int | None = None
     if take is not None:
-        if fill_model == "trigger_limit":
-            mask = finite & (window >= take)
+        # A take can only win while its index is strictly below ``stop_index``.
+        # The stop print itself stays inside the slice: it has to be seen so
+        # the stop-wins-a-tie rule is decided by the comparison below, but no
+        # print after a triggered stop is ever masked.
+        end = window.size if stop_index is None else stop_index + 1 - first
+        take_window = window[:end]
+        if stop_finite is not None:
+            # The stop pass already masked the whole window; a view keeps the
+            # take pass free of a second finiteness scan.
+            take_finite = stop_finite[:end]
         else:
-            mask = finite & (window > take)
+            take_finite = np.isfinite(take_window)
+        if fill_model == "trigger_limit":
+            mask = take_finite & (take_window >= take)
+        else:
+            mask = take_finite & (take_window > take)
         if bool(mask.any()):
             take_index = first + int(mask.argmax())
 

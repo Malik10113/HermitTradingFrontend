@@ -613,7 +613,8 @@ def test_vectorised_scan_matches_reference_on_seeded_random_paths() -> None:
 
     rng = np.random.default_rng(0)
     models = ("trigger_limit", "first_fill_past", "wallet_only")
-    for case in range(200):
+    early_stop_cases = 0
+    for case in range(20_000):
         model = models[case % len(models)]
         length = int(rng.integers(0, 40))
         # Ascending integer stamps around the entry second, plus duplicate
@@ -630,6 +631,20 @@ def test_vectorised_scan_matches_reference_on_seeded_random_paths() -> None:
         take = None if case % 4 == 2 else float(rng.uniform(0.05, 0.95))
         start = int(rng.integers(-3, 6))
         entry = 100
+        # Roughly a third of the cases cross the stop on the very first print
+        # the scan is allowed to look at, with a take level that only trips
+        # later: the take pass must stop at the stop index and still agree
+        # with the reference loop.
+        if stop is not None and length and float(rng.random()) < 1.0 / 3.0:
+            eligible = np.flatnonzero(times > entry)
+            if eligible.size:
+                first_eligible = max(int(eligible[0]), start, 0)
+                if first_eligible < length:
+                    prices[first_eligible] = stop * 0.5
+                    if take is not None:
+                        later = prices[first_eligible + 1 :]
+                        np.maximum(later, min(1.0, take + 0.05), out=later)
+                    early_stop_cases += 1
         expected = _reference_trigger(
             times,
             prices,
@@ -651,6 +666,183 @@ def test_vectorised_scan_matches_reference_on_seeded_random_paths() -> None:
             )
             == expected
         ), (case, model, times, prices, stop, take, start)
+
+    # The generator really did produce the case the take bound is about.
+    assert early_stop_cases > 1_000
+
+
+def test_vector_scan_keeps_parity_when_the_stop_trips_early() -> None:
+    import numpy as np
+
+    from backend.data.copy_trade.exits import _first_trigger_scan, _first_trigger_vector
+
+    length = 20_000
+    stamps = np.arange(1_000, 1_000 + length, dtype=np.int64)
+    values = np.full(length, 0.60)
+    values[0] = 0.10  # the first eligible print trips the stop
+    values[10_000:] = 0.95  # the take only trips far after the stop
+
+    expected = ("stop_loss", 0)
+    loop = _first_trigger_scan(
+        times=stamps,
+        prices=values,
+        start=0,
+        entry_fill_ts=999,
+        stop=0.50,
+        take=0.90,
+        fill_model="trigger_limit",
+    )
+    vector = _first_trigger_vector(
+        stamps=stamps,
+        values=values,
+        start=0,
+        entry_fill_ts=999,
+        stop=0.50,
+        take=0.90,
+        fill_model="trigger_limit",
+    )
+    assert vector == loop == expected
+    # The scan also stops at the first eligible print: no masking after it.
+    assert _raw_trigger(
+        stamps,
+        values,
+        start=0,
+        entry=999,
+        stop=0.50,
+        take=0.90,
+        model="trigger_limit",
+    ) == expected
+    # A take with no stop level still needs the whole slice, and finds it.
+    assert _raw_trigger(
+        stamps,
+        values,
+        start=0,
+        entry=999,
+        stop=None,
+        take=0.90,
+        model="trigger_limit",
+    ) == ("take_profit", 10_000)
+
+
+def test_vector_scan_sees_a_take_inside_the_stop_prefix() -> None:
+    import numpy as np
+
+    from backend.data.copy_trade.exits import _first_trigger_scan, _first_trigger_vector
+
+    length = 20_000
+    stamps = np.arange(1_000, 1_000 + length, dtype=np.int64)
+    values = np.full(length, 0.60)
+    values[7] = 0.95  # take trips before the stop
+    values[5_000:] = 0.10  # stop trips much later
+
+    expected = ("take_profit", 7)
+    assert (
+        _first_trigger_vector(
+            stamps=stamps,
+            values=values,
+            start=0,
+            entry_fill_ts=999,
+            stop=0.50,
+            take=0.90,
+            fill_model="trigger_limit",
+        )
+        == _first_trigger_scan(
+            times=stamps,
+            prices=values,
+            start=0,
+            entry_fill_ts=999,
+            stop=0.50,
+            take=0.90,
+            fill_model="trigger_limit",
+        )
+        == expected
+    )
+    # A take on the print *after* the stop index must not win.
+    values[7] = 0.60
+    values[5_001] = 0.95
+    assert _raw_trigger(
+        stamps,
+        values,
+        start=0,
+        entry=999,
+        stop=0.50,
+        take=0.90,
+        model="trigger_limit",
+    ) == ("stop_loss", 5_000)
+    # A take on the print immediately *before* the stop index still wins: the
+    # bound is the stop index, so nothing inside the prefix is masked out.
+    values[5_001] = 0.60
+    values[4_999] = 0.95
+    assert _raw_trigger(
+        stamps,
+        values,
+        start=0,
+        entry=999,
+        stop=0.50,
+        take=0.90,
+        model="trigger_limit",
+    ) == ("take_profit", 4_999)
+
+
+def test_vector_scan_tie_still_prefers_the_stop() -> None:
+    import numpy as np
+
+    from backend.data.copy_trade.exits import _first_trigger_scan, _first_trigger_vector
+
+    length = 20_000
+    stamps = np.arange(1_000, 1_000 + length, dtype=np.int64)
+    values = np.full(length, 0.55)
+    # Equal to both levels under ``trigger_limit``.  With ``stop == take`` every
+    # other price is either above the take or below the stop, so the tie is
+    # necessarily at the first eligible print.
+    values[0] = 0.50
+
+    expected = ("stop_loss", 0)
+    assert (
+        _first_trigger_vector(
+            stamps=stamps,
+            values=values,
+            start=0,
+            entry_fill_ts=999,
+            stop=0.50,
+            take=0.50,
+            fill_model="trigger_limit",
+        )
+        == _first_trigger_scan(
+            times=stamps,
+            prices=values,
+            start=0,
+            entry_fill_ts=999,
+            stop=0.50,
+            take=0.50,
+            fill_model="trigger_limit",
+        )
+        == expected
+    )
+    # Same print, strict model: 0.50 < 0.60 is a stop and 0.50 > 0.40 is a
+    # take, so the stop still wins the tie.
+    single = np.array([1_100], dtype=np.int64)
+    assert (
+        _first_trigger_vector(
+            stamps=single,
+            values=np.array([0.50]),
+            start=0,
+            entry_fill_ts=999,
+            stop=0.60,
+            take=0.40,
+            fill_model="first_fill_past",
+        )
+        == _first_trigger_scan(
+            times=single,
+            prices=np.array([0.50]),
+            start=0,
+            entry_fill_ts=999,
+            stop=0.60,
+            take=0.40,
+            fill_model="first_fill_past",
+        )
+        == ("stop_loss", 0)
+    )
 
 
 def test_stop_wins_when_one_print_satisfies_both_levels() -> None:

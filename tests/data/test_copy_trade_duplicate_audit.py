@@ -963,6 +963,24 @@ def _empty_panel_with_mapping() -> pl.DataFrame:
     )
 
 
+def _membership_wallets(extra: tuple[str, ...] = ("w1", "w2")) -> list[str]:
+    """The panel builder's union: the named wallets plus Cohort B."""
+
+    return sorted({*extra, *model.COHORT_B_WALLETS})
+
+
+def _write_membership(tmp_path: Path, extra: tuple[str, ...] = ("w1", "w2")) -> None:
+    """A membership artifact with a narrower consistency_primary variant."""
+
+    document = {
+        "memberships": {
+            "consistency_primary": {"2026-01": list(extra)},
+            "another_variant": {"2026-01": ["0x" + "22" * 20]},
+        }
+    }
+    (tmp_path / "membership.json").write_text(json.dumps(document), encoding="utf-8")
+
+
 def _feasibility_args(tmp_path: Path, signals_path: Path) -> list[str]:
     return [
         "--from-feasibility",
@@ -992,13 +1010,13 @@ def test_stale_signals_file_is_rewritten_and_hashed(
     fresh = _five_signal_fixture()
     events = tmp_path / "events.parquet"
     events.write_bytes(b"events placeholder")
-    (tmp_path / "membership.json").write_text("{}", encoding="utf-8")
+    _write_membership(tmp_path)
     _empty_panel_with_mapping().write_parquet(tmp_path / "panel.parquet")
 
     monkeypatch.setattr(
         script.config, "TRADER_TAPE_EVENTS_PATH", str(events)
     )
-    monkeypatch.setattr(script, "universe_wallets", lambda path: ["w1", "w2"])
+    monkeypatch.setattr(script, "universe_wallets", lambda path: _membership_wallets())
     monkeypatch.setattr(
         script,
         "replay_from_feasibility",
@@ -1024,7 +1042,7 @@ def test_stale_signals_file_is_rewritten_and_hashed(
     assert fresh_hash != stale_hash
     assert artifact["counters"]["source"] == "engine_parity"
     assert artifact["counters"]["parity_checked"] is True
-    assert artifact["counters"]["wallets_replayed"] == 2
+    assert artifact["counters"]["wallets_replayed"] == len(_membership_wallets())
     assert artifact["counters"]["token_mapping_checked"] is True
     assert pl.read_parquet(signals_path).equals(fresh)
 
@@ -1034,7 +1052,7 @@ def test_signals_hash_changes_with_the_audited_frame(
 ) -> None:
     events = tmp_path / "events.parquet"
     events.write_bytes(b"events placeholder")
-    (tmp_path / "membership.json").write_text("{}", encoding="utf-8")
+    _write_membership(tmp_path, ("w1",))
     _empty_panel_with_mapping().write_parquet(tmp_path / "panel.parquet")
     signals_path = tmp_path / "signals.parquet"
     first_frame = _five_signal_fixture()
@@ -1050,7 +1068,9 @@ def test_signals_hash_changes_with_the_audited_frame(
     monkeypatch.setattr(
         script.config, "TRADER_TAPE_EVENTS_PATH", str(events)
     )
-    monkeypatch.setattr(script, "universe_wallets", lambda path: ["w1"])
+    monkeypatch.setattr(
+        script, "universe_wallets", lambda path: _membership_wallets(("w1",))
+    )
     monkeypatch.setattr(
         script,
         "replay_from_feasibility",
@@ -1099,3 +1119,111 @@ def test_zero_row_audit_is_a_valid_artifact(script, tmp_path, capsys) -> None:
     assert pl.read_parquet(tmp_path / "skips.parquet").height == 0
     note = (tmp_path / "audit.md").read_text(encoding="utf-8")
     assert "No audit rows" in note
+
+
+def test_empty_signal_frame_annotates_and_classifies_to_typed_zero_rows(
+    script,
+) -> None:
+    """A zero-signal cohort-B frame is data, not a reason to crash the join."""
+
+    signals = model._empty_signals()
+    assert signals.height == 0
+
+    annotated = script.annotate_engine_fills(signals, [], fill_rows={})
+    assert annotated.height == 0
+    assert annotated.schema["filled"] == pl.Boolean
+    for column in ("fill_exec_price", "fill_shares", "fill_cost_usd"):
+        assert annotated.schema[column] == pl.Float64
+    assert set(signals.columns) <= set(annotated.columns)
+
+    audit = duplicate_audit.classify_signals(
+        annotated, engine_counters={"filled": 0, "duplicate_position": 0}
+    )
+    assert audit.height == 0
+    assert audit.columns == list(duplicate_audit.SKIP_COLUMNS)
+    assert audit.schema == pl.Schema(duplicate_audit.AUDIT_DTYPE)
+
+    # The engine bridge short-circuits before touching the print indexes.
+    trades, counters, fill_rows = script.simulate_with_fill_rows(
+        signals, prints=None, sells=None, delay=60
+    )
+    assert trades == [] and fill_rows == {}
+    assert counters == {"filled": 0, "duplicate_position": 0}
+
+
+class _EmptyFeasibility:
+    """The feasibility loader's surface, over an event frame with no fills."""
+
+    @staticmethod
+    def load_events(*, event_frame: Path, wallets: list[str]):
+        empty = pl.DataFrame(
+            schema={
+                "side": pl.String,
+                "wallet": pl.String,
+                "condition_id": pl.String,
+                "token_symbol": pl.String,
+                "token_id": pl.Int32,
+                "timestamp": pl.Int64,
+                "exec_price": pl.Float64,
+                "cost_usd": pl.Float64,
+            }
+        )
+        return empty, empty, 0, 0, 0
+
+
+def test_from_feasibility_with_no_signals_exits_zero_with_a_zero_artifact(
+    script, tmp_path, monkeypatch, capsys
+) -> None:
+    events = tmp_path / "events.parquet"
+    events.write_bytes(b"events placeholder")
+    _write_membership(tmp_path)
+    _empty_panel_with_mapping().write_parquet(tmp_path / "panel.parquet")
+    signals_path = tmp_path / "signals.parquet"
+
+    monkeypatch.setattr(script.config, "TRADER_TAPE_EVENTS_PATH", str(events))
+    monkeypatch.setattr(script, "universe_wallets", lambda path: _membership_wallets())
+    monkeypatch.setattr(script, "_load_feasibility", lambda: _EmptyFeasibility)
+
+    code = script.main(_feasibility_args(tmp_path, signals_path))
+    assert code == 0
+    assert "filled_first=0" in capsys.readouterr().out
+
+    artifact = json.loads((tmp_path / "audit.json").read_text(encoding="utf-8"))
+    counters = artifact["counters"]
+    assert counters["source"] == "empty_signals_zero"
+    assert counters["parity_checked"] is False
+    assert counters["engine_filled"] == 0
+    assert counters["engine_duplicate_position"] == 0
+    assert counters["wallets_source"] == "panel_builder_union"
+    assert artifact["inputs"]["signals"]["rows"] == 0
+    assert artifact["inputs"]["signals"]["hash_source"] == "written_frame"
+    assert artifact["summary"]["n_rows"] == 0
+    assert artifact["summary"]["match_quality"] == {}
+
+    written = pl.read_parquet(signals_path)
+    assert written.height == 0
+    assert written.columns == [
+        *model._empty_signals().columns,
+        "filled",
+        "fill_exec_price",
+        "fill_shares",
+        "fill_cost_usd",
+    ]
+    assert written.schema["filled"] == pl.Boolean
+    assert written.schema["fill_exec_price"] == pl.Float64
+    assert pl.read_parquet(tmp_path / "skips.parquet").height == 0
+    note = (tmp_path / "audit.md").read_text(encoding="utf-8")
+    assert "The signal frame is empty" in note
+    assert "not an engine parity result" in note
+
+
+def test_primary_wallets_must_be_inside_the_replayed_union(
+    script, tmp_path
+) -> None:
+    _write_membership(tmp_path, ("w1", "w2"))
+    covered = _membership_wallets()
+    script.assert_primary_wallets_covered(covered, tmp_path / "membership.json")
+
+    with pytest.raises(ValueError, match="does not cover"):
+        script.assert_primary_wallets_covered(["w1"], tmp_path / "membership.json")
+

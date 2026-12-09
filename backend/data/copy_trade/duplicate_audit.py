@@ -44,6 +44,12 @@ AUDIT_SCHEMA: Final[str] = SCHEMA
 
 #: Frozen column order of one audit row.  Markout and quality columns are
 #: appended by :func:`attach_markouts`.
+#:
+#: ``exec_price``/``shares``/``cost_usd`` are always the **signal's** print
+#: (price, derived shares, notional) so both cohorts join the panel on the same
+#: key.  ``fill_exec_price``/``fill_shares``/``fill_cost_usd`` carry the engine's
+#: observed fill for a first buy and stay null on a skip and on a signal with no
+#: engine fill marks.
 SKIP_COLUMNS: Final[tuple[str, ...]] = (
     "wallet",
     "token_id",
@@ -52,6 +58,9 @@ SKIP_COLUMNS: Final[tuple[str, ...]] = (
     "exec_price",
     "shares",
     "cost_usd",
+    "fill_exec_price",
+    "fill_shares",
+    "fill_cost_usd",
     "cohort",
     "delay_seconds",
     "outcome",
@@ -81,6 +90,10 @@ PANEL_MARKOUT_COLUMNS: Final[tuple[str, ...]] = (
     "cost_usd",
 )
 
+#: Exact join key between an audit row and the panel.  Every value is the
+#: wallet's own print — the signal's price and notional, never the engine's copy
+#: fill — because the panel row is that print and the two are independent by
+#: construction (the engine sizes its entry and walks the book on a delay).
 JOIN_KEYS: Final[tuple[str, ...]] = (
     "wallet",
     "token_id",
@@ -88,6 +101,32 @@ JOIN_KEYS: Final[tuple[str, ...]] = (
     "exec_price",
     "cost_usd",
 )
+
+
+def horizon_seconds(horizon: str) -> int:
+    """Numeric order key for a horizon label or markout column name."""
+
+    label = str(horizon)
+    if label.startswith("markout_bp_"):
+        label = label[len("markout_bp_"):]
+    return int(label.removesuffix("s"))
+
+
+def _numeric(horizons: Sequence[str]) -> tuple[str, ...]:
+    return tuple(sorted(horizons, key=horizon_seconds))
+
+
+def panel_horizons(panel: pl.DataFrame) -> tuple[str, ...]:
+    """Every ``markout_bp_*`` horizon the panel carries, numerically ordered."""
+
+    prefix = "markout_bp_"
+    return _numeric(
+        [
+            column[len(prefix):]
+            for column in panel.columns
+            if column.startswith(prefix)
+        ]
+    )
 
 OUTCOME_FILLED: Final[str] = "filled_first"
 OUTCOME_SKIPPED: Final[str] = "skipped_duplicate"
@@ -100,6 +139,9 @@ AUDIT_DTYPE: Final[dict[str, Any]] = {
     "exec_price": pl.Float64,
     "shares": pl.Float64,
     "cost_usd": pl.Float64,
+    "fill_exec_price": pl.Float64,
+    "fill_shares": pl.Float64,
+    "fill_cost_usd": pl.Float64,
     "cohort": pl.String,
     "delay_seconds": pl.Int64,
     "outcome": pl.String,
@@ -121,8 +163,23 @@ def _round(value: float | None, digits: int = 6) -> float | None:
     return None if value is None else round(float(value), digits)
 
 
+def _split_exit(value: Any) -> tuple[int, str | None]:
+    """Normalise an exit map value to ``(exit_ts, exit_kind)``.
+
+    Callers may pass a bare timestamp (no exit kind) or an
+    ``(exit_ts, exit_kind)`` pair, where ``exit_kind`` is the engine's
+    ``exit_kind`` column (``"settlement"``, ``"sell"``, ``"unresolved"``...).
+    """
+
+    if isinstance(value, (tuple, list)):
+        if len(value) != 2:
+            raise ValueError(f"exit map values must be (exit_ts, kind), got {value!r}")
+        return int(value[0]), str(value[1])
+    return int(value), None
+
+
 def _position_state(
-    exit_by_key: Mapping[tuple[str, int], int] | None,
+    exit_by_key: Mapping[tuple[str, int], Any] | None,
     key: tuple[str, int],
     signal_ts: int,
 ) -> str:
@@ -130,22 +187,30 @@ def _position_state(
 
     ``exit_by_key`` absent means the caller has no exit information, which is
     reported as ``unknown`` rather than guessed.  A key with no recorded exit is
-    still open, so it is ``open``.
+    still open, so it is ``open``.  An ``unresolved`` exit is the engine's
+    settlement/window stamp, not a close: the engine never sold the position, so
+    it is ``held_unresolved`` and never ``closed``.  A re-entry after that stamp
+    is therefore not counted as a re-entry.
     """
 
     if exit_by_key is None:
         return "unknown"
-    exit_ts = exit_by_key.get(key)
-    if exit_ts is None:
+    value = exit_by_key.get(key)
+    if value is None:
         return "open"
-    return "closed" if int(exit_ts) <= int(signal_ts) else "open"
+    exit_ts, kind = _split_exit(value)
+    if int(exit_ts) > int(signal_ts):
+        return "open"
+    if kind == "unresolved":
+        return "held_unresolved"
+    return "closed"
 
 
 def classify_signals(
     signals: pl.DataFrame,
     *,
     engine_counters: Mapping[str, int] | None = None,
-    exit_by_key: Mapping[tuple[str, int], int] | None = None,
+    exit_by_key: Mapping[tuple[str, int], Any] | None = None,
 ) -> pl.DataFrame:
     """Split engine signals into filled first buys and duplicate skips.
 
@@ -161,6 +226,11 @@ def classify_signals(
     When ``engine_counters`` is supplied the replay must agree with the engine's
     ``duplicate_position`` and ``filled`` counters, otherwise ``ValueError`` is
     raised: a disagreement is a failed audit, never a silent pass.
+
+    ``exec_price``/``cost_usd``/``shares`` on every emitted row are the signal's
+    own print (the panel's join key).  Engine fill values, when the signal frame
+    carries them, are copied to ``fill_exec_price``/``fill_shares``/
+    ``fill_cost_usd`` only; they never replace the join key.
     """
 
     _require(signals, SIGNAL_REQUIRED_COLUMNS, what="signal frame")
@@ -176,7 +246,8 @@ def classify_signals(
     has_delay = "delay_seconds" in ordered.columns
     has_month = "decision_month" in ordered.columns
     has_fill_prices = all(
-        column in ordered.columns for column in ("exec_price", "shares", "cost_usd")
+        column in ordered.columns
+        for column in ("fill_exec_price", "fill_shares", "fill_cost_usd")
     )
     if has_filled and ordered["filled"].null_count() > 0:
         raise ValueError("signal frame 'filled' column must not contain nulls")
@@ -187,15 +258,30 @@ def classify_signals(
     duplicate_count = 0
     filled_count = 0
 
-    def opposite_token_open(wallet: str, token_id: int, signal_ts: int) -> bool:
+    def opposite_token_open(
+        wallet: str, token_id: int, signal_ts: int
+    ) -> bool | None:
+        """Whether the opposite token is open, or ``None`` without exits.
+
+        With no exit map the opposite fill is known to be earlier but whether it
+        is still open is not, so the answer is ``unknown`` (null), never a
+        guessed ``True``.
+        """
+
         opposite = (wallet, int(token_id) ^ 1)
         opened_at = filled_ts.get(opposite)
         if opened_at is None or opened_at > signal_ts:
             return False
         if exit_by_key is None:
-            return True
+            return None
         opposite_exit = exit_by_key.get(opposite)
-        return opposite_exit is None or int(opposite_exit) > signal_ts
+        if opposite_exit is None:
+            return True
+        exit_ts, kind = _split_exit(opposite_exit)
+        if kind == "unresolved":
+            # Never sold by the engine: still held at every later timestamp.
+            return True
+        return int(exit_ts) > signal_ts
 
     for row in ordered.iter_rows(named=True):
         wallet = str(row["wallet"])
@@ -224,10 +310,14 @@ def classify_signals(
                     "condition_id": str(row["condition_id"]),
                     "timestamp": signal_ts,
                     # A skip has no fill: the signal's own price and notional are
-                    # shown, and shares stay null rather than invented.
+                    # shown, and shares stay null rather than invented.  Engine
+                    # fill values stay null too.
                     "exec_price": signal_price,
                     "shares": None,
                     "cost_usd": signal_cost,
+                    "fill_exec_price": None,
+                    "fill_shares": None,
+                    "fill_cost_usd": None,
                     "cohort": cohort,
                     "delay_seconds": delay_seconds,
                     "outcome": OUTCOME_SKIPPED,
@@ -235,7 +325,7 @@ def classify_signals(
                     "opposite_token_open": opposite_token_open(
                         wallet, token_id, signal_ts
                     ),
-                    "is_true_duplicate": state == "open",
+                    "is_true_duplicate": state in ("open", "held_unresolved"),
                     "is_reentry": state == "closed",
                     "skip_reason": "duplicate_position",
                 }
@@ -250,22 +340,27 @@ def classify_signals(
         seen.add(key)
         filled_ts[key] = signal_ts
         if has_fill_prices:
-            exec_price = float(row["exec_price"])
-            shares = float(row["shares"])
-            cost_usd = float(row["cost_usd"])
+            fill_exec_price = float(row["fill_exec_price"])
+            fill_shares = float(row["fill_shares"])
+            fill_cost_usd = float(row["fill_cost_usd"])
         else:
-            exec_price = signal_price
-            shares = signal_cost / signal_price if signal_price > 0 else None
-            cost_usd = signal_cost
+            fill_exec_price = None
+            fill_shares = None
+            fill_cost_usd = None
         rows.append(
             {
                 "wallet": wallet,
                 "token_id": token_id,
                 "condition_id": str(row["condition_id"]),
                 "timestamp": signal_ts,
-                "exec_price": exec_price,
-                "shares": shares,
-                "cost_usd": cost_usd,
+                # The signal's own print is the panel join key, not the engine's
+                # delayed entry cost.  The fill is reported beside it.
+                "exec_price": signal_price,
+                "shares": signal_cost / signal_price if signal_price > 0 else None,
+                "cost_usd": signal_cost,
+                "fill_exec_price": fill_exec_price,
+                "fill_shares": fill_shares,
+                "fill_cost_usd": fill_cost_usd,
                 "cohort": cohort,
                 "delay_seconds": delay_seconds,
                 "outcome": OUTCOME_FILLED,
@@ -314,18 +409,28 @@ def attach_markouts(
     skips: pl.DataFrame,
     panel: pl.DataFrame,
     *,
-    horizons: tuple[str, ...] = ("5s", "15s", "30s", "300s"),
+    horizons: tuple[str, ...] | None = None,
 ) -> pl.DataFrame:
     """Left-join forward markouts from the event panel onto audit rows.
 
-    The panel key ``(wallet, token_id, timestamp)`` is not unique, so a row can
-    match zero, one or many panel rows.  Those cases are reported as
-    ``match_quality`` ``null`` / ``exact`` / ``ambiguous``; an ambiguous or
-    missing markout stays null and is never imputed.
+    The join key is the exact five-column print identity
+    ``(wallet, token_id, timestamp, exec_price, cost_usd)``: the wallet, token,
+    second, traded price and notional of its own print.  ``exec_price`` and
+    ``cost_usd`` are both required because the panel row *is* the print, and the
+    engine's copy fill is a different price and size by construction.
+
+    The panel key is not unique, so a row can match zero, one or many panel rows.
+    Those cases are reported as ``match_quality`` ``null`` / ``exact`` /
+    ``ambiguous``; an ambiguous or missing markout stays null and is never
+    imputed.  ``horizons=None`` uses every ``markout_bp_*`` horizon the panel
+    carries, numerically ordered.
     """
 
+    if horizons is None:
+        horizons = panel_horizons(panel)
     if not horizons:
         raise ValueError("horizons must not be empty")
+    horizons = _numeric(horizons)
     markout_columns = tuple(f"markout_bp_{horizon}" for horizon in horizons)
     _require(skips, JOIN_KEYS, what="audit frame")
     _require(panel, JOIN_KEYS + markout_columns, what="panel frame")
@@ -357,6 +462,9 @@ def attach_markouts(
         .otherwise(pl.lit("ambiguous"))
         .alias("match_quality")
     )
+    for optional in ("fill_exec_price", "fill_shares", "fill_cost_usd"):
+        if optional not in joined.columns:
+            joined = joined.with_columns(pl.lit(None, dtype=pl.Float64).alias(optional))
     return joined.select(
         [
             *SKIP_COLUMNS,
@@ -385,7 +493,9 @@ def audit_summary(skips_with_markouts: pl.DataFrame) -> dict[str, object]:
             "n_true_duplicate": 0,
             "n_reentry": 0,
             "n_unknown_state": 0,
+            "n_unresolved_state": 0,
             "n_opposite_token_open": 0,
+            "n_opposite_unknown": 0,
             "by_outcome": {},
             "by_position_state": {},
             "match_quality": {},
@@ -395,10 +505,14 @@ def audit_summary(skips_with_markouts: pl.DataFrame) -> dict[str, object]:
         }
 
     markout_columns = sorted(
-        column
-        for column in frame.columns
-        if column.startswith("markout_bp_")
+        (
+            column[len("markout_bp_"):]
+            for column in frame.columns
+            if column.startswith("markout_bp_")
+        ),
+        key=horizon_seconds,
     )
+    markout_columns = [f"markout_bp_{horizon}" for horizon in markout_columns]
     ordered = frame.sort(
         ["timestamp", "wallet", "token_id", "outcome"], maintain_order=True
     )
@@ -469,7 +583,11 @@ def audit_summary(skips_with_markouts: pl.DataFrame) -> dict[str, object]:
         "n_true_duplicate": int(ordered["is_true_duplicate"].sum()),
         "n_reentry": int(ordered["is_reentry"].sum()),
         "n_unknown_state": int(state.get("unknown", 0)),
+        "n_unresolved_state": int(state.get("held_unresolved", 0)),
         "n_opposite_token_open": int(ordered["opposite_token_open"].sum()),
+        "n_opposite_unknown": int(
+            ordered["opposite_token_open"].null_count()
+        ),
         "by_outcome": counts("outcome"),
         "by_position_state": state,
         "match_quality": counts("match_quality"),

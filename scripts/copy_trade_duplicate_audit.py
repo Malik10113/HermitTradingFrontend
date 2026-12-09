@@ -15,7 +15,11 @@ counters, recovers the exact signal row behind every trade, then hands both to
 
 Research only: no orders, no venue credentials, no profitability claim.
 
-Exit codes: 0 success, 2 any validation/import/IO failure (one stderr line).
+Exit codes: 0 success (including an audit with zero rows: an empty window is
+data, not a validation failure); 2 any validation/import/IO failure printed as
+one stderr line.  ``argparse`` usage errors also exit 2 but print the usual
+usage block; an unexpected exception is not caught and exits 1 with a
+traceback.
 """
 
 from __future__ import annotations
@@ -23,10 +27,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import sys
 from collections import Counter
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +46,7 @@ from backend.data.copy_trade import duplicate_audit, model
 
 SCHEMA = duplicate_audit.SCHEMA
 DEFAULT_PANEL = ROOT / "var" / "research" / "copy_trade_panel.parquet"
+DEFAULT_MEMBERSHIP = ROOT / "var" / "factors" / "walkforward_consistency.json"
 DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_duplicate_audit.json"
 DEFAULT_NOTE = ROOT / "var" / "factors" / "copy_trade_duplicate_audit_note.md"
 DEFAULT_SKIPS = ROOT / "var" / "factors" / "copy_trade_duplicate_audit_skips.parquet"
@@ -47,8 +54,10 @@ DEFAULT_SIGNALS = ROOT / "var" / "factors" / "copy_trade_duplicate_audit_signals
 DEFAULT_DELAY = model.PRIMARY_DELAY_SECONDS
 
 LIMITATIONS: tuple[str, ...] = (
-    "Panel keys (wallet, token_id, timestamp) are not unique; duplicated keys "
-    "are reported as match_quality=ambiguous and their markout stays null.",
+    "Panel keys (wallet, token_id, timestamp, exec_price, cost_usd) are not "
+    "unique; duplicated keys are reported as match_quality=ambiguous and their "
+    "markout stays null. Both values are keyed because the panel row is the "
+    "wallet's own print, not the engine's copy fill.",
     "The audit is descriptive: it splits an existing counter and adds forward "
     "markouts. It makes no profitability, significance or tradeability claim.",
     "The one-position-per-token rule is unchanged; a re-entry after an exit is "
@@ -70,6 +79,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--panel", type=Path, default=DEFAULT_PANEL)
+    parser.add_argument(
+        "--membership",
+        type=Path,
+        default=DEFAULT_MEMBERSHIP,
+        help=(
+            "membership artifact whose wallet union the --from-feasibility "
+            "replay must use (the same universe as the feasibility run and the "
+            "panel)"
+        ),
+    )
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
     parser.add_argument("--skips", type=Path, default=DEFAULT_SKIPS)
@@ -128,6 +147,31 @@ def _load_feasibility() -> Any:
     return module
 
 
+def _load_panel_builder() -> Any:
+    """The panel builder owns the wallet-union rule the audit must replay."""
+
+    path = ROOT / "scripts" / "build_copy_trade_panel.py"
+    spec = importlib.util.spec_from_file_location("htf_copy_trade_panel_audit", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot import the panel builder at {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not hasattr(module, "load_wallet_set"):
+        raise ImportError(f"the panel builder at {path} has no 'load_wallet_set'")
+    return module
+
+
+def universe_wallets(membership_path: Path) -> list[str]:
+    """The panel/feasibility wallet union: every membership wallet + Cohort B.
+
+    Replaying a narrower set changes ``load_events``' condition universe (all
+    BUY conditions plus those wallets' SELL conditions) and therefore every
+    integer ``token_id``.
+    """
+
+    return list(_load_panel_builder().load_wallet_set(membership_path))
+
+
 def _signal_ticket(row: dict[str, Any]) -> tuple[str, int, int, str]:
     return (
         str(row["wallet"]),
@@ -169,17 +213,22 @@ def annotate_engine_fills(
     row_keys = [int(row) for row in frame["_signal_row"].to_list()]
     if fill_rows is not None:
         n_rows = frame.height
+        if len(fill_rows) != len(trades):
+            raise ValueError(
+                "fill_rows and trades disagree: "
+                f"{len(fill_rows)} rows for {len(trades)} engine fills"
+            )
         filled = [False] * n_rows
-        exec_price: list[float | None] = [None] * n_rows
-        shares: list[float | None] = [None] * n_rows
-        cost_usd: list[float | None] = [None] * n_rows
+        fill_exec_price: list[float | None] = [None] * n_rows
+        fill_shares: list[float | None] = [None] * n_rows
+        fill_cost_usd: list[float | None] = [None] * n_rows
         for index, trade in fill_rows.items():
             if not 0 <= index < n_rows:
                 raise ValueError(f"engine fill row {index} is outside the signal frame")
             filled[index] = True
-            exec_price[index] = float(trade["raw_entry"])
-            shares[index] = float(trade["shares"])
-            cost_usd[index] = float(trade["entry_cost_usd"])
+            fill_exec_price[index] = float(trade["raw_entry"])
+            fill_shares[index] = float(trade["shares"])
+            fill_cost_usd[index] = float(trade["entry_cost_usd"])
     else:
         remaining: Counter[tuple[str, int, int, str]] = Counter(
             _trade_ticket(trade) for trade in trades
@@ -199,23 +248,23 @@ def annotate_engine_fills(
             for row in frame.iter_rows(named=True)
         }
         filled = []
-        exec_price = []
-        shares = []
-        cost_usd = []
+        fill_exec_price = []
+        fill_shares = []
+        fill_cost_usd = []
         for index in row_keys:
             key = tickets_by_row[index]
             if remaining[key] > 0:
                 remaining[key] -= 1
                 trade = values[key]
                 filled.append(True)
-                exec_price.append(float(trade["raw_entry"]))
-                shares.append(float(trade["shares"]))
-                cost_usd.append(float(trade["entry_cost_usd"]))
+                fill_exec_price.append(float(trade["raw_entry"]))
+                fill_shares.append(float(trade["shares"]))
+                fill_cost_usd.append(float(trade["entry_cost_usd"]))
             else:
                 filled.append(False)
-                exec_price.append(None)
-                shares.append(None)
-                cost_usd.append(None)
+                fill_exec_price.append(None)
+                fill_shares.append(None)
+                fill_cost_usd.append(None)
         leftovers = sum(remaining.values())
         if leftovers:
             raise ValueError(
@@ -226,17 +275,29 @@ def annotate_engine_fills(
         {
             "_signal_row": row_keys,
             "filled": filled,
-            "exec_price": exec_price,
-            "shares": shares,
-            "cost_usd": cost_usd,
+            "fill_exec_price": fill_exec_price,
+            "fill_shares": fill_shares,
+            "fill_cost_usd": fill_cost_usd,
         },
         schema_overrides={
-            "exec_price": pl.Float64,
-            "shares": pl.Float64,
-            "cost_usd": pl.Float64,
+            "fill_exec_price": pl.Float64,
+            "fill_shares": pl.Float64,
+            "fill_cost_usd": pl.Float64,
         },
     )
-    return frame.join(annotations, on="_signal_row", how="left").drop("_signal_row")
+    joined = frame.join(
+        annotations, on="_signal_row", how="left", maintain_order="left"
+    ).drop("_signal_row")
+    if joined.height != frame.height:
+        raise ValueError(
+            "the fill annotation join changed the row count: "
+            f"{frame.height} -> {joined.height}"
+        )
+    if not joined.select(["wallet", "timestamp", "token_id", "signal_price"]).equals(
+        frame.select(["wallet", "timestamp", "token_id", "signal_price"])
+    ):
+        raise ValueError("the fill annotation join reordered the signal frame")
+    return joined
 
 
 #: Separator used to tag a signal row inside ``token_symbol`` for one engine run.
@@ -306,15 +367,24 @@ def count_fill_ticket_ties(
 
 
 def replay_from_feasibility(
-    delay: int, event_frame: Path
-) -> tuple[pl.DataFrame, dict[str, int], dict[tuple[str, int], int]]:
+    delay: int, event_frame: Path, membership_path: Path
+) -> tuple[
+    pl.DataFrame,
+    pl.DataFrame,
+    dict[str, int],
+    dict[tuple[str, int], Any],
+    int,
+]:
     feasibility = _load_feasibility()
-    wallets = list(model.COHORT_B_WALLETS)
+    wallets = universe_wallets(membership_path)
     buys, sells, _conditions, _unusable_buys, _unusable_sells = feasibility.load_events(
         event_frame=event_frame, wallets=wallets
     )
     signals = model.build_cohort_b_signals(buys)
-    cohort_sells = sells.filter(pl.col("wallet").is_in(wallets)) if sells.height else sells
+    cohort_b_wallets = list(model.COHORT_B_WALLETS)
+    cohort_sells = (
+        sells.filter(pl.col("wallet").is_in(cohort_b_wallets)) if sells.height else sells
+    )
     prints = model.PrintIndex(buys)
     trades, counters, fill_rows = simulate_with_fill_rows(
         signals,
@@ -323,13 +393,80 @@ def replay_from_feasibility(
         delay=delay,
     )
     annotated = annotate_engine_fills(signals, trades, fill_rows=fill_rows)
-    # Each key fills at most once, so the trade's exit stamp is the position's
-    # end time; an unresolved position is held to its settlement stamp.
-    exit_by_key = {
-        (str(trade["wallet"]), int(trade["token_id"])): int(trade["exit_ts"])
+    # Each key fills at most once, so the trade's exit stamp and kind are the
+    # position's end.  An ``unresolved`` trade never sold: its stamp is a
+    # settlement/window boundary and must not read as a close.
+    exit_by_key: dict[tuple[str, int], Any] = {
+        (str(trade["wallet"]), int(trade["token_id"])): (
+            int(trade["exit_ts"]),
+            str(trade["exit_kind"]),
+        )
         for trade in trades
     }
-    return annotated, counters, exit_by_key, count_fill_ticket_ties(signals, trades)
+    # ``buys`` is returned because its token ids are the mapping the panel must
+    # share; the signals frame only covers Cohort B and cannot prove coverage.
+    return (
+        annotated,
+        buys,
+        counters,
+        exit_by_key,
+        count_fill_ticket_ties(signals, trades),
+    )
+
+
+def count_unresolved_exits(exit_by_key: Mapping[tuple[str, int], Any]) -> int:
+    return sum(
+        1
+        for value in exit_by_key.values()
+        if isinstance(value, (tuple, list)) and str(value[1]) == "unresolved"
+    )
+
+
+def assert_panel_token_mapping(
+    token_source: pl.DataFrame, panel: pl.DataFrame
+) -> None:
+    """Require the replay's ``(condition_id, token_symbol) -> token_id`` mapping.
+
+    ``add_token_ids`` assigns ids by sorted condition index, so one missing
+    sell-only condition shifts every later id and the five-column panel join
+    silently points at the wrong rows.  Every panel pair must exist in the
+    replay with the same id; any mismatch is a failed audit.
+    """
+
+    required = ("condition_id", "token_symbol", "token_id")
+    for frame, what in ((token_source, "token-id source"), (panel, "panel")):
+        missing = [c for c in required if c not in frame.columns]
+        if missing:
+            raise ValueError(f"{what} frame is missing columns: {missing}")
+    unique = token_source.select(list(required)).unique()
+    replayed = {
+        (str(condition), str(symbol)): int(token_id)
+        for condition, symbol, token_id in unique.iter_rows()
+    }
+    if len(replayed) != unique.height:
+        raise ValueError(
+            "the replay has an ambiguous (condition_id, token_symbol) -> token_id "
+            f"mapping: {unique.height} rows collapse to {len(replayed)} ids"
+        )
+    expected = {
+        (str(condition), str(symbol)): int(token_id)
+        for condition, symbol, token_id in panel.select(
+            ["condition_id", "token_symbol", "token_id"]
+        )
+        .unique()
+        .iter_rows()
+    }
+    conflicts = {
+        key: (expected[key], replayed[key])
+        for key in expected.keys() & replayed.keys()
+        if expected[key] != replayed[key]
+    }
+    absent = sorted(set(expected) - set(replayed))[:5]
+    if conflicts or absent:
+        raise ValueError(
+            "the replay's token-id mapping disagrees with the panel: "
+            f"conflicts={dict(list(conflicts.items())[:5])} absent={absent}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +480,14 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
     return "sha256:" + digest.hexdigest()
+
+
+def _frame_sha256(frame: pl.DataFrame) -> str:
+    """Hash the in-memory frame exactly as ``write_parquet`` serialises it."""
+
+    buffer = io.BytesIO()
+    frame.write_parquet(buffer)
+    return "sha256:" + hashlib.sha256(buffer.getvalue()).hexdigest()
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -374,12 +519,18 @@ def build_artifact(
     *,
     signals_path: Path,
     signals: pl.DataFrame,
+    signals_sha256: str | None,
+    signals_hash_source: str,
     panel_path: Path,
     panel: pl.DataFrame,
     counts: dict[str, int],
     counters_source: str,
+    parity_checked: bool,
     exit_map_source: str,
     n_exit_keys: int,
+    n_unresolved_exits: int,
+    n_wallets: int | None,
+    token_mapping_checked: bool,
     fill_ticket_ties: int | None,
     delay: int | None,
     summary: dict[str, object],
@@ -395,14 +546,30 @@ def build_artifact(
     if exit_map_source == "absent":
         limitations.append(
             "No exit map was supplied, so every skip's position_state_at_skip is "
-            "unknown and is_true_duplicate/is_reentry stay false."
+            "unknown, is_true_duplicate/is_reentry stay false, and "
+            "opposite_token_open is null (closure unknown)."
+        )
+    if n_unresolved_exits:
+        limitations.append(
+            f"{n_unresolved_exits} engine positions never exited (settlement or "
+            "window stamp); they are held_unresolved, never closed, so a later "
+            "signal for the same key is not a re-entry."
+        )
+    if not parity_checked:
+        limitations.append(
+            "No engine parity assertion ran for this artifact: the fill counters "
+            "are unavailable or were not compared, so counters.source is not "
+            "engine_parity."
         )
     return {
         "schema": SCHEMA,
         "inputs": {
             "signals": {
                 "path": str(signals_path),
-                "sha256": _sha256(signals_path) if signals_path.exists() else None,
+                "sha256": signals_sha256
+                if signals_sha256 is not None
+                else (_sha256(signals_path) if signals_path.exists() else None),
+                "hash_source": signals_hash_source,
                 "rows": int(signals.height),
                 "delay_seconds": delay,
             },
@@ -414,12 +581,16 @@ def build_artifact(
         },
         "counters": {
             "source": counters_source,
+            "parity_checked": parity_checked,
             "engine_filled": counts.get("filled"),
             "engine_duplicate_position": counts.get("duplicate_position"),
             "replay_filled_first": summary["n_filled_first"],
             "replay_skipped": summary["n_skipped"],
             "exit_map": exit_map_source,
             "exit_keys": n_exit_keys,
+            "unresolved_exits": n_unresolved_exits,
+            "wallets_replayed": n_wallets,
+            "token_mapping_checked": token_mapping_checked,
             "fill_ticket_ties": fill_ticket_ties,
         },
         "summary": summary,
@@ -462,10 +633,22 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
     lines.append("## Counters")
     lines.append("")
     lines.append(f"- Counter source: `{a['counters']['source']}`")
+    lines.append(
+        f"- Engine parity checked: `{a['counters']['parity_checked']}`"
+    )
+    lines.append(f"- Wallets replayed: {a['counters']['wallets_replayed']}")
+    lines.append(
+        f"- Token-id mapping checked against the panel: "
+        f"`{a['counters']['token_mapping_checked']}`"
+    )
     lines.append(f"- Filled first buys (replay): {summary['n_filled_first']:,}")
     lines.append(f"- Duplicate skips (replay): {summary['n_skipped']:,}")
     lines.append(
         f"- Exit map: `{a['counters']['exit_map']}` ({a['counters']['exit_keys']:,} keys)"
+    )
+    lines.append(
+        f"- Unresolved (never-closed) engine exits: "
+        f"{a['counters']['unresolved_exits']:,}"
     )
     lines.append(f"- Engine filled: {a['counters']['engine_filled']}")
     lines.append(
@@ -479,28 +662,50 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
     for state, count in sorted(summary["by_position_state"].items()):
         lines.append(f"| {state} | {count:,} |")
     lines.append("")
-    lines.append(f"- True duplicates (position open at the skip): {summary['n_true_duplicate']:,}")
+    lines.append(f"- True duplicates (position held at the skip): {summary['n_true_duplicate']:,}")
     lines.append(f"- Re-entries (position already closed): {summary['n_reentry']:,}")
     lines.append(f"- Unknown state (no exit map): {summary['n_unknown_state']:,}")
+    lines.append(
+        f"- Held unresolved at the skip: {summary['n_unresolved_state']:,}"
+    )
     lines.append(f"- Opposite token open at the signal: {summary['n_opposite_token_open']:,}")
+    lines.append(
+        f"- Opposite token closure unknown (no exit map): "
+        f"{summary['n_opposite_unknown']:,}"
+    )
     lines.append("")
     lines.append("## Markout by cohort")
     lines.append("")
     markouts = summary["markouts"]
     horizons = sorted(
-        {horizon for cohort in markouts.values() for horizon in cohort}
+        {horizon for cohort in markouts.values() for horizon in cohort},
+        key=duplicate_audit.horizon_seconds,
     )
-    lines.append("| Cohort | " + " | ".join(h.replace("markout_bp_", "") for h in horizons) + " |")
-    lines.append("|---" * (len(horizons) + 1) + "|")
-    for cohort in sorted(markouts):
-        cells = []
-        for horizon in horizons:
-            entry = markouts[cohort][horizon]
-            cells.append("null" if entry["mean_bp"] is None else f"{entry['mean_bp']:.4f}")
-        lines.append(f"| {cohort} | " + " | ".join(cells) + " |")
-    lines.append("")
-    lines.append("Notional-weighted mean markout in basis points; `null` means no "
-                 "usable panel row, never an imputed value.")
+    if horizons:
+        lines.append(
+            "| Cohort | "
+            + " | ".join(h.replace("markout_bp_", "") for h in horizons)
+            + " |"
+        )
+        lines.append("|---" * (len(horizons) + 1) + "|")
+        for cohort in sorted(markouts):
+            cells = []
+            for horizon in horizons:
+                entry = markouts[cohort][horizon]
+                cells.append(
+                    "null" if entry["mean_bp"] is None else f"{entry['mean_bp']:.4f}"
+                )
+            lines.append(f"| {cohort} | " + " | ".join(cells) + " |")
+        lines.append("")
+        lines.append(
+            "Notional-weighted mean markout in basis points; `null` means no "
+            "usable panel row, never an imputed value."
+        )
+    else:
+        lines.append(
+            "No audit rows and no markout horizons in this run; nothing to "
+            "average and nothing is imputed."
+        )
     lines.append("")
     lines.append("## Match quality")
     lines.append("")
@@ -536,6 +741,16 @@ def run(args: argparse.Namespace) -> int:
         )
     panel = pl.read_parquet(args.panel)
 
+    signals_sha256: str | None = None
+    signals_hash_source = "input_file"
+    parity_checked = False
+    n_wallets: int | None = None
+    token_mapping_checked = False
+    n_unresolved_exits = 0
+    exit_by_key: dict[tuple[str, int], Any] | None = None
+    fill_ticket_ties: int | None = None
+    counters: dict[str, int] = {}
+
     if args.from_feasibility:
         event_frame = Path(config.TRADER_TAPE_EVENTS_PATH)
         if not event_frame.exists():
@@ -543,24 +758,49 @@ def run(args: argparse.Namespace) -> int:
                 f"event frame not found: {event_frame}; it is the trader-tape "
                 "event cache (see docs/DATA_REGISTER.md)"
             )
-        signals, counters, exit_by_key, fill_ticket_ties = replay_from_feasibility(
-            args.delay_seconds, event_frame
+        if not args.membership.exists():
+            raise ValueError(
+                f"membership file not found: {args.membership}; the replay must "
+                "use the same wallet/condition universe as the feasibility run "
+                "and the panel"
+            )
+        n_wallets = len(universe_wallets(args.membership))
+        (
+            signals,
+            token_source,
+            counters,
+            exit_by_key,
+            fill_ticket_ties,
+        ) = replay_from_feasibility(args.delay_seconds, event_frame, args.membership)
+        assert_panel_token_mapping(token_source, panel)
+        token_mapping_checked = True
+        parity_checked = bool(counters)
+        counters_source = (
+            "engine_parity" if parity_checked else "engine_replay_no_counters"
         )
-        counters_source = "engine_parity"
-        exit_map_source = "engine_trade_exit_ts"
+        exit_map_source = "engine_trade_exit_ts_kind"
+        n_unresolved_exits = count_unresolved_exits(exit_by_key)
         signals_path = args.signals
-        if not signals_path.exists():
-            _atomic_write_parquet(signals_path, signals)
+        # Always rewrite: a stale frame on disk must never be the one hashed
+        # while a different frame is audited.
+        _atomic_write_parquet(signals_path, signals)
+        signals_sha256 = _frame_sha256(signals)
+        on_disk = _sha256(signals_path)
+        if on_disk != signals_sha256:
+            raise ValueError(
+                "the written signal frame does not hash to the audited frame: "
+                f"disk={on_disk} frame={signals_sha256}"
+            )
+        signals_hash_source = "written_frame"
     else:
         if not args.signals.exists():
             raise ValueError(f"signals not found: {args.signals}")
         signals = pl.read_parquet(args.signals)
-        exit_by_key = None
         exit_map_source = "absent"
-        fill_ticket_ties = None
-        counters = {}
         counters_source = (
-            "engine_parity" if "filled" in signals.columns else "replay_first_per_key"
+            "signals_filled_column"
+            if "filled" in signals.columns
+            else "replay_first_per_key"
         )
 
     skips = duplicate_audit.classify_signals(
@@ -568,20 +808,24 @@ def run(args: argparse.Namespace) -> int:
         engine_counters=counters or None,
         exit_by_key=exit_by_key,
     )
-    if skips.height == 0:
-        raise ValueError("the replay produced no audit rows; check the signal frame")
 
     with_markouts = duplicate_audit.attach_markouts(skips, panel)
     summary = duplicate_audit.audit_summary(with_markouts)
     artifact = build_artifact(
         signals_path=args.signals,
         signals=signals,
+        signals_sha256=signals_sha256,
+        signals_hash_source=signals_hash_source,
         panel_path=args.panel,
         panel=panel,
         counts=counters,
         counters_source=counters_source,
+        parity_checked=parity_checked,
         exit_map_source=exit_map_source,
         n_exit_keys=len(exit_by_key or {}),
+        n_unresolved_exits=n_unresolved_exits,
+        n_wallets=n_wallets,
+        token_mapping_checked=token_mapping_checked,
         fill_ticket_ties=fill_ticket_ties,
         delay=args.delay_seconds if args.from_feasibility else None,
         summary=summary,
@@ -597,6 +841,7 @@ def run(args: argparse.Namespace) -> int:
         f"skipped={summary['n_skipped']} "
         f"true_duplicate={summary['n_true_duplicate']} "
         f"reentry={summary['n_reentry']} "
+        f"match_quality={summary['match_quality']} "
         f"artifact={args.output}"
     )
     return 0

@@ -1,7 +1,7 @@
 """Markout direction model: is the sign of the 30 s markout predictable?
 
 Implements
-``docs/COPY_TRADE_MARKOUT_DIRECTION_PREREGISTRATION_V2_2026-12-09.md``
+``docs/COPY_TRADE_MARKOUT_DIRECTION_PREREGISTRATION_V3_2026-12-09.md``
 exactly.  The question is narrow: among cohort A taker fills, can the **sign**
 of the 30 s markout be predicted from pre-fill public state, where ``+1`` is a
 markout above ``+1 bp`` and ``0`` a markout below ``-1 bp``?  A positive answer
@@ -12,7 +12,17 @@ The module is pure: no I/O, no clock, no randomness beyond the seeded
 stationary block bootstrap.  The caller reads the frozen panel and the cohort
 membership artifact, and the runner records the pre-registration's SHA-256.
 
-Feature contract (v2, the panel's columns, unit stated):
+v3 changes exactly two things from v2.  ``m0_price`` — the first print after
+the fill, which is the markout's own anchor — is **removed** from the features,
+so every remaining feature is strictly pre-fill.  The decile statistic is the
+**median**, because the per-row markout is fat-tailed; the mean stays in the
+table for compatibility.  The top-decile test uses a mean winsorised at the
+1st/99th percentile, with the bounds computed on the training fold and applied
+to the test fold, so an outlier cannot set the sign and no test value leaks
+into its own clip.  Everything else (label boundaries, L2 logistic, split,
+acceptance thresholds, bootstrap) is unchanged from v2.
+
+Feature contract (v3, the panel's columns, unit stated):
 
 ``flow_60s_usd`` / ``flow_300s_usd``
     That wallet's own signed BUY notional in the trailing 60 s / 300 s, USD.
@@ -24,10 +34,7 @@ Feature contract (v2, the panel's columns, unit stated):
     Fraction of that wallet's fills in the prior 30 days that were maker,
     ``null`` under 10 prior fills.
 ``exec_price``
-    Fill price, probability.
-``m0_price``
-    First print after the fill, probability.  The markout's own anchor; it is
-    observed at the start of the 30 s window, never at its end.
+    Fill price, probability; observed before the fill completes.
 ``phase_code``
     Stable mapping of the observed lifecycle phase at the fill
     (:data:`backend.data.copy_trade.anticipate.PHASE_CODES`).
@@ -38,7 +45,9 @@ Feature contract (v2, the panel's columns, unit stated):
     training-fold leagues one-hot plus ``other``.  A league unseen in training
     maps to ``other``.
 
-The three v1-only features (``price_delta_60s``, ``spread_proxy``,
+``m0_price`` is excluded in v3: it sits at the start of the 30 s window and is
+part of the label's own definition, so including it leaked the outcome.  The
+three v1-only features (``price_delta_60s``, ``spread_proxy``,
 ``maker_share_token_30m``) do not exist in the panel and are **not** replaced
 by a proxy; their absence is recorded as a limitation, per v2.
 """
@@ -53,7 +62,8 @@ import polars as pl
 
 from backend.data.copy_trade.anticipate import PHASE_CODES, _auc, fit_logistic
 
-#: Numeric pre-fill features, in the frozen order of the v2 registration.
+#: Numeric pre-fill features, in the frozen order of the v3 registration.
+#: ``m0_price`` is deliberately absent: it is the markout's own anchor.
 NUMERIC_FEATURES: Final[tuple[str, ...]] = (
     "flow_60s_usd",
     "flow_300s_usd",
@@ -61,7 +71,6 @@ NUMERIC_FEATURES: Final[tuple[str, ...]] = (
     "secs_since_prev_fill",
     "maker_share_trailing",
     "exec_price",
-    "m0_price",
     "phase_code",
     "time_to_kickoff_s",
 )
@@ -96,9 +105,18 @@ MONTHS_DEFAULT: Final[int] = 6
 MIN_POSITIVES_DEFAULT: Final[int] = 2_000
 LEAGUE_TOP_DEFAULT: Final[int] = 8
 
-#: Acceptance thresholds fixed by the v2 pre-registration; no search follows.
+#: Registration this module implements.  The runner copies both values into the
+#: artifact; v2's AUC is a documented reference, never recomputed here.
+REGISTRATION: Final[str] = "v3"
+V2_REFERENCE_AUC: Final[float] = 0.5646
+
+#: Acceptance thresholds fixed by the v3 pre-registration; no search follows.
 AUC_ACCEPT: Final[float] = 0.55
 SPEARMAN_ACCEPT: Final[float] = 0.8
+
+#: Per-month winsorisation of the markout, computed on the training fold only.
+WINSOR_LOWER: Final[float] = 0.01
+WINSOR_UPPER: Final[float] = 0.99
 
 #: Stationary block bootstrap for the top-decile mean markout interval.
 BOOTSTRAP_BLOCK: Final[int] = 20
@@ -303,14 +321,35 @@ def _fold_specs(
     ]
 
 
+def _winsor_bounds(
+    frame: pl.DataFrame,
+    *,
+    lower: float = WINSOR_LOWER,
+    upper: float = WINSOR_UPPER,
+) -> tuple[float, float]:
+    """1%/99% markout percentiles of one training fold, in bp.
+
+    The bounds are read from the training frame only.  The walk-forward clips a
+    test month's markout with them, so a test outlier cannot widen or narrow its
+    own clip; ``lower`` and ``upper`` are fixed by the registration.
+    """
+
+    values = frame["markout_bp_30s"].drop_nulls().to_numpy().astype(float)
+    if values.size == 0:  # pragma: no cover - _fit_fold rejects empty folds
+        return (0.0, 0.0)
+    low, high = np.percentile(values, [100.0 * lower, 100.0 * upper])
+    return (float(low), float(high))
+
+
 def _fit_fold(
     train: pl.DataFrame, test: pl.DataFrame
-) -> tuple[np.ndarray, float] | None:
+) -> tuple[np.ndarray, float, tuple[float, float]] | None:
     """Fit on ``train``, score ``test`` with training-fold statistics only.
 
-    The league levels, the per-feature median used for missing values, and the
-    standardisation mean and standard deviation all come from ``train``.  The
-    test fold's labels are never read; only its features are scored.
+    The league levels, the per-feature median used for missing values, the
+    standardisation mean and standard deviation and the winsorisation bounds
+    all come from ``train``.  The test fold's labels are never read; only its
+    features are scored.
     """
 
     if train.height == 0 or test.height == 0:
@@ -330,6 +369,7 @@ def _fit_fold(
     mean = x_train.mean(axis=0)
     std = x_train.std(axis=0)
     std = np.where(std > 0, std, 1.0)
+    bounds = _winsor_bounds(train)
 
     weights = fit_logistic(
         (x_train - mean) / std, y_train, c=1.0, iterations=200
@@ -337,7 +377,7 @@ def _fit_fold(
     x_test = design_matrix(test, levels, impute=medians)
     x_test = (x_test - mean) / std
     score = np.column_stack([np.ones(x_test.shape[0]), x_test]) @ weights
-    return score, float(y_train.mean())
+    return score, float(y_train.mean()), bounds
 
 
 def _average_ranks(values: np.ndarray) -> np.ndarray:
@@ -425,6 +465,10 @@ def decile_table(
     (chronological) order and the split is deterministic.  Bin sizes differ by
     at most one because ``numpy.array_split`` distributes the remainder.  The
     first bin is decile ``1`` and the last is the top decile.
+
+    ``median_markout_bp`` is the v3 headline; ``mean_markout_bp`` stays in the
+    row for compatibility and is reported beside it, because the per-row
+    markout is fat-tailed and a single fill can set the mean's sign.
     """
 
     if bins < 1:
@@ -452,6 +496,7 @@ def decile_table(
             {
                 "decile": number,
                 "n": int(rows.size),
+                "median_markout_bp": float(np.median(markout[rows])),
                 "mean_markout_bp": float(markout[rows].mean()),
                 "hit_rate": float(label[rows].mean()),
                 "score_lo": float(values[rows].min()),
@@ -471,10 +516,12 @@ def walk_forward_direction(
 
     Test months are the last ``months`` calendar months with at least
     ``min_positives`` positives; each is trained on every strictly earlier
-    month.  The output carries the pooled AUC, per-month AUCs, the decile
-    table, the Spearman correlation between decile index and decile mean
-    markout, the top-decile mean markout with its stationary block-bootstrap
-    interval, the overall mean markout, and the pooled row count.
+    month.  The output carries the pooled AUC, per-month AUCs, the decile table
+    (median and mean), the Spearman correlation between decile index and decile
+    **median** markout, the top-decile winsorised mean with its stationary
+    block-bootstrap interval, the overall winsorised mean, the winsorisation
+    bounds used for each test month, the raw means and medians, and the pooled
+    row count.
     """
 
     empty = {
@@ -482,9 +529,16 @@ def walk_forward_direction(
         "monthly": [],
         "deciles": [],
         "spearman": None,
+        "spearman_median": None,
+        "spearman_mean": None,
         "top_decile_mean_bp": None,
+        "top_decile_median_bp": None,
+        "top_decile_winsor_mean_bp": None,
         "top_decile_ci": [None, None],
         "overall_mean_bp": None,
+        "overall_median_bp": None,
+        "overall_winsor_mean_bp": None,
+        "winsor_bounds": [],
         "n": 0,
     }
     if dataset.height == 0:
@@ -496,6 +550,8 @@ def walk_forward_direction(
 
     pooled: list[pl.DataFrame] = []
     pooled_scores: list[np.ndarray] = []
+    pooled_winsor: list[np.ndarray] = []
+    winsor_bounds: list[dict[str, Any]] = []
     monthly: list[dict[str, Any]] = []
     for month, train_months in specs:
         train = dataset.filter(pl.col("month").is_in(train_months))
@@ -513,10 +569,21 @@ def walk_forward_direction(
                 }
             )
             continue
-        score, _base_rate = fitted
+        score, _base_rate, bounds = fitted
         y_test = test["label"].to_numpy().astype(float)
+        test_markout = test["markout_bp_30s"].to_numpy().astype(float)
         pooled.append(test)
         pooled_scores.append(score)
+        # Training-fold bounds clip the test month; its own values never widen
+        # or narrow the clip.
+        pooled_winsor.append(np.clip(test_markout, bounds[0], bounds[1]))
+        winsor_bounds.append(
+            {
+                "month": month,
+                "lower_bp": float(bounds[0]),
+                "upper_bp": float(bounds[1]),
+            }
+        )
         monthly.append(
             {
                 "month": month,
@@ -532,9 +599,18 @@ def walk_forward_direction(
 
     rows = pl.concat(pooled, how="vertical")
     scores = np.concatenate(pooled_scores)
+    winsorised = np.concatenate(pooled_winsor)
 
     deciles = decile_table(rows, scores)
-    spearman = (
+    spearman_median = (
+        _spearman(
+            [cell["decile"] for cell in deciles],
+            [cell["median_markout_bp"] for cell in deciles],
+        )
+        if deciles
+        else None
+    )
+    spearman_mean = (
         _spearman(
             [cell["decile"] for cell in deciles],
             [cell["mean_markout_bp"] for cell in deciles],
@@ -549,16 +625,24 @@ def walk_forward_direction(
     mask[order[-top_count:]] = True
     # Selected in pooled row order (chronological), not score order, so the
     # stationary block bootstrap keeps the tape's serial dependence.
-    top_values = markout[mask]
+    top_raw = markout[mask]
+    top_winsor = winsorised[mask]
 
     return {
         "pooled_auc": _auc(rows["label"].to_numpy().astype(float), scores),
         "monthly": monthly,
         "deciles": deciles,
-        "spearman": spearman,
-        "top_decile_mean_bp": float(top_values.mean()),
-        "top_decile_ci": _stationary_bootstrap_ci(top_values),
+        "spearman": spearman_median,
+        "spearman_median": spearman_median,
+        "spearman_mean": spearman_mean,
+        "top_decile_mean_bp": float(top_raw.mean()),
+        "top_decile_median_bp": float(np.median(top_raw)),
+        "top_decile_winsor_mean_bp": float(top_winsor.mean()),
+        "top_decile_ci": _stationary_bootstrap_ci(top_winsor),
         "overall_mean_bp": float(markout.mean()),
+        "overall_median_bp": float(np.median(markout)),
+        "overall_winsor_mean_bp": float(winsorised.mean()),
+        "winsor_bounds": winsor_bounds,
         "n": int(scores.size),
     }
 
@@ -569,19 +653,19 @@ def walk_forward_direction(
 
 
 def verdict(summary: Mapping[str, Any]) -> str:
-    """Apply the frozen v2 acceptance rule, verbatim.
+    """Apply the frozen v3 acceptance rule, verbatim.
 
     ``directional`` only when the pooled out-of-fold AUC is at least 0.55, the
-    Spearman correlation between decile index and decile mean markout is at
-    least 0.8, the top decile's mean markout is strictly above the overall mean,
-    and its 5% stationary block-bootstrap interval excludes zero.  Otherwise
-    ``not_directional``; no threshold search follows.
+    Spearman correlation between decile index and decile **median** markout is
+    at least 0.8, the top decile's **winsorised** mean markout is strictly above
+    the overall winsorised mean, and its 5% stationary block-bootstrap interval
+    excludes zero.  Otherwise ``not_directional``; no threshold search follows.
     """
 
     pooled = summary.get("pooled_auc")
     spearman = summary.get("spearman")
-    top = summary.get("top_decile_mean_bp")
-    overall = summary.get("overall_mean_bp")
+    top = summary.get("top_decile_winsor_mean_bp")
+    overall = summary.get("overall_winsor_mean_bp")
     interval = list(summary.get("top_decile_ci") or [])
     if (
         pooled is None

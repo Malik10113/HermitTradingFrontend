@@ -7,6 +7,7 @@ and the model is numpy-only, so the whole file runs in a few seconds.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sys
@@ -59,7 +60,6 @@ def _panel(overrides: list[dict[str, object]]) -> pl.DataFrame:
         "role": "taker",
         "phase": "pre_match",
         "exec_price": 0.50,
-        "m0_price": 0.50,
         "flow_60s_usd": 0.0,
         "flow_300s_usd": 0.0,
         "fills_60s": 0,
@@ -150,6 +150,16 @@ def test_build_dataset_requires_the_registered_columns() -> None:
     # The v1-only features are not panel columns and are not required.
     for name in ("price_delta_60s", "spread_proxy", "maker_share_token_30m"):
         assert name not in direction.PANEL_COLUMNS
+
+
+def test_m0_price_is_not_a_feature_in_v3() -> None:
+    # v3 removes the markout's own anchor from the model, the dataset builder
+    # and the panel read: every remaining feature is strictly pre-fill.
+    assert "m0_price" not in direction.FEATURES
+    assert "m0_price" not in direction.NUMERIC_FEATURES
+    assert "m0_price" not in direction.PANEL_COLUMNS
+    assert "m0_price" not in direction.DATASET_COLUMNS
+    assert "exec_price" in direction.FEATURES
 
 
 # ---------------------------------------------------------------------------
@@ -276,8 +286,76 @@ def test_walk_forward_handles_an_empty_dataset() -> None:
     assert summary["pooled_auc"] is None
     assert summary["monthly"] == []
     assert summary["deciles"] == []
+    assert summary["spearman_median"] is None
+    assert summary["top_decile_winsor_mean_bp"] is None
     assert summary["top_decile_ci"] == [None, None]
+    assert summary["winsor_bounds"] == []
     assert summary["n"] == 0
+
+
+def test_winsor_bounds_come_from_the_training_fold_only() -> None:
+    train_values = [float(value) for value in range(1, 101)]
+    train = _dataset(
+        [
+            {"month": "2026-01", "markout_bp_30s": value, "label": index % 2}
+            for index, value in enumerate(train_values)
+        ]
+    )
+    # Outliers confined to the test month must not move the bounds.
+    test = _dataset(
+        [
+            {"month": "2026-02", "markout_bp_30s": 1e9, "label": 1},
+            {"month": "2026-02", "markout_bp_30s": -1e9, "label": 0},
+        ]
+    )
+    fitted = direction._fit_fold(train, test)
+    assert fitted is not None
+    lower, upper = fitted[2]
+    assert lower == pytest.approx(float(np.percentile(train_values, 1)))
+    assert upper == pytest.approx(float(np.percentile(train_values, 99)))
+    assert upper < 1e9
+
+
+def _winsor_dataset(test_values: list[float]) -> pl.DataFrame:
+    rows = [
+        {"month": "2026-01", "markout_bp_30s": float(value), "label": index % 2}
+        for index, value in enumerate(range(1, 101))
+    ]
+    rows += [
+        {
+            "month": "2026-02",
+            "markout_bp_30s": value,
+            "label": index % 2,
+        }
+        for index, value in enumerate(test_values)
+    ]
+    return _dataset(rows)
+
+
+def test_walk_forward_clips_the_test_month_with_the_training_bounds() -> None:
+    summary = direction.walk_forward_direction(
+        _winsor_dataset([1e6, 1e6, 1e6, 1e6]), months=1, min_positives=1
+    )
+    assert [cell["month"] for cell in summary["winsor_bounds"]] == ["2026-02"]
+    upper = summary["winsor_bounds"][0]["upper_bp"]
+    assert upper == pytest.approx(float(np.percentile(range(1, 101), 99)))
+    # The raw top markout is unclipped, the winsorised statistics are capped.
+    assert summary["top_decile_mean_bp"] == pytest.approx(1e6)
+    assert summary["top_decile_winsor_mean_bp"] <= upper
+    assert summary["overall_winsor_mean_bp"] <= upper
+
+    lower = summary["winsor_bounds"][0]["lower_bp"]
+    below = direction.walk_forward_direction(
+        _winsor_dataset([-1e6, -1e6, -1e6, -1e6]), months=1, min_positives=1
+    )
+    assert below["overall_winsor_mean_bp"] >= lower
+    assert below["top_decile_mean_bp"] == pytest.approx(-1e6)
+
+    # A wilder test month leaves the training-fold bounds byte-identical.
+    wilder = direction.walk_forward_direction(
+        _winsor_dataset([1e9, 1e9, 1e9, 1e9]), months=1, min_positives=1
+    )
+    assert wilder["winsor_bounds"] == summary["winsor_bounds"]
 
 
 def test_stationary_bootstrap_is_seeded_and_deterministic() -> None:
@@ -316,8 +394,38 @@ def test_decile_table_has_equal_counts_and_a_monotone_spearman() -> None:
     assert table[-1]["score_hi"] == 24.0
     assert direction._spearman(
         [cell["decile"] for cell in table],
+        [cell["median_markout_bp"] for cell in table],
+    ) == pytest.approx(1.0)
+    assert direction._spearman(
+        [cell["decile"] for cell in table],
         [cell["mean_markout_bp"] for cell in table],
     ) == pytest.approx(1.0)
+
+
+def test_decile_median_disagrees_with_the_mean_on_a_skewed_fixture() -> None:
+    # Each bin has two typical rows whose value falls with the bin and one
+    # outlier whose value rises with it. The mean therefore rises with the
+    # decile while the median falls: exactly the pathology v3 addresses.
+    rows: list[dict[str, object]] = []
+    for index in range(10):
+        typical = 10.0 - index
+        rows.append({"markout_bp_30s": typical})
+        rows.append({"markout_bp_30s": typical})
+        rows.append({"markout_bp_30s": 1_000.0 * (index + 1)})
+    dataset = _dataset(rows)
+    table = direction.decile_table(dataset, np.arange(len(rows), dtype=float))
+
+    assert len(table) == 10
+    assert table[0]["median_markout_bp"] == pytest.approx(10.0)
+    assert table[-1]["median_markout_bp"] == pytest.approx(1.0)
+    medians = [cell["median_markout_bp"] for cell in table]
+    means = [cell["mean_markout_bp"] for cell in table]
+    assert direction._spearman([cell["decile"] for cell in table], medians) == (
+        pytest.approx(-1.0)
+    )
+    assert direction._spearman([cell["decile"] for cell in table], means) == (
+        pytest.approx(1.0)
+    )
 
 
 def test_decile_table_ties_are_deterministic() -> None:
@@ -352,15 +460,23 @@ def _summary(
     *,
     auc: float | None = 0.56,
     spearman: float | None = 0.9,
-    top: float | None = 10.0,
-    overall: float | None = 2.0,
+    top_raw: float | None = 10.0,
+    top_winsor: float | None = 10.0,
+    top_median: float | None = 9.0,
+    overall_raw: float | None = 2.0,
+    overall_winsor: float | None = 2.0,
     interval: list[float | None] | None = None,
 ) -> dict[str, object]:
     return {
         "pooled_auc": auc,
         "spearman": spearman,
-        "top_decile_mean_bp": top,
-        "overall_mean_bp": overall,
+        "spearman_median": spearman,
+        "spearman_mean": 0.0,
+        "top_decile_mean_bp": top_raw,
+        "top_decile_median_bp": top_median,
+        "top_decile_winsor_mean_bp": top_winsor,
+        "overall_mean_bp": overall_raw,
+        "overall_winsor_mean_bp": overall_winsor,
         "top_decile_ci": [1.0, 5.0] if interval is None else interval,
     }
 
@@ -371,12 +487,33 @@ def _summary(
         (_summary(), "directional"),
         (_summary(auc=0.55), "directional"),
         (_summary(auc=0.549), "not_directional"),
+        # The acceptance reads the median-based Spearman, not the mean-based one
+        # (`spearman_mean` is high in every case and must not rescue the fold).
         (_summary(spearman=0.79), "not_directional"),
-        (_summary(top=1.0, overall=2.0), "not_directional"),
         (_summary(interval=[0.0, 5.0]), "not_directional"),
         (_summary(interval=[-5.0, 0.0]), "not_directional"),
-        (_summary(top=-1.0, overall=-5.0, interval=[-3.0, -0.5]), "directional"),
+        (
+            _summary(top_raw=-1.0, top_winsor=-1.0, top_median=-1.0,
+                     overall_raw=-5.0, overall_winsor=-5.0,
+                     interval=[-3.0, -0.5]),
+            "directional",
+        ),
+        # The top-decile test is on the winsorised mean: a raw mean below the
+        # overall raw mean does not veto a winsorised mean above it ...
+        (
+            _summary(top_raw=1.0, top_winsor=3.0, overall_raw=2.0,
+                     overall_winsor=2.0),
+            "directional",
+        ),
+        # ... and a raw mean above the overall raw mean does not rescue a
+        # winsorised mean below the overall winsorised mean.
+        (
+            _summary(top_raw=10.0, top_winsor=1.0, overall_raw=2.0,
+                     overall_winsor=2.0),
+            "not_directional",
+        ),
         (_summary(auc=None), "not_directional"),
+        (_summary(top_winsor=None), "not_directional"),
         (_summary(interval=[None, None]), "not_directional"),
         # The accepted failure mode: AUC ok, deciles flat.
         (_summary(auc=0.60, spearman=0.2), "not_directional"),
@@ -423,8 +560,9 @@ def test_runner_missing_panel_exits_two(tmp_path: Path, script, capsys) -> None:
 
 def test_runner_artifact_is_byte_deterministic(tmp_path: Path, script) -> None:
     panel_path, membership_path = _write_inputs(tmp_path)
-    preregistration = Path(config.ROOT) / "docs" / (
-        "COPY_TRADE_MARKOUT_DIRECTION_PREREGISTRATION_V2_2026-12-09.md"
+    preregistration = script.PREREGISTRATION
+    assert preregistration.name == (
+        "COPY_TRADE_MARKOUT_DIRECTION_PREREGISTRATION_V3_2026-12-09.md"
     )
     kwargs = {
         "panel_path": panel_path,
@@ -452,13 +590,22 @@ def test_runner_artifact_is_byte_deterministic(tmp_path: Path, script) -> None:
 
     artifact = json.loads(out_a.read_text(encoding="utf-8"))
     assert artifact["schema"] == "copy_trade_direction_v1"
+    assert artifact["registration"] == "v3"
+    assert artifact["v2_reference"] == {"auc": 0.5646}
     assert artifact["verdict"] in {"directional", "not_directional"}
     assert artifact["dataset"]["features"] == list(direction.FEATURES)
+    assert "m0_price" not in artifact["dataset"]["features"]
+    assert artifact["dataset"]["removed_features"] == ["m0_price"]
     assert artifact["dataset"]["dropped_features"] == [
         "price_delta_60s",
         "spread_proxy",
         "maker_share_token_30m",
     ]
-    assert artifact["preregistration"]["sha256"]
+    assert artifact["summary"]["winsor_bounds"] == []
+    assert artifact["summary"]["spearman_median"] is None
+    assert artifact["preregistration"]["sha256"] == hashlib.sha256(
+        preregistration.read_bytes()
+    ).hexdigest()
     note = note_a.read_text(encoding="utf-8")
     assert "markout direction" in note.lower()
+    assert "removed in v3" in note

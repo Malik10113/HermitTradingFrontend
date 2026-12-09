@@ -2,11 +2,16 @@
 """Run the markout direction model and write its artifact.
 
 Implements
-``docs/COPY_TRADE_MARKOUT_DIRECTION_PREREGISTRATION_V2_2026-12-09.md``: among
+``docs/COPY_TRADE_MARKOUT_DIRECTION_PREREGISTRATION_V3_2026-12-09.md``: among
 cohort A taker fills, is the sign of the 30 s markout predictable from pre-fill
 public state?  The runner reads the frozen panel and the cohort membership
 read-only, fits the registered L2 logistic walk-forward, and writes a
 deterministic artifact plus a note rendered from that artifact alone.
+
+v3 removes ``m0_price`` (the markout's own anchor) from the features and makes
+the decile statistic the median, with the top-decile test on a mean winsorised
+using training-fold 1%/99% bounds.  v2's leaked AUC is carried as a documented
+constant reference and is not recomputed.
 
 Research only: no orders, no venue credentials, no fund movement.  The panel is
 never written to.  A result says the sign is predictable in rank, not that
@@ -41,7 +46,7 @@ DEFAULT_MEMBERSHIP = Path(config.FACTORS_DIR) / "walkforward_consistency.json"
 DEFAULT_OUT = Path(config.FACTORS_DIR) / "copy_trade_direction.json"
 DEFAULT_NOTE = Path(config.FACTORS_DIR) / "copy_trade_direction_note.md"
 PREREGISTRATION = (
-    ROOT / "docs" / "COPY_TRADE_MARKOUT_DIRECTION_PREREGISTRATION_V2_2026-12-09.md"
+    ROOT / "docs" / "COPY_TRADE_MARKOUT_DIRECTION_PREREGISTRATION_V3_2026-12-09.md"
 )
 
 SCHEMA = "copy_trade_direction_v1"
@@ -138,16 +143,24 @@ def build_artifact(
 
     limitations = [
         "v1 required `price_delta_60s`, `spread_proxy` and "
-        "`maker_share_token_30m`; the panel has none of them and this v2 "
-        "registration drops them with no proxy. Momentum and liquidity "
+        "`maker_share_token_30m`; the panel has none of them and v2 (kept by "
+        "v3) drops them with no proxy. Momentum and liquidity "
         "context are therefore absent, which weakens the model rather than "
         "biasing the split.",
         "The flow features are that wallet's own signed BUY notional, not the "
         "token-level cohort flow the v1 wording implied; the per-wallet "
         "definition is what a copier can observe about the wallet it follows.",
-        "`m0_price` is the first print after the fill, so it sits at the start "
-        "of the 30 s markout window; it is registered as an input and is not "
-        "the markout outcome, which is the 30 s mark.",
+        "`m0_price` was in v2's feature set although it is the markout's own "
+        "anchor, observed at the start of the 30 s window; v3 removes it, so "
+        "this estimate is not inflated by the outcome. v2's pooled AUC is "
+        "recorded as a leaked reference and is not recomputed.",
+        "Deciles are summarised by their median markout, the v3 headline, "
+        "because the per-row markout is strongly fat-tailed; the mean stays in "
+        "the table for compatibility but the acceptance uses the median.",
+        "Markout is winsorised at the 1st/99th percentile with bounds fitted on "
+        "each fold's training months and applied unchanged to its test month; "
+        "the per-month bounds are in `summary.winsor_bounds`. A test value is "
+        "clipped by the training bounds, never by its own month's quantiles.",
         "Out-of-sample results are the model's own walk-forward folds; cohort "
         "A was selected with hindsight over the same tape, so the wallet set "
         "is not an out-of-sample population even though the monthly split is.",
@@ -166,12 +179,14 @@ def build_artifact(
         "deterministic zero start); no feature selection, hyper-parameter "
         "search, second model or threshold search was run.",
         "The top-decile interval is a 5% stationary block bootstrap over the "
-        "top decile's markout values in pooled chronological order (geometric "
-        "blocks, mean length 20, 2,000 resamples, seed 20261209).",
+        "top decile's winsorised markout values in pooled chronological order "
+        "(geometric blocks, mean length 20, 2,000 resamples, seed 20261209).",
     ]
 
     return {
         "schema": SCHEMA,
+        "registration": direction.REGISTRATION,
+        "v2_reference": {"auc": direction.V2_REFERENCE_AUC},
         "preregistration": {
             "path": _relative(preregistration_path),
             "sha256": _sha256_file(preregistration_path),
@@ -190,6 +205,7 @@ def build_artifact(
                 str(value) for value in dataset["month"].unique().to_list()
             ),
             "features": list(direction.FEATURES),
+            "removed_features": ["m0_price"],
             "dropped_features": [
                 "price_delta_60s",
                 "spread_proxy",
@@ -235,12 +251,17 @@ def render_note(artifact: dict[str, Any]) -> str:
         "## Verdict",
         "",
         f"**{artifact['verdict'].replace('_', ' ')}** — pooled out-of-fold "
-        f"AUC {_fmt(summary['pooled_auc'])}, Spearman "
-        f"{_fmt(summary['spearman'])}, top-decile mean "
-        f"{_fmt(summary['top_decile_mean_bp'])} bp with 95% interval "
-        f"[{_fmt(interval[0])}, {_fmt(interval[1])}] against an overall mean "
-        f"of {_fmt(summary['overall_mean_bp'])} bp over "
+        f"AUC {_fmt(summary['pooled_auc'])}, median Spearman "
+        f"{_fmt(summary['spearman_median'])}, top-decile winsorised mean "
+        f"{_fmt(summary['top_decile_winsor_mean_bp'])} bp with 95% interval "
+        f"[{_fmt(interval[0])}, {_fmt(interval[1])}] against an overall "
+        f"winsorised mean of {_fmt(summary['overall_winsor_mean_bp'])} bp; the "
+        f"top decile's raw median is "
+        f"{_fmt(summary['top_decile_median_bp'])} bp over "
         f"{summary['n']:,} scored rows.",
+        "",
+        f"v2's leaked reference (not recomputed): AUC "
+        f"{_fmt(artifact['v2_reference']['auc'])}.",
         "",
         "## Dataset",
         "",
@@ -250,6 +271,8 @@ def render_note(artifact: dict[str, Any]) -> str:
         f"{dataset['negatives']:,}; months {len(dataset['months'])}",
         f"- features: "
         f"{', '.join('`' + name + '`' for name in dataset['features'])}",
+        f"- removed in v3: "
+        f"{', '.join('`' + name + '`' for name in dataset['removed_features'])}",
         f"- dropped from v1 with no replacement: "
         f"{', '.join('`' + name + '`' for name in dataset['dropped_features'])}",
         "",
@@ -267,14 +290,27 @@ def render_note(artifact: dict[str, Any]) -> str:
         "",
         "## Deciles (lowest score first)",
         "",
-        "| decile | n | mean markout (bp) | hit rate | score lo | score hi |",
-        "|---|---|---|---|---|---|",
+        "| decile | n | median (bp) | mean (bp) | hit rate | score lo | score hi |",
+        "|---|---|---|---|---|---|---|",
     ]
     for cell in summary["deciles"]:
         lines.append(
             f"| {cell['decile']} | {cell['n']:,} | "
+            f"{_fmt(cell['median_markout_bp'])} | "
             f"{_fmt(cell['mean_markout_bp'])} | {_fmt(cell['hit_rate'])} | "
             f"{_fmt(cell['score_lo'])} | {_fmt(cell['score_hi'])} |"
+        )
+    lines += [
+        "",
+        "## Winsorisation (training-fold bounds, applied to the test month)",
+        "",
+        "| test month | lower (bp) | upper (bp) |",
+        "|---|---|---|",
+    ]
+    for cell in summary["winsor_bounds"]:
+        lines.append(
+            f"| {cell['month']} | {_fmt(cell['lower_bp'])} | "
+            f"{_fmt(cell['upper_bp'])} |"
         )
     lines += [
         "",
@@ -341,7 +377,10 @@ def main(argv: list[str] | None = None) -> int:
     summary = artifact["summary"]
     print(
         f"{LABEL}: verdict={artifact['verdict']} "
-        f"auc={summary['pooled_auc']} spearman={summary['spearman']} "
+        f"auc={summary['pooled_auc']} "
+        f"spearman_median={summary['spearman_median']} "
+        f"top_winsor={summary['top_decile_winsor_mean_bp']} "
+        f"overall_winsor={summary['overall_winsor_mean_bp']} "
         f"months={len(summary['monthly'])} n={summary['n']}"
     )
     print(f"{LABEL}: wrote {args.out} and {args.note}")

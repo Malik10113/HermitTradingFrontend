@@ -16,6 +16,25 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-09  Role split, event panel and capture curve
+
+- **Changed:** added `backend/data/copy_trade/roles.py` + `scripts/copy_trade_role_split.py`,
+  `backend/data/copy_trade/panel.py` + `scripts/build_copy_trade_panel.py`, and
+  `backend/data/copy_trade/capture.py` + `scripts/copy_trade_capture.py`, each with tests, plus two
+  pre-registrations written before the runs. Results:
+  `docs/COPY_TRADE_ROLE_CAPTURE_RESULTS_2026-12-09.md`. Also fixed two fetcher resume boundaries
+  (activity→snapshots and snapshot date→date) so a retry no longer replays finished pages.
+- **Why:** the role gate decides whether the copy programme is about taker or maker fills; the
+  panel is the shared asset for delay, capture and anticipation work; the capture curve prices the
+  delay for the first time.
+- **Measured:** cohort A, 634,291 fills — taker markout at 30 s **+41.63 bp** [+24.97, +59.57],
+  maker **−5.00 bp** [−14.82, +4.83]; verdict **taker**. Capture at 30 s: 5 s delay **0.358**
+  [0.091, 0.534], 15 s **0.332** [0.186, 0.472]; no non-zero delay passes the pre-registered
+  "half survives" rule. Panel: 1,361,013 rows, 44 columns, 11.85 s.
+- **Notes:** the capture pre-registration's `d = 0` row is degenerate (ratio 1 by construction) —
+  recorded as a registration defect, not repaired post hoc. The maker branch is not built: the
+  cohort's maker fills show no measurable markout. Nothing position-based was used.
+
 ## 2026-12-08  Copy-trade exit boundary, net-exposure trigger and simulation performance
 
 - **Changed:** stored the external code review

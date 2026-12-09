@@ -92,3 +92,43 @@ gate for anything position-based.
 - Anything position-based (exposure signals, PnL-based selection, inventory-aware sizing) still
   waits on the reconciliation, and will be labelled as ledger-dependent even if the residual is
   large, per the owner's instruction.
+
+## 6. Anticipation — fills are predictable in time, not in direction
+
+Pre-registrations: `docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_2026-12-09.md` (run) and
+`docs/COPY_TRADE_MARKOUT_DIRECTION_PREREGISTRATION_V2_2026-12-09.md` (run; v1 superseded before any
+result because it named three panel columns that do not exist).
+
+**Timing.** Cohort A taker fills are predictable five seconds ahead from pre-fill state: pooled
+out-of-fold **AUC 0.9297**, Brier skill 0.4665, **6/6** months with AUC ≥ 0.55, top-decile lift
+4.22. Verdict: **predictable**. Caveat, and it is the important one: the strongest features are the
+wallet's own trailing activity (`trail_flow_*`, `fills_60s`, `secs_since_cohort_fill`), so the model
+is largely detecting that *these wallets trade in bursts*. It says "a fill is imminent on this
+token", not "this fill will move the price".
+
+**Direction.** The sign of the 30 s markout is **not** predictable: pooled AUC 0.5646, Spearman
+between decile index and decile mean **−0.82**, top-decile mean 133 bp against an overall 618 bp.
+Verdict: **not directional**.
+
+Two defects in that measurement must be read with it, both recorded rather than repaired:
+
+1. **The registered feature set includes `m0_price`**, which is the first print *after* the fill and
+   the anchor the markout is measured from. That is a leak; the 0.56 AUC is therefore an upper bound
+   on predictability, and the true value is lower.
+2. **The registered statistic is a mean of an extremely fat-tailed distribution** (per-row markout
+   ranges from −215,000 bp to +990,000 bp on fills priced at 0.001–0.01). A mean-based decile table
+   is dominated by the tail, which is why the deciles invert while the per-month AUC stays 0.57–0.60.
+   Any future registration must winsorise or use medians.
+
+## 7. What the day establishes
+
+- The cohort's information is in its **taker** fills (11% of fills, +41.6 bp at 30 s); its maker
+  fills carry nothing measurable, so a passive-entry copy is not supported and the maker economics
+  model was not built.
+- A five-second copy keeps **about a third** of the 30 s move (0.358 [0.091, 0.534]); fifteen
+  seconds keeps 0.332 [0.186, 0.472]. No non-zero delay passes the pre-registered "half survives"
+  rule.
+- Timing is predictable (bursts), **direction is not** — so the copy programme now has a measured
+  reason to be pessimistic that is stronger than the earlier negative grid results: you can tell
+  when to act, but not which way, and two thirds of the move is gone by the time you can.
+- Nothing position-based, nothing PnL-selected, no new delay/stop/sizing grid.

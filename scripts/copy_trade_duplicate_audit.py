@@ -10,7 +10,8 @@ forward markouts from the event panel so the two cohorts can be compared.
 The one-position-per-token rule is not changed and no engine function is
 re-implemented: with ``--from-feasibility`` the runner calls the feasibility
 loader/finaliser and ``model.simulate_fills`` for the fill decisions and the
-counters, then hands both to :func:`backend.data.copy_trade.duplicate_audit.classify_signals`.
+counters, recovers the exact signal row behind every trade, then hands both to
+:func:`backend.data.copy_trade.duplicate_audit.classify_signals`.
 
 Research only: no orders, no venue credentials, no profitability claim.
 
@@ -148,62 +149,83 @@ def _trade_ticket(trade: dict[str, Any]) -> tuple[str, int, int, str]:
 
 
 def annotate_engine_fills(
-    signals: pl.DataFrame, trades: list[dict[str, Any]]
+    signals: pl.DataFrame,
+    trades: list[dict[str, Any]],
+    *,
+    fill_rows: dict[int, dict[str, Any]] | None = None,
 ) -> pl.DataFrame:
     """Attach the engine's fill decision and fill values to the signal frame.
 
-    Signals are matched to trades on ``(wallet, token_id, timestamp,
-    decision_month)`` in engine order.  The engine fills a key at most once, so
-    a ticket can be consumed at most once.  When several signals share a ticket,
-    the earliest in signal order is attributed the fill; the number of such ties
-    is reported as ``count_fill_ticket_ties`` and recorded in the artifact.
+    ``fill_rows`` is the exact map from signal row index to the engine trade that
+    row produced (see :func:`simulate_with_fill_rows`).  It is the only exact
+    answer when a ticket is shared by several signals: the engine may miss or
+    cap the first row of a tie and fill a later one, so matching trades to
+    tickets and crediting the earliest row would move ``seen`` two rows too
+    early.  Without ``fill_rows`` the function falls back to ticket matching in
+    frame order and raises if a fill ticket is tied, rather than guess.
     """
 
     frame = signals.with_row_index("_signal_row")
-    ordered = frame.sort(list(duplicate_audit.SIGNAL_SORT_KEYS), maintain_order=True)
-    remaining: Counter[tuple[str, int, int, str]] = Counter(
-        _trade_ticket(trade) for trade in trades
-    )
-    values = {_trade_ticket(trade): trade for trade in trades}
-    filled: dict[int, bool] = {}
-    for row in ordered.iter_rows(named=True):
-        key = _signal_ticket(row)
-        if remaining[key] > 0:
-            remaining[key] -= 1
-            filled[int(row["_signal_row"])] = True
-        else:
-            filled[int(row["_signal_row"])] = False
-    leftovers = sum(remaining.values())
-    if leftovers:
-        raise ValueError(
-            f"{leftovers} engine fills could not be attributed to a signal row"
-        )
-
-    # Fill price/shares/notional only exist for filled rows; skipped rows keep
-    # the signal's own price and notional and a null share count.
     row_keys = [int(row) for row in frame["_signal_row"].to_list()]
-    tickets_by_row = {
-        int(row["_signal_row"]): _signal_ticket(row)
-        for row in frame.iter_rows(named=True)
-    }
-    exec_price: list[float | None] = []
-    shares: list[float | None] = []
-    cost_usd: list[float | None] = []
-    for index in row_keys:
-        if filled.get(index):
-            trade = values[tickets_by_row[index]]
-            exec_price.append(float(trade["raw_entry"]))
-            shares.append(float(trade["shares"]))
-            cost_usd.append(float(trade["entry_cost_usd"]))
-        else:
-            exec_price.append(None)
-            shares.append(None)
-            cost_usd.append(None)
+    if fill_rows is not None:
+        n_rows = frame.height
+        filled = [False] * n_rows
+        exec_price: list[float | None] = [None] * n_rows
+        shares: list[float | None] = [None] * n_rows
+        cost_usd: list[float | None] = [None] * n_rows
+        for index, trade in fill_rows.items():
+            if not 0 <= index < n_rows:
+                raise ValueError(f"engine fill row {index} is outside the signal frame")
+            filled[index] = True
+            exec_price[index] = float(trade["raw_entry"])
+            shares[index] = float(trade["shares"])
+            cost_usd[index] = float(trade["entry_cost_usd"])
+    else:
+        remaining: Counter[tuple[str, int, int, str]] = Counter(
+            _trade_ticket(trade) for trade in trades
+        )
+        values = {_trade_ticket(trade): trade for trade in trades}
+        ticket_counts = Counter(
+            _signal_ticket(row) for row in frame.iter_rows(named=True)
+        )
+        for trade in trades:
+            if ticket_counts[_trade_ticket(trade)] > 1:
+                raise ValueError(
+                    "an engine fill ticket is shared by several signals; pass "
+                    "fill_rows from simulate_with_fill_rows instead of guessing"
+                )
+        tickets_by_row = {
+            int(row["_signal_row"]): _signal_ticket(row)
+            for row in frame.iter_rows(named=True)
+        }
+        filled = []
+        exec_price = []
+        shares = []
+        cost_usd = []
+        for index in row_keys:
+            key = tickets_by_row[index]
+            if remaining[key] > 0:
+                remaining[key] -= 1
+                trade = values[key]
+                filled.append(True)
+                exec_price.append(float(trade["raw_entry"]))
+                shares.append(float(trade["shares"]))
+                cost_usd.append(float(trade["entry_cost_usd"]))
+            else:
+                filled.append(False)
+                exec_price.append(None)
+                shares.append(None)
+                cost_usd.append(None)
+        leftovers = sum(remaining.values())
+        if leftovers:
+            raise ValueError(
+                f"{leftovers} engine fills could not be attributed to a signal row"
+            )
 
     annotations = pl.DataFrame(
         {
             "_signal_row": row_keys,
-            "filled": [filled[index] for index in row_keys],
+            "filled": filled,
             "exec_price": exec_price,
             "shares": shares,
             "cost_usd": cost_usd,
@@ -215,6 +237,63 @@ def annotate_engine_fills(
         },
     )
     return frame.join(annotations, on="_signal_row", how="left").drop("_signal_row")
+
+
+#: Separator used to tag a signal row inside ``token_symbol`` for one engine run.
+#: ``YES``/``NO`` never contain it, and the engine copies the field verbatim onto
+#: each trade while never using it in a fill decision.
+_ROW_TAG_SEPARATOR = "\x1f"
+
+
+def simulate_with_fill_rows(
+    signals: pl.DataFrame,
+    *,
+    prints: Any,
+    sells: Any,
+    delay: int | None,
+) -> tuple[list[dict[str, Any]], dict[str, int], dict[int, dict[str, Any]]]:
+    """Run ``model.simulate_fills`` and recover the exact filling signal row.
+
+    The engine appends ``seen`` at the signal that actually filled, so the audit
+    must know *which* signal a trade came from even when several signals share a
+    ticket.  The engine carries ``token_symbol`` onto every trade and never reads
+    it during a fill decision, so each row is temporarily tagged with its index;
+    the tag is removed from the trade before it is returned.  One engine pass
+    yields the trades, the counters and the exact row map: no print walk is
+    re-implemented and no fill order is assumed.
+    """
+
+    if signals.height == 0:
+        return [], {}, {}
+    tags = [
+        f"{index}{_ROW_TAG_SEPARATOR}{symbol}"
+        for index, symbol in enumerate(signals["token_symbol"].to_list())
+    ]
+    tagged = signals.with_columns(
+        pl.Series("token_symbol", tags, dtype=pl.String)
+    )
+    trades = model.simulate_fills(
+        tagged,
+        prints=prints,
+        sells=sells,
+        delay=delay,
+    )
+    counters = (
+        trades.pop()["__counters__"]
+        if trades and "__counters__" in trades[-1]
+        else {}
+    )
+    fill_rows: dict[int, dict[str, Any]] = {}
+    for trade in trades:
+        tagged_symbol = str(trade["token_symbol"])
+        index_text, separator, symbol = tagged_symbol.partition(_ROW_TAG_SEPARATOR)
+        if not separator:
+            raise ValueError(
+                "an engine trade lost its signal-row tag; cannot attribute the fill"
+            )
+        trade["token_symbol"] = symbol
+        fill_rows[int(index_text)] = trade
+    return trades, counters, fill_rows
 
 
 def count_fill_ticket_ties(
@@ -237,18 +316,13 @@ def replay_from_feasibility(
     signals = model.build_cohort_b_signals(buys)
     cohort_sells = sells.filter(pl.col("wallet").is_in(wallets)) if sells.height else sells
     prints = model.PrintIndex(buys)
-    trades = model.simulate_fills(
+    trades, counters, fill_rows = simulate_with_fill_rows(
         signals,
         prints=prints,
         sells=model.SellIndex(cohort_sells),
         delay=delay,
     )
-    counters = (
-        trades.pop()["__counters__"]
-        if trades and "__counters__" in trades[-1]
-        else {}
-    )
-    annotated = annotate_engine_fills(signals, trades)
+    annotated = annotate_engine_fills(signals, trades, fill_rows=fill_rows)
     # Each key fills at most once, so the trade's exit stamp is the position's
     # end time; an unresolved position is held to its settlement stamp.
     exit_by_key = {
@@ -313,9 +387,10 @@ def build_artifact(
     limitations = list(LIMITATIONS)
     if fill_ticket_ties:
         limitations.append(
-            f"{fill_ticket_ties} engine fills matched more than one signal row on "
-            "(wallet, token_id, timestamp, decision_month); the earliest signal "
-            "in engine order is attributed the fill."
+            f"{fill_ticket_ties} engine fills shared their "
+            "(wallet, token_id, timestamp, decision_month) ticket with more than "
+            "one signal row; the filling row is recovered from the engine run, "
+            "not assumed from ticket order."
         )
     if exit_map_source == "absent":
         limitations.append(

@@ -444,9 +444,7 @@ def _event(
     }
 
 
-def _engine_run(
-    rows: list[dict[str, Any]], *, delay: int | None = 0
-) -> tuple[pl.DataFrame, list[dict[str, Any]], dict[str, int]]:
+def _build_buys(rows: list[dict[str, Any]]) -> pl.DataFrame:
     frame = pl.DataFrame(
         rows,
         schema={
@@ -463,9 +461,13 @@ def _engine_run(
             "resolved_ts": pl.Int64,
         },
     )
-    buys = model.add_token_ids(
-        model.prepare_events(frame), condition_ids=[CONDITION]
-    )
+    return model.add_token_ids(model.prepare_events(frame), condition_ids=[CONDITION])
+
+
+def _engine_run(
+    rows: list[dict[str, Any]], *, delay: int | None = 0
+) -> tuple[pl.DataFrame, list[dict[str, Any]], dict[str, int]]:
+    buys = _build_buys(rows)
     signals = model.build_cohort_b_signals(buys)
     result = model.simulate_fills(
         signals,
@@ -508,6 +510,48 @@ def test_engine_parity_on_a_tiny_print_set(script) -> None:
     assert filled["cost_usd"].to_list() == pytest.approx(
         [trades[0]["entry_cost_usd"]]
     )
+
+
+def test_ticket_tie_recovers_the_exact_filling_row(script) -> None:
+    """A capped first row of a tie must not be credited with the later fill.
+
+    The two leading events share ``(wallet, token_id, timestamp,
+    decision_month)``; the first costs under a cent of stake, so the engine
+    skips it below the minimum target and fills the second.  Crediting the
+    first row (ticket matching) adds ``seen`` one row early and over-counts the
+    later duplicate, which is the 2-signal real-cohort mismatch.
+    """
+
+    signal_ts = 1_747_000_000
+    rows = [
+        _event(wallet=WALLET, timestamp=signal_ts, cost=0.10),
+        _event(wallet=WALLET, timestamp=signal_ts, cost=1_000.0),
+        _event(wallet=OTHER, timestamp=signal_ts + 1, cost=2_000.0),
+        _event(wallet=WALLET, timestamp=signal_ts + 60, cost=1_000.0),
+    ]
+    buys = _build_buys(rows)
+    signals = model.build_cohort_b_signals(buys)
+    assert signals.height == 3
+    trades, counters, fill_rows = script.simulate_with_fill_rows(
+        signals,
+        prints=model.PrintIndex(buys),
+        sells=model.SellIndex(pl.DataFrame(schema=buys.schema)),
+        delay=0,
+    )
+    assert counters["filled"] == 1
+    assert counters["duplicate_position"] == 1
+    assert counters["below_minimum"] == 1
+    # The second tie row filled, not the first.
+    assert list(fill_rows) == [1]
+
+    annotated = script.annotate_engine_fills(signals, trades, fill_rows=fill_rows)
+    audit = duplicate_audit.classify_signals(annotated, engine_counters=counters)
+    assert audit.filter(pl.col("outcome") == "filled_first").height == 1
+    assert audit.filter(pl.col("outcome") == "skipped_duplicate").height == 1
+
+    # Ticket-only attribution is refused for a tied fill: never silently off by one.
+    with pytest.raises(ValueError, match="shared by several signals"):
+        script.annotate_engine_fills(signals, trades)
 
 
 def test_first_per_key_assumption_is_loud_when_it_is_wrong(script) -> None:

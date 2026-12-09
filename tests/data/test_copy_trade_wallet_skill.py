@@ -1,4 +1,4 @@
-"""Offline tests for wallet-level markout persistence.
+"""Offline tests for wallet-level markout persistence (v2, 300 s).
 
 Hand-built frames and ``tmp_path`` fixtures only: no real tape, no ``var/``
 access, no network, no wall clock.
@@ -49,13 +49,13 @@ def _fill(
         "timestamp": timestamp,
         "role": role,
         "cost_usd": cost,
-        "markout_bp_30s": markout,
+        "markout_bp_300s": markout,
         "league": "epl",
     }
 
 
 def _panel(rows: list[dict[str, object]]) -> pl.DataFrame:
-    return pl.DataFrame(rows, schema_overrides={"markout_bp_30s": pl.Float64})
+    return pl.DataFrame(rows, schema_overrides={"markout_bp_300s": pl.Float64})
 
 
 def _with_min(monkeypatch, minimum: int) -> None:
@@ -143,8 +143,10 @@ def test_causality_later_fill_does_not_change_earlier_row(monkeypatch):
 def test_same_timestamp_rows_do_not_see_each_other(monkeypatch):
     _with_min(monkeypatch, 1)
     frame = _panel([_fill(5, 100.0), _fill(5, 200.0), _fill(6, 0.0)])
-    scored = wallet_skill.trailing_score(frame).sort(["timestamp", "markout_bp_30s"])
-    by_mark = {row["markout_bp_30s"]: row for row in scored.to_dicts()}
+    scored = wallet_skill.trailing_score(frame).sort(
+        ["timestamp", "markout_bp_300s"]
+    )
+    by_mark = {row["markout_bp_300s"]: row for row in scored.to_dicts()}
     assert by_mark[100.0]["prior_fills"] == 0
     assert by_mark[200.0]["prior_fills"] == 0
     assert by_mark[0.0]["prior_fills"] == 2
@@ -192,12 +194,25 @@ def test_empty_frame_keeps_columns():
             "wallet": pl.String,
             "timestamp": pl.Int64,
             "cost_usd": pl.Float64,
-            "markout_bp_30s": pl.Float64,
+            "markout_bp_300s": pl.Float64,
         }
     )
     scored = wallet_skill.trailing_score(empty)
     assert scored.height == 0
     assert {"trailing_score", "prior_fills"} <= set(scored.columns)
+
+
+def test_v2_requires_the_300s_markout_column():
+    frame = pl.DataFrame(
+        {
+            "wallet": ["0xa"],
+            "timestamp": [0],
+            "cost_usd": [1.0],
+            "markout_bp_30s": [10.0],
+        }
+    )
+    with pytest.raises(ValueError, match="markout_bp_300s"):
+        wallet_skill.trailing_score(frame)
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +226,7 @@ def _scored(rows: list[tuple[float, float, str, int]]) -> pl.DataFrame:
             "wallet": [row[2] for row in rows],
             "timestamp": [row[3] for row in rows],
             "trailing_score": [row[0] for row in rows],
-            "markout_bp_30s": [row[1] for row in rows],
+            "markout_bp_300s": [row[1] for row in rows],
         }
     )
 
@@ -246,7 +261,7 @@ def test_null_scores_are_dropped():
                     "wallet": ["0xb"],
                     "timestamp": [0],
                     "trailing_score": pl.Series([None], dtype=pl.Float64),
-                    "markout_bp_30s": [5.0],
+                    "markout_bp_300s": [5.0],
                 }
             ),
         ]
@@ -264,12 +279,49 @@ def test_median_survives_skew_but_winsorised_mean_does_not():
     assert cell["median_markout_bp"] == 0.0
     assert cell["winsorised_mean_markout_bp"] < 50_000.0
     assert cell["hit_rate"] == pytest.approx(0.01)
+    # The single non-zero fill is a mover and it is positive.
+    assert cell["hit_rate_movers"] == pytest.approx(1.0)
+
+
+def test_winsorised_mean_can_flip_sign_against_the_median():
+    # 51 * +1, 48 * 0 and one -1,000,000: the median is +1 but the
+    # winsorised mean is negative, so the headline and the reference disagree.
+    rows = [(1.0, 0.0, f"0x{index:03d}", index) for index in range(48)]
+    rows += [(1.0, 1.0, f"0x1{index:03d}", 100 + index) for index in range(51)]
+    rows.append((1.0, -1_000_000.0, "0x999", 999))
+    table = wallet_skill.decile_table(_scored(rows), bins=1)
+    cell = table[0]
+    assert cell["median_markout_bp"] == pytest.approx(1.0)
+    assert cell["winsorised_mean_markout_bp"] < 0.0
 
 
 def test_hit_rate_counts_strictly_positive():
     rows = [(-1.0, -5.0, "0xa", 0), (0.0, 0.0, "0xa", 1), (1.0, 7.0, "0xa", 2)]
     table = wallet_skill.decile_table(_scored(rows), bins=1)
     assert table[0]["hit_rate"] == pytest.approx(1 / 3)
+    assert table[0]["hit_rate_movers"] == pytest.approx(1 / 2)
+
+
+def test_hit_rate_movers_ignores_zeros():
+    # Two positive movers, one negative mover, three zeros: the share of
+    # non-zero markouts that are positive is 2/3, not 2/6.
+    rows = [
+        (-3.0, -5.0, "0xa", 0),
+        (-2.0, 7.0, "0xa", 1),
+        (-1.0, 3.0, "0xa", 2),
+        (0.0, 0.0, "0xa", 3),
+        (1.0, 0.0, "0xa", 4),
+        (2.0, 0.0, "0xa", 5),
+    ]
+    cell = wallet_skill.decile_table(_scored(rows), bins=1)[0]
+    assert cell["hit_rate"] == pytest.approx(2 / 6)
+    assert cell["hit_rate_movers"] == pytest.approx(2 / 3)
+
+
+def test_hit_rate_movers_is_null_when_every_markout_is_zero():
+    rows = [(float(index), 0.0, "0xa", index) for index in range(10)]
+    cell = wallet_skill.decile_table(_scored(rows), bins=1)[0]
+    assert cell["hit_rate_movers"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -277,37 +329,94 @@ def test_hit_rate_counts_strictly_positive():
 # ---------------------------------------------------------------------------
 
 
-def test_verdict_persistent():
+def _summary(**overrides) -> dict:
     summary = {
+        "zero_share": 0.41,
         "spearman": 0.9,
-        "top_minus_bottom": {"median_bp": 12.0, "ci": [4.0, 20.0]},
+        "top_minus_bottom": {
+            "winsorised_mean_bp": 12.0,
+            "median_bp": 3.0,
+            "ci": [4.0, 20.0],
+        },
+        "hit_rate_movers": [
+            0.30,
+            0.32,
+            0.35,
+            0.38,
+            0.40,
+            0.43,
+            0.46,
+            0.49,
+            0.52,
+            0.55,
+        ],
     }
-    assert wallet_skill.verdict(summary) == "persistent"
+    summary.update(overrides)
+    return summary
+
+
+def test_verdict_persistent():
+    assert wallet_skill.verdict(_summary()) == "persistent"
+
+
+def test_verdict_allows_equal_hit_rates_but_not_a_drop():
+    flat = [0.4] * 10
+    assert wallet_skill.verdict(_summary(hit_rate_movers=flat)) == "persistent"
+    dropped = [0.4] * 9 + [0.39]
+    assert wallet_skill.verdict(_summary(hit_rate_movers=dropped)) == "not_persistent"
 
 
 def test_verdict_flat_is_not_persistent():
-    summary = {
-        "spearman": 0.1,
-        "top_minus_bottom": {"median_bp": 0.5, "ci": [-2.0, 3.0]},
-    }
+    summary = _summary(
+        spearman=0.1,
+        top_minus_bottom={
+            "winsorised_mean_bp": 0.5,
+            "median_bp": 0.5,
+            "ci": [-2.0, 3.0],
+        },
+    )
     assert wallet_skill.verdict(summary) == "not_persistent"
 
 
 def test_verdict_interval_including_zero_fails():
-    summary = {
-        "spearman": 0.95,
-        "top_minus_bottom": {"median_bp": 3.0, "ci": [-0.5, 6.0]},
-    }
+    summary = _summary(
+        top_minus_bottom={
+            "winsorised_mean_bp": 3.0,
+            "median_bp": 3.0,
+            "ci": [-0.5, 6.0],
+        }
+    )
     assert wallet_skill.verdict(summary) == "not_persistent"
 
 
 def test_verdict_missing_interval_fails():
     assert (
         wallet_skill.verdict(
-            {"spearman": 0.9, "top_minus_bottom": {"median_bp": 5.0, "ci": None}}
+            _summary(
+                top_minus_bottom={
+                    "winsorised_mean_bp": 5.0,
+                    "median_bp": 5.0,
+                    "ci": None,
+                }
+            )
         )
         == "not_persistent"
     )
+
+
+def test_verdict_missing_mover_hit_rate_fails():
+    summary = _summary()
+    del summary["hit_rate_movers"]
+    assert wallet_skill.verdict(summary) == "not_persistent"
+
+
+def test_verdict_metric_unusable_above_sixty_percent_zeros():
+    summary = _summary(zero_share=0.65)
+    assert wallet_skill.verdict(summary) == "metric_unusable"
+
+
+def test_verdict_sixty_percent_zeros_is_still_usable():
+    assert wallet_skill.verdict(_summary(zero_share=0.60)) == "persistent"
 
 
 def test_bootstrap_interval_detects_separated_sides():
@@ -379,24 +488,76 @@ def test_runner_writes_deterministic_artifact(script, tmp_path):
     assert script.main(argv + ["--out", str(out_b)]) == 0
     assert out_a.read_bytes() == out_b.read_bytes()
     artifact = json.loads(out_a.read_text(encoding="utf-8"))
-    assert artifact["schema"] == "copy_trade_wallet_skill_v1"
+    assert artifact["schema"] == "copy_trade_wallet_skill_v2"
+    assert artifact["registration"] == "v2"
     assert set(artifact) >= {
         "schema",
+        "registration",
         "preregistration",
         "panel",
         "universe",
+        "zero_share",
         "deciles",
         "monthly",
         "spearman",
+        "hit_rate_movers",
         "top_minus_bottom",
         "verdict",
         "limitations",
     }
     assert artifact["universe"]["scoreable_fills"] > 0
+    assert artifact["zero_share"] == 0.0
     assert artifact["verdict"] in {"persistent", "not_persistent"}
+    assert set(artifact["deciles"][0]) >= {
+        "winsorised_mean_markout_bp",
+        "median_markout_bp",
+        "hit_rate_movers",
+    }
+    assert set(artifact["top_minus_bottom"]) >= {
+        "winsorised_mean_bp",
+        "median_bp",
+        "ci",
+    }
     text = note.read_text(encoding="utf-8")
     assert artifact["verdict"] in text
     assert "| 1 |" in text
+    assert "winsorised mean" in text
+
+
+def test_runner_zero_inflated_is_metric_unusable(script, tmp_path):
+    wallet = "0x" + "22" * 20
+    rows = [
+        _fill(1_700_000_000 + index * 60, 0.0, wallet=wallet)
+        for index in range(60)
+    ]
+    panel_path = tmp_path / "panel.parquet"
+    _panel(rows).write_parquet(panel_path)
+    membership_path = tmp_path / "membership.json"
+    membership_path.write_text(
+        json.dumps({"memberships": {"v": {"2025-01": [wallet]}}}),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out.json"
+    note = tmp_path / "note.md"
+    assert (
+        script.main(
+            [
+                "--panel",
+                str(panel_path),
+                "--membership",
+                str(membership_path),
+                "--out",
+                str(out),
+                "--note",
+                str(note),
+            ]
+        )
+        == 0
+    )
+    artifact = json.loads(out.read_text(encoding="utf-8"))
+    assert artifact["zero_share"] == 1.0
+    assert artifact["verdict"] == "metric_unusable"
+    assert "metric_unusable" in note.read_text(encoding="utf-8")
 
 
 def test_runner_missing_panel_exits_two(script, tmp_path, capsys):

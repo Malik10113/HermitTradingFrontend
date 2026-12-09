@@ -204,3 +204,24 @@ Live state after the fix: four workers, zero failed wallets, ~50 requests/min ac
 snapshots (API latency, not the limiter, sets this), 75 of 304 wallets complete. Remaining work is
 concentrated in ~30 wallets; the projection is **≈10–12 hours** unattended, with per-wallet cursors
 so any interruption resumes rather than restarts.
+
+## 11. Wallet-level skill does not persist at 300 s
+
+Two pre-registered attempts, because the first tested the metric rather than the hypothesis.
+
+- **v1 (30 s, median deciles):** `not_persistent` — but mechanically. 64.8% of 30 s markouts are
+  exactly 0 bp (81.4% at 5 s, 41.4% at 300 s), so every decile median was 0 and the rank correlation
+  was undefined. Recorded as a registration defect.
+- **v2 (300 s, winsorised mean + hit-rate-among-movers, fixed before fitting):** **not persistent**.
+  Spearman between decile and winsorised mean **0.176**, top-minus-bottom **351.8 bp**
+  [−22.8, 684.4], zero share 0.411 (so the metric is usable), 112,170 scoreable fills.
+
+The trailing score is strictly causal (prior 30 days, ≥ 20 prior fills, ±5,000 bp clip), so this is
+not a leakage artefact. On this cohort's taker fills, a wallet's recent markout does not predict its
+next fills' markout at a five-minute horizon.
+
+That is a genuine contrast with the Kalshi and Hyperliquid persistence results, and the honest
+reading is not "those studies are wrong" but that the setting differs: their score is a multi-day
+notional-weighted wallet score on all markets, while this is a football cohort already selected for
+activity, measured per fill at 300 s. It does close the wallet-selection route *on this data*: there
+is no trailing-markout signal to rank wallets by.

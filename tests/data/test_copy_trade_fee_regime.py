@@ -14,6 +14,7 @@ from backend.data.copy_trade.fee_regime import (
     FeeRegime,
     historical_regime,
     historical_sports_rate,
+    league_category,
     maker_rebate_share,
     maker_rebate_usd,
     regime_by_id,
@@ -135,6 +136,42 @@ def test_historical_sports_rate_boundaries(
 def test_historical_serie_a_matches_case_insensitively() -> None:
     assert historical_sports_rate(_utc(2026, 3, 1), "SERIE A") == pytest.approx(0.03)
     assert historical_sports_rate(_utc(2026, 3, 1), "serie a") == pytest.approx(0.03)
+
+
+@pytest.mark.parametrize(
+    ("league", "expected"),
+    [
+        ("ita1", "serie_a"),
+        ("ITA1", "serie_a"),
+        ("seriea", "serie_a"),
+        ("Serie A", "serie_a"),
+        ("serie_a", "serie_a"),
+        ("ncaab", "ncaab"),
+        ("NCAAB", "ncaab"),
+        ("epl", None),
+        ("fl1", None),
+        (None, None),
+        ("", None),
+    ],
+)
+def test_league_category_resolves_artifact_codes(
+    league: str | None, expected: str | None
+) -> None:
+    assert league_category(league) == expected
+
+
+@pytest.mark.parametrize("league", ["ita1", "seriea", "ncaab"])
+def test_league_codes_use_the_february_eighteenth_exception(league: str) -> None:
+    assert historical_sports_rate(_utc(2026, 2, 18), league) == pytest.approx(0.03)
+    assert historical_sports_rate(
+        datetime(2026, 2, 17, 23, 59, 59, tzinfo=UTC), league
+    ) == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("league", ["epl", "lal", "bun", "fl1"])
+def test_real_tape_codes_are_not_an_exception(league: str) -> None:
+    assert historical_sports_rate(_utc(2026, 3, 1), league) == pytest.approx(0.0)
+    assert historical_sports_rate(_utc(2026, 3, 30), league) == pytest.approx(0.03)
 
 
 def test_serie_a_moves_to_five_percent_on_july_tenth() -> None:

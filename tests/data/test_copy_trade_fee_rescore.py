@@ -234,6 +234,50 @@ def test_invalid_exit_price_is_null_and_flagged() -> None:
     assert row["fee_status"] == "exit_unpriced"
 
 
+def test_gross_regime_keeps_a_stored_net_when_exit_price_is_out_of_range() -> None:
+    # 0.50 + 50.02 / 100 = 1.0002, outside the probability range.  A zero-rate
+    # regime is fee-free by definition, so it must not null the row.
+    trades = _frame(
+        [
+            _trade(
+                exit_kind="wallet_sell",
+                shares_sold=100.0,
+                shares_settled=0.0,
+                wallet_leg_gross_usd=50.02,
+            )
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "gross")
+    row = scored.row(0, named=True)
+    assert row["fees_usd"] == 0.0
+    assert row["fee_status"] == "priced"
+    assert row["net_pnl_after_fees_usd"] == pytest.approx(10.0)
+
+    costed = fee_rescore.rescore_trades(trades, "cost_5pct").row(0, named=True)
+    assert costed["fees_usd"] is None
+    assert costed["fee_status"] == "exit_unpriced"
+
+
+def test_row_level_net_identity() -> None:
+    trades = _frame([_trade(gross_pnl_usd=10.5, net_pnl_excl_fees_usd=9.25)], TRADE_SCHEMA)
+    row = fee_rescore.rescore_trades(trades, "cost_5pct").row(0, named=True)
+    assert row["slippage_cost_usd"] == pytest.approx(1.25)
+    assert row["gross_pnl_usd"] - row["slippage_cost_usd"] == pytest.approx(
+        row["net_pnl_excl_fees_usd"]
+    )
+    assert row["net_pnl_after_fees_usd"] == row["net_pnl_excl_fees_usd"] - row["fees_usd"]
+
+
+def test_maker_rebate_is_refused_by_the_rescore() -> None:
+    trades = _frame([_trade()], TRADE_SCHEMA)
+    panel = _frame([_panel_row()], PANEL_SCHEMA)
+    with pytest.raises(ValueError, match="maker_rebate"):
+        fee_rescore.rescore_trades(trades, "maker_rebate")
+    with pytest.raises(ValueError, match="maker_rebate"):
+        fee_rescore.rescore_panel(panel, "maker_rebate")
+
+
 def test_unresolved_exit_charges_entry_only() -> None:
     trades = _frame(
         [
@@ -307,7 +351,109 @@ def test_historical_missing_timestamp_is_unpriced() -> None:
     assert row["fees_usd"] is None
 
 
+@pytest.mark.parametrize("league", ["ita1", "seriea", "Serie A", "ncaab", "NCAAB"])
+def test_exception_league_codes_charge_from_2026_02_18(league: str) -> None:
+    trades = _frame(
+        [
+            _trade(entry_ts=datetime(2026, 2, 18, 0, 0, tzinfo=UTC), league=league),
+            _trade(
+                entry_ts=datetime(2026, 2, 17, 23, 59, 59, tzinfo=UTC),
+                league=league,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    rates = fee_rescore.rescore_trades(trades, "historical")["fee_rate"].to_list()
+    assert rates == [pytest.approx(0.03), pytest.approx(0.0)]
+
+
+@pytest.mark.parametrize("league", ["epl", "lal", "bun", "fl1"])
+def test_real_tape_codes_follow_the_all_sports_schedule(league: str) -> None:
+    # These four codes are the ones the landed artifacts actually carry.
+    trades = _frame(
+        [
+            _trade(entry_ts=datetime(2026, 3, 1, tzinfo=UTC), league=league),
+            _trade(entry_ts=datetime(2026, 3, 30, 0, 0, tzinfo=UTC), league=league),
+        ],
+        TRADE_SCHEMA,
+    )
+    rates = fee_rescore.rescore_trades(trades, "historical")["fee_rate"].to_list()
+    assert rates == [pytest.approx(0.0), pytest.approx(0.03)]
+
+
+def test_historical_resolves_each_row_not_the_frame() -> None:
+    trades = _frame(
+        [
+            _trade(entry_ts=datetime(2026, 2, 18, 0, 0, tzinfo=UTC), league="ita1"),
+            _trade(entry_ts=datetime(2026, 7, 10, 0, 0, tzinfo=UTC), league="epl"),
+        ],
+        TRADE_SCHEMA,
+    )
+    rates = fee_rescore.rescore_trades(trades, "historical")["fee_rate"].to_list()
+    assert rates == [pytest.approx(0.03), pytest.approx(0.05)]
+
+
+def test_historical_panel_resolves_each_row_date() -> None:
+    panel = _frame(
+        [
+            _panel_row(timestamp=datetime(2026, 2, 18, tzinfo=UTC), league="ncaab"),
+            _panel_row(timestamp=datetime(2026, 7, 10, tzinfo=UTC), league="epl"),
+        ],
+        PANEL_SCHEMA,
+    )
+    rates = fee_rescore.rescore_panel(panel, "historical")["fee_rate"].to_list()
+    assert rates == [pytest.approx(0.03), pytest.approx(0.05)]
+
+
 # --- panel ------------------------------------------------------------------
+
+
+def test_panel_maker_roles_pay_no_taker_fee() -> None:
+    panel = _frame(
+        [
+            _panel_row(role="maker", markout_bp_30s=21.0),
+            _panel_row(role="taker", markout_bp_30s=0.0),
+        ],
+        PANEL_SCHEMA,
+    )
+    scored = fee_rescore.rescore_panel(panel, "cost_5pct")
+    maker, taker = (scored.row(index, named=True) for index in (0, 1))
+    assert maker["fee_entry_usd"] == 0.0
+    assert maker["fee_bps_entry"] == 0.0
+    assert maker["fee_status"] == "maker_exempt"
+    assert maker["net_markout_bp_30s"] == pytest.approx(21.0)
+    assert maker["net_markout_roundtrip_bp_30s"] == pytest.approx(21.0)
+    assert taker["fee_entry_usd"] == pytest.approx(1.25)
+    assert taker["fee_status"] == "priced"
+    assert taker["net_markout_bp_30s"] == pytest.approx(-250.0)
+
+    summary = fee_rescore.aggregate_panel(scored)
+    by_role = {row["role"]: row for row in summary.to_dicts()}
+    assert by_role["maker"]["fee_bps_entry"] == pytest.approx(0.0)
+    assert by_role["maker"]["net_markout_bp_30s"] == pytest.approx(21.0)
+    assert by_role["taker"]["fee_bps_entry"] == pytest.approx(250.0)
+    assert by_role["taker"]["net_markout_bp_30s"] == pytest.approx(-250.0)
+
+
+def test_panel_null_role_is_not_silently_priced() -> None:
+    panel = _frame([_panel_row(role=None)], PANEL_SCHEMA)
+    scored = fee_rescore.rescore_panel(panel, "cost_5pct")
+    row = scored.row(0, named=True)
+    assert row["fee_entry_usd"] is None
+    assert row["fee_status"] == "role_missing"
+
+
+def test_gross_panel_does_not_need_a_price() -> None:
+    panel = _frame(
+        [_panel_row(exec_price=None, markout_bp_30s=15.0)],
+        PANEL_SCHEMA,
+    )
+    scored = fee_rescore.rescore_panel(panel, "gross")
+    row = scored.row(0, named=True)
+    assert row["fee_entry_usd"] == 0.0
+    assert row["fee_bps_entry"] == 0.0
+    assert row["fee_status"] == "priced"
+    assert row["net_markout_bp_30s"] == pytest.approx(15.0)
 
 
 def test_panel_fee_bps_and_net_markout() -> None:
@@ -384,10 +530,51 @@ def test_aggregate_trades_sums_exactly() -> None:
     assert row["n_trades"] == 3
     assert row["n_fees_present"] == 2
     assert row["n_fees_null"] == 1
-    assert row["gross_pnl_usd"] == pytest.approx(8.0)
+    assert row["n_money_priced"] == 2
+    # The money columns use the priced rows only, so the identity holds.
+    assert row["gross_pnl_usd"] == pytest.approx(6.0)
+    assert row["slippage_cost_usd"] == pytest.approx(0.0)
+    assert row["net_pnl_excl_fees_usd"] == pytest.approx(6.0)
     assert row["fees_usd"] == pytest.approx(1.25 + 2.45)
     assert row["net_pnl_after_fees_usd"] == pytest.approx(10.0 - 1.25 - 4.0 - 2.45)
+    # The excluded row stays visible in the all-rows sums.
+    assert row["gross_pnl_all_rows_usd"] == pytest.approx(8.0)
+    assert row["net_pnl_excl_all_rows_usd"] == pytest.approx(8.0)
+    assert row["net_basis"] == "gross - slippage - fees"
+    assert row["gross_pnl_usd"] - row["slippage_cost_usd"] - row["fees_usd"] == (
+        pytest.approx(row["net_pnl_after_fees_usd"], abs=1e-9)
+    )
     assert row["regime_badge"] == "cost_5pct"
+
+
+def test_aggregate_trades_splits_a_fee_that_has_no_net() -> None:
+    # An unresolved trade has an entry fee but no exit leg, hence no stored net.
+    trades = _frame(
+        [
+            _trade(),
+            _trade(
+                exit_kind="unresolved",
+                shares_sold=0.0,
+                shares_settled=0.0,
+                gross_pnl_usd=None,
+                net_pnl_excl_fees_usd=None,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    row = fee_rescore.aggregate_trades(scored).row(0, named=True)
+    assert row["n_trades"] == 2
+    assert row["n_fees_present"] == 2
+    assert row["n_money_priced"] == 1
+    assert row["fees_usd"] == pytest.approx(1.25)
+    assert row["fees_without_net_usd"] == pytest.approx(1.25)
+    assert (
+        row["gross_pnl_usd"]
+        - row["slippage_cost_usd"]
+        - row["fees_usd"]
+        == pytest.approx(row["net_pnl_after_fees_usd"], abs=1e-9)
+    )
 
 
 def test_aggregate_trades_ratios_use_priced_rows_only() -> None:
@@ -505,6 +692,32 @@ def test_script_fails_on_missing_column(script, tmp_path: Path) -> None:
     assert not (tmp_path / "out.json").exists()
 
 
+def test_script_rejects_maker_rebate(script, tmp_path: Path, capsys) -> None:
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    _frame([_trade()], TRADE_SCHEMA).write_parquet(trades_path)
+    _frame([_panel_row()], PANEL_SCHEMA).write_parquet(panel_path)
+    code = script.main(
+        [
+            "--trades",
+            str(trades_path),
+            "--panel",
+            str(panel_path),
+            "--output",
+            str(tmp_path / "out.json"),
+            "--note",
+            str(tmp_path / "note.md"),
+            "--regimes",
+            "gross,maker_rebate",
+        ]
+    )
+    assert code == 2
+    assert not (tmp_path / "out.json").exists()
+    stderr = capsys.readouterr().err.strip().splitlines()
+    assert len(stderr) == 1
+    assert "maker_rebate" in stderr[0]
+
+
 def test_script_writes_artifact_and_note(script, tmp_path: Path) -> None:
     trades_path = tmp_path / "trades.parquet"
     panel_path = tmp_path / "panel.parquet"
@@ -529,6 +742,14 @@ def test_script_writes_artifact_and_note(script, tmp_path: Path) -> None:
     assert code == 0
     artifact = json.loads(output_path.read_text(encoding="utf-8"))
     assert artifact["schema"] == fee_rescore.RESCORE_SCHEMA
+    assert artifact["schema_version"] == fee_rescore.RESCORE_SCHEMA_VERSION
     assert artifact["inputs"]["trades"]["rows"] == 1
     assert artifact["inputs"]["panel"]["rows"] == 1
-    assert note_path.read_text(encoding="utf-8").startswith("# Copy-trade fee re-score")
+    assert artifact["artifact_paths"]["json"] == str(output_path)
+    assert artifact["artifact_paths"]["note"] == str(note_path)
+    assert artifact["code_version"]["git_sha"]
+    assert len(artifact["code_version"]["script_sha256_16"]) == 16
+    note = note_path.read_text(encoding="utf-8")
+    assert note.startswith("# Copy-trade fee re-score")
+    # The note's provenance line names the file it was actually rendered from.
+    assert str(output_path) in note.split("## Question", 1)[0]

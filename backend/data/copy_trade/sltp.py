@@ -658,6 +658,7 @@ def simulate(
         legs=legs,
         profiles=profiles,
         collect_wallet=collect_wallet,
+        collect_trades=collect_trades,
     )
     counters["closed_trades"] = sum(
         block["totals"]["closed_trades"] for block in profile_blocks.values()
@@ -676,9 +677,6 @@ def simulate(
             }
             for trade in trades
         ]
-    else:
-        for block in profile_blocks.values():
-            block.pop("_trade_rows", None)
     return result
 
 
@@ -1149,10 +1147,58 @@ def _aggregate(
     legs: list[dict[str, Any]],
     profiles: Sequence[str],
     collect_wallet: bool,
+    collect_trades: bool = False,
 ) -> dict[str, Any]:
-    """Fold the run's trade and leg records into per-profile aggregates."""
+    """Fold the run's trade and leg records into per-profile aggregates.
 
-    closed_trades = [trade for trade in trades if trade["shares_unresolved"] <= 1e-9]
+    Per-trade rows exist only for callers that ask for them; the grid path
+    skips those keys entirely instead of building then discarding them.
+    """
+
+    # Everything below is profile-invariant: derive it once per trade, not once
+    # per profile.  ``row_inputs[i]`` mirrors the ``i``-th trade.
+    flag_names = (
+        "limit_unfilled",
+        "sell_missed",
+        "partial_exit",
+        "no_liquidity",
+        "capacity_capped",
+    )
+    flag_totals = dict.fromkeys(flag_names, 0)
+    cap_reason_totals: dict[str, int] = {}
+    row_inputs: list[
+        tuple[str, float, float | None, float | None, float | None, float | None]
+    ] = []
+    for trade in trades:
+        entry_cost = float(trade["entry_cost_usd"])
+        bankroll_at_entry = float(trade["bankroll_at_entry"])
+        fraction = (
+            entry_cost / bankroll_at_entry if bankroll_at_entry > 0.0 else None
+        )
+        risk = None if trade["risk_usd"] is None else float(trade["risk_usd"])
+        raw_entry = trade["raw_entry"]
+        mfe_ratio: float | None = None
+        mae_ratio: float | None = None
+        if raw_entry > 0.0:
+            if trade["mfe_price"] is not None:
+                mfe_ratio = (float(trade["mfe_price"]) - raw_entry) / raw_entry
+            if trade["mae_price"] is not None:
+                mae_ratio = (float(trade["mae_price"]) - raw_entry) / raw_entry
+        for flag in flag_names:
+            if trade.get(flag):
+                flag_totals[flag] += 1
+        reason = str(trade["size_reason"])
+        cap_reason_totals[reason] = cap_reason_totals.get(reason, 0) + 1
+        row_inputs.append(
+            (
+                model.month_label(int(trade["exit_ts"])),
+                entry_cost,
+                fraction,
+                risk,
+                mfe_ratio,
+                mae_ratio,
+            )
+        )
     blocks: dict[str, Any] = {}
     for profile in profiles:
         source = _PROFILE_SOURCE[profile]
@@ -1194,47 +1240,29 @@ def _aggregate(
             "settlement": 0,
             "unresolved": 0,
         }
-        flags = {
-            "limit_unfilled": 0,
-            "sell_missed": 0,
-            "partial_exit": 0,
-            "no_liquidity": 0,
-            "capacity_capped": 0,
-        }
-        cap_reasons: dict[str, int] = {}
+        flags = dict(flag_totals)
+        cap_reasons = dict(cap_reason_totals)
         gross_sum = 0.0
         slip_sum = 0.0
         entry_sum = 0.0
         net_sum = 0.0
         closed_count = 0
 
-        for trade in trades:
+        for position, trade in enumerate(trades):
             bucket = by_trade.get(trade["trade_index"])
             is_closed = bool(bucket and bucket["closed"])
-            month = model.month_label(int(trade["exit_ts"]))
-            entry_cost = float(trade["entry_cost_usd"])
+            month, entry_cost, fraction, risk, mfe_ratio, mae_ratio = row_inputs[
+                position
+            ]
             position_usd.append(entry_cost)
-            bankroll_at_entry = float(trade["bankroll_at_entry"])
-            if bankroll_at_entry > 0.0:
-                position_fraction.append(entry_cost / bankroll_at_entry)
-            if trade["risk_usd"] is not None:
-                risk_usd.append(float(trade["risk_usd"]))
-            if trade["mfe_price"] is not None and trade["raw_entry"] > 0.0:
-                mfe.append(
-                    (float(trade["mfe_price"]) - trade["raw_entry"])
-                    / trade["raw_entry"]
-                )
-            if trade["mae_price"] is not None and trade["raw_entry"] > 0.0:
-                mae.append(
-                    (float(trade["mae_price"]) - trade["raw_entry"])
-                    / trade["raw_entry"]
-                )
-            for flag in flags:
-                if trade.get(flag):
-                    flags[flag] += 1
-            cap_reasons[str(trade["size_reason"])] = (
-                cap_reasons.get(str(trade["size_reason"]), 0) + 1
-            )
+            if fraction is not None:
+                position_fraction.append(fraction)
+            if risk is not None:
+                risk_usd.append(risk)
+            if mfe_ratio is not None:
+                mfe.append(mfe_ratio)
+            if mae_ratio is not None:
+                mae.append(mae_ratio)
 
             if not is_closed:
                 exit_kinds["unresolved"] = exit_kinds.get("unresolved", 0) + 1
@@ -1395,12 +1423,14 @@ def _aggregate(
             "wallet_count": len(total_abs_wallet),
             "closed_trades": closed_count,
         }
-        blocks[profile] = {
+        block: dict[str, Any] = {
             "totals": totals,
             "monthly": monthly_rows,
             "wallet_month": wallet_month,
-            "_trade_rows": by_trade,
         }
+        if collect_trades:
+            block["_trade_rows"] = by_trade
+        blocks[profile] = block
     return blocks
 
 

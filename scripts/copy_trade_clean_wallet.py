@@ -76,7 +76,31 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "exec_price",
 )
 
+#: Columns that identify a panel fill on the tape for the covered flag.  The
+#: panel keeps one row per fill but not ``log_index``, so fills that share a
+#: timestamp join to the same key and share one flag.
+FILL_KEY_COLUMNS: tuple[str, ...] = (
+    "wallet",
+    "condition_id",
+    "token_symbol",
+    "timestamp",
+)
+
+_INTERNAL_KEYS: tuple[str, ...] = (
+    "_wallet_key",
+    "_condition_key",
+    "_token_key",
+    "_timestamp_key",
+)
+
 LIMITATIONS: tuple[str, ...] = (
+    "The covered flag is per fill: a panel row is covered only when the "
+    "wallet's cumulative naked USD is zero at that fill in "
+    "(wallet, timestamp, log_index) order. The panel does not carry "
+    "log_index, so fills that share the key (wallet, condition_id, "
+    "token_symbol, timestamp) share one flag and the strictest fill decides "
+    "it. A panel row whose key matches no tape fill is reported as uncovered "
+    "and counted in unmatched_fill_coverage; it is never imputed as covered.",
     "Coverage is measured on the tape alone. Polymarket conversions and "
     "off-tape transfers leave no fill, so an uncovered sell is reported as "
     "naked and its cause is unknown; naked_share is an upper bound on "
@@ -178,6 +202,97 @@ def load_events(path: Path, wallets: set[str]) -> pl.DataFrame:
         )
         .collect()
     )
+
+
+# ---------------------------------------------------------------------------
+# Fill-level covered flag
+# ---------------------------------------------------------------------------
+
+
+def _fill_keys() -> list[pl.Expr]:
+    """Join keys shared by the panel and :func:`clean_wallet.fill_coverage`.
+
+    Wallets are lowercased because ``0x`` hex case is only a checksum; ids are
+    cast to text and the timestamp to ``Int64`` so a panel and a tape written
+    with equivalent-but-different physical types still join.
+    """
+
+    return [
+        pl.col("wallet").cast(pl.Utf8).str.to_lowercase().alias("_wallet_key"),
+        pl.col("condition_id").cast(pl.Utf8).alias("_condition_key"),
+        pl.col("token_symbol").cast(pl.Utf8).alias("_token_key"),
+        pl.col("timestamp").cast(pl.Int64).alias("_timestamp_key"),
+    ]
+
+
+def fill_covered_keys(fills: pl.DataFrame) -> pl.DataFrame:
+    """One covered boolean per ``(wallet, condition, token, timestamp)`` key.
+
+    A key is covered only when *every* matching fill has ``cum_naked_usd == 0``
+    -- a fill after the wallet's first naked sell is not covered even if that
+    particular fill was.  A null cumulative figure is never read as zero.
+    """
+
+    required = (*FILL_KEY_COLUMNS, "cum_naked_usd")
+    missing = [column for column in required if column not in fills.columns]
+    if missing:
+        raise MissingColumns(
+            f"fill coverage missing required column(s): {', '.join(missing)}"
+        )
+
+    schema: dict[str, pl.DataType] = {
+        "_wallet_key": pl.Utf8,
+        "_condition_key": pl.Utf8,
+        "_token_key": pl.Utf8,
+        "_timestamp_key": pl.Int64,
+        "_fill_covered": pl.Boolean,
+    }
+    if fills.height == 0:
+        return pl.DataFrame(schema=schema)
+
+    row_covered = (
+        pl.col("cum_naked_usd").fill_null(float("inf")) == 0.0
+    ).alias("_row_covered")
+    return (
+        fills.select(*_fill_keys(), row_covered)
+        .group_by(list(_INTERNAL_KEYS))
+        .agg(pl.col("_row_covered").all().alias("_fill_covered"))
+    )
+
+
+def attach_fill_covered(
+    panel: pl.DataFrame, fills: pl.DataFrame
+) -> tuple[pl.DataFrame, int]:
+    """Overwrite the panel ``covered`` column with the per-fill flag.
+
+    The wallet buckets and the wallet-level ``naked_share`` stay untouched; only
+    ``covered`` is replaced.  A panel row whose key matches no tape fill is
+    ``covered = False`` and is returned as the unmatched count -- missing is
+    uncovered, never imputed true.  The row count is preserved exactly.
+    """
+
+    missing = [
+        column for column in FILL_KEY_COLUMNS if column not in panel.columns
+    ]
+    if missing:
+        raise MissingColumns(
+            f"panel missing fill-key column(s): {', '.join(missing)}"
+        )
+
+    keys = fill_covered_keys(fills)
+    joined = panel.with_columns(_fill_keys()).join(
+        keys, on=list(_INTERNAL_KEYS), how="left", maintain_order="left"
+    )
+    if joined.height != panel.height:
+        raise ValueError("fill coverage join changed the panel row count")
+
+    unmatched = int(joined["_fill_covered"].is_null().sum())
+    attached = joined.with_columns(
+        pl.col("_fill_covered").fill_null(False).alias("covered")
+    ).drop(*_INTERNAL_KEYS, "_fill_covered")
+    if attached.height != panel.height:
+        raise ValueError("fill coverage attach changed the panel row count")
+    return attached, unmatched
 
 
 # ---------------------------------------------------------------------------
@@ -396,6 +511,10 @@ def build_artifact(
 
     coverage = clean_wallet.inventory_coverage(events, wallets=wallets)
     with_buckets = clean_wallet.attach_buckets(panel, coverage)
+    fills = clean_wallet.fill_coverage(events, wallets=wallets)
+    with_buckets, unmatched_fill_coverage = attach_fill_covered(
+        with_buckets, fills
+    )
     summary = clean_wallet.bucket_summary(with_buckets)
 
     zero_fills = int(
@@ -404,7 +523,12 @@ def build_artifact(
     strict_zero_wallets = int(
         coverage.filter(pl.col("naked_share") == 0.0).height
     )
-    covered_fill_count = int(with_buckets.filter(pl.col("covered")).height)
+    covered_fill_count = int(
+        with_buckets.filter(
+            pl.col("covered") & (pl.col("role") == "taker")
+        ).height
+    )
+    clean_set_empty = zero_fills == 0 or covered_fill_count == 0
 
     panel_digest = _sha256_file(panel_path)
     events_digest = _sha256_file(events_path)
@@ -432,9 +556,10 @@ def build_artifact(
             "coverage_wallets": int(coverage.height),
             "strict_zero_wallets": strict_zero_wallets,
             "covered_fill_count": covered_fill_count,
+            "unmatched_fill_coverage": unmatched_fill_coverage,
             "zero_bucket_fills": zero_fills,
         },
-        "clean_set_empty": zero_fills == 0,
+        "clean_set_empty": clean_set_empty,
         "buckets": summary.to_dicts(),
         "bootstrap": {
             "method": "wallet_cluster_percentile",
@@ -496,6 +621,8 @@ def render_note(artifact: dict[str, Any]) -> str:
         f"naked share {counts['strict_zero_wallets']:,}",
         f"- covered fills {counts['covered_fill_count']:,}; fills in the "
         f"`zero` bucket {counts['zero_bucket_fills']:,}",
+        f"- panel rows with no matching tape fill key "
+        f"{counts['unmatched_fill_coverage']:,} (counted as uncovered)",
         f"- clean set empty: **{clean_state}**",
         "",
         "## Markout by fixed bucket",

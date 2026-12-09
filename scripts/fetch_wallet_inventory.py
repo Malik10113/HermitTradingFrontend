@@ -360,14 +360,30 @@ def _load_wallets(
     membership: Path | None,
     variant: str | None,
     wallets_path: Path | None,
+    preserve_order: bool = False,
 ) -> list[str]:
-    """Lowercased, deduplicated, sorted wallet set."""
+    """Lowercased, deduplicated wallet set, sorted unless ``preserve_order``.
+
+    Order matters operationally, not statistically: processing cheap wallets first
+    lets a long acquisition bank completions instead of spending its first hours on
+    the multi-gigabyte histories. The default stays sorted so existing manifests and
+    the wallet-list hash are unchanged unless the flag is passed explicitly.
+    """
 
     if wallets_path is not None:
         payload = _read_json(Path(wallets_path), "wallet list")
         if not isinstance(payload, list):
             raise UsageError(f"wallet list must be a JSON array: {wallets_path}")
-        return sorted({_clean_wallet(item) for item in payload})
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for item in payload:
+            wallet = _clean_wallet(item)
+            if wallet not in seen:
+                seen.add(wallet)
+                ordered.append(wallet)
+        if preserve_order:
+            return ordered
+        return sorted(seen)
     if membership is None:
         raise UsageError("--membership is required unless --wallets is given")
     payload = _read_json(Path(membership), "membership file")
@@ -806,7 +822,10 @@ def run(
     membership_path = Path(args.membership) if args.membership else None
     wallets_path = Path(args.wallets) if args.wallets else None
     wallets = _load_wallets(
-        membership=membership_path, variant=args.variant, wallets_path=wallets_path
+        membership=membership_path,
+        variant=args.variant,
+        wallets_path=wallets_path,
+        preserve_order=bool(getattr(args, "preserve_order", False)),
     )
     if args.max_wallets is not None:
         wallets = wallets[: args.max_wallets]
@@ -1068,6 +1087,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--resume", action="store_true", help="continue from checkpoint.json")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")
+    parser.add_argument(
+        "--preserve-order",
+        action="store_true",
+        help="keep the --wallets file order instead of sorting (cheap wallets first)",
+    )
     parser.add_argument("--allow-partial", action="store_true", help="exit 0 when a wallet failed")
     return parser
 

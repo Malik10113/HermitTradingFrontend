@@ -24,7 +24,7 @@ import heapq
 import math
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
-from typing import Any, Final
+from typing import Any, Final, NamedTuple
 
 import numpy as np
 import polars as pl
@@ -975,6 +975,80 @@ def _resolve_exit(
     return stamp, "unresolved", float("nan"), stamp, 0.0, sell_missed
 
 
+class ProfileValues(NamedTuple):
+    """One raw fill row's profiled numbers, computed without a row dict."""
+
+    fill_entry: float
+    entry_cost_usd: float
+    fill_exit: float | None
+    proceeds_usd: float | None
+    gross_pnl_usd: float | None
+    slippage_cost_usd: float | None
+    net_pnl_excl_fees_usd: float | None
+    closed: bool
+
+
+def profile_values(
+    trade: Mapping[str, Any], profile: str
+) -> ProfileValues | None:
+    """The nine numbers ``apply_profile`` derives, computed once, without a row dict.
+
+    Returns ``None`` for a ``"__counters__"`` row.  Raises ``ValueError`` for an
+    unknown profile, exactly as ``apply_profile`` does.
+    """
+
+    if profile not in PROFILE_TABLE:
+        raise ValueError(f"unknown profile: {profile!r}")
+    if "__counters__" in trade:
+        return None
+    spec = PROFILE_TABLE[profile]
+    slippage_bps = float(spec["slippage_bps"])
+    min_abs = float(spec["min_abs_slippage"])
+    raw_entry = float(trade["raw_entry"])
+    shares = float(trade["shares"])
+    fill_entry = profiled_price(
+        raw_entry, is_buy=True, slippage_bps=slippage_bps, min_abs_slippage=min_abs
+    )
+    entry_cost = shares * fill_entry
+    entry_slip = shares * (fill_entry - raw_entry)
+    kind = str(trade["exit_kind"])
+    if kind == "unresolved":
+        return ProfileValues(
+            fill_entry=fill_entry,
+            entry_cost_usd=entry_cost,
+            fill_exit=None,
+            proceeds_usd=None,
+            gross_pnl_usd=None,
+            slippage_cost_usd=None,
+            net_pnl_excl_fees_usd=None,
+            closed=False,
+        )
+    raw_exit = float(trade["raw_exit"])
+    if kind == "sell":
+        fill_exit = profiled_price(
+            raw_exit, is_buy=False, slippage_bps=slippage_bps, min_abs_slippage=min_abs
+        )
+        exit_slip = shares * (raw_exit - fill_exit)
+        gross = shares * (raw_exit - raw_entry)
+        proceeds = shares * fill_exit
+    else:
+        fill_exit = raw_exit
+        exit_slip = 0.0
+        gross = shares * (raw_exit - raw_entry)
+        proceeds = shares * raw_exit
+    slip = entry_slip + exit_slip
+    return ProfileValues(
+        fill_entry=fill_entry,
+        entry_cost_usd=entry_cost,
+        fill_exit=fill_exit,
+        proceeds_usd=proceeds,
+        gross_pnl_usd=gross,
+        slippage_cost_usd=slip,
+        net_pnl_excl_fees_usd=gross - slip,
+        closed=True,
+    )
+
+
 def apply_profile(
     trades: Sequence[Mapping[str, Any]], profile: str
 ) -> tuple[list[dict[str, Any]], float, float]:
@@ -986,30 +1060,20 @@ def apply_profile(
 
     if profile not in PROFILE_TABLE:
         raise ValueError(f"unknown profile: {profile!r}")
-    spec = PROFILE_TABLE[profile]
-    slippage_bps = float(spec["slippage_bps"])
-    min_abs = float(spec["min_abs_slippage"])
     rows: list[dict[str, Any]] = []
     total_slip = 0.0
     total_entry = 0.0
     for trade in trades:
-        if "__counters__" in trade:
+        values = profile_values(trade, profile)
+        if values is None:
             continue
-        raw_entry = float(trade["raw_entry"])
-        shares = float(trade["shares"])
-        fill_entry = profiled_price(
-            raw_entry, is_buy=True, slippage_bps=slippage_bps, min_abs_slippage=min_abs
-        )
-        entry_cost = shares * fill_entry
-        entry_slip = shares * (fill_entry - raw_entry)
-        kind = str(trade["exit_kind"])
-        if kind == "unresolved":
+        if not values.closed:
             rows.append(
                 {
                     **{k: v for k, v in trade.items() if not k.startswith("_")},
                     "profile": profile,
-                    "fill_entry": fill_entry,
-                    "entry_cost_usd_profiled": entry_cost,
+                    "fill_entry": values.fill_entry,
+                    "entry_cost_usd_profiled": values.entry_cost_usd,
                     "gross_pnl_usd": None,
                     "slippage_cost_usd": None,
                     "net_pnl_excl_fees_usd": None,
@@ -1019,36 +1083,24 @@ def apply_profile(
                 }
             )
             continue
-        raw_exit = float(trade["raw_exit"])
-        if kind == "sell":
-            fill_exit = profiled_price(
-                raw_exit, is_buy=False, slippage_bps=slippage_bps, min_abs_slippage=min_abs
-            )
-            exit_slip = shares * (raw_exit - fill_exit)
-            gross = shares * (raw_exit - raw_entry)
-            proceeds = shares * fill_exit
-        else:
-            fill_exit = raw_exit
-            exit_slip = 0.0
-            gross = shares * (raw_exit - raw_entry)
-            proceeds = shares * raw_exit
-        slip = entry_slip + exit_slip
         rows.append(
             {
                 **{k: v for k, v in trade.items() if not k.startswith("_")},
                 "profile": profile,
-                "fill_entry": fill_entry,
-                "entry_cost_usd_profiled": entry_cost,
-                "exit_fill": fill_exit,
-                "proceeds_usd": proceeds,
-                "gross_pnl_usd": gross,
-                "slippage_cost_usd": slip,
-                "net_pnl_excl_fees_usd": gross - slip,
+                "fill_entry": values.fill_entry,
+                "entry_cost_usd_profiled": values.entry_cost_usd,
+                "exit_fill": values.fill_exit,
+                "proceeds_usd": values.proceeds_usd,
+                "gross_pnl_usd": values.gross_pnl_usd,
+                "slippage_cost_usd": values.slippage_cost_usd,
+                "net_pnl_excl_fees_usd": values.net_pnl_excl_fees_usd,
                 "fees_usd": None,
             }
         )
+        slip = values.slippage_cost_usd
+        assert slip is not None  # a closed row always carries a slippage cost
         total_slip += slip
-        total_entry += entry_cost
+        total_entry += values.entry_cost_usd
     return rows, total_slip, total_entry
 
 

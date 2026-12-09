@@ -196,6 +196,7 @@ def _run(
     wallet_positions: list[float | None] | None = None,
     include_excursion: bool = True,
     collect_trades: bool = True,
+    collect_wallet: bool = False,
 ) -> dict[str, Any]:
     signal_frame, prints, sells, paths = _build(events, signals)
     return sltp.simulate(
@@ -208,6 +209,7 @@ def _run(
         or ExitSpec(stop_bps=None, take_bps=None, fill_model="wallet_only"),
         delay_s=delay,
         collect_trades=collect_trades,
+        collect_wallet=collect_wallet,
         adaptive=adaptive,
         position_policy=position_policy,
         wallet_positions=wallet_positions,
@@ -2093,3 +2095,143 @@ def test_month_label_is_computed_once_per_trade(monkeypatch) -> None:
     filled = result["profiles"]["conservative"]["totals"]["filled_positions"]
     assert filled == 3
     assert len(calls) == filled
+
+
+# ---------------------------------------------------------------------------
+# One profile arithmetic, two consumers
+# ---------------------------------------------------------------------------
+
+
+def _trade_shape(
+    kind: str,
+    *,
+    raw_entry: float = 0.42,
+    shares: float = 120.0,
+    raw_exit: float | None = 0.55,
+) -> dict[str, Any]:
+    """One raw leg in the shape ``apply_profile`` consumes."""
+
+    return {
+        "trade_index": 0,
+        "wallet": WALLET,
+        "token_id": 0,
+        "raw_entry": raw_entry,
+        "shares": shares,
+        "exit_kind": kind,
+        "raw_exit": raw_exit,
+        "_private": "dropped from the row",
+    }
+
+
+_SHAPES: dict[str, dict[str, Any]] = {
+    "sell": _trade_shape("sell"),
+    "settlement": _trade_shape("settlement"),
+    "unresolved": _trade_shape("unresolved", raw_exit=None),
+    "unresolved_nan_exit": _trade_shape("unresolved", raw_exit=float("nan")),
+    "zero_shares_sell": _trade_shape("sell", shares=0.0),
+    "zero_shares_settlement": _trade_shape("settlement", shares=0.0),
+}
+
+
+@pytest.mark.parametrize("profile", model.PROFILES)
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_profile_values_match_apply_profile(profile: str, shape: str) -> None:
+    trade = _SHAPES[shape]
+    values = model.profile_values(trade, profile)
+    rows, slip_total, entry_total = model.apply_profile([trade], profile)
+
+    assert values is not None
+    assert len(rows) == 1
+    row = rows[0]
+    # Exact equality: the grid path must reuse the identical floats, not a
+    # re-derived approximation of them.
+    assert values.fill_entry == row["fill_entry"]
+    assert values.entry_cost_usd == row["entry_cost_usd_profiled"]
+    assert values.fill_exit == row["exit_fill"]
+    assert values.proceeds_usd == row["proceeds_usd"]
+    assert values.gross_pnl_usd == row["gross_pnl_usd"]
+    assert values.slippage_cost_usd == row["slippage_cost_usd"]
+    assert values.net_pnl_excl_fees_usd == row["net_pnl_excl_fees_usd"]
+    assert values.closed is (row["net_pnl_excl_fees_usd"] is not None)
+    assert row["profile"] == profile
+    assert "_private" not in row
+    assert "closed" not in row
+    if values.closed:
+        assert slip_total == values.slippage_cost_usd
+        assert entry_total == values.entry_cost_usd
+    else:
+        assert slip_total == 0.0
+        assert entry_total == 0.0
+
+
+def test_profile_values_rejects_unknown_profile() -> None:
+    with pytest.raises(ValueError, match="unknown profile"):
+        model.profile_values(_trade_shape("sell"), "Fractionless")
+    with pytest.raises(ValueError, match="unknown profile"):
+        model.apply_profile([], "Fractionless")
+
+    assert model.profile_values({"__counters__": {"signals": 0}}, "Frictionless") is None
+
+
+def test_grid_path_does_not_call_apply_profile(monkeypatch) -> None:
+    events, signals = _mixed_exit_events()
+    collected = _run(events, signals)
+
+    def explode(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("the grid path must not build profile row dicts")
+
+    monkeypatch.setattr(model, "apply_profile", explode)
+    grid = _run(events, signals, collect_trades=False)
+
+    assert "trades" not in grid
+    for profile in PROFILES:
+        block = grid["profiles"][profile]
+        assert list(block) == ["totals", "monthly", "wallet_month"]
+        assert block["totals"] == collected["profiles"][profile]["totals"]
+        assert block["monthly"] == collected["profiles"][profile]["monthly"]
+        assert block["wallet_month"] == collected["profiles"][profile]["wallet_month"]
+
+
+@pytest.mark.parametrize("collect_wallet", [False, True])
+def test_grid_and_collected_aggregates_stay_equal(collect_wallet: bool) -> None:
+    # A settlement, a wallet sell and an unresolved position.
+    events, signals = _mixed_exit_events()
+    collected = _run(events, signals, collect_wallet=collect_wallet)
+    grid = _run(events, signals, collect_trades=False, collect_wallet=collect_wallet)
+
+    assert collected["counters"] == grid["counters"]
+    assert grid["counters"]["filled"] == 3
+    for profile in PROFILES:
+        collected_block = collected["profiles"][profile]
+        grid_block = grid["profiles"][profile]
+        assert grid_block["totals"] == collected_block["totals"]
+        assert grid_block["monthly"] == collected_block["monthly"]
+        assert grid_block["wallet_month"] == collected_block["wallet_month"]
+        assert "_trade_rows" not in grid_block
+
+    # A partial exit books a sell leg and a settlement leg on one trade, so the
+    # fold must add them in leg order exactly like the row buckets.
+    partial = _run(
+        _reduction_events(),
+        _reduction_signals(),
+        exit_spec=_policy("reduction_proportional", 0.5),
+        wallet_positions=[WALLET_SHARES],
+        collect_wallet=collect_wallet,
+    )
+    partial_grid = _run(
+        _reduction_events(),
+        _reduction_signals(),
+        exit_spec=_policy("reduction_proportional", 0.5),
+        wallet_positions=[WALLET_SHARES],
+        collect_trades=False,
+        collect_wallet=collect_wallet,
+    )
+    assert partial["trades"][0]["shares_sold"] > 0.0
+    assert partial["trades"][0]["shares_settled"] > 0.0
+    for profile in PROFILES:
+        for key in ("totals", "monthly", "wallet_month"):
+            assert (
+                partial_grid["profiles"][profile][key]
+                == partial["profiles"][profile][key]
+            )
+

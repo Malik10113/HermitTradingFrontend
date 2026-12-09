@@ -158,3 +158,46 @@ still 170–360× faster than the Python loop). The previously quoted 22 ms regr
 Python-list input artefact: `np.asarray` conversion dominates there both before and after. The
 remaining floor is the monotonicity check and two masks, which the frozen contract does not allow
 touching.
+
+## 9. Aggregation: per-trade rows the grid discards
+
+`_aggregate` built a per-trade row (`_trade_rows`) and a `by_trade` bucket for every profile even
+when `simulate(collect_trades=False)`, the grid path, threw them away immediately. The rows are now
+attached only when `collect_trades=True`, the month label and the other profile-invariant per-trade
+fields are computed once instead of once per profile, and the dead `closed_trades` filter pass is
+gone. The `by_trade` net bucket is still built when not collecting, because `totals` and
+`is_closed` are derived from it; only the returned rows are skipped.
+
+Measured with interleaved medians of 50 rounds per side, one configuration, `collect_trades=False`:
+**26.16 ms → 22.74 ms (1.15×)** on a 400-trade fixture and **188.99 ms → 169.00 ms (1.12×)** on a
+3,000-trade one. Equality was proven by running the pre-change module (`git show HEAD:`) beside the
+new one on a 6-trade/8-leg mixed fixture across 3 profiles × both `collect_wallet` × both
+`collect_trades` — `totals`, `monthly`, `wallet_month`, `counters` and `_trade_rows` identical, key
+order preserved.
+
+The residual cost is in `model.apply_profile`, which materialises a ~25-key dict per leg per
+profile. That is the next increment; it was left out of scope here because it is a different file
+and it is the change most likely to drift a number.
+
+## 10. Execution realism: the Book profile's coverage claim is wrong for 2026
+
+Read-only audit of `../FundedBetBacktesting/data/cache/orderbooks_compact` (registered as
+`polymarket_orderbooks_compact`) against the stored signal frame. **No code was changed.**
+
+- The store is 32 Parquet files (`year_month={8} × league={bun,epl,fl1,lal}`), one row per full L2
+  ladder snapshot per token side, **17,182,464 rows**, 2026-01-01 → 2026-10-21, 25,694 token ids,
+  snapshots every ~3–4 s.
+- Coverage against 12,260 sampled decisions: **62.7% overall, 99.3% for 2026 signals**, and **0%**
+  for 2025 because the store starts in 2026-01 (2026-06/07 are also absent). Staleness of covered
+  pairs p50/p90/p99 = **2.95 / 4.00 / 10.45 s**, well inside the 60 s rule.
+- Depth is not the constraint: ask levels p50 24 (p90 42), bid p50 16, spread p50 0.010, and a
+  10-level walk is satisfiable on 99.4% of ask sides and 85.9% of both sides.
+- `scripts/copy_trade_feasibility.py:1014` hard-codes the `no_book_coverage` reason; nothing scans
+  the store. The claim is therefore not measured, and is false for 2026 in-season signals.
+- Token identity needs a join: the stored ids are 73–78-digit decimal ERC-1155 ids while the
+  simulator's `token_id` is a surrogate integer from `model.add_token_ids`. 2,415 of 3,994 signal
+  conditions are present in the store; the join is condition + outcome, not token id.
+
+Consequence: the Book profile is worth building for 2026 signals only, with an explicit
+`no_book_coverage` fallback for 2025 and the missing months — and the preflight must report the
+window rather than a blanket "none".

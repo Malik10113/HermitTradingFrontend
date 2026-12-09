@@ -1186,3 +1186,31 @@ def test_limiter_is_shared_across_workers(tmp_path):
     for start in stamps:
         in_window = [stamp for stamp in stamps if start <= stamp < start + 1.0 - 1e-9]
         assert len(in_window) <= 5
+
+
+def test_worker_backoff_does_not_stall_the_shared_limiter():
+    """A connection reset must back off one worker, not advance everyone's next slot."""
+
+    limiter = SCRIPT._RateLimiter(20, sleep=lambda _s: None)
+    state = SCRIPT._RunState(
+        checkpoint_path=Path("/tmp/unused-checkpoint.json"),
+        wallets=[W1],
+        dates=[D1],
+        completed=[],
+        pending={},
+        counters={},
+    )
+    counters = SCRIPT._Counters(state)
+    slept: list[float] = []
+    calls = {"n": 0}
+
+    def transport(path, params):
+        calls["n"] += 1
+        raise SCRIPT.TransportError(0, "connection reset")
+
+    with pytest.raises(SCRIPT.TransportError):
+        SCRIPT._request(transport, limiter, counters, "/activity", {}, backoff_sleep=slept.append)
+    assert len(slept) == SCRIPT.MAX_ATTEMPTS - 1
+    # Only the five acquires advanced the shared slot; the 15 s of backoff did not.
+    assert limiter._next - limiter._clock() <= SCRIPT.MAX_ATTEMPTS * limiter._interval + 1e-6
+    assert sum(slept) >= 15.0

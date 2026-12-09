@@ -289,8 +289,16 @@ def _request(
     counters: "_Counters",
     path: str,
     params: Mapping[str, Any],
+    *,
+    backoff_sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """One API call through the limiter, retried up to ``MAX_ATTEMPTS`` times."""
+    """One API call through the limiter, retried up to ``MAX_ATTEMPTS`` times.
+
+    A ``429`` with ``Retry-After`` pauses *every* worker (the server asked the whole
+    client to slow down). Any other failure backs off only the worker that hit it:
+    routing a connection reset through the shared limiter advanced its next slot
+    and stalled all workers, which is what made a four-worker run slower than one.
+    """
 
     last: TransportError | None = None
     for attempt in range(MAX_ATTEMPTS):
@@ -305,7 +313,9 @@ def _request(
             delay = RETRY_BACKOFF[attempt]
             if exc.status == 429 and exc.retry_after is not None:
                 delay = max(min(exc.retry_after, RETRY_AFTER_CAP_S), delay)
-            limiter.sleep(delay)
+                limiter.sleep(delay)
+            else:
+                backoff_sleep(delay)
     assert last is not None
     raise last
 

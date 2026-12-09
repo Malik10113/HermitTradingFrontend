@@ -195,6 +195,7 @@ def _run(
     position_policy: str = "permanent",
     wallet_positions: list[float | None] | None = None,
     include_excursion: bool = True,
+    collect_trades: bool = True,
 ) -> dict[str, Any]:
     signal_frame, prints, sells, paths = _build(events, signals)
     return sltp.simulate(
@@ -206,7 +207,7 @@ def _run(
         exit_spec=exit_spec
         or ExitSpec(stop_bps=None, take_bps=None, fill_model="wallet_only"),
         delay_s=delay,
-        collect_trades=True,
+        collect_trades=collect_trades,
         adaptive=adaptive,
         position_policy=position_policy,
         wallet_positions=wallet_positions,
@@ -1972,3 +1973,123 @@ def test_reduction_trigger_after_resolution_is_not_used() -> None:
     assert trade["wallet_reduction_fraction"] is None
     assert trade["exit_ts"] == 6_000
 
+
+
+# ---------------------------------------------------------------------------
+# Aggregation: per-trade rows are opt-in
+# ---------------------------------------------------------------------------
+
+
+def _mixed_exit_events() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Three trades: a settlement, a wallet sell and an unresolved position."""
+
+    events = [
+        _print(ts=1_001, price=0.50, cond="cond-1"),
+        _print(ts=2_001, price=0.40, cond="cond-2"),
+        _sell(ts=2_010, price=0.42, cond="cond-2"),
+        _print(ts=2_011, price=0.42, cond="cond-2"),
+        _print(ts=3_001, price=0.30, cond="cond-3"),
+    ]
+    signals = [
+        _signal(ts=1_000, price=0.50, cond="cond-1", settlement=1.0, resolved_ts=1_500),
+        _signal(ts=2_000, price=0.40, cond="cond-2", settlement=0.6, resolved_ts=5_000),
+        _signal(
+            ts=3_000,
+            price=0.30,
+            cond="cond-3",
+            settlement=None,
+            known=False,
+            month="2025-07",
+        ),
+    ]
+    return events, signals
+
+
+def _reference_trade_rows(
+    legs: list[dict[str, Any]], source: str
+) -> dict[int, dict[str, float]]:
+    """Frozen copy of the pre-change ``by_trade`` row assembly."""
+
+    profiled, _slip, _entry = model.apply_profile(legs, source)
+    by_trade: dict[int, dict[str, float]] = {}
+    for row in profiled:
+        index = int(row["trade_index"])
+        bucket = by_trade.setdefault(
+            index, {"net": 0.0, "gross": 0.0, "slip": 0.0, "entry": 0.0, "closed": 0}
+        )
+        if row.get("net_pnl_excl_fees_usd") is None:
+            continue
+        bucket["net"] += float(row["net_pnl_excl_fees_usd"])
+        bucket["gross"] += float(row["gross_pnl_usd"])
+        bucket["slip"] += float(row["slippage_cost_usd"])
+        bucket["entry"] += float(row["entry_cost_usd_profiled"])
+        bucket["closed"] = 1
+    return by_trade
+
+
+def test_aggregate_without_collect_trades_builds_no_rows() -> None:
+    events, signals = _mixed_exit_events()
+    collected = _run(events, signals)
+    grid = _run(events, signals, collect_trades=False)
+
+    assert "trades" not in grid
+    for profile in PROFILES:
+        block = grid["profiles"][profile]
+        assert "_trade_rows" not in block
+        assert list(block) == ["totals", "monthly", "wallet_month"]
+        for key in ("totals", "monthly", "wallet_month"):
+            assert block[key] == collected["profiles"][profile][key]
+    assert grid["counters"] == collected["counters"]
+    assert grid["counters"]["filled"] == 3
+
+
+def test_collect_trades_rows_are_unchanged(monkeypatch) -> None:
+    events, signals = _mixed_exit_events()
+    captured: list[list[dict[str, Any]]] = []
+    real_apply = model.apply_profile
+
+    def capture(
+        legs: list[dict[str, Any]], profile: str
+    ) -> tuple[list[dict[str, Any]], float, float]:
+        captured.append(list(legs))
+        return real_apply(legs, profile)
+
+    monkeypatch.setattr(model, "apply_profile", capture)
+    result = _run(events, signals)
+    assert [trade["exit_kind"] for trade in result["trades"]] == [
+        "settlement",
+        "wallet_sell",
+        "unresolved",
+    ]
+
+    legs = captured[0]
+    for profile in PROFILES:
+        assert result["profiles"][profile]["_trade_rows"] == _reference_trade_rows(
+            legs, sltp._PROFILE_SOURCE[profile]
+        )
+
+    # One literal pin so the reference cannot drift with the code under test.
+    pinned = result["profiles"]["conservative"]["_trade_rows"][0]
+    assert set(pinned) == {"net", "gross", "slip", "entry", "closed"}
+    assert pinned["net"] == pytest.approx(998.0)
+    assert pinned["gross"] == pytest.approx(1000.0)
+    assert pinned["slip"] == pytest.approx(2.0)
+    assert pinned["entry"] == pytest.approx(1002.0)
+    assert pinned["closed"] == 1
+
+
+def test_month_label_is_computed_once_per_trade(monkeypatch) -> None:
+    events, signals = _mixed_exit_events()
+    calls: list[int] = []
+    real_label = model.month_label
+
+    def counting(epoch_seconds: int) -> str:
+        calls.append(int(epoch_seconds))
+        return real_label(epoch_seconds)
+
+    monkeypatch.setattr(model, "month_label", counting)
+    result = _run(events, signals, collect_trades=False)
+
+    filled = result["profiles"]["conservative"]["totals"]["filled_positions"]
+    assert filled == 3
+    assert len(calls) == filled

@@ -924,3 +924,25 @@ def test_snapshot_rows_without_a_wallet_field_keep_the_request_wallet(tmp_path):
     assert snap.height == 4
     assert set(snap["wallet"].to_list()) == {W1, W2}
     assert set(snap["date"].to_list()) == {D1, D2}
+
+
+def test_preserve_order_keeps_the_wallet_file_order(tmp_path, capsys):
+    """Cheap wallets first is an operational need, not a statistical one."""
+
+    membership = _membership(tmp_path, [W1, W2])
+    out_dir = tmp_path / "out"
+    api = FakeAPI(*_fixture())
+    assert _run(SCRIPT, _argv(membership, out_dir, D1), api) == 0
+    ordered = tmp_path / "ordered.json"
+    ordered.write_text(json.dumps([W2, W1]), encoding="utf-8")
+    assert SCRIPT._load_wallets(
+        membership=None, variant=None, wallets_path=ordered, preserve_order=True
+    ) == [W2, W1]
+    assert SCRIPT._load_wallets(
+        membership=None, variant=None, wallets_path=ordered
+    ) == [W1, W2]
+    assert SCRIPT._load_wallets(
+        membership=None, variant=None, wallets_path=ordered, preserve_order=True
+    ) == SCRIPT._load_wallets(
+        membership=None, variant=None, wallets_path=ordered, preserve_order=True
+    )

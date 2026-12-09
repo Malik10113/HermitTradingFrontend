@@ -19,11 +19,12 @@ which this module must not re-implement.  Callers therefore pass the engine's
 fill decisions two ways:
 
 * a boolean ``filled`` column on the signal frame (the runner derives it from
-  ``model.simulate_fills`` trades, see ``scripts/copy_trade_duplicate_audit.py``);
+  the run's trade list, marking the exact signal row that filled, see
+  ``scripts/copy_trade_duplicate_audit.py``);
 * or, when that column is absent, the documented assumption that the first
-  signal of each key fills.  That assumption is exact only when no signal is
-  capped or missed by the print walk; ``engine_counters`` is the check that
-  makes a wrong assumption loud instead of silent.
+  not-yet-seen signal of each key fills.  That assumption is exact only when no
+  signal is capped or missed by the print walk; ``engine_counters`` is the check
+  that makes a wrong assumption loud instead of silent.
 
 Pure functions only: no I/O, no clock, no randomness, no order placement.
 """
@@ -59,19 +60,6 @@ SKIP_COLUMNS: Final[tuple[str, ...]] = (
     "is_true_duplicate",
     "is_reentry",
     "skip_reason",
-)
-
-#: The engine's ``_finalise_signals`` sort key (model.py:350-361), reused so the
-#: replay walks signals in exactly the engine's order.
-SIGNAL_SORT_KEYS: Final[tuple[str, ...]] = (
-    "timestamp",
-    "wallet",
-    "condition_id",
-    "token_symbol",
-    "decision_month",
-    "signal_price",
-    "signal_cost_usd",
-    "window_end",
 )
 
 #: Columns a signal frame must carry.
@@ -162,8 +150,15 @@ def classify_signals(
     """Split engine signals into filled first buys and duplicate skips.
 
     One row is emitted per duplicate skip and per filled first buy; capped,
-    missed and otherwise unopened signals produce no row.  When
-    ``engine_counters`` is supplied the replay must agree with the engine's
+    missed and otherwise unopened signals produce no row.
+
+    Rows are consumed in the frame's own order, which must be the engine's
+    signal order (``build_cohort_b_signals`` output).  There is deliberately no
+    re-sort: a stable re-sort can still move a capacity-capped signal ahead of
+    the fill it shares a ticket with, and the engine's ``seen`` set is added at
+    the fill row, so replaying in any other order changes the duplicate count.
+
+    When ``engine_counters`` is supplied the replay must agree with the engine's
     ``duplicate_position`` and ``filled`` counters, otherwise ``ValueError`` is
     raised: a disagreement is a failed audit, never a silent pass.
     """
@@ -175,10 +170,7 @@ def classify_signals(
             _assert_counters(frame, engine_counters)
         return frame
 
-    ordered = signals.sort(
-        [key for key in SIGNAL_SORT_KEYS if key in signals.columns],
-        maintain_order=True,
-    )
+    ordered = signals
     has_filled = "filled" in ordered.columns
     has_cohort = "cohort" in ordered.columns
     has_delay = "delay_seconds" in ordered.columns

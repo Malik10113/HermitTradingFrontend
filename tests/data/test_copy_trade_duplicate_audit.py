@@ -564,6 +564,34 @@ def test_annotate_engine_fills_refuses_unattributed_trades(script) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Parser: --signals is optional only for the feasibility replay
+# ---------------------------------------------------------------------------
+
+
+def test_parser_feasibility_defaults_the_signals_path(script) -> None:
+    """The documented real run passes --from-feasibility without --signals."""
+
+    args = script.parse_args(["--from-feasibility"])
+    assert args.from_feasibility is True
+    assert args.signals == script.DEFAULT_SIGNALS
+    assert script.DEFAULT_SIGNALS.name == (
+        "copy_trade_duplicate_audit_signals.parquet"
+    )
+
+
+def test_parser_feasibility_keeps_a_supplied_signals_path(script) -> None:
+    supplied = Path("/tmp/x.parquet")
+    args = script.parse_args(["--from-feasibility", "--signals", str(supplied)])
+    assert args.signals == supplied
+
+
+def test_parser_requires_signals_without_feasibility(script) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        script.parse_args([])
+    assert excinfo.value.code == 2
+
+
+# ---------------------------------------------------------------------------
 # Runner smoke test (synthetic parquet inputs; no tape, no var/)
 # ---------------------------------------------------------------------------
 

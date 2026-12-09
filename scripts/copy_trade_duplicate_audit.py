@@ -42,6 +42,7 @@ DEFAULT_PANEL = ROOT / "var" / "research" / "copy_trade_panel.parquet"
 DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_duplicate_audit.json"
 DEFAULT_NOTE = ROOT / "var" / "factors" / "copy_trade_duplicate_audit_note.md"
 DEFAULT_SKIPS = ROOT / "var" / "factors" / "copy_trade_duplicate_audit_skips.parquet"
+DEFAULT_SIGNALS = ROOT / "var" / "factors" / "copy_trade_duplicate_audit_signals.parquet"
 DEFAULT_DELAY = model.PRIMARY_DELAY_SECONDS
 
 LIMITATIONS: tuple[str, ...] = (
@@ -57,7 +58,16 @@ LIMITATIONS: tuple[str, ...] = (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--signals", type=Path, required=True)
+    parser.add_argument(
+        "--signals",
+        type=Path,
+        default=None,
+        help=(
+            "signal frame to audit and the path the --from-feasibility replay "
+            f"writes to; optional with --from-feasibility (defaults to "
+            f"{DEFAULT_SIGNALS})"
+        ),
+    )
     parser.add_argument("--panel", type=Path, default=DEFAULT_PANEL)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
@@ -65,7 +75,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--from-feasibility",
         action="store_true",
-        help="ignore --signals content and rebuild the cohort-B signals and fills",
+        help="rebuild the cohort-B signals and fills instead of reading --signals",
     )
     parser.add_argument(
         "--delay-seconds",
@@ -74,6 +84,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="delay level for the --from-feasibility replay",
     )
     return parser
+
+
+def parse_args(
+    argv: list[str] | None = None,
+    parser: argparse.ArgumentParser | None = None,
+) -> argparse.Namespace:
+    """Parse the CLI and settle the ``--signals`` default.
+
+    ``--signals`` is optional only because ``--from-feasibility`` derives the
+    frame itself and writes it to that path; without the rebuild the path is
+    required input.
+    """
+
+    parser = parser if parser is not None else build_parser()
+    args = parser.parse_args(argv)
+    if args.signals is None:
+        if args.from_feasibility:
+            args.signals = DEFAULT_SIGNALS
+        else:
+            parser.error("--signals is required unless --from-feasibility is set")
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -497,7 +528,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = parse_args(argv)
     try:
         return run(args)
     except (

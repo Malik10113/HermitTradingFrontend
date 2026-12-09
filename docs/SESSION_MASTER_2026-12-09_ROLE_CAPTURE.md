@@ -50,3 +50,31 @@
 4. **Reconciliation** when the fetch finishes; then exposure signals, labelled if the residual is
    large.
 5. Nothing position-based, nothing PnL-selected from the tape, no new delay/stop/sizing grid.
+
+## Added later in the day: anticipation and direction
+
+| Commit | Change |
+|---|---|
+| `49ca2f8` | anticipation pre-registration |
+| `5bbdf51` | anticipation model (`anticipate.py`, runner, tests) |
+| `53c6161` / `d53a639` | direction pre-registration, then v2 after the first was blocked by missing panel features |
+| `3f9a5d2` | direction model (`direction.py`, runner, tests) |
+| `b3272ae` | results, changelog, learnings |
+
+- **Timing is predictable**: pooled out-of-fold AUC **0.9297**, Brier skill 0.4665, 6/6 months,
+  top-decile lift 4.22. Mostly burst detection, not information.
+- **Direction is not**: AUC **0.5646**, decile Spearman **−0.82**, top decile 133 bp vs 618 bp
+  overall. And the 0.56 is an upper bound because `m0_price` (the markout anchor) leaked into the
+  registered feature set; markout in bp is fat-tailed enough to invert mean-based deciles.
+- Consequence: you can know *when* a wallet acts but not *which way*, and the capture curve says
+  ~64% of the 30 s move is already gone at a 5 s delay. That is the strongest evidence yet against
+  the copy premise, and it came from pre-registered measurements rather than another grid.
+
+## Next session, in order
+
+1. A direction model **without** `m0_price`, winsorised or median-based, as a new registration —
+   the current 0.56 is not evidence either way.
+2. Ask whether *wallet-level* skill (not fill-level direction) predicts: bucket by trailing markout
+   score, then measure the next fill's markout. That avoids the fill-direction framing entirely.
+3. When the fetch lands: reconciliation, then exposure signals labelled ledger-dependent.
+4. No portfolios until a direction signal exists and survives costs.

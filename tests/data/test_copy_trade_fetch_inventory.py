@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import threading
 from pathlib import Path
 
 import polars as pl
@@ -21,6 +22,7 @@ from backend.data.copy_trade.onchain import ACTIVITY_COLUMNS, SNAPSHOT_COLUMNS
 
 W1 = "0x" + "1" * 40
 W2 = "0x" + "2" * 40
+W3 = "0x" + "3" * 40
 D1 = "2024-08-31"
 D2 = "2024-09-30"
 
@@ -212,16 +214,49 @@ def _argv(membership, out_dir, dates):
     ]
 
 
+def _three_wallet_fixture():
+    """The two-wallet fixture plus an independent third wallet."""
+
+    activity, snapshots = _fixture()
+    activity[W3] = [
+        _page([_activity_row(W3, 1725000360, tx="0x" + "f" * 64)], "activity-W3-1"),
+        _page([_activity_row(W3, 1725000420, kind="MERGE", tx="0x" + "1" * 64)], None),
+    ]
+    snapshots[(W3, D1)] = [_page([_snapshot_row(W3, "555")], None)]
+    snapshots[(W3, D2)] = [_page([_snapshot_row(W3, "666")], None)]
+    return activity, snapshots
+
+
+def _wallets_file(tmp_path, wallets, name="wallets.json"):
+    path = tmp_path / name
+    path.write_text(json.dumps(list(wallets)), encoding="utf-8")
+    return path
+
+
+def _wallet_argv(wallets_path, out_dir, dates, *extra):
+    return [
+        "--wallets",
+        str(wallets_path),
+        "--out-dir",
+        str(out_dir),
+        "--dates",
+        dates,
+        *extra,
+    ]
+
+
 def _noop(_seconds):
     return None
 
 
-def _run(script, argv, api, *, sleeps=None):
-    return script.main(
-        argv,
-        transport=api,
-        sleep=(sleeps.append if sleeps is not None else _noop),
-    )
+def _run(script, argv, api, *, sleeps=None, sleep=None, clock=None):
+    kwargs = {
+        "transport": api,
+        "sleep": sleep if sleep is not None else (sleeps.append if sleeps is not None else _noop),
+    }
+    if clock is not None:
+        kwargs["clock"] = clock
+    return script.main(argv, **kwargs)
 
 
 def _read(path):
@@ -964,3 +999,190 @@ def test_snapshot_4xx_is_a_skipped_date_not_a_wallet_failure(tmp_path):
     assert manifest["requests"]["failed"] == []
     # The refused date is recorded and the other date is still fetched.
     assert checkpoint.get("skipped_dates") == [D1] or manifest["requests"].get("skipped_dates") == [D1]
+
+
+# ---------------------------------------------------------------------------
+# Parallel workers
+# ---------------------------------------------------------------------------
+
+
+class _OverlapProbe:
+    """Transport wrapper that records the maximum number of in-flight requests.
+
+    A call parks until ``overlap`` requests are in flight at once (or a short
+    timeout expires), so a sequential run can never reach two while a pooled
+    run does.
+    """
+
+    def __init__(self, inner, *, overlap=2, wait=0.25):
+        self.inner = inner
+        self.overlap = overlap
+        self.wait = wait
+        self._guard = threading.Lock()
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self._reached = threading.Event()
+
+    def __call__(self, path, params):
+        if path == "/status":
+            return self.inner(path, params)
+        with self._guard:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            if self.in_flight >= self.overlap:
+                self._reached.set()
+        try:
+            self._reached.wait(self.wait)
+        finally:
+            with self._guard:
+                self.in_flight -= 1
+        return self.inner(path, params)
+
+
+class _VirtualClock:
+    """A clock that advances only when the rate limiter sleeps.
+
+    The limiter's waits then become the acquisition gaps, with no real time
+    spent, so a four-worker burst is measurable and deterministic.
+    """
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps: list[float] = []
+        self._guard = threading.Lock()
+
+    def clock(self):
+        with self._guard:
+            return self.now
+
+    def sleep(self, seconds):
+        with self._guard:
+            self.now += seconds
+            self.sleeps.append(seconds)
+
+
+def test_parallel_workers_produce_the_same_artifact(tmp_path):
+    """Three wallets: one worker and three workers must agree byte-for-byte."""
+
+    wallets_path = _wallets_file(tmp_path, [W1, W2, W3])
+    dates = f"{D1},{D2}"
+    # One transient failure: the retry counter must also match across worker counts.
+    transient = [SCRIPT.TransportError(500, "boom")]
+    out_dirs = {}
+    for workers in (1, 3):
+        out_dir = tmp_path / f"workers-{workers}"
+        argv = _wallet_argv(wallets_path, out_dir, dates, "--workers", str(workers))
+        api = FakeAPI(*_three_wallet_fixture(), errors={("activity", W2, None): transient})
+        assert _run(SCRIPT, argv, api) == 0
+        out_dirs[workers] = out_dir
+
+    sequential = out_dirs[1]
+    parallel = out_dirs[3]
+    assert _read(sequential / "activity.parquet").equals(
+        _read(parallel / "activity.parquet")
+    )
+    assert _read(sequential / "snapshots.parquet").equals(
+        _read(parallel / "snapshots.parquet")
+    )
+
+    one = json.loads((sequential / "manifest.json").read_text(encoding="utf-8"))
+    many = json.loads((parallel / "manifest.json").read_text(encoding="utf-8"))
+    assert one["files"] == many["files"]
+    assert one["wallets"]["sha256"] == many["wallets"]["sha256"]
+    assert one["data_version"] == many["data_version"]
+    assert one["requests"] == many["requests"]
+    assert one["requests"]["retries"] == 1
+    assert one["params"] == many["params"]
+
+    first = _checkpoint(sequential)
+    second = _checkpoint(parallel)
+    assert first["completed_wallets"] == [W1, W2, W3]
+    assert second["completed_wallets"] == [W1, W2, W3]
+    assert second["completed_wallets"] == sorted(second["completed_wallets"])
+    assert first["requests"]["failed"] == second["requests"]["failed"] == []
+
+
+def test_parallel_workers_overlap_requests(tmp_path):
+    """Two workers must have two requests in flight; one worker never does."""
+
+    wallets_path = _wallets_file(tmp_path, [W1, W2])
+    dates = f"{D1},{D2}"
+
+    sequential = _OverlapProbe(FakeAPI(*_fixture()))
+    argv = _wallet_argv(
+        wallets_path, tmp_path / "sequential", dates, "--workers", "1", "--rps", "20"
+    )
+    assert _run(SCRIPT, argv, sequential) == 0
+    assert sequential.max_in_flight == 1
+
+    parallel = _OverlapProbe(FakeAPI(*_fixture()))
+    argv = _wallet_argv(
+        wallets_path, tmp_path / "parallel", dates, "--workers", "2", "--rps", "20"
+    )
+    assert _run(SCRIPT, argv, parallel) == 0
+    assert parallel.max_in_flight >= 2
+
+
+def test_parallel_failure_isolation(tmp_path):
+    """One wallet exhausting its retries leaves the others complete."""
+
+    wallets_path = _wallets_file(tmp_path, [W1, W2, W3])
+    failing = [SCRIPT.TransportError(500, "boom") for _ in range(SCRIPT.MAX_ATTEMPTS + 1)]
+    api = FakeAPI(*_three_wallet_fixture(), errors={("activity", W3, None): failing})
+    out_dir = tmp_path / "out"
+    argv = _wallet_argv(wallets_path, out_dir, D1, "--workers", "2")
+
+    assert _run(SCRIPT, argv, api) == 1
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["completed_wallets"] == [W1, W2]
+    assert checkpoint["requests"]["failed"] == [W3]
+    assert list(checkpoint["pending"]) == [W3]
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["requests"]["failed"] == [W3]
+    assert set(_read(out_dir / "activity.parquet")["wallet"].to_list()) == {W1, W2}
+    assert set(_read(out_dir / "snapshots.parquet")["wallet"].to_list()) == {W1, W2}
+
+
+@pytest.mark.parametrize("workers", ["0", "9"])
+def test_workers_out_of_range_exits_two(tmp_path, capsys, workers):
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    argv = _argv(membership, out_dir, D1) + ["--workers", workers]
+
+    assert _run(SCRIPT, argv, FakeAPI(*_fixture())) == 2
+    captured = capsys.readouterr()
+    assert "--workers" in captured.err
+    assert captured.err.count("\n") == 1
+    assert "Traceback" not in captured.err
+    assert not out_dir.exists()
+
+
+def test_limiter_is_shared_across_workers(tmp_path):
+    """Four workers, one bucket: the waits imply at most 5 acquisitions per second."""
+
+    wallets_path = _wallets_file(tmp_path, [W1, W2, W3])
+    virtual = _VirtualClock()
+    api = FakeAPI(*_three_wallet_fixture())
+    argv = _wallet_argv(
+        wallets_path, tmp_path / "out", f"{D1},{D2}", "--workers", "4", "--rps", "5"
+    )
+
+    assert _run(SCRIPT, argv, api, sleep=virtual.sleep, clock=virtual.clock) == 0
+
+    interval = 1.0 / 5
+    acquisitions = len(api.calls)
+    # Every acquisition after the first waited a full slot: one bucket, not one
+    # per worker (four per-worker limiter would let four through without a wait).
+    assert len(virtual.sleeps) == acquisitions - 1
+    assert all(abs(delay - interval) < 1e-9 for delay in virtual.sleeps)
+
+    stamps = [0.0]
+    for delay in virtual.sleeps:
+        stamps.append(stamps[-1] + delay)
+    # Half-open window with a float tolerance: accumulated 1/5 additions put the
+    # sixth stamp a hair inside the naive boundary.
+    for start in stamps:
+        in_window = [stamp for stamp in stamps if start <= stamp < start + 1.0 - 1e-9]
+        assert len(in_window) <= 5

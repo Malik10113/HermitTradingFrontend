@@ -95,12 +95,20 @@ def signal_row(
     wallet: str = WALLET,
     condition_id: str = HOME,
     timestamp: int = 100,
+    token_symbol: str = "YES",
+    price: float = 0.5,
+    shares: float = 1.0,
+    cost_usd: float = 0.5,
 ) -> dict[str, object]:
     return {
         "signal_row": signal_row_id,
         "wallet": wallet,
         "condition_id": condition_id,
         "timestamp": timestamp,
+        "token_symbol": token_symbol,
+        "price": price,
+        "shares": shares,
+        "cost_usd": cost_usd,
     }
 
 
@@ -112,6 +120,10 @@ def signal_frame(rows: list[dict[str, object]]) -> pl.DataFrame:
                 "wallet": pl.Utf8,
                 "condition_id": pl.Utf8,
                 "timestamp": pl.Int64,
+                "token_symbol": pl.Utf8,
+                "price": pl.Float64,
+                "shares": pl.Float64,
+                "cost_usd": pl.Float64,
             }
         )
     return pl.DataFrame(rows, schema=list(SIGNAL_INPUT_COLUMNS), orient="row")
@@ -245,7 +257,9 @@ def test_strict_tie_exclusion_counts_same_second_events() -> None:
 
     tied = out[1]
     assert tied["pre_signal_events"] == 0
-    assert tied["tied_events"] == 2
+    # Its own HOME fill at ts 100 is the decision fill, not an ambiguity; the
+    # AWAY event at the same second is a genuine tie.
+    assert tied["tied_events"] == 1
     assert tied["yes_legs"] == 0
     assert tied["yes_share_total"] == 0.0
     assert tied["event_hedged"] is False
@@ -256,6 +270,139 @@ def test_strict_tie_exclusion_counts_same_second_events() -> None:
     assert after["yes_legs"] == 2
     assert after["event_hedged"] is True
     assert after["match_key"] == MATCH
+
+
+def test_signal_own_fill_is_not_a_tie() -> None:
+    events = event_frame(
+        [event_row(condition_id=HOME, leg="home", timestamp=100, log_index=0)]
+    )
+    row = output_map(
+        roll_up(signal_frame([signal_row(1, condition_id=HOME, timestamp=100)]), events)
+    )[1]
+
+    assert row["tied_events"] == 0
+    assert row["pre_signal_events"] == 0
+    assert row["legs_held"] == 0
+
+
+def test_different_market_fill_in_the_same_second_is_a_tie() -> None:
+    events = event_frame(
+        [
+            event_row(condition_id=HOME, leg="home", timestamp=100, log_index=0),
+            event_row(condition_id=AWAY, leg="away", timestamp=100, log_index=1),
+        ]
+    )
+    row = output_map(
+        roll_up(signal_frame([signal_row(1, condition_id=HOME, timestamp=100)]), events)
+    )[1]
+
+    # The HOME fill is the signal's own; the AWAY fill at the same second is
+    # another market in the same match and remains an ambiguity.
+    assert row["tied_events"] == 1
+
+
+def test_second_own_wallet_fill_in_the_same_second_is_a_tie() -> None:
+    events = event_frame(
+        [
+            event_row(condition_id=HOME, leg="home", timestamp=100, log_index=0),
+            event_row(
+                condition_id=HOME,
+                leg="home",
+                timestamp=100,
+                log_index=1,
+                price=0.6,
+                shares=2.0,
+                cost_usd=1.2,
+            ),
+        ]
+    )
+    row = output_map(
+        roll_up(signal_frame([signal_row(1, condition_id=HOME, timestamp=100)]), events)
+    )[1]
+
+    assert row["tied_events"] == 1
+
+
+def test_identical_economic_tuple_twice_subtracts_once() -> None:
+    events = event_frame(
+        [
+            event_row(condition_id=HOME, leg="home", timestamp=100, log_index=0),
+            event_row(condition_id=HOME, leg="home", timestamp=100, log_index=1),
+        ]
+    )
+    row = output_map(
+        roll_up(signal_frame([signal_row(1, condition_id=HOME, timestamp=100)]), events)
+    )[1]
+
+    # Two events, one of which is the own fill: exactly one stays a tie.
+    assert row["tied_events"] == 1
+
+
+def test_no_matching_own_fill_leaves_all_same_second_events_tied() -> None:
+    events = event_frame(
+        [
+            event_row(
+                condition_id=HOME,
+                leg="home",
+                timestamp=100,
+                log_index=0,
+                price=0.4,
+                shares=3.0,
+                cost_usd=1.2,
+            ),
+            event_row(
+                condition_id=AWAY,
+                leg="away",
+                timestamp=100,
+                log_index=1,
+                price=0.7,
+                shares=2.0,
+                cost_usd=1.4,
+            ),
+        ]
+    )
+    row = output_map(
+        roll_up(
+            signal_frame(
+                [
+                    signal_row(
+                        1, condition_id=HOME, timestamp=100, shares=9.0, cost_usd=4.5
+                    )
+                ]
+            ),
+            events,
+        )
+    )[1]
+
+    # No event carries the signal's economic tuple: nothing is fabricated.
+    assert row["tied_events"] == 2
+    assert row["pre_signal_events"] == 0
+
+
+def test_own_fill_matches_with_float_tolerance() -> None:
+    events = event_frame(
+        [event_row(condition_id=HOME, leg="home", timestamp=100, log_index=0)]
+    )
+    jitter = 1e-13
+    row = output_map(
+        roll_up(
+            signal_frame(
+                [
+                    signal_row(
+                        1,
+                        condition_id=HOME,
+                        timestamp=100,
+                        price=0.5 + jitter,
+                        shares=1.0 + jitter,
+                        cost_usd=0.5 + jitter,
+                    )
+                ]
+            ),
+            events,
+        )
+    )[1]
+
+    assert row["tied_events"] == 0
 
 
 def test_sell_larger_than_holding_clips_to_zero() -> None:

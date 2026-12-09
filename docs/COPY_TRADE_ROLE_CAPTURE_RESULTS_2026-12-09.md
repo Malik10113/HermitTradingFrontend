@@ -225,3 +225,29 @@ reading is not "those studies are wrong" but that the setting differs: their sco
 notional-weighted wallet score on all markets, while this is a football cohort already selected for
 activity, measured per fill at 300 s. It does close the wallet-selection route *on this data*: there
 is no trailing-markout signal to rank wallets by.
+
+## 12. Acquisition: the retries are 429s, and the scoped mode
+
+Retry cause, measured rather than assumed:
+
+| Probe | Result |
+|---|---|
+| 40 sequential pages, heaviest wallet | 40/40 HTTP 200, p50 0.41 s |
+| 8 simultaneous requests | 8/8 HTTP 200 |
+| `type=` filter on the same page | same 1000 rows, same ~795 KB (filtering does not shrink pages) |
+| Fetcher, 4 workers, 20 requests | 1 × 429 |
+| Three snapshot requests seconds apart | 200, 429, 429 |
+| 429 headers | `cf-ray`, no `Retry-After` captured — the edge, not the origin |
+
+So the retries are intermittent **HTTP 429** from the edge after sustained volume from this address,
+not page size, user agent, concurrency or the type filter. Three fixes follow: socket resets are
+retryable (they used to abort the run), backoff is per worker (it used to advance the shared
+schedule), and pacing is **adaptive** — a 429 widens the interval by 1.5× up to 1 req/s, each
+success eases it back, so the run settles at what the server tolerates.
+
+One data-integrity defect was found while measuring: a 429 on a snapshot date was being recorded as
+a **skipped date**, silently dropping checkpoints. Only a 400 (the rolling-window refusal) may skip a
+date now; everything else is retried.
+
+Throughput while the throttle is active is ~0.3 pages/min, which is a penalty window, not a steady
+state: the scoped workload is ~3,800 requests, which is about an hour at 1 req/s and minutes at 3.

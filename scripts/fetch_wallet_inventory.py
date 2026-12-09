@@ -771,7 +771,9 @@ def _resume_pending(previous: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """Per-wallet resume state from a v2 checkpoint, or its legacy v1 ``current``.
 
     A v1 checkpoint names only the wallet that was in flight; that one entry is
-    carried over verbatim so its cursor is never lost.
+    carried over verbatim so its cursor is never lost.  The sibling wallets it
+    listed as failed had no stored position at all, so ``run`` seeds them at
+    page 0 -- a v1 loss that cannot be recovered, only admitted.
     """
 
     pending: dict[str, dict[str, Any]] = {}
@@ -855,6 +857,15 @@ def run(
                 counters["snapshot_pages"] = int(resumed_requests.get("snapshot_pages") or 0)
                 counters["retries"] = int(resumed_requests.get("retries") or 0)
                 counters["failed"] = [str(w) for w in resumed_requests.get("failed") or []]
+            if "pending" not in previous:
+                # v1 kept a single ``current`` slot: any *other* wallet it listed
+                # as failed lost its cursor when the slot moved on, and that loss
+                # is unavoidable -- the position was never written.  Seed those
+                # wallets explicitly at page 0; the wallet loop resets their
+                # staging so the restarted pages cannot duplicate rows.
+                for wallet in counters["failed"]:
+                    if wallet not in pending and wallet in wallets:
+                        pending[wallet] = {"phase": "activity", "date": None, "cursor": None}
     if not resume:
         completed = []
         pending = {}
@@ -928,7 +939,17 @@ def run(
                 record.setdefault("wallet", _wallet)
                 tagged.append(record)
             _store.append(_store.snapshots, tagged)
-            pending[_wallet] = {"phase": "snapshots", "date": day, "cursor": next_cursor}
+            # A finished date moves the entry to the *next* date: the resumed run
+            # must not ask again for pages it already staged on this one.
+            following: str | None = None
+            if next_cursor is None:
+                position = dates.index(day) + 1
+                if position < len(dates):
+                    following = dates[position]
+            if following is not None:
+                pending[_wallet] = {"phase": "snapshots", "date": following, "cursor": None}
+            else:
+                pending[_wallet] = {"phase": "snapshots", "date": day, "cursor": next_cursor}
             save_checkpoint()
 
         phase = str(entry.get("phase") or "activity")
@@ -957,6 +978,12 @@ def run(
                     on_page=activity_sink,
                     page_size=page_size,
                 )
+                # Activity is finished: advance the entry before the first
+                # snapshot request, so a failure on that boundary resumes at the
+                # snapshots instead of replaying every activity page.
+                if dates:
+                    pending[wallet] = {"phase": "snapshots", "date": dates[0], "cursor": None}
+                    save_checkpoint()
             _fetch_snapshots(
                 transport,
                 limiter,

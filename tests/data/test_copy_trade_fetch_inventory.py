@@ -590,6 +590,190 @@ def test_legacy_checkpoint_v1_is_upgraded(tmp_path):
     assert checkpoint["completed_wallets"] == [W1]
 
 
+def _deep_fixture():
+    """Two wallets with three activity pages each, so an interruption can leave
+    a wallet two pages in rather than on its first page."""
+
+    activity = {
+        W1: [
+            _page([_activity_row(W1, 1725000000)], "W1-1"),
+            _page([_activity_row(W1, 1725000060, tx="0x" + "a" * 64)], "W1-2"),
+            _page(
+                [_activity_row(W1, 1725000120, kind="MERGE", tx="0x" + "b" * 64)],
+                None,
+            ),
+        ],
+        W2: [
+            _page([_activity_row(W2, 1725000180, tx="0x" + "c" * 64)], "W2-1"),
+            _page(
+                [_activity_row(W2, 1725000240, kind="REDEEM", tx="0x" + "d" * 64)],
+                "W2-2",
+            ),
+            _page([_activity_row(W2, 1725000300, tx="0x" + "e" * 64)], None),
+        ],
+    }
+    snapshots = {
+        (W1, D1): [_page([_snapshot_row(W1, "111")], None)],
+        (W1, D2): [_page([], None)],
+        (W2, D1): [_page([_snapshot_row(W2, "333")], None)],
+        (W2, D2): [_page([_snapshot_row(W2, "444")], None)],
+    }
+    return activity, snapshots
+
+
+def test_interrupted_wallet_keeps_its_page_cursor(tmp_path):
+    """Wallet 1 dies two pages in, wallet 2 one page in; both keep their cursor."""
+
+    membership = _membership(tmp_path, [W1, W2])
+
+    reference_dir = tmp_path / "reference"
+    reference_api = FakeAPI(*_deep_fixture())
+    assert _run(SCRIPT, _argv(membership, reference_dir, f"{D1},{D2}"), reference_api) == 0
+    reference = _checkpoint(reference_dir)
+    expected_activity = _read(reference_dir / "activity.parquet").height
+    expected_snapshots = _read(reference_dir / "snapshots.parquet").height
+    assert expected_activity == 6
+
+    out_dir = tmp_path / "interrupted"
+    first = QuotaAPI(*_deep_fixture(), quota={W1: 2, W2: 1})
+    assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}"), first) == 1
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["completed_wallets"] == []
+    assert checkpoint["pending"] == {
+        W1: {"phase": "activity", "date": None, "cursor": "W1-2"},
+        W2: {"phase": "activity", "date": None, "cursor": "W2-1"},
+    }
+    assert checkpoint["requests"]["failed"] == [W1, W2]
+    assert len(SCRIPT._read_jsonl(out_dir / ".staging" / f"activity-{W1}.jsonl")) == 2
+    assert len(SCRIPT._read_jsonl(out_dir / ".staging" / f"activity-{W2}.jsonl")) == 1
+
+    resumed = FakeAPI(*_deep_fixture())
+    argv = _argv(membership, out_dir, f"{D1},{D2}") + ["--resume"]
+    assert _run(SCRIPT, argv, resumed) == 0
+
+    w1_pages = [p for path, p in resumed.calls if path == "/activity" and p["user"] == W1]
+    w2_pages = [p for path, p in resumed.calls if path == "/activity" and p["user"] == W2]
+    # Neither wallet is asked for a page it already staged: W1 continues at the
+    # page its second staged page pointed at, W2 at its first staged page's.
+    assert [p.get("cursor") for p in w1_pages] == ["W1-2"]
+    assert [p.get("cursor") for p in w2_pages] == ["W2-1", "W2-2"]
+
+    assert _read(out_dir / "activity.parquet").height == expected_activity
+    assert _read(out_dir / "snapshots.parquet").height == expected_snapshots
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["pending"] == {}
+    assert checkpoint["completed_wallets"] == [W1, W2]
+    assert checkpoint["requests"]["failed"] == []
+    assert checkpoint["wallets_sha256"] == reference["wallets_sha256"]
+
+
+def test_snapshot_phase_boundary_does_not_refetch_activity(tmp_path):
+    """A wallet that finishes activity then fails must not replay its pages."""
+
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    # Three activity pages, then the first snapshot request burns every attempt.
+    first = QuotaAPI(*_deep_fixture(), quota={W1: 3})
+    assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}"), first) == 1
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["pending"] == {
+        W1: {"phase": "snapshots", "date": D1, "cursor": None}
+    }
+    assert checkpoint["requests"]["failed"] == [W1]
+    assert len(SCRIPT._read_jsonl(out_dir / ".staging" / f"activity-{W1}.jsonl")) == 3
+
+    resumed = FakeAPI(*_deep_fixture())
+    assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}") + ["--resume"], resumed) == 0
+
+    assert not [p for path, p in resumed.calls if path == "/activity"]
+    assert _read(out_dir / "activity.parquet").height == 3
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["pending"] == {}
+    assert checkpoint["completed_wallets"] == [W1]
+
+
+def test_snapshot_date_boundary_does_not_refetch_the_previous_date(tmp_path):
+    """Finishing one snapshot date advances the pending date, not just the cursor."""
+
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    # Three activity pages and the D1 snapshot page, then D2 fails.
+    first = QuotaAPI(*_deep_fixture(), quota={W1: 4})
+    assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}"), first) == 1
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["pending"] == {
+        W1: {"phase": "snapshots", "date": D2, "cursor": None}
+    }
+
+    resumed = FakeAPI(*_deep_fixture())
+    assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}") + ["--resume"], resumed) == 0
+
+    snapshot_days = [
+        p["date"] for path, p in resumed.calls if path == "/positions/snapshot"
+    ]
+    assert snapshot_days == [D2]
+    assert _read(out_dir / "snapshots.parquet").height == 1
+    assert _checkpoint(out_dir)["completed_wallets"] == [W1]
+
+
+def test_legacy_v1_failed_wallets_restart_cleanly(tmp_path):
+    """A v1 checkpoint seeds the in-flight wallet; its lost siblings start over."""
+
+    membership = _membership(tmp_path, [W1, W2])
+    reference_dir = tmp_path / "reference"
+    assert _run(SCRIPT, _argv(membership, reference_dir, D1), FakeAPI(*_fixture())) == 0
+    expected_activity = _read(reference_dir / "activity.parquet").height
+
+    activity, snapshots = _fixture()
+    out_dir = tmp_path / "v1"
+    staging = out_dir / ".staging"
+    staging.mkdir(parents=True)
+    (staging / f"activity-{W1}.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in activity[W1][0]["data"]),
+        encoding="utf-8",
+    )
+    # W2 failed before v2 existed: partial rows with no cursor.  They must be
+    # dropped so restarting from page one cannot duplicate them.
+    (staging / f"activity-{W2}.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in activity[W2][0]["data"]),
+        encoding="utf-8",
+    )
+    legacy = {
+        "schema": SCRIPT.CHECKPOINT_SCHEMA_V1,
+        "wallets_sha256": SCRIPT._wallet_digest([W1, W2]),
+        "dates": [D1],
+        "completed_wallets": [],
+        "current": {
+            "wallet": W1,
+            "phase": "activity",
+            "cursor": "activity-W1-1",
+            "date": None,
+        },
+        "requests": {"activity_pages": 2, "snapshot_pages": 0, "retries": 0, "failed": [W2]},
+    }
+    (out_dir / "checkpoint.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    resumed = FakeAPI(activity, snapshots)
+    assert _run(SCRIPT, _argv(membership, out_dir, D1) + ["--resume"], resumed) == 0
+
+    w1_pages = [p for path, p in resumed.calls if path == "/activity" and p["user"] == W1]
+    w2_pages = [p for path, p in resumed.calls if path == "/activity" and p["user"] == W2]
+    assert [p.get("cursor") for p in w1_pages] == ["activity-W1-1"]
+    assert [p.get("cursor") for p in w2_pages] == [None, "activity-W2-1"]
+
+    assert _read(out_dir / "activity.parquet").height == expected_activity
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["schema"] == SCRIPT.CHECKPOINT_SCHEMA
+    assert "current" not in checkpoint
+    assert checkpoint["pending"] == {}
+    assert checkpoint["completed_wallets"] == [W1, W2]
+    assert checkpoint["requests"]["failed"] == []
+
+
 def test_page_size_is_recorded_and_used(tmp_path):
     api = FakeAPI(*_fixture(two_wallets=False))
     membership = _membership(tmp_path, [W1])

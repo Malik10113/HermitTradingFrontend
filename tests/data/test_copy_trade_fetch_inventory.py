@@ -1402,3 +1402,37 @@ def test_429_pauses_every_worker_only_briefly():
         SCRIPT._request(transport, limiter, counters, "/activity", {}, backoff_sleep=slept.append)
     assert max(slept) == SCRIPT.RETRY_AFTER_CAP_S
     assert limiter._next - limiter._clock() <= SCRIPT.GLOBAL_429_PAUSE_S + 1e-6
+
+
+def test_limiter_widens_on_429_and_eases_back_on_success():
+    limiter = SCRIPT._RateLimiter(8, sleep=lambda _s: None)
+    base = limiter._interval
+    for _ in range(6):
+        limiter.penalise()
+    assert limiter._interval > base
+    assert limiter._interval <= 1.0
+    for _ in range(400):
+        limiter.reward()
+    assert limiter._interval == base
+
+
+def test_request_penalises_on_429_and_returns_once_on_success():
+    limiter = SCRIPT._RateLimiter(20, sleep=lambda _s: None)
+    state = SCRIPT._RunState(
+        checkpoint_path=Path("/tmp/unused-checkpoint.json"),
+        wallets=[W1], dates=[D1], completed=[], pending={}, counters={},
+    )
+    counters = SCRIPT._Counters(state)
+    calls = {"n": 0}
+
+    def flaky(path, params):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise SCRIPT.TransportError(429, "slow down", retry_after=1.0)
+        return {"data": [], "pagination": {"next_cursor": None}}
+
+    widened = limiter._interval
+    payload = SCRIPT._request(flaky, limiter, counters, "/activity", {}, backoff_sleep=lambda _s: None)
+    assert payload == {"data": [], "pagination": {"next_cursor": None}}
+    assert calls["n"] == 2
+    assert limiter._interval > widened

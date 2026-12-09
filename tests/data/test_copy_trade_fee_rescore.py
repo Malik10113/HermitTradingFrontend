@@ -1,0 +1,534 @@
+"""Fee re-score of the frozen copy-trade trades and panel.
+
+Synthetic frames only: no ``var/`` read, no network, no clock.  Fees are
+checked against the published formula ``C * rate * p * (1 - p)`` and the
+historical schedule is checked on its published boundary dates.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from backend import config
+from backend.data.copy_trade import fee_rescore
+
+UTC = timezone.utc
+
+TRADE_SCHEMA: dict[str, pl.DataType] = {
+    "cohort": pl.String,
+    "delay_seconds": pl.Int64,
+    "decision_month": pl.String,
+    "league": pl.String,
+    "signal_ts": pl.Datetime("us", "UTC"),
+    "entry_ts": pl.Datetime("us", "UTC"),
+    "exit_kind": pl.String,
+    "copy_entry_vwap": pl.Float64,
+    "entry_cost_usd": pl.Float64,
+    "shares": pl.Float64,
+    "shares_sold": pl.Float64,
+    "shares_settled": pl.Float64,
+    "wallet_leg_gross_usd": pl.Float64,
+    "gross_pnl_usd": pl.Float64,
+    "net_pnl_excl_fees_usd": pl.Float64,
+}
+
+PANEL_SCHEMA: dict[str, pl.DataType] = {
+    "wallet": pl.String,
+    "condition_id": pl.String,
+    "token_symbol": pl.String,
+    "timestamp": pl.Datetime("us", "UTC"),
+    "role": pl.String,
+    "exec_price": pl.Float64,
+    "shares": pl.Float64,
+    "cost_usd": pl.Float64,
+    "league": pl.String,
+    "markout_bp_5s": pl.Float64,
+    "markout_bp_15s": pl.Float64,
+    "markout_bp_30s": pl.Float64,
+    "markout_bp_300s": pl.Float64,
+}
+
+
+def _frame(rows: list[dict], schema: dict[str, pl.DataType]) -> pl.DataFrame:
+    columns = {name: [row.get(name) for row in rows] for name in schema}
+    return pl.DataFrame(columns, schema=schema)
+
+
+def _trade(**overrides) -> dict:
+    row: dict = {
+        "cohort": "delay_30s",
+        "delay_seconds": 30,
+        "decision_month": "2026-05",
+        "league": "EPL",
+        "signal_ts": datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
+        "entry_ts": datetime(2026, 5, 1, 12, 1, tzinfo=UTC),
+        "exit_kind": "settlement",
+        "copy_entry_vwap": 0.50,
+        "entry_cost_usd": 50.0,
+        "shares": 100.0,
+        "shares_sold": 0.0,
+        "shares_settled": 100.0,
+        "wallet_leg_gross_usd": 0.0,
+        "gross_pnl_usd": 10.0,
+        "net_pnl_excl_fees_usd": 10.0,
+    }
+    row.update(overrides)
+    return row
+
+
+def _panel_row(**overrides) -> dict:
+    row: dict = {
+        "wallet": "0xabc",
+        "condition_id": "0xcond",
+        "token_symbol": "YES",
+        "timestamp": datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
+        "role": "taker",
+        "exec_price": 0.50,
+        "shares": 100.0,
+        "cost_usd": 50.0,
+        "league": "EPL",
+        "markout_bp_5s": 10.0,
+        "markout_bp_15s": 20.0,
+        "markout_bp_30s": 0.0,
+        "markout_bp_300s": 40.0,
+    }
+    row.update(overrides)
+    return row
+
+
+def _load_script():
+    path = Path(config.ROOT) / "scripts" / "copy_trade_fee_rescore.py"
+    spec = importlib.util.spec_from_file_location("htf_copy_trade_fee_rescore", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def script():
+    return _load_script()
+
+
+# --- trade legs -------------------------------------------------------------
+
+
+def test_settlement_entry_fee_and_net() -> None:
+    trades = _frame([_trade()], TRADE_SCHEMA)
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    row = scored.row(0, named=True)
+    assert row["fee_entry_usd"] == pytest.approx(1.25)
+    assert row["fee_exit_usd"] == pytest.approx(0.0)
+    assert row["fees_usd"] == pytest.approx(1.25)
+    assert row["net_pnl_after_fees_usd"] == pytest.approx(8.75)
+    assert row["fee_bps_entry"] == pytest.approx(250.0)
+    assert row["fee_status"] == "priced"
+
+
+def test_wallet_sell_charges_both_legs() -> None:
+    trades = _frame(
+        [
+            _trade(
+                exit_kind="wallet_sell",
+                shares_sold=100.0,
+                shares_settled=0.0,
+                wallet_leg_gross_usd=10.0,
+            )
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    row = scored.row(0, named=True)
+    # Exit price 0.50 + 10 / 100 = 0.60; fee 100 * 0.05 * 0.6 * 0.4 = 1.20.
+    assert row["fee_entry_usd"] == pytest.approx(1.25)
+    assert row["fee_exit_usd"] == pytest.approx(1.20)
+    assert row["fees_usd"] == pytest.approx(2.45)
+    assert row["net_pnl_after_fees_usd"] == pytest.approx(7.55)
+    assert row["fee_bps_exit"] == pytest.approx(10_000.0 * 1.20 / 60.0)
+
+
+def test_gross_regime_is_zero_fee() -> None:
+    trades = _frame(
+        [
+            _trade(),
+            _trade(
+                exit_kind="wallet_sell",
+                shares_sold=100.0,
+                shares_settled=0.0,
+                wallet_leg_gross_usd=10.0,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "gross")
+    assert scored["fee_entry_usd"].to_list() == [0.0, 0.0]
+    assert scored["fee_exit_usd"].to_list() == [0.0, 0.0]
+    assert scored["fees_usd"].to_list() == [0.0, 0.0]
+    assert scored["net_pnl_after_fees_usd"].to_list() == [10.0, 10.0]
+    assert scored["regime"].to_list() == ["gross", "gross"]
+
+
+def test_partial_exit_fees_only_sold_shares() -> None:
+    trades = _frame(
+        [
+            _trade(
+                exit_kind="wallet_sell",
+                shares_sold=40.0,
+                shares_settled=60.0,
+                wallet_leg_gross_usd=4.0,
+            )
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    row = scored.row(0, named=True)
+    assert row["fee_entry_usd"] == pytest.approx(1.25)
+    assert row["fee_exit_usd"] == pytest.approx(0.48)
+    assert row["fees_usd"] == pytest.approx(1.73)
+
+
+def test_null_entry_price_is_null_not_zero() -> None:
+    trades = _frame(
+        [_trade(copy_entry_vwap=None, entry_cost_usd=None)],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    row = scored.row(0, named=True)
+    assert row["fee_entry_usd"] is None
+    assert row["fees_usd"] is None
+    assert row["net_pnl_after_fees_usd"] is None
+    assert row["fee_status"] == "entry_unpriced"
+
+
+def test_null_shares_is_null_not_zero() -> None:
+    trades = _frame([_trade(shares=None)], TRADE_SCHEMA)
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    row = scored.row(0, named=True)
+    assert row["fee_entry_usd"] is None
+    assert row["fee_entry_usd"] != 0.0
+    assert row["fee_status"] == "entry_unpriced"
+
+
+def test_invalid_exit_price_is_null_and_flagged() -> None:
+    trades = _frame(
+        [
+            _trade(
+                exit_kind="wallet_sell",
+                shares_sold=100.0,
+                shares_settled=0.0,
+                wallet_leg_gross_usd=90.0,
+            )
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    row = scored.row(0, named=True)
+    assert row["fee_exit_usd"] is None
+    assert row["fees_usd"] is None
+    assert row["fee_status"] == "exit_unpriced"
+
+
+def test_unresolved_exit_charges_entry_only() -> None:
+    trades = _frame(
+        [
+            _trade(
+                exit_kind="unresolved",
+                shares_sold=0.0,
+                shares_settled=0.0,
+                wallet_leg_gross_usd=0.0,
+            )
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    row = scored.row(0, named=True)
+    assert row["fee_entry_usd"] == pytest.approx(1.25)
+    assert row["fee_exit_usd"] == pytest.approx(0.0)
+    assert row["fees_usd"] == pytest.approx(1.25)
+    assert row["fee_status"] == "unresolved"
+
+
+# --- historical schedule ----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("entry_ts", "league", "expected_rate"),
+    [
+        (datetime(2026, 2, 17, 12, 0, tzinfo=UTC), "EPL", 0.0),
+        (datetime(2026, 3, 30, 0, 0, tzinfo=UTC), "EPL", 0.03),
+        (datetime(2026, 7, 10, 12, 0, tzinfo=UTC), "EPL", 0.05),
+        (datetime(2026, 2, 18, 12, 0, tzinfo=UTC), "Serie A", 0.03),
+    ],
+)
+def test_historical_regime_uses_row_date(
+    entry_ts: datetime, league: str, expected_rate: float
+) -> None:
+    trades = _frame(
+        [_trade(entry_ts=entry_ts, league=league)],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "historical")
+    row = scored.row(0, named=True)
+    assert row["regime"] == "historical"
+    assert row["fee_rate"] == pytest.approx(expected_rate)
+    expected_fee = 100.0 * expected_rate * 0.5 * 0.5
+    assert row["fee_entry_usd"] == pytest.approx(expected_fee)
+
+
+def test_historical_uses_signal_ts_when_entry_ts_null() -> None:
+    trades = _frame(
+        [
+            _trade(
+                entry_ts=None,
+                signal_ts=datetime(2026, 7, 10, 12, 0, tzinfo=UTC),
+            )
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "historical")
+    assert scored["fee_rate"].to_list() == [pytest.approx(0.05)]
+
+
+def test_historical_missing_timestamp_is_unpriced() -> None:
+    trades = _frame(
+        [_trade(entry_ts=None, signal_ts=None)],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "historical")
+    row = scored.row(0, named=True)
+    assert row["fee_rate"] is None
+    assert row["fee_entry_usd"] is None
+    assert row["fees_usd"] is None
+
+
+# --- panel ------------------------------------------------------------------
+
+
+def test_panel_fee_bps_and_net_markout() -> None:
+    panel = _frame([_panel_row(markout_bp_30s=0.0)], PANEL_SCHEMA)
+    scored = fee_rescore.rescore_panel(panel, "cost_5pct")
+    row = scored.row(0, named=True)
+    assert row["fee_entry_usd"] == pytest.approx(1.25)
+    assert row["fee_bps_entry"] == pytest.approx(250.0)
+    assert row["net_markout_bp_30s"] == pytest.approx(-250.0)
+    assert row["net_markout_roundtrip_bp_30s"] == pytest.approx(-500.0)
+    assert row["fee_status"] == "priced"
+
+    aggregated = fee_rescore.aggregate_panel(scored)
+    assert aggregated.height == 1
+    summary = aggregated.row(0, named=True)
+    assert summary["notional_usd"] == pytest.approx(50.0)
+    assert summary["fee_bps_entry"] == pytest.approx(250.0)
+    assert summary["net_markout_bp_30s"] == pytest.approx(-250.0)
+    assert summary["net_markout_roundtrip_bp_30s"] == pytest.approx(-500.0)
+
+
+def test_panel_null_markout_stays_null() -> None:
+    panel = _frame([_panel_row(markout_bp_30s=None)], PANEL_SCHEMA)
+    scored = fee_rescore.rescore_panel(panel, "cost_5pct")
+    row = scored.row(0, named=True)
+    assert row["markout_bp_30s"] is None
+    assert row["net_markout_bp_30s"] is None
+    assert row["fee_bps_entry"] == pytest.approx(250.0)
+
+
+def test_panel_aggregate_is_notional_weighted() -> None:
+    panel = _frame(
+        [
+            _panel_row(cost_usd=50.0, markout_bp_30s=100.0),
+            _panel_row(cost_usd=10.0, markout_bp_30s=300.0),
+        ],
+        PANEL_SCHEMA,
+    )
+    scored = fee_rescore.rescore_panel(panel, "cost_5pct")
+    summary = fee_rescore.aggregate_panel(scored).row(0, named=True)
+    expected = (50.0 * 100.0 + 10.0 * 300.0) / 60.0
+    assert summary["markout_bp_30s"] == pytest.approx(expected)
+    assert summary["net_markout_bp_30s"] == pytest.approx(expected - 250.0)
+
+
+# --- aggregates -------------------------------------------------------------
+
+
+def test_aggregate_trades_sums_exactly() -> None:
+    trades = _frame(
+        [
+            _trade(gross_pnl_usd=10.0, net_pnl_excl_fees_usd=10.0),
+            _trade(
+                gross_pnl_usd=-4.0,
+                net_pnl_excl_fees_usd=-4.0,
+                exit_kind="wallet_sell",
+                shares_sold=100.0,
+                shares_settled=0.0,
+                wallet_leg_gross_usd=10.0,
+            ),
+            _trade(
+                gross_pnl_usd=2.0,
+                net_pnl_excl_fees_usd=2.0,
+                entry_cost_usd=None,
+                copy_entry_vwap=None,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    aggregated = fee_rescore.aggregate_trades(scored)
+    assert aggregated.height == 1
+    row = aggregated.row(0, named=True)
+    assert row["n_trades"] == 3
+    assert row["n_fees_present"] == 2
+    assert row["n_fees_null"] == 1
+    assert row["gross_pnl_usd"] == pytest.approx(8.0)
+    assert row["fees_usd"] == pytest.approx(1.25 + 2.45)
+    assert row["net_pnl_after_fees_usd"] == pytest.approx(10.0 - 1.25 - 4.0 - 2.45)
+    assert row["regime_badge"] == "cost_5pct"
+
+
+def test_aggregate_trades_ratios_use_priced_rows_only() -> None:
+    trades = _frame(
+        [_trade(), _trade()],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    row = fee_rescore.aggregate_trades(scored).row(0, named=True)
+    assert row["fee_bps_of_notional"] == pytest.approx(10_000.0 * 2.50 / 100.0)
+    assert row["net_roi_on_notional"] == pytest.approx(17.50 / 100.0)
+
+
+def test_aggregate_trades_groups_by_requested_columns() -> None:
+    trades = _frame(
+        [
+            _trade(cohort="delay_0s", delay_seconds=0),
+            _trade(cohort="delay_0s", delay_seconds=15),
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "gross")
+    aggregated = fee_rescore.aggregate_trades(
+        scored, group_cols=("regime", "cohort", "delay_seconds")
+    )
+    assert aggregated.height == 2
+    assert set(aggregated["delay_seconds"].to_list()) == {0, 15}
+
+
+# --- artifact and note ------------------------------------------------------
+
+
+def test_artifact_and_note_are_deterministic(script, tmp_path: Path) -> None:
+    trades = _frame(
+        [
+            _trade(),
+            _trade(
+                exit_kind="wallet_sell",
+                shares_sold=100.0,
+                shares_settled=0.0,
+                wallet_leg_gross_usd=10.0,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    panel = _frame([_panel_row()], PANEL_SCHEMA)
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    trades.write_parquet(trades_path)
+    panel.write_parquet(panel_path)
+
+    def build() -> tuple[dict, str]:
+        artifact = script.build_artifact(
+            trades=trades,
+            panel=panel,
+            trades_path=trades_path,
+            panel_path=panel_path,
+            regimes=["gross", "cost_5pct", "historical"],
+        )
+        return artifact, script.render_note(artifact)
+
+    first, first_note = build()
+    second, second_note = build()
+    assert json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+    assert first_note == second_note
+    assert first["schema"] == fee_rescore.RESCORE_SCHEMA
+    assert first["settlement_fee_rate"] == 0.0
+    assert set(first["trades"]) == {"gross", "cost_5pct", "historical"}
+    assert "not available" not in first_note.split("## Trades", 1)[0]
+
+
+def test_script_rejects_unknown_regime(script, tmp_path: Path) -> None:
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    _frame([_trade()], TRADE_SCHEMA).write_parquet(trades_path)
+    _frame([_panel_row()], PANEL_SCHEMA).write_parquet(panel_path)
+    code = script.main(
+        [
+            "--trades",
+            str(trades_path),
+            "--panel",
+            str(panel_path),
+            "--output",
+            str(tmp_path / "out.json"),
+            "--note",
+            str(tmp_path / "note.md"),
+            "--regimes",
+            "gross,bogus",
+        ]
+    )
+    assert code == 2
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_script_fails_on_missing_column(script, tmp_path: Path) -> None:
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    _frame([_trade()], TRADE_SCHEMA).drop("cohort").write_parquet(trades_path)
+    _frame([_panel_row()], PANEL_SCHEMA).write_parquet(panel_path)
+    code = script.main(
+        [
+            "--trades",
+            str(trades_path),
+            "--panel",
+            str(panel_path),
+            "--output",
+            str(tmp_path / "out.json"),
+            "--note",
+            str(tmp_path / "note.md"),
+            "--regimes",
+            "gross",
+        ]
+    )
+    assert code == 2
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_script_writes_artifact_and_note(script, tmp_path: Path) -> None:
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    output_path = tmp_path / "out.json"
+    note_path = tmp_path / "note.md"
+    _frame([_trade()], TRADE_SCHEMA).write_parquet(trades_path)
+    _frame([_panel_row()], PANEL_SCHEMA).write_parquet(panel_path)
+    code = script.main(
+        [
+            "--trades",
+            str(trades_path),
+            "--panel",
+            str(panel_path),
+            "--output",
+            str(output_path),
+            "--note",
+            str(note_path),
+            "--regimes",
+            "gross,cost_5pct",
+        ]
+    )
+    assert code == 0
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert artifact["schema"] == fee_rescore.RESCORE_SCHEMA
+    assert artifact["inputs"]["trades"]["rows"] == 1
+    assert artifact["inputs"]["panel"]["rows"] == 1
+    assert note_path.read_text(encoding="utf-8").startswith("# Copy-trade fee re-score")

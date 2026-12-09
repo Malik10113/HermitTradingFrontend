@@ -23,6 +23,7 @@ from backend.data.copy_trade.conversions import (
     attribution_summary,
     build_event_map,
     conversion_legs,
+    conversion_plan,
     expand_conversions,
 )
 from backend.data.copy_trade.onchain import (
@@ -116,12 +117,14 @@ def conversion_row(**overrides: object) -> dict[str, object]:
 
 
 def holdings_frame(rows: list[dict[str, object]]) -> pl.DataFrame:
+    stamped = [{"wallet": WALLET, "timestamp": 150, **row} for row in rows]
     return pl.DataFrame(
-        rows,
+        stamped,
         schema_overrides={
             "wallet": pl.Utf8,
             "token_id": pl.Utf8,
             "shares": pl.Float64,
+            "timestamp": pl.Int64,
         },
     )
 
@@ -242,6 +245,88 @@ def test_same_timestamp_trade_is_prior_to_the_conversion() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Event precedence
+# ---------------------------------------------------------------------------
+
+CONDITION_D = "0x" + "d1" * 32
+YES_D, NO_D = "1004", "2004"
+EVENT_ID_Z = "999"
+EVENT_SLUG_Z = "epl-che-abc-2025-04-01"
+
+
+def two_event_markets() -> pl.DataFrame:
+    """``CONDITION_A`` is listed under two events; ``CONDITION_D`` by one."""
+
+    return pl.DataFrame(
+        {
+            "condition_id": [CONDITION_A, CONDITION_B, CONDITION_A, CONDITION_C, CONDITION_D],
+            "token1": [YES_A, YES_B, YES_A, YES_C, YES_D],
+            "token2": [NO_A, NO_B, NO_A, NO_C, NO_D],
+            "event_id": [EVENT_ID, EVENT_ID, EVENT_ID_Z, EVENT_ID_Z, EVENT_ID_Z],
+            "event_slug": [EVENT_SLUG, EVENT_SLUG, EVENT_SLUG_Z, EVENT_SLUG_Z, EVENT_SLUG_Z],
+            "neg_risk": [1, 1, 1, 1, 1],
+        }
+    )
+
+
+def test_duplicated_condition_resolves_by_slug() -> None:
+    activity = normalise_activity(
+        [
+            activity_row(token_id=NO_A, size=5.0, timestamp=100),
+            conversion_row(
+                size=5.0,
+                timestamp=200,
+                condition_id=CONDITION_A,
+                event_slug=EVENT_SLUG_Z,
+            ),
+        ]
+    )
+
+    legs = conversion_legs(activity, build_event_map(two_event_markets()))
+
+    attributed = legs.filter(pl.col("status") == "attributed")
+    assert attributed.height == 3
+    # The shared condition names both events, so the slug decides: event Z.
+    assert set(attributed["event_id"].to_list()) == {EVENT_ID_Z}
+    assert set(attributed["event_slug"].to_list()) == {EVENT_SLUG_Z}
+
+
+def test_disagreeing_slug_and_condition_is_unattributed() -> None:
+    markets = markets_frame().vstack(
+        pl.DataFrame(
+            {
+                "condition_id": [CONDITION_D],
+                "token1": [YES_D],
+                "token2": [NO_D],
+                "event_id": [EVENT_ID_Z],
+                "event_slug": [EVENT_SLUG_Z],
+                "neg_risk": [1],
+            }
+        )
+    )
+    activity = normalise_activity(
+        [
+            activity_row(token_id=NO_A, size=5.0, timestamp=100),
+            # The row's condition belongs to EVENT_ID, its slug to EVENT_ID_Z.
+            conversion_row(
+                size=5.0,
+                timestamp=200,
+                condition_id=CONDITION_A,
+                event_slug=EVENT_SLUG_Z,
+            ),
+        ]
+    )
+
+    legs = conversion_legs(activity, build_event_map(markets))
+
+    row = legs.row(0, named=True)
+    assert row["status"] == "unattributed"
+    assert row["reason"] == "event_slug_condition_conflict"
+    assert row["event_id"] == ""
+    assert row["event_slug"] == ""
+
+
+# ---------------------------------------------------------------------------
 # Never guess
 # ---------------------------------------------------------------------------
 
@@ -269,7 +354,9 @@ def test_two_no_candidates_is_unattributed() -> None:
     legs = conversion_legs(activity, build_event_map(markets_frame()))
 
     assert legs.height == 1
-    assert legs.row(0, named=True)["reason"] == "ambiguous_no_balance"
+    row = legs.row(0, named=True)
+    assert row["status"] == "unattributed"
+    assert row["reason"] == "ambiguous_no_balance"
 
 
 def test_unknown_event_is_unattributed() -> None:
@@ -278,7 +365,9 @@ def test_unknown_event_is_unattributed() -> None:
     )
     legs = conversion_legs(activity, build_event_map(markets_frame()))
 
-    assert legs.row(0, named=True)["reason"] == "event_unresolved"
+    row = legs.row(0, named=True)
+    assert row["status"] == "unattributed"
+    assert row["reason"] == "event_unresolved"
 
 
 def test_partial_balance_is_unattributed() -> None:
@@ -290,7 +379,9 @@ def test_partial_balance_is_unattributed() -> None:
     )
     legs = conversion_legs(activity, build_event_map(markets_frame()))
 
-    assert legs.row(0, named=True)["reason"] == "insufficient_no_balance"
+    row = legs.row(0, named=True)
+    assert row["status"] == "unattributed"
+    assert row["reason"] == "insufficient_no_balance"
 
 
 def test_usdc_nonzero_without_holdings_is_not_expanded() -> None:
@@ -302,7 +393,9 @@ def test_usdc_nonzero_without_holdings_is_not_expanded() -> None:
     )
     legs = conversion_legs(activity, build_event_map(markets_frame()))
 
-    assert legs.row(0, named=True)["reason"] == "usdc_nonzero_no_holdings"
+    row = legs.row(0, named=True)
+    assert row["status"] == "unattributed"
+    assert row["reason"] == "usdc_nonzero_no_holdings"
 
 
 def test_usdc_nonzero_is_attributed_on_unique_exact_holdings() -> None:
@@ -341,7 +434,9 @@ def test_usdc_nonzero_with_inexact_holdings_is_not_expanded() -> None:
         activity, build_event_map(markets_frame()), holdings=holdings
     )
 
-    assert legs.row(0, named=True)["reason"] == "usdc_nonzero_not_exact"
+    row = legs.row(0, named=True)
+    assert row["status"] == "unattributed"
+    assert row["reason"] == "usdc_nonzero_not_exact"
 
 
 def test_holdings_break_a_tie_between_two_no_tokens() -> None:
@@ -362,6 +457,71 @@ def test_holdings_break_a_tie_between_two_no_tokens() -> None:
 
     burn = legs.filter(pl.col("leg_role") == "burn_no").row(0, named=True)
     assert burn["token_id"] == NO_B
+
+
+def test_holdings_after_the_conversion_cannot_supply_the_burn() -> None:
+    activity = normalise_activity([conversion_row(size=5.0, timestamp=200)])
+    holdings = holdings_frame(
+        [{"token_id": NO_A, "shares": 5.0, "timestamp": 300}]
+    )
+
+    legs = conversion_legs(
+        activity, build_event_map(markets_frame()), holdings=holdings
+    )
+
+    row = legs.row(0, named=True)
+    assert row["status"] == "unattributed"
+    assert row["reason"] == "no_no_balance"
+
+
+def test_holdings_use_only_rows_at_or_before_the_conversion() -> None:
+    activity = normalise_activity([conversion_row(size=5.0, timestamp=200)])
+    holdings = holdings_frame(
+        [
+            # Acquired after the conversion: not eligible.
+            {"token_id": NO_A, "shares": 5.0, "timestamp": 300},
+            # Same timestamp counts as prior, matching the replay's `<=`.
+            {"token_id": NO_B, "shares": 5.0, "timestamp": 200},
+        ]
+    )
+
+    legs = conversion_legs(
+        activity, build_event_map(markets_frame()), holdings=holdings
+    )
+
+    burn = legs.filter(pl.col("leg_role") == "burn_no").row(0, named=True)
+    assert burn["token_id"] == NO_B
+
+
+def test_unscoped_holdings_frame_is_rejected() -> None:
+    activity = normalise_activity([conversion_row(size=5.0, timestamp=200)])
+    holdings = pl.DataFrame(
+        {"wallet": [WALLET], "token_id": [NO_A], "shares": [5.0]},
+        schema_overrides={"wallet": pl.Utf8, "token_id": pl.Utf8, "shares": pl.Float64},
+    )
+
+    with pytest.raises(ValueError, match="missing column"):
+        conversion_legs(
+            activity, build_event_map(markets_frame()), holdings=holdings
+        )
+
+
+def test_unattributed_keeps_the_event_and_the_lone_candidate() -> None:
+    activity = normalise_activity(
+        [
+            activity_row(token_id=NO_A, size=2.0, timestamp=100),
+            conversion_row(size=5.0, timestamp=200),
+        ]
+    )
+
+    row = conversion_legs(activity, build_event_map(markets_frame())).row(0, named=True)
+
+    assert row["status"] == "unattributed"
+    assert row["reason"] == "insufficient_no_balance"
+    assert row["event_id"] == EVENT_ID
+    assert row["event_slug"] == EVENT_SLUG
+    assert row["burned_condition_id"] == CONDITION_A
+    assert row["burned_token_id"] == NO_A
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +572,35 @@ def test_attribution_summary_counts_match_the_fixture() -> None:
     assert summary["shares_unattributed"] == 2.0
     assert summary["by_status"] == {"attributed": 1, "unattributed": 1}
     assert summary["by_reason"] == {"event_unresolved": 1}
+    assert summary["duplicate_conversion_rows"] == 0
     assert set(legs.columns) == set(CONVERSION_LEG_COLUMNS)
+
+
+def test_duplicate_conversion_rows_book_one_leg_set() -> None:
+    activity = normalise_activity(
+        [
+            activity_row(token_id=NO_A, size=5.0, timestamp=100),
+            conversion_row(size=5.0, timestamp=200, title="Arsenal Fulham"),
+            conversion_row(size=5.0, timestamp=200, title="Arsenal v Fulham"),
+        ]
+    )
+    assert activity.filter(pl.col("type") == "CONVERSION").height == 2
+
+    plan = conversion_plan(activity, build_event_map(markets_frame()))
+    summary = attribution_summary(
+        plan.legs,
+        duplicate_conversion_rows=plan.duplicate_conversion_rows,
+    )
+
+    assert plan.legs.filter(pl.col("status") == "attributed").height == 3
+    assert plan.expanded.filter(pl.col("type") == "TRADE").height == 4
+    assert plan.expanded.filter(pl.col("type") == "CONVERSION").height == 0
+    assert summary["n_conversions"] == 1
+    assert summary["n_attributed"] == 1
+    assert summary["n_unattributed"] == 0
+    assert summary["n_mint_legs"] == 2
+    assert summary["shares_attributed"] == 5.0
+    assert summary["duplicate_conversion_rows"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +699,54 @@ def test_runner_improves_reconciliation_and_renders_a_deterministic_note(
 def test_runner_exits_two_on_a_missing_column(script, tmp_path: Path) -> None:
     paths = _write_runner_inputs(tmp_path)
     pl.DataFrame({"condition_id": [CONDITION_A]}).write_parquet(paths["markets"])
+
+    code = script.main(
+        [
+            "--activity",
+            str(paths["activity"]),
+            "--markets",
+            str(paths["markets"]),
+            "--snapshots",
+            str(paths["snapshots"]),
+            "--output",
+            str(paths["output"]),
+            "--note",
+            str(paths["note"]),
+        ]
+    )
+
+    assert code == 2
+    assert not paths["output"].exists()
+
+
+def test_runner_exits_two_on_a_missing_activity_file(script, tmp_path: Path) -> None:
+    paths = _write_runner_inputs(tmp_path)
+    paths["activity"].unlink()
+
+    code = script.main(
+        [
+            "--activity",
+            str(paths["activity"]),
+            "--markets",
+            str(paths["markets"]),
+            "--snapshots",
+            str(paths["snapshots"]),
+            "--output",
+            str(paths["output"]),
+            "--note",
+            str(paths["note"]),
+        ]
+    )
+
+    assert code == 2
+    assert not paths["output"].exists()
+
+
+def test_runner_exits_two_on_a_zero_row_snapshots_frame(
+    script, tmp_path: Path
+) -> None:
+    paths = _write_runner_inputs(tmp_path)
+    normalise_snapshots([], date=DAY).write_parquet(paths["snapshots"])
 
     code = script.main(
         [

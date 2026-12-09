@@ -42,7 +42,7 @@ from backend.data.copy_trade.conversions import (  # noqa: E402
     ATTRIBUTION_SCHEMA,
     attribution_summary,
     build_event_map,
-    expand_conversions,
+    conversion_plan,
 )
 from backend.data.copy_trade.onchain import (  # noqa: E402
     ACTIVITY_COLUMNS,
@@ -77,7 +77,12 @@ LIMITATIONS: tuple[str, ...] = (
     "CONVERSION rows carry no indexSet, so the burned outcome is inferred from "
     "the wallet's prior NO balance, not read from the chain",
     "partial conversions (usdc_size != 0) are flagged, never expanded, unless a "
-    "unique holdings candidate covers the size exactly",
+    "unique holdings candidate covers the size exactly; this runner passes no "
+    "holdings frame, so every partial conversion stays unattributed here",
+    "a holdings frame must be cut-scoped (wallet, token_id, shares, timestamp) "
+    "and is only read at or before each conversion's timestamp",
+    "near-identical CONVERSION rows (same wallet, transaction hash, event and "
+    "shares) are booked once and counted as duplicate_conversion_rows",
     "wallet-to-wallet transfers remain unattributed and still show as a residual",
 )
 
@@ -214,6 +219,7 @@ def _render_note(artifact: Mapping[str, Any]) -> str:
                 ["Conversions", summary["n_conversions"]],
                 ["Attributed", summary["n_attributed"]],
                 ["Unattributed", summary["n_unattributed"]],
+                ["Duplicate rows skipped", summary["duplicate_conversion_rows"]],
                 ["Mint legs", summary["n_mint_legs"]],
                 ["Shares attributed", summary["shares_attributed"]],
                 ["Shares unattributed", summary["shares_unattributed"]],
@@ -319,7 +325,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     event_map = build_event_map(markets)
-    expanded, legs = expand_conversions(activity, event_map)
+    plan = conversion_plan(activity, event_map)
+    expanded = plan.expanded
 
     before = reconcile(activity, snapshots, wallets=wallets, dates=dates)
     after = reconcile(expanded, snapshots, wallets=wallets, dates=dates)
@@ -343,7 +350,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "attribution": {
             "schema": ATTRIBUTION_SCHEMA,
-            "summary": attribution_summary(legs),
+            "summary": attribution_summary(
+                plan.legs,
+                duplicate_conversion_rows=plan.duplicate_conversion_rows,
+            ),
         },
         "reconcile_before": before,
         "reconcile_after": after,

@@ -7,17 +7,29 @@ inert for the balance replay in
 :mod:`backend.data.copy_trade.onchain` because its token is unknown.
 
 This module supplies the missing bridge.  It resolves each ``CONVERSION`` row to
-its event through the market structure (``event_slug`` first, the row's
-``condition_id`` defensively), picks the burned NO token from the wallet's prior
-balance — or from an explicit ``holdings`` frame — and rewrites the row as
-ordinary ``TRADE`` rows: ``SELL`` the burned NO token, ``BUY`` the YES token of
-every other outcome.  ``onchain.replay_balances`` can then consume the expanded
-activity unchanged; ``APPLIED_TYPES`` is not touched.
+its event through the market structure — the row's unique ``event_slug`` first,
+its ``condition_id`` only as a fallback — picks the burned NO token from the
+wallet's prior balance, or from an explicit cut-scoped ``holdings`` frame, and
+rewrites the row as ordinary ``TRADE`` rows: ``SELL`` the burned NO token,
+``BUY`` the YES token of every other outcome.  ``onchain.replay_balances`` can
+then consume the expanded activity unchanged; ``APPLIED_TYPES`` is not touched.
 
 A row is never guessed.  Zero or multiple candidate NO tokens, a missing
-timestamp, an unknown event, or a partial (``usdc_size != 0``) row without a
-unique exact holdings match stays ``CONVERSION`` and is reported as
-``unattributed`` with a stable reason code.
+timestamp, an unknown event, a row whose slug and condition name different
+events, or a partial (``usdc_size != 0``) row without a unique exact holdings
+match stays ``CONVERSION`` and is reported as ``unattributed`` with a stable
+reason code.  An ``unattributed`` record still carries the resolved event and,
+when exactly one NO candidate was seen, that token, so the failure is
+inspectable.
+
+Near-identical ``CONVERSION`` rows (same wallet, transaction hash, event and
+shares, differing only in a label) are booked once: the later row is dropped
+before expansion and counted as ``duplicate_conversion_rows``.  A ``holdings``
+frame must carry a ``timestamp`` column; only rows at or before a conversion's
+timestamp may supply its burned leg, so an end-of-period snapshot cannot pick a
+token the wallet acquired after the conversion.  Same-timestamp activity is
+treated as prior to the conversion (inclusive ``<=``), matching
+:func:`backend.data.copy_trade.onchain.balance_at`.
 
 Deterministic: no I/O, no clock, no randomness.  Research only: no orders, no
 venue credentials, no profitability claim.
@@ -37,9 +49,11 @@ __all__ = [
     "ATTRIBUTION_SCHEMA",
     "CONVERSION_LEG_COLUMNS",
     "EVENT_MAP_COLUMNS",
+    "ConversionPlan",
     "attribution_summary",
     "build_event_map",
     "conversion_legs",
+    "conversion_plan",
     "expand_conversions",
 ]
 
@@ -90,12 +104,14 @@ _LEG_DTYPES: dict[str, pl.DataType] = {
 }
 
 #: Reference frame a ``holdings`` argument must satisfy: one row per
-#: ``(wallet, token_id)`` with the wallet's positive share balance.
-_HOLDING_COLUMNS: tuple[str, ...] = ("wallet", "token_id", "shares")
+#: ``(wallet, token_id, timestamp)`` with the wallet's share balance at that
+#: timestamp.  ``timestamp`` is epoch seconds, same unit as activity.
+_HOLDING_COLUMNS: tuple[str, ...] = ("wallet", "token_id", "shares", "timestamp")
 
 #: Reason codes for a conversion that could not be expanded.
 _REASON_EVENT_UNRESOLVED = "event_unresolved"
 _REASON_EVENT_AMBIGUOUS = "event_ambiguous"
+_REASON_EVENT_CONFLICT = "event_slug_condition_conflict"
 _REASON_EVENT_SINGLE_OUTCOME = "event_single_outcome"
 _REASON_MISSING_TIMESTAMP = "missing_timestamp"
 _REASON_INVALID_SIZE = "invalid_size"
@@ -181,8 +197,10 @@ def build_event_map(markets: pl.DataFrame) -> pl.DataFrame:
 
     ``n_outcomes`` is the number of distinct markets in the row's event.
     Duplicate condition ids exist upstream (one condition is listed under two
-    event ids); the row is resolved deterministically by sorting and keeping
-    the first, never by trusting input order.
+    event ids); one row per ``(event_id, condition_id)`` pair is kept, resolved
+    deterministically by sorting, never by trusting input order.  Keeping both
+    pairs is what lets a caller detect that a condition is shared by two events
+    instead of silently collapsing it onto the first.
     """
 
     _require_columns(
@@ -204,8 +222,8 @@ def build_event_map(markets: pl.DataFrame) -> pl.DataFrame:
         & (pl.col("no_token_id") != "")
     )
 
-    map_ = map_.sort(["condition_id", "event_id", "event_slug"]).unique(
-        subset=["condition_id"], keep="first", maintain_order=True
+    map_ = map_.sort(["event_id", "condition_id", "event_slug"]).unique(
+        subset=["event_id", "condition_id"], keep="first", maintain_order=True
     )
     map_ = map_.with_columns(
         pl.len().over("event_id").cast(pl.Int64).alias("n_outcomes")
@@ -216,13 +234,17 @@ def build_event_map(markets: pl.DataFrame) -> pl.DataFrame:
 def _event_index(
     event_map: pl.DataFrame,
 ) -> tuple[
-    dict[str, _Outcome],
+    dict[str, tuple[_Outcome, ...]],
     dict[str, set[str]],
     dict[str, tuple[_Outcome, ...]],
 ]:
-    """``condition -> outcome``, ``slug -> event ids``, ``event -> outcomes``."""
+    """``condition -> outcomes``, ``slug -> event ids``, ``event -> outcomes``.
 
-    by_condition: dict[str, _Outcome] = {}
+    A condition shared by two events appears under both, so a caller can see
+    every event the condition names before choosing one.
+    """
+
+    by_condition: dict[str, list[_Outcome]] = {}
     slug_events: dict[str, set[str]] = {}
     by_event: dict[str, list[_Outcome]] = {}
     for row in event_map.iter_rows(named=True):
@@ -234,12 +256,15 @@ def _event_index(
             yes_token_id=str(row["yes_token_id"]),
             no_token_id=str(row["no_token_id"]),
         )
-        by_condition.setdefault(outcome.condition_id, outcome)
+        by_condition.setdefault(outcome.condition_id, []).append(outcome)
         by_event.setdefault(event_id, []).append(outcome)
         if outcome.event_slug:
             slug_events.setdefault(outcome.event_slug, set()).add(event_id)
     return (
-        by_condition,
+        {
+            condition: tuple(sorted(items, key=lambda item: item.event_id))
+            for condition, items in by_condition.items()
+        },
         slug_events,
         {
             event: tuple(sorted(items, key=lambda item: item.condition_id))
@@ -253,25 +278,56 @@ def _event_index(
 # ---------------------------------------------------------------------------
 
 
-def _holdings_index(holdings: pl.DataFrame) -> dict[str, dict[str, float]]:
-    """``wallet -> token -> shares``; duplicate rows are summed exactly once."""
+def _holdings_index(
+    holdings: pl.DataFrame,
+) -> dict[str, dict[str, list[tuple[int, float]]]]:
+    """``wallet -> token -> sorted [(timestamp, shares)]``, cut-scoped by caller.
+
+    The frame must be timestamped: a wallet's balance is only knowable at a
+    time, so an unscoped end-of-period snapshot is refused rather than used to
+    pick a token the wallet held after the conversion.  Duplicate rows at the
+    same timestamp are summed by :func:`_holdings_at`.
+    """
 
     _require_columns(holdings, _HOLDING_COLUMNS, label="holdings")
-    buckets: dict[str, dict[str, list[float]]] = {}
+    buckets: dict[str, dict[str, list[tuple[int, float]]]] = {}
     for row in holdings.select(list(_HOLDING_COLUMNS)).iter_rows(named=True):
         token = str(row["token_id"] or "")
         wallet = str(row["wallet"] or "")
         shares = row["shares"]
-        if not wallet or not token or shares is None:
+        timestamp = row["timestamp"]
+        if not wallet or not token or shares is None or timestamp is None:
             continue
         number = float(shares)
         if not math.isfinite(number):
             continue
-        buckets.setdefault(wallet, {}).setdefault(token, []).append(number)
-    return {
-        wallet: {token: math.fsum(values) for token, values in per_token.items()}
-        for wallet, per_token in buckets.items()
-    }
+        buckets.setdefault(wallet, {}).setdefault(token, []).append(
+            (int(timestamp), number)
+        )
+    for per_token in buckets.values():
+        for series in per_token.values():
+            series.sort(key=lambda item: item[0])
+    return buckets
+
+
+def _holdings_at(
+    wallet_holdings: Mapping[str, list[tuple[int, float]]] | None,
+    cut: int,
+) -> dict[str, float] | None:
+    """The wallet's balance per token from the latest row at or before ``cut``."""
+
+    if wallet_holdings is None:
+        return None
+    balances: dict[str, float] = {}
+    for token, series in wallet_holdings.items():
+        eligible = [item for item in series if item[0] <= cut]
+        if not eligible:
+            continue
+        latest = max(item[0] for item in eligible)
+        balances[token] = math.fsum(
+            shares for timestamp, shares in eligible if timestamp == latest
+        )
+    return balances
 
 
 # ---------------------------------------------------------------------------
@@ -333,8 +389,14 @@ def _resolve(
     activity: pl.DataFrame,
     event_map: pl.DataFrame,
     holdings: pl.DataFrame | None,
-) -> list[_Resolution]:
-    """Resolve every ``CONVERSION`` row, in canonical activity order."""
+) -> tuple[list[_Resolution], int, set[int]]:
+    """Resolve every ``CONVERSION`` row, in canonical activity order.
+
+    Returns the resolutions, the number of duplicate conversion rows recognised
+    by ``(wallet, transaction_hash, event_id, shares)`` and the activity
+    positions dropped as duplicates, so the activity books one leg set per
+    conversion.
+    """
 
     _validate_activity(activity)
     _validate_event_map(event_map)
@@ -351,6 +413,8 @@ def _resolve(
         rows_by_wallet.setdefault(str(row["wallet"]), []).append(row)
 
     resolutions: list[_Resolution] = []
+    duplicate_rows = 0
+    dropped_positions: set[int] = set()
     for wallet in sorted(rows_by_wallet):
         moves: list[tuple[int, str, float]] = []
         conversions: list[dict[str, Any]] = []
@@ -365,62 +429,74 @@ def _resolve(
 
         # Deltas are appended in canonical order (already timestamp-ascending),
         # so a single forward pointer exposes the balance just before each
-        # conversion, same-timestamp rows included.
+        # conversion, same-timestamp rows included (inclusive `<=`).
         balances: dict[str, list[float]] = {}
         pointer = 0
         wallet_holdings = (
             holdings_by_wallet.get(wallet, {}) if holdings_by_wallet is not None else None
         )
+        seen: set[tuple[str, str, str, float]] = set()
 
         for row in conversions:
             timestamp = row["timestamp"]
             size = _finite_size(row["size"])
 
-            event_id = ""
-            event_slug = ""
-            reason = ""
-
-            condition = str(row["condition_id"] or "")
-            outcome = by_condition.get(condition)
-            if outcome is not None:
-                event_id = outcome.event_id
-                event_slug = outcome.event_slug
-            else:
-                slug = str(row["event_slug"] or "")
-                candidates = slug_events.get(slug) if slug else None
-                if candidates and len(candidates) == 1:
-                    event_id = next(iter(candidates))
-                    event_slug = slug
-                elif candidates:
-                    reason = _REASON_EVENT_AMBIGUOUS
-                else:
-                    reason = _REASON_EVENT_UNRESOLVED
-
+            event_id, event_slug, reason = _resolve_event(
+                row, by_condition, slug_events
+            )
             if not event_id:
-                resolutions.append(
-                    _unattributed(
-                        row, wallet, reason or _REASON_EVENT_UNRESOLVED, size
-                    )
-                )
+                resolutions.append(_unattributed(row, wallet, reason, size))
                 continue
 
             outcomes = by_event.get(event_id, ())
             if len(outcomes) < 2:
                 resolutions.append(
-                    _unattributed(row, wallet, _REASON_EVENT_SINGLE_OUTCOME, size)
+                    _unattributed(
+                        row,
+                        wallet,
+                        _REASON_EVENT_SINGLE_OUTCOME,
+                        size,
+                        event_id=event_id,
+                        event_slug=event_slug,
+                    )
                 )
                 continue
 
             if timestamp is None:
                 resolutions.append(
-                    _unattributed(row, wallet, _REASON_MISSING_TIMESTAMP, size)
+                    _unattributed(
+                        row,
+                        wallet,
+                        _REASON_MISSING_TIMESTAMP,
+                        size,
+                        event_id=event_id,
+                        event_slug=event_slug,
+                    )
                 )
                 continue
             if size is None or size <= SHARE_EPSILON:
                 resolutions.append(
-                    _unattributed(row, wallet, _REASON_INVALID_SIZE, size)
+                    _unattributed(
+                        row,
+                        wallet,
+                        _REASON_INVALID_SIZE,
+                        size,
+                        event_id=event_id,
+                        event_slug=event_slug,
+                    )
                 )
                 continue
+
+            transaction_hash = str(row["transaction_hash"] or "")
+            if transaction_hash:
+                key = (wallet, transaction_hash, event_id, size)
+                if key in seen:
+                    # A re-fetched / re-titled duplicate of a row already
+                    # resolved: never book its legs twice.
+                    duplicate_rows += 1
+                    dropped_positions.add(int(row["__position"]))
+                    continue
+                seen.add(key)
 
             cut = int(timestamp)
             while pointer < len(moves) and moves[pointer][0] <= cut:
@@ -428,27 +504,54 @@ def _resolve(
                 balances.setdefault(token, []).append(delta)
                 pointer += 1
 
+            scoped_holdings = _holdings_at(wallet_holdings, cut)
             partial_usdc = _usdc_nonzero(row["usdc_size"])
-            burned, reason = _pick_burned(
-                wallet_holdings,
+            burned, reason, candidate = _pick_burned(
+                scoped_holdings,
                 balances,
                 outcomes,
                 size=size,
             )
             if burned is None:
-                resolutions.append(_unattributed(row, wallet, reason, size))
+                resolutions.append(
+                    _unattributed(
+                        row,
+                        wallet,
+                        reason,
+                        size,
+                        event_id=event_id,
+                        event_slug=event_slug,
+                        burned_outcome=candidate,
+                    )
+                )
                 continue
             burned_outcome, balance = burned
 
             if partial_usdc:
-                if wallet_holdings is None:
+                if scoped_holdings is None:
                     resolutions.append(
-                        _unattributed(row, wallet, _REASON_USDC_NO_HOLDINGS, size)
+                        _unattributed(
+                            row,
+                            wallet,
+                            _REASON_USDC_NO_HOLDINGS,
+                            size,
+                            event_id=event_id,
+                            event_slug=event_slug,
+                            burned_outcome=burned_outcome,
+                        )
                     )
                     continue
                 if abs(balance - size) > _eps(size):
                     resolutions.append(
-                        _unattributed(row, wallet, _REASON_USDC_NOT_EXACT, size)
+                        _unattributed(
+                            row,
+                            wallet,
+                            _REASON_USDC_NOT_EXACT,
+                            size,
+                            event_id=event_id,
+                            event_slug=event_slug,
+                            burned_outcome=burned_outcome,
+                        )
                     )
                     continue
 
@@ -470,7 +573,7 @@ def _resolve(
                     row_index=int(row["__position"]),
                     wallet=wallet,
                     timestamp=cut,
-                    transaction_hash=str(row["transaction_hash"] or ""),
+                    transaction_hash=transaction_hash,
                     event_id=event_id,
                     event_slug=event_slug,
                     burned_condition_id=burned_outcome.condition_id,
@@ -483,21 +586,63 @@ def _resolve(
             )
 
     resolutions.sort(key=lambda item: item.row_index)
-    return resolutions
+    return resolutions, duplicate_rows, dropped_positions
+
+
+def _resolve_event(
+    row: Mapping[str, Any],
+    by_condition: Mapping[str, tuple[_Outcome, ...]],
+    slug_events: Mapping[str, set[str]],
+) -> tuple[str, str, str]:
+    """``(event_id, event_slug, reason)``; empty ids mean unresolved.
+
+    The row's ``event_slug`` wins when it names exactly one event.
+    ``condition_id`` is a fallback only when the slug is absent, unknown or
+    names several events, and only when the condition itself names one event.
+    When the slug and the condition resolve to disjoint events the row is
+    refused: attributing it to either would be a guess.
+    """
+
+    slug = str(row["event_slug"] or "")
+    condition = str(row["condition_id"] or "")
+    slug_ids = set(slug_events.get(slug, set())) if slug else set()
+    condition_outcomes = by_condition.get(condition, ()) if condition else ()
+    condition_ids = {outcome.event_id for outcome in condition_outcomes}
+
+    if slug_ids and condition_ids and slug_ids.isdisjoint(condition_ids):
+        return "", "", _REASON_EVENT_CONFLICT
+
+    if len(slug_ids) == 1:
+        return next(iter(slug_ids)), slug, ""
+    if len(condition_ids) == 1:
+        outcome = condition_outcomes[0]
+        return outcome.event_id, outcome.event_slug or slug, ""
+    if slug_ids or condition_ids:
+        return "", "", _REASON_EVENT_AMBIGUOUS
+    return "", "", _REASON_EVENT_UNRESOLVED
 
 
 def _unattributed(
-    row: Mapping[str, Any], wallet: str, reason: str, size: float | None
+    row: Mapping[str, Any],
+    wallet: str,
+    reason: str,
+    size: float | None,
+    *,
+    event_id: str = "",
+    event_slug: str = "",
+    burned_outcome: _Outcome | None = None,
 ) -> _Resolution:
     return _Resolution(
         row_index=int(row["__position"]),
         wallet=wallet,
         timestamp=None if row["timestamp"] is None else int(row["timestamp"]),
         transaction_hash=str(row["transaction_hash"] or ""),
-        event_id="",
-        event_slug="",
-        burned_condition_id="",
-        burned_token_id="",
+        event_id=event_id,
+        event_slug=event_slug,
+        burned_condition_id=(
+            "" if burned_outcome is None else burned_outcome.condition_id
+        ),
+        burned_token_id="" if burned_outcome is None else burned_outcome.no_token_id,
         shares=size,
         status=_UNATTRIBUTED,
         reason=reason,
@@ -511,8 +656,13 @@ def _pick_burned(
     outcomes: tuple[_Outcome, ...],
     *,
     size: float,
-) -> tuple[tuple[_Outcome, float] | None, str]:
-    """The burned outcome, or ``(None, reason)``.  Never guesses."""
+) -> tuple[tuple[_Outcome, float] | None, str, _Outcome | None]:
+    """``(burned, reason, candidate)``; the candidate is the lone NO token seen.
+
+    ``candidate`` is set only when exactly one NO token had a positive balance
+    and was rejected (usually insufficient); it lets an unattributed record
+    name the token it considered without claiming it was burned.
+    """
 
     def balance(token: str) -> float:
         if wallet_holdings is not None:
@@ -525,6 +675,7 @@ def _pick_burned(
         for outcome in outcomes
         if balance(outcome.no_token_id) > SHARE_EPSILON
     ]
+    candidate = positive[0][0] if len(positive) == 1 else None
 
     if wallet_holdings is not None:
         covering = [
@@ -533,21 +684,21 @@ def _pick_burned(
             if shares >= size - _eps(size)
         ]
         if len(covering) == 1:
-            return covering[0], ""
+            return covering[0], "", None
         if len(covering) > 1:
-            return None, _REASON_AMBIGUOUS_BALANCE
+            return None, _REASON_AMBIGUOUS_BALANCE, None
         if positive:
-            return None, _REASON_INSUFFICIENT_BALANCE
-        return None, _REASON_NO_BALANCE
+            return None, _REASON_INSUFFICIENT_BALANCE, candidate
+        return None, _REASON_NO_BALANCE, None
 
     if len(positive) == 1:
         outcome, shares = positive[0]
         if shares + _eps(size) < size:
-            return None, _REASON_INSUFFICIENT_BALANCE
-        return (outcome, shares), ""
+            return None, _REASON_INSUFFICIENT_BALANCE, outcome
+        return (outcome, shares), "", None
     if len(positive) > 1:
-        return None, _REASON_AMBIGUOUS_BALANCE
-    return None, _REASON_NO_BALANCE
+        return None, _REASON_AMBIGUOUS_BALANCE, None
+    return None, _REASON_NO_BALANCE, None
 
 
 # ---------------------------------------------------------------------------
@@ -602,40 +753,35 @@ def _leg_frame(resolutions: list[_Resolution]) -> pl.DataFrame:
     return frame.select(CONVERSION_LEG_COLUMNS)
 
 
-def conversion_legs(
+@dataclass(frozen=True)
+class ConversionPlan:
+    """One resolution pass: the expanded activity, its legs and the skips."""
+
+    expanded: pl.DataFrame
+    legs: pl.DataFrame
+    duplicate_conversion_rows: int
+
+
+def _expand_frame(
     activity: pl.DataFrame,
-    event_map: pl.DataFrame,
-    *,
-    holdings: pl.DataFrame | None = None,
+    resolutions: list[_Resolution],
+    dropped_positions: set[int],
 ) -> pl.DataFrame:
-    """One row per attributed leg, one ``unattributed`` row per conversion."""
-
-    return _leg_frame(_resolve(activity, event_map, holdings))
-
-
-def expand_conversions(
-    activity: pl.DataFrame,
-    event_map: pl.DataFrame,
-    *,
-    holdings: pl.DataFrame | None = None,
-) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Rewrite attributed ``CONVERSION`` rows as ordinary ``TRADE`` rows.
 
-    Returns ``(expanded_activity, legs)``.  An attributed conversion becomes one
-    ``SELL`` of the burned NO token and one ``BUY`` of each other outcome's YES
-    token, with the same wallet, timestamp, transaction hash, size and
-    ``type="TRADE"``; the row keeps its position in the original order.  An
-    unattributed conversion is left exactly as it was.  Column order and dtypes
-    are preserved, so ``onchain.replay_balances`` consumes the result directly.
+    An attributed conversion becomes one ``SELL`` of the burned NO token and one
+    ``BUY`` of each other outcome's YES token, with the same wallet, timestamp,
+    transaction hash, size and ``type="TRADE"``; the legs keep the row's
+    position in the original order.  An unattributed conversion is left exactly
+    as it was; a duplicate row is removed.  Column order and dtypes are
+    preserved, so ``onchain.replay_balances`` consumes the result directly.
     """
 
-    _validate_activity(activity)
-    resolutions = _resolve(activity, event_map, holdings)
     by_row = {resolution.row_index: resolution for resolution in resolutions}
-
     records: list[dict[str, Any]] = []
-    original_columns = list(activity.columns)
     for position, row in enumerate(activity.iter_rows(named=True)):
+        if position in dropped_positions:
+            continue
         resolution = by_row.get(position)
         if resolution is None or resolution.status != _ATTRIBUTED:
             records.append(dict(row))
@@ -652,16 +798,62 @@ def expand_conversions(
             records.append(record)
 
     if records:
-        expanded = pl.DataFrame(
+        return pl.DataFrame(
             records, schema_overrides=dict(activity.schema)
-        ).select(original_columns)
-    else:
-        expanded = pl.DataFrame(schema=dict(activity.schema))
-    return expanded, _leg_frame(resolutions)
+        ).select(list(activity.columns))
+    return pl.DataFrame(schema=dict(activity.schema))
 
 
-def attribution_summary(legs: pl.DataFrame) -> dict[str, object]:
-    """Counts by status/reason plus conversion and share totals."""
+def conversion_plan(
+    activity: pl.DataFrame,
+    event_map: pl.DataFrame,
+    *,
+    holdings: pl.DataFrame | None = None,
+) -> ConversionPlan:
+    """Resolve once; return the expanded activity, the legs and the skip count."""
+
+    _validate_activity(activity)
+    resolutions, duplicate_rows, dropped = _resolve(activity, event_map, holdings)
+    return ConversionPlan(
+        expanded=_expand_frame(activity, resolutions, dropped),
+        legs=_leg_frame(resolutions),
+        duplicate_conversion_rows=duplicate_rows,
+    )
+
+
+def conversion_legs(
+    activity: pl.DataFrame,
+    event_map: pl.DataFrame,
+    *,
+    holdings: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """One row per attributed leg, one ``unattributed`` row per conversion."""
+
+    return conversion_plan(activity, event_map, holdings=holdings).legs
+
+
+def expand_conversions(
+    activity: pl.DataFrame,
+    event_map: pl.DataFrame,
+    *,
+    holdings: pl.DataFrame | None = None,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """``(expanded_activity, legs)``; see :func:`conversion_plan`."""
+
+    plan = conversion_plan(activity, event_map, holdings=holdings)
+    return plan.expanded, plan.legs
+
+
+def attribution_summary(
+    legs: pl.DataFrame, *, duplicate_conversion_rows: int = 0
+) -> dict[str, object]:
+    """Counts by status/reason plus conversion and share totals.
+
+    ``legs`` is the deduped output of the resolution pass, so one conversion
+    counts once and one leg set books once.  ``duplicate_conversion_rows`` is
+    the number of near-identical rows dropped before expansion; it is reported
+    rather than folded into ``n_conversions``.
+    """
 
     _require_columns(
         legs, ("leg_role", "status", "reason", "shares"), label="conversion legs"
@@ -676,6 +868,7 @@ def attribution_summary(legs: pl.DataFrame) -> dict[str, object]:
             "n_mint_legs": 0,
             "shares_attributed": 0.0,
             "shares_unattributed": 0.0,
+            "duplicate_conversion_rows": int(duplicate_conversion_rows),
         }
 
     # One representative row per conversion: an attributed conversion emits
@@ -724,4 +917,5 @@ def attribution_summary(legs: pl.DataFrame) -> dict[str, object]:
         "shares_unattributed": math.fsum(
             float(value) for value in unattributed["shares"].drop_nulls().to_list()
         ),
+        "duplicate_conversion_rows": int(duplicate_conversion_rows),
     }

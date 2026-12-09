@@ -1,0 +1,394 @@
+#!/usr/bin/env python3
+"""Apply the fee regimes to the frozen copy-trade trades and panel.
+
+Implements the re-score half of
+``docs/COPY_TRADE_FEE_REGIME_PREREGISTRATION_2026-12-09.md``: a post-hoc cost
+layer over the existing gross artifacts.  The trades and the panel are read
+only; nothing is re-simulated, no position rule changes and no fill price is
+recomputed.  The artifact and its note are written atomically and the note is
+rendered from the artifact alone.
+
+The ``historical`` regime resolves the taker rate per row from the row's own
+UTC timestamp and league; ``REGIMES["historical"].rate`` is never used as a
+global rate.
+
+Research only: no orders, no venue credentials, no fund movement, no
+profitability claim.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend import config
+from backend.data.copy_trade import fee_rescore
+from backend.data.copy_trade.fee_regime import REGIMES
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_TRADES = (
+    Path(config.FACTORS_DIR) / "copy_trade_entry_attribution_trades.parquet"
+)
+DEFAULT_PANEL = Path(config.VAR_DIR) / "research" / "copy_trade_panel.parquet"
+DEFAULT_OUTPUT = Path(config.FACTORS_DIR) / "copy_trade_fee_rescore.json"
+DEFAULT_NOTE = Path(config.FACTORS_DIR) / "copy_trade_fee_rescore_note.md"
+DEFAULT_REGIMES = "gross,cost_5pct,cost_3pct,historical"
+
+SCHEMA = fee_rescore.RESCORE_SCHEMA
+LABEL = "copy_trade_fee_rescore"
+SETTLEMENT_FEE_RATE = 0.0
+SETTLEMENT_FEE_SOURCE = (
+    "assumption: settlement is a redemption, not a trade; base case is "
+    "fee-free and a positive rate would be a superseding registration"
+)
+
+TRADE_COLUMNS: tuple[str, ...] = (
+    "cohort",
+    "delay_seconds",
+    "decision_month",
+    "league",
+    "signal_ts",
+    "entry_ts",
+    "exit_kind",
+    "copy_entry_vwap",
+    "entry_cost_usd",
+    "shares",
+    "shares_sold",
+    "shares_settled",
+    "wallet_leg_gross_usd",
+    "gross_pnl_usd",
+    "net_pnl_excl_fees_usd",
+)
+
+PANEL_COLUMNS: tuple[str, ...] = (
+    "wallet",
+    "condition_id",
+    "token_symbol",
+    "timestamp",
+    "role",
+    "exec_price",
+    "shares",
+    "cost_usd",
+    "league",
+    "markout_bp_5s",
+    "markout_bp_15s",
+    "markout_bp_30s",
+    "markout_bp_300s",
+)
+
+LIMITATIONS: tuple[str, ...] = (
+    "Post-hoc re-score of fixed trades. Entries, exits, gross PnL and slippage "
+    "are read from the frozen artifacts; nothing is re-simulated and no "
+    "cost-aware entry or exit rule is applied.",
+    "A fee is not a signal and net is not a PnL claim: net is gross minus a "
+    "modelled cost under one named regime and is always shown with its "
+    "regime badge.",
+    "The historical regime is accounting only. It applies the published "
+    "schedule to each row's own UTC timestamp and league; it is not what a "
+    "copier could have known, and it is never a training target.",
+    "Wallet-sell exit prices are derived from the wallet leg as "
+    "copy_entry_vwap + wallet_leg_gross_usd / shares_sold. A non-positive "
+    "share count or an out-of-range implied price leaves the exit fee null "
+    "and is counted, never clamped or guessed.",
+    "Unresolved trades have no exit leg to charge, so their fee covers the "
+    "entry only and the row is labelled unresolved. A fee is not invented "
+    "for an exit that was not observed.",
+    "Settlement is modelled fee-free in the base case (settlement_fee_rate = "
+    "0). This is an assumption, not a published certainty.",
+    "The panel net markout subtracts the entry fee in basis points from a "
+    "price-move markout. The round-trip column doubles that fee as a labelled "
+    "upper bound; neither is a tradable return (spread and impact are not "
+    "modelled here).",
+    "A null fee is never a zero fee: rows with a missing or invalid price or "
+    "share are excluded from net sums and counted.",
+    "The maker-rebate ledger is out of scope for this artifact and is never "
+    "netted into a taker net.",
+    "No order was placed, no venue credential exists and no fund moved. "
+    "Nothing here says a strategy works or should be traded.",
+)
+
+
+class MissingColumns(ValueError):
+    """A required input column is absent; the run fails, never falls back."""
+
+
+def _fail(message: str) -> int:
+    print(f"{LABEL}: {message}", file=sys.stderr)
+    return 2
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _relative(path: Path) -> str:
+    resolved = path.resolve()
+    for base in (ROOT, Path(config.VAR_DIR).resolve().parent):
+        try:
+            return str(resolved.relative_to(base))
+        except ValueError:
+            continue
+    return str(path)
+
+
+def _require_columns(path: Path, columns: tuple[str, ...], label: str) -> None:
+    try:
+        schema = pl.read_parquet_schema(path)
+    except OSError as error:
+        raise MissingColumns(f"cannot read {label} schema {path}: {error}") from error
+    missing = [column for column in columns if column not in schema]
+    if missing:
+        raise MissingColumns(f"{label} missing required column(s): {', '.join(missing)}")
+
+
+def load_trades(path: Path) -> pl.DataFrame:
+    _require_columns(path, TRADE_COLUMNS, "trades")
+    return pl.read_parquet(path, columns=list(TRADE_COLUMNS))
+
+
+def load_panel(path: Path) -> pl.DataFrame:
+    _require_columns(path, PANEL_COLUMNS, "panel")
+    return pl.read_parquet(path, columns=list(PANEL_COLUMNS))
+
+
+def parse_regimes(raw: str) -> list[str]:
+    regimes = [item.strip() for item in raw.split(",") if item.strip()]
+    if not regimes:
+        raise ValueError("no fee regime selected")
+    unknown = [item for item in regimes if item not in REGIMES]
+    if unknown:
+        raise ValueError(f"unknown fee regime(s): {', '.join(unknown)}")
+    return regimes
+
+
+def build_artifact(
+    *,
+    trades: pl.DataFrame,
+    panel: pl.DataFrame,
+    trades_path: Path,
+    panel_path: Path,
+    regimes: list[str],
+) -> dict[str, Any]:
+    trades_aggregates: dict[str, list[dict[str, Any]]] = {}
+    panel_aggregates: dict[str, list[dict[str, Any]]] = {}
+    badges: dict[str, str] = {}
+    statuses: dict[str, dict[str, int]] = {}
+    for regime in regimes:
+        rescored_trades = fee_rescore.rescore_trades(
+            trades, regime, settlement_fee_rate=SETTLEMENT_FEE_RATE
+        )
+        trades_aggregates[regime] = fee_rescore.aggregate_trades(rescored_trades).to_dicts()
+
+        rescored_panel = fee_rescore.rescore_panel(panel, regime)
+        panel_aggregates[regime] = fee_rescore.aggregate_panel(rescored_panel).to_dicts()
+
+        badges[regime] = REGIMES[regime].description
+        statuses[regime] = (
+            rescored_trades.group_by("fee_status")
+            .len()
+            .sort("fee_status")
+            .to_dicts()
+        )
+
+    trades_digest = _sha256_file(trades_path)
+    panel_digest = _sha256_file(panel_path)
+    return {
+        "schema": SCHEMA,
+        "settlement_fee_rate": SETTLEMENT_FEE_RATE,
+        "settlement_fee_source": SETTLEMENT_FEE_SOURCE,
+        "regimes": regimes,
+        "regime_badges": badges,
+        "fee_status_counts": {
+            regime: {str(row["fee_status"]): int(row["len"]) for row in rows}
+            for regime, rows in statuses.items()
+        },
+        "inputs": {
+            "trades": {
+                "path": _relative(trades_path),
+                "sha256_16": trades_digest[:16],
+                "rows": int(trades.height),
+            },
+            "panel": {
+                "path": _relative(panel_path),
+                "sha256_16": panel_digest[:16],
+                "rows": int(panel.height),
+            },
+        },
+        "trades": trades_aggregates,
+        "panel": panel_aggregates,
+        "limitations": list(LIMITATIONS),
+    }
+
+
+def _fmt(value: Any, digits: int = 3) -> str:
+    if value is None:
+        return "not available"
+    return f"{float(value):,.{digits}f}"
+
+
+def _fmt_bp(value: Any) -> str:
+    if value is None:
+        return "not available"
+    return f"{float(value):,.2f}"
+
+
+def render_note(artifact: dict[str, Any]) -> str:
+    """Render the note from the artifact alone; no number is typed by hand."""
+
+    lines: list[str] = [
+        "# Copy-trade fee re-score — result",
+        "",
+        "> Generated by `scripts/copy_trade_fee_rescore.py` from "
+        "`var/factors/copy_trade_fee_rescore.json`; every number below is read "
+        "from that artifact. Historical simulation only: no order was placed, "
+        "no fund moved, and nothing here says a strategy is profitable.",
+        "",
+        "## Question",
+        "",
+        "How much of the measured taker markout and copied-trade PnL survives "
+        "published Polymarket fees, under one constant-rate view and under the "
+        "historical dated schedule? Each regime is reported on its own and is "
+        "never averaged with another.",
+        "",
+        "## Trades (post-hoc re-score of fixed trades)",
+        "",
+        "| regime | cohort | delay s | month | trades | fees null | gross USD | "
+        "fees USD | net USD | fee bps | net ROI |",
+        "|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for regime, rows in artifact["trades"].items():
+        for row in rows:
+            lines.append(
+                f"| {regime} | {row.get('cohort')} | {row.get('delay_seconds')} | "
+                f"{row.get('decision_month')} | {row['n_trades']:,} | "
+                f"{row['n_fees_null']:,} | {_fmt(row['gross_pnl_usd'], 2)} | "
+                f"{_fmt(row['fees_usd'], 2)} | "
+                f"{_fmt(row['net_pnl_after_fees_usd'], 2)} | "
+                f"{_fmt_bp(row['fee_bps_of_notional'])} | "
+                f"{_fmt(row['net_roi_on_notional'], 6)} |"
+            )
+    lines += [
+        "",
+        "Net is gross minus the modelled fee, always with its regime badge. A "
+        "null fee is counted and excluded from net, never treated as zero.",
+        "",
+        "## Panel (entry-fee-adjusted markout)",
+        "",
+        "| regime | role | fills | notional USD | fee bps | net 30 s (bp) | "
+        "round-trip 30 s (bp) | null 30 s |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for regime, rows in artifact["panel"].items():
+        for row in rows:
+            lines.append(
+                f"| {regime} | {row.get('role')} | {row['n_fills']:,} | "
+                f"{_fmt(row['notional_usd'], 2)} | "
+                f"{_fmt_bp(row.get('fee_bps_entry'))} | "
+                f"{_fmt_bp(row.get('net_markout_bp_30s'))} | "
+                f"{_fmt_bp(row.get('net_markout_roundtrip_bp_30s'))} | "
+                f"{row.get('n_null_markout_bp_30s', 0):,} |"
+            )
+    lines += [
+        "",
+        "Panel net markout subtracts the entry fee in basis points from the "
+        "price-move markout; the round-trip column is a labelled upper bound "
+        "(entry plus exit). Neither is a tradable return.",
+        "",
+        "## Fee status",
+        "",
+    ]
+    for regime, counts in artifact["fee_status_counts"].items():
+        rendered = ", ".join(
+            f"{status} {count:,}" for status, count in sorted(counts.items())
+        )
+        lines.append(f"- `{regime}`: {rendered if rendered else 'no rows'}")
+    lines += [
+        "",
+        "## Limits",
+        "",
+    ]
+    lines += [f"- {item}" for item in artifact["limitations"]]
+    lines += [
+        "",
+        "## Provenance",
+        "",
+        f"- regimes: {', '.join(artifact['regimes'])}",
+        f"- settlement fee rate: {artifact['settlement_fee_rate']} "
+        f"({artifact['settlement_fee_source']})",
+        f"- trades `{artifact['inputs']['trades']['path']}` sha256[:16] "
+        f"`{artifact['inputs']['trades']['sha256_16']}` "
+        f"({artifact['inputs']['trades']['rows']:,} rows)",
+        f"- panel `{artifact['inputs']['panel']['path']}` sha256[:16] "
+        f"`{artifact['inputs']['panel']['sha256_16']}` "
+        f"({artifact['inputs']['panel']['rows']:,} rows)",
+        "",
+        f"Schema `{artifact['schema']}`.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trades", type=Path, default=DEFAULT_TRADES)
+    parser.add_argument("--panel", type=Path, default=DEFAULT_PANEL)
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
+    parser.add_argument("--regimes", type=str, default=DEFAULT_REGIMES)
+    args = parser.parse_args(argv)
+
+    for path, label in ((args.trades, "trades"), (args.panel, "panel")):
+        if not path.is_file():
+            return _fail(f"missing {label} input: {path}")
+    try:
+        regimes = parse_regimes(args.regimes)
+    except ValueError as error:
+        return _fail(str(error))
+
+    try:
+        artifact = build_artifact(
+            trades=load_trades(args.trades),
+            panel=load_panel(args.panel),
+            trades_path=args.trades,
+            panel_path=args.panel,
+            regimes=regimes,
+        )
+    except MissingColumns as error:
+        return _fail(str(error))
+    except (OSError, ValueError, KeyError) as error:
+        return _fail(f"cannot build artifact: {error}")
+
+    payload = json.dumps(artifact, sort_keys=True, indent=2) + "\n"
+    _write_atomic(args.output, payload)
+    _write_atomic(args.note, render_note(artifact))
+    print(
+        f"{LABEL}: regimes={','.join(artifact['regimes'])} "
+        f"trades={artifact['inputs']['trades']['rows']} "
+        f"panel={artifact['inputs']['panel']['rows']}"
+    )
+    print(f"{LABEL}: wrote {args.output} and {args.note}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

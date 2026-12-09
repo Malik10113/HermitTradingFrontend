@@ -91,3 +91,18 @@
   page timeouts under the 2 h attempt cap.
 - No portfolio work was started, by design: direction is not forecastable and the capture curve says
   two thirds of the move is gone at a 5 s delay.
+
+## Wallet-level skill (added after the direction result)
+
+Two pre-registered tests, both **not persistent**:
+
+- v1 (30 s, median deciles) returned `not_persistent` **mechanically**: 64.8% of 30 s markouts are
+  exactly 0 bp, so every decile median was 0 and Spearman was undefined.
+- v2 (300 s, winsorised mean + hit-rate-among-movers, registered before fitting): Spearman **0.176**,
+  top-minus-bottom **351.8 bp** [−22.8, 684.4], zero share 0.411, 112,170 scoreable fills.
+
+Consequence: there is no trailing-markout signal to rank wallets by on this data. Combined with the
+day's other results — taker edge exists, capture is ~a third at 5 s, timing is predictable, direction
+is not — the copy line now has four independent pre-registered negatives/limits and no remaining
+ungated route to a strategy. The next moves require new data (the ledger, the 2026 book) or a new
+question, not another model on this panel.

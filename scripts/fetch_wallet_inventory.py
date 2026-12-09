@@ -841,11 +841,12 @@ def _fetch_snapshots(
             try:
                 payload = _request(transport, limiter, counters, SNAPSHOT_PATH, params)
             except TransportError as exc:
-                if 400 <= exc.status < 500:
-                    # The snapshot route only serves a rolling window of closed
-                    # days (it answers 400 outside it). A date the API refuses is
-                    # not a wallet failure: record it and move on, so one bad
-                    # date cannot block every wallet in the run.
+                # ONLY a 400 skips a date: the snapshot route serves a rolling
+                # window of closed days and answers 400 outside it. A 429 is
+                # throttling, not a refusal -- treating it as a skip silently
+                # dropped checkpoints, which corrupts the reconciliation far more
+                # than a slow run does. Every other status is retried.
+                if exc.status == 400:
                     counters.record_skipped(day)
                     break
                 raise

@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend.data.copy_trade.onchain import (  # noqa: E402
     ACTIVITY_COLUMNS,
     ACTIVITY_SCHEMA,
+    ACTIVITY_TYPES,
     SNAPSHOT_COLUMNS,
     SNAPSHOT_SCHEMA,
 )
@@ -475,6 +476,61 @@ def _parse_dates(raw: str | None) -> list[str]:
     return sorted(set(dates))
 
 
+def _resolve_activity_scope(
+    args: argparse.Namespace,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    """Resolve the activity-type scope from the CLI.
+
+    Returns ``(scope_types, type_filter, include_deposits)``.  ``scope_types`` is
+    the full, upper-case, sorted effective list that identifies the run;
+    ``type_filter`` is the list to send as the ``type`` query parameter, empty
+    when the whole vocabulary is requested (the API default, and what previous
+    manifests already recorded).  ``include_deposits`` turns the API's
+    ``exclude_deposits_withdrawals`` gate off.
+    """
+
+    raw = getattr(args, "activity_types", None)
+    exclude_trades = bool(getattr(args, "exclude_trades", False))
+    include_deposits = bool(getattr(args, "include_deposits", False))
+    known = frozenset(ACTIVITY_TYPES)
+
+    if raw is not None and exclude_trades:
+        raise UsageError("--exclude-trades cannot be combined with --activity-types")
+
+    if exclude_trades:
+        selected = tuple(sorted(known - {"TRADE"}))
+    elif raw is not None:
+        chosen: set[str] = set()
+        for part in raw.split(","):
+            text = part.strip()
+            if not text:
+                continue
+            wanted = text.upper()
+            if wanted not in known:
+                raise UsageError(f"unknown activity type: {text!r}")
+            chosen.add(wanted)
+        if not chosen:
+            raise UsageError("--activity-types selected no types")
+        selected = tuple(sorted(chosen))
+    else:
+        # No filter: today's default request, byte-compatible with the API.
+        return tuple(sorted(known)), (), include_deposits
+
+    # An explicit full-vocabulary selection is still "the full set": omit the
+    # parameter rather than serialising every type back to the server.
+    type_filter = () if frozenset(selected) == known else selected
+    # Naming DEPOSIT/WITHDRAWAL explicitly is itself a request for them; the
+    # bulk ``--exclude-trades`` shorthand is not, so it keeps the API's default
+    # exclusion until ``--include-deposits`` says otherwise.
+    if (
+        not include_deposits
+        and not exclude_trades
+        and ({"DEPOSIT", "WITHDRAWAL"} & set(selected))
+    ):
+        include_deposits = True
+    return selected, type_filter, include_deposits
+
+
 # ---------------------------------------------------------------------------
 # Staging
 # ---------------------------------------------------------------------------
@@ -560,11 +616,17 @@ class _RunState:
         completed: Sequence[str],
         pending: Mapping[str, Mapping[str, Any]],
         counters: Mapping[str, Any],
+        scope_sha256: str | None = None,
+        activity_types: Sequence[str] = (),
+        include_deposits: bool = False,
     ) -> None:
         self._lock = threading.Lock()
         self._checkpoint_path = Path(checkpoint_path)
         self._wallets = list(wallets)
         self._dates = list(dates)
+        self._scope_sha256 = scope_sha256
+        self._activity_types = tuple(activity_types)
+        self._include_deposits = bool(include_deposits)
         self._completed: list[str] = [str(wallet) for wallet in completed]
         self._pending: dict[str, dict[str, Any]] = {
             str(wallet): dict(entry) for wallet, entry in pending.items()
@@ -673,6 +735,9 @@ class _RunState:
                 completed=self._ordered(self._completed),
                 pending=self._pending,
                 counters=self._snapshot_locked(),
+                scope_sha256=self._scope_sha256,
+                activity_types=self._activity_types,
+                include_deposits=self._include_deposits,
             ),
         )
 
@@ -691,8 +756,16 @@ def _fetch_activity(
     cursor: str | None,
     on_page: Callable[[list[Mapping[str, Any]], str | None], None],
     page_size: int = ACTIVITY_LIMIT,
+    activity_types: Sequence[str] = (),
+    include_deposits: bool = False,
 ) -> None:
-    """Full history (``start=1``), oldest first, following ``next_cursor``."""
+    """Full history (``start=1``), oldest first, following ``next_cursor``.
+
+    ``activity_types`` scopes the walk to the ledger-relevant event types; an
+    empty sequence asks for the whole vocabulary, exactly as before the flag
+    existed.  Deposits and withdrawals are excluded by the API unless
+    ``include_deposits`` is set.
+    """
 
     while True:
         params: dict[str, Any] = {
@@ -701,6 +774,16 @@ def _fetch_activity(
             "start": 1,
             "sort_direction": "ASC",
         }
+        if activity_types:
+            params["type"] = ",".join(activity_types)
+            # The filter names the types; the API's default gate still hides
+            # deposits unless they were explicitly requested.
+            params["exclude_deposits_withdrawals"] = (
+                "false" if include_deposits else "true"
+            )
+        elif include_deposits:
+            # Full vocabulary, but the default gate must be opened explicitly.
+            params["exclude_deposits_withdrawals"] = "false"
         if cursor is not None:
             params["cursor"] = cursor
         payload = _request(transport, limiter, counters, ACTIVITY_PATH, params)
@@ -846,6 +929,28 @@ def _wallet_digest(wallets: Sequence[str]) -> str:
     return hashlib.sha256("\n".join(wallets).encode("utf-8")).hexdigest()
 
 
+def _scope_digest(
+    wallets: Sequence[str],
+    activity_types: Sequence[str],
+    include_deposits: bool,
+) -> str:
+    """Run identity: the wallet list *and* the activity-type scope.
+
+    A scoped checkpoint must never be resumed by a run that asks a different
+    question, so the effective type list is part of the hash material, not just
+    the wallet set.
+    """
+
+    material = "\n".join(
+        [
+            "\n".join(wallets),
+            ",".join(activity_types),
+            "include_deposits=1" if include_deposits else "include_deposits=0",
+        ]
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
 def _data_version(wallets_sha: str, dates: Sequence[str], activity_sha: str, snapshot_sha: str) -> str:
     material = "\n".join([wallets_sha, ",".join(sorted(dates)), activity_sha, snapshot_sha])
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -887,13 +992,25 @@ def _checkpoint_payload(
     completed: Sequence[str],
     pending: Mapping[str, Mapping[str, Any]],
     counters: Mapping[str, Any],
+    scope_sha256: str | None = None,
+    activity_types: Sequence[str] = (),
+    include_deposits: bool = False,
 ) -> dict[str, Any]:
     failed_set = {str(wallet) for wallet in counters.get("failed", [])}
     failed = [wallet for wallet in wallets if wallet in failed_set]
     failed.extend(sorted(failed_set - set(wallets)))
+    default_types = tuple(sorted(ACTIVITY_TYPES))
+    scope = scope_sha256 or _scope_digest(
+        wallets, activity_types or default_types, include_deposits
+    )
     return {
         "schema": CHECKPOINT_SCHEMA,
-        "wallets_sha256": _wallet_digest(wallets),
+        # ``scope_sha256`` folds the activity-type scope into the run identity;
+        # ``wallets_sha256`` stays as the alias older checkpoints and readers use.
+        "scope_sha256": scope,
+        "wallets_sha256": scope,
+        "activity_types": list(activity_types),
+        "include_deposits": bool(include_deposits),
         "dates": list(dates),
         "completed_wallets": list(completed),
         "pending": {
@@ -928,6 +1045,9 @@ def _write_outputs(
     status: Mapping[str, Any],
     counters: Mapping[str, Any],
     pending: Mapping[str, Mapping[str, Any]],
+    activity_types: Sequence[str] = (),
+    type_filter: Sequence[str] = (),
+    include_deposits: bool = False,
 ) -> dict[str, Any]:
     """Assemble the staging rows into the canonical parquet pair and manifest."""
 
@@ -956,6 +1076,11 @@ def _write_outputs(
                     snapshot_rows.append(row)
 
     activity = _normalise_activity(activity_rows)
+    if type_filter:
+        # The API is asked for exactly these types; filtering again keeps the
+        # artifact honest if a server version ignores the parameter.
+        allowed = [str(kind).upper() for kind in type_filter]
+        activity = activity.filter(pl.col("type").str.to_uppercase().is_in(allowed))
     snapshots = _normalise_snapshots(snapshot_rows)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -966,7 +1091,7 @@ def _write_outputs(
 
     activity_file = _file_record(activity_path, activity.height)
     snapshot_file = _file_record(snapshot_path, snapshots.height)
-    wallets_sha = _wallet_digest(wallets)
+    scope_sha = _scope_digest(wallets, activity_types, include_deposits)
     manifest = {
         "schema": FETCH_SCHEMA,
         "api": {"base": API_BASE, "status": dict(status)},
@@ -978,8 +1103,10 @@ def _write_outputs(
             "membership": membership,
             "variant": variant,
             "max_wallets": max_wallets,
+            "activity_types": list(activity_types),
+            "include_deposits": bool(include_deposits),
         },
-        "wallets": {"count": len(wallets), "sha256": wallets_sha},
+        "wallets": {"count": len(wallets), "sha256": scope_sha},
         "requests": {
             "activity_pages": int(counters.get("activity_pages", 0)),
             "snapshot_pages": int(counters.get("snapshot_pages", 0)),
@@ -993,7 +1120,7 @@ def _write_outputs(
         },
         "fetched_at": _utc_now(),
         "data_version": _data_version(
-            wallets_sha, dates, activity_file["sha256"], snapshot_file["sha256"]
+            scope_sha, dates, activity_file["sha256"], snapshot_file["sha256"]
         ),
     }
     _atomic_write_json(out_dir / "manifest.json", manifest)
@@ -1005,6 +1132,9 @@ def _write_outputs(
             completed=completed,
             pending=pending,
             counters=counters,
+            scope_sha256=scope_sha,
+            activity_types=activity_types,
+            include_deposits=include_deposits,
         ),
     )
     return manifest
@@ -1049,6 +1179,8 @@ def _process_wallet(
     staging: Path,
     dates: Sequence[str],
     page_size: int,
+    activity_types: Sequence[str] = (),
+    include_deposits: bool = False,
 ) -> None:
     """Fetch one wallet end to end: its activity walk then its snapshot dates.
 
@@ -1128,6 +1260,8 @@ def _process_wallet(
                 cursor=activity_cursor,
                 on_page=activity_sink,
                 page_size=page_size,
+                activity_types=activity_types,
+                include_deposits=include_deposits,
             )
             # Activity is finished: advance the entry before the first
             # snapshot request, so a failure on that boundary resumes at the
@@ -1179,6 +1313,7 @@ def run(
     if args.max_wallets is not None:
         wallets = wallets[: args.max_wallets]
     dates = _parse_dates(args.dates)
+    activity_types, type_filter, include_deposits = _resolve_activity_scope(args)
 
     if args.dry_run:
         for line in _plan_lines(wallets, dates, out_dir):
@@ -1201,7 +1336,7 @@ def run(
     #: advances the entry, so a resume continues from the exact page that failed
     #: for *each* wallet instead of restarting the last one in flight.
     pending: dict[str, dict[str, Any]] = {}
-    wallets_sha = _wallet_digest(wallets)
+    scope_sha = _scope_digest(wallets, activity_types, include_deposits)
 
     checkpoint_path = out_dir / "checkpoint.json"
     resume = False
@@ -1210,9 +1345,24 @@ def run(
             previous = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             previous = {}
+        if isinstance(previous, Mapping):
+            # A checkpoint written before the scope existed carries only the
+            # wallet hash; it may be resumed only by a run that asks the same
+            # full-vocabulary question.
+            stored_scope = previous.get("scope_sha256")
+            if stored_scope is not None:
+                scope_matches = stored_scope == scope_sha
+            else:
+                scope_matches = (
+                    not type_filter
+                    and not include_deposits
+                    and previous.get("wallets_sha256") == _wallet_digest(wallets)
+                )
+        else:
+            scope_matches = False
         if (
             isinstance(previous, Mapping)
-            and previous.get("wallets_sha256") == wallets_sha
+            and scope_matches
             and list(previous.get("dates") or []) == list(dates)
         ):
             resume = True
@@ -1251,6 +1401,9 @@ def run(
         completed=completed,
         pending=pending,
         counters=counters,
+        scope_sha256=scope_sha,
+        activity_types=activity_types,
+        include_deposits=include_deposits,
     )
     counters_view = state.counters_view()
 
@@ -1274,6 +1427,8 @@ def run(
             staging=staging,
             dates=dates,
             page_size=page_size,
+            activity_types=type_filter,
+            include_deposits=include_deposits,
         )
 
     # The pool is the only difference between a sequential and a parallel run:
@@ -1301,6 +1456,9 @@ def run(
         status=status,
         counters=counters,
         pending=pending,
+        activity_types=activity_types,
+        type_filter=type_filter,
+        include_deposits=include_deposits,
     )
     if not failed and not pending and staging.exists():
         for path in staging.iterdir():
@@ -1346,6 +1504,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--preserve-order",
         action="store_true",
         help="keep the --wallets file order instead of sorting (cheap wallets first)",
+    )
+    parser.add_argument(
+        "--activity-types",
+        default=None,
+        help="comma-separated activity types to fetch (default: every type)",
+    )
+    parser.add_argument(
+        "--exclude-trades",
+        action="store_true",
+        help="fetch every activity type except TRADE (the tape already holds trades)",
+    )
+    parser.add_argument(
+        "--include-deposits",
+        action="store_true",
+        help="ask the API to include DEPOSIT and WITHDRAWAL rows",
     )
     parser.add_argument("--allow-partial", action="store_true", help="exit 0 when a wallet failed")
     return parser

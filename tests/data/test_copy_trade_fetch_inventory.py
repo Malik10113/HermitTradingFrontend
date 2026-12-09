@@ -18,7 +18,7 @@ import polars as pl
 import pytest
 
 from backend import config
-from backend.data.copy_trade.onchain import ACTIVITY_COLUMNS, SNAPSHOT_COLUMNS
+from backend.data.copy_trade.onchain import ACTIVITY_COLUMNS, ACTIVITY_TYPES, SNAPSHOT_COLUMNS
 
 W1 = "0x" + "1" * 40
 W2 = "0x" + "2" * 40
@@ -310,6 +310,8 @@ def test_fetch_writes_canonical_parquet_and_manifest(tmp_path):
         "membership",
         "variant",
         "max_wallets",
+        "activity_types",
+        "include_deposits",
     }
     assert manifest["params"]["start"] == 1
     assert manifest["params"]["dates"] == [D1, D2]
@@ -317,6 +319,8 @@ def test_fetch_writes_canonical_parquet_and_manifest(tmp_path):
     assert manifest["params"]["page_size"] == SCRIPT.DEFAULT_PAGE_SIZE
     assert manifest["params"]["variant"] is None
     assert manifest["params"]["max_wallets"] is None
+    assert manifest["params"]["activity_types"] == sorted(ACTIVITY_TYPES)
+    assert manifest["params"]["include_deposits"] is False
     assert set(manifest["wallets"]) == {"count", "sha256"}
     assert manifest["wallets"]["count"] == 2
     assert set(manifest["requests"]) == {
@@ -899,6 +903,156 @@ def test_out_of_range_rps_exits_two(tmp_path, capsys, rps):
     captured = capsys.readouterr()
     assert "--rps" in captured.err
     assert "Traceback" not in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Activity-type scope
+# ---------------------------------------------------------------------------
+
+
+def _activity_params(api):
+    return [params for path, params in api.calls if path == "/activity"]
+
+
+def test_activity_types_are_sent_and_recorded(tmp_path):
+    """``--activity-types`` scopes every page and the manifest says so."""
+
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    api = FakeAPI(*_fixture(two_wallets=False))
+    argv = _argv(membership, out_dir, f"{D1},{D2}") + [
+        "--activity-types",
+        "split,merge",
+    ]
+
+    assert _run(SCRIPT, argv, api) == 0
+
+    calls = _activity_params(api)
+    assert calls
+    assert {call["type"] for call in calls} == {"MERGE,SPLIT"}
+    assert {call["exclude_deposits_withdrawals"] for call in calls} == {"true"}
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["params"]["activity_types"] == ["MERGE", "SPLIT"]
+    assert manifest["params"]["include_deposits"] is False
+
+    # The scoped artifact holds only the requested types, even if a server
+    # version ignored the query (the fake returns the whole fixture).
+    frame = _read(out_dir / "activity.parquet")
+    assert frame["type"].unique().to_list() == ["MERGE"]
+    assert frame.height == 1
+
+
+def test_exclude_trades_requests_every_other_type(tmp_path):
+    expected = sorted(kind for kind in ACTIVITY_TYPES if kind != "TRADE")
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    api = FakeAPI(*_fixture(two_wallets=False))
+    argv = _argv(membership, out_dir, f"{D1},{D2}") + ["--exclude-trades"]
+
+    assert _run(SCRIPT, argv, api) == 0
+
+    calls = _activity_params(api)
+    assert calls
+    assert {call["type"] for call in calls} == {",".join(expected)}
+    assert {call["exclude_deposits_withdrawals"] for call in calls} == {"true"}
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["params"]["activity_types"] == expected
+    assert manifest["params"]["include_deposits"] is False
+    assert "TRADE" not in manifest["params"]["activity_types"]
+
+    frame = _read(out_dir / "activity.parquet")
+    assert set(frame["type"].to_list()) == {"MERGE"}
+
+
+def test_deposit_scope_turns_off_the_api_exclusion(tmp_path):
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    api = FakeAPI(*_fixture(two_wallets=False))
+    argv = _argv(membership, out_dir, D1) + ["--activity-types", "deposit"]
+
+    assert _run(SCRIPT, argv, api) == 0
+
+    calls = _activity_params(api)
+    assert calls
+    assert {call["type"] for call in calls} == {"DEPOSIT"}
+    assert {call["exclude_deposits_withdrawals"] for call in calls} == {"false"}
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["params"]["activity_types"] == ["DEPOSIT"]
+    assert manifest["params"]["include_deposits"] is True
+
+
+def test_unknown_activity_type_exits_two_with_one_line(tmp_path, capsys):
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    argv = _argv(membership, out_dir, D1) + ["--activity-types", "split,nope"]
+
+    assert _run(SCRIPT, argv, FakeAPI(*_fixture())) == 2
+    captured = capsys.readouterr()
+    assert captured.err.count("\n") == 1
+    assert "nope" in captured.err.lower()
+    assert "Traceback" not in captured.err
+    assert not out_dir.exists()
+
+
+def test_exclude_trades_and_activity_types_are_mutually_exclusive(tmp_path, capsys):
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    argv = _argv(membership, out_dir, D1) + ["--exclude-trades", "--activity-types", "MERGE"]
+
+    assert _run(SCRIPT, argv, FakeAPI(*_fixture())) == 2
+    captured = capsys.readouterr()
+    assert captured.err.count("\n") == 1
+    assert "--exclude-trades" in captured.err
+    assert not out_dir.exists()
+
+
+def test_scope_hash_folds_the_activity_types(tmp_path):
+    membership = _membership(tmp_path, [W1])
+    default_dir = tmp_path / "default"
+    scoped_dir = tmp_path / "scoped"
+    assert _run(SCRIPT, _argv(membership, default_dir, D1), FakeAPI(*_fixture())) == 0
+    assert (
+        _run(
+            SCRIPT,
+            _argv(membership, scoped_dir, D1) + ["--exclude-trades"],
+            FakeAPI(*_fixture()),
+        )
+        == 0
+    )
+
+    default = _checkpoint(default_dir)
+    scoped = _checkpoint(scoped_dir)
+    assert default["scope_sha256"] != scoped["scope_sha256"]
+    assert default["scope_sha256"] == default["wallets_sha256"]
+
+    default_manifest = json.loads((default_dir / "manifest.json").read_text(encoding="utf-8"))
+    scoped_manifest = json.loads((scoped_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert default_manifest["wallets"]["sha256"] != scoped_manifest["wallets"]["sha256"]
+    assert default_manifest["data_version"] != scoped_manifest["data_version"]
+
+
+def test_resume_does_not_cross_activity_scopes(tmp_path):
+    """A checkpoint from one type list is not reused by another."""
+
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    first = _argv(membership, out_dir, D1) + ["--activity-types", "merge"]
+    assert _run(SCRIPT, first, FakeAPI(*_fixture(two_wallets=False))) == 0
+    first_checkpoint = _checkpoint(out_dir)
+
+    second_api = FakeAPI(*_fixture(two_wallets=False))
+    second = _argv(membership, out_dir, D1) + ["--activity-types", "split", "--resume"]
+    assert _run(SCRIPT, second, second_api) == 0
+
+    # The scope differs, so the wallet is fetched again instead of resumed.
+    assert _activity_params(second_api)
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["scope_sha256"] != first_checkpoint["scope_sha256"]
+    assert checkpoint["activity_types"] == ["SPLIT"]
+    assert checkpoint["completed_wallets"] == [W1]
 
 
 # ---------------------------------------------------------------------------

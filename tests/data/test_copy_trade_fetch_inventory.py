@@ -1227,3 +1227,24 @@ def test_socket_reset_is_a_retryable_transport_error(monkeypatch):
         SCRIPT._default_transport()("/activity", {"user": W1})
     assert info.value.status == 0
     assert "ConnectionResetError" in str(info.value)
+
+
+def test_429_pauses_every_worker_only_briefly():
+    """Retry-After backs off the offender fully; the shared schedule moves by ≤5 s."""
+
+    limiter = SCRIPT._RateLimiter(20, sleep=lambda _s: None)
+    state = SCRIPT._RunState(
+        checkpoint_path=Path("/tmp/unused-checkpoint.json"),
+        wallets=[W1], dates=[D1], completed=[], pending={}, counters={},
+    )
+    counters = SCRIPT._Counters(state)
+    slept: list[float] = []
+    error = SCRIPT.TransportError(429, "slow down", retry_after=60.0)
+
+    def transport(path, params):
+        raise error
+
+    with pytest.raises(SCRIPT.TransportError):
+        SCRIPT._request(transport, limiter, counters, "/activity", {}, backoff_sleep=slept.append)
+    assert max(slept) == SCRIPT.RETRY_AFTER_CAP_S
+    assert limiter._next - limiter._clock() <= SCRIPT.GLOBAL_429_PAUSE_S + 1e-6

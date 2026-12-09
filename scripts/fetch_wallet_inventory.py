@@ -94,6 +94,11 @@ MAX_ATTEMPTS = 5
 #: Backoff between attempts, indexed by the attempt that just failed.
 RETRY_BACKOFF: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0)
 RETRY_AFTER_CAP_S = 60.0
+#: A 429 pauses every worker, but only briefly: the offender waits out Retry-After
+#: on its own, while the shared schedule is nudged by at most this much. Letting
+#: Retry-After advance the global slot turned one throttle into a minute-long
+#: freeze for all workers, repeatedly.
+GLOBAL_429_PAUSE_S = 5.0
 REQUEST_TIMEOUT_S = 60.0
 #: The edge answers 403 to the default urllib agent; name the tool instead.
 USER_AGENT = "hermit-research/1.0 (local personal research; data-api v2)"
@@ -319,7 +324,8 @@ def _request(
             delay = RETRY_BACKOFF[attempt]
             if exc.status == 429 and exc.retry_after is not None:
                 delay = max(min(exc.retry_after, RETRY_AFTER_CAP_S), delay)
-                limiter.sleep(delay)
+                backoff_sleep(delay)
+                limiter.sleep(min(delay, GLOBAL_429_PAUSE_S))
             else:
                 backoff_sleep(delay)
     assert last is not None

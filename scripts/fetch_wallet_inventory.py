@@ -270,7 +270,10 @@ class _RateLimiter:
     ) -> None:
         if not MIN_RPS <= int(rps) <= MAX_RPS:
             raise ValueError(f"rps must be between {MIN_RPS} and {MAX_RPS}")
-        self._interval = 1.0 / float(rps)
+        self._base_interval = 1.0 / float(rps)
+        self._interval = self._base_interval
+        #: Ceiling when the server keeps answering 429: 1 request/second.
+        self._max_interval = max(self._base_interval, 1.0)
         self._sleep = sleep
         self._clock = clock
         self._on_acquire = on_acquire
@@ -287,6 +290,18 @@ class _RateLimiter:
             self._next = max(now, self._next) + self._interval
             if self._on_acquire is not None:
                 self._on_acquire()
+
+    def penalise(self) -> None:
+        """A 429: widen the spacing until the server stops refusing."""
+
+        with self._lock:
+            self._interval = min(self._interval * 1.5, self._max_interval)
+
+    def reward(self) -> None:
+        """A success: ease back toward the configured rate, never past it."""
+
+        with self._lock:
+            self._interval = max(self._interval * 0.95, self._base_interval)
 
     def sleep(self, seconds: float) -> None:
         if seconds > 0:
@@ -316,19 +331,22 @@ def _request(
     for attempt in range(MAX_ATTEMPTS):
         limiter.acquire()
         try:
-            return transport(path, dict(params))
+            payload = transport(path, dict(params))
         except TransportError as exc:
             last = exc
             if attempt + 1 >= MAX_ATTEMPTS:
                 break
             counters.bump("retries")
             delay = RETRY_BACKOFF[attempt]
-            if exc.status == 429 and exc.retry_after is not None:
-                delay = max(min(exc.retry_after, RETRY_AFTER_CAP_S), delay)
-                backoff_sleep(delay)
-                limiter.sleep(min(delay, GLOBAL_429_PAUSE_S))
-            else:
-                backoff_sleep(delay)
+            if exc.status == 429:
+                limiter.penalise()
+                if exc.retry_after is not None:
+                    delay = max(min(exc.retry_after, RETRY_AFTER_CAP_S), delay)
+                    limiter.sleep(min(delay, GLOBAL_429_PAUSE_S))
+            backoff_sleep(delay)
+            continue
+        limiter.reward()
+        return payload
     assert last is not None
     raise last
 

@@ -1407,10 +1407,12 @@ def test_429_pauses_every_worker_only_briefly():
 def test_limiter_widens_on_429_and_eases_back_on_success():
     limiter = SCRIPT._RateLimiter(8, sleep=lambda _s: None)
     base = limiter._interval
-    for _ in range(6):
+    for _ in range(60):
         limiter.penalise()
     assert limiter._interval > base
-    assert limiter._interval <= 1.0
+    # It must be able to settle under the edge's 5-30 s Retry-After hints.
+    assert limiter._interval >= 5.0
+    assert limiter._interval <= SCRIPT.RETRY_AFTER_CAP_S
     for _ in range(400):
         limiter.reward()
     assert limiter._interval == base

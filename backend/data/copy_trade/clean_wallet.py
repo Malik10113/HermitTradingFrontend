@@ -17,10 +17,15 @@ priced sell -- never a fabricated zero.
 
 Buckets are fixed by the pre-registration and are not tuned here:
 
-``zero``      exactly 0 naked share (the clean set)
-``le_5pct``   (0, 0.05]
-``le_20pct``  (0.05, 0.2]
-``gt_20pct``  (0.2, 1]
+``clean``       exactly 0 naked share (the clean set)
+``near_clean``  (0, 0.05]
+``partial``     (0.05, 0.2]
+``naked``       (0.2, 1]
+
+A wallet with no priced sell has no share at all: it is ``not_applicable``,
+never coerced to 0 or 1.  A panel row whose wallet has no coverage row at all
+is ``unknown`` (missing is not clean).  Both are separate labels so the
+wallet-level bucket and the row-level covered flag are never mixed.
 
 Pure functions only: no clock, no randomness, no I/O.  Wallet identifiers are
 matched case-insensitively (they are ``0x`` hex addresses, where case is only a
@@ -45,6 +50,7 @@ COVERAGE_COLUMNS: Final[tuple[str, ...]] = (
     "buy_tokens",
     "sell_tokens",
     "naked_tokens",
+    "unpriced_sell_fills",
     "n_fills",
 )
 
@@ -62,15 +68,21 @@ FILL_COVERAGE_COLUMNS: Final[tuple[str, ...]] = (
 
 #: Fixed pre-registered bucket labels, ordered from clean to most naked.
 BUCKET_LABELS: Final[tuple[str, ...]] = (
-    "zero",
-    "le_5pct",
-    "le_20pct",
-    "gt_20pct",
+    "clean",
+    "near_clean",
+    "partial",
+    "naked",
 )
 
-#: Labels :func:`bucket_summary` aggregates over.  ``unknown`` is attached by
-#: :func:`attach_buckets` when the panel row's wallet has no coverage row at
-#: all; it is excluded from the summary rather than counted as clean.
+#: Fixed upper edges registered with :data:`BUCKET_LABELS`: ``clean`` is
+#: exactly 0, then ``(0, 0.05]``, ``(0.05, 0.2]`` and ``(0.2, 1]``.
+BUCKET_EDGES: Final[tuple[float, ...]] = (0.0, 0.05, 0.2)
+
+#: A wallet with no priced sell has no share: it is not clean and not naked.
+NOT_APPLICABLE_BUCKET: Final[str] = "not_applicable"
+
+#: Label :func:`attach_buckets` attaches when the panel row's wallet has no
+#: coverage row at all; missing is not clean and is never imputed.
 UNKNOWN_BUCKET: Final[str] = "unknown"
 
 EVENT_COLUMNS: Final[tuple[str, ...]] = (
@@ -101,6 +113,7 @@ _COVERAGE_SCHEMA: Final[dict[str, pl.DataType]] = {
     "buy_tokens": pl.Float64,
     "sell_tokens": pl.Float64,
     "naked_tokens": pl.Float64,
+    "unpriced_sell_fills": pl.Int64,
     "n_fills": pl.Int64,
 }
 
@@ -183,22 +196,37 @@ def _clamped_events(events: pl.DataFrame) -> pl.DataFrame:
         .otherwise(0.0)
     )
     price = pl.col("exec_price").cast(pl.Float64)
-    return ordered.with_columns(
-        quantity.alias("_quantity"),
-        naked.alias("_naked_tokens"),
-        (naked * price).alias("_naked_usd"),
-        pl.when(quantity > 0)
-        .then(quantity)
-        .otherwise(0.0)
-        .alias("_buy_tokens"),
-        pl.when(quantity < 0)
-        .then(-quantity)
-        .otherwise(0.0)
-        .alias("_sell_tokens"),
-        pl.when(quantity < 0)
-        .then(-quantity * price)
-        .otherwise(0.0)
-        .alias("_sell_usd"),
+    return (
+        ordered.with_columns(
+            quantity.alias("_quantity"),
+            naked.alias("_naked_tokens"),
+        )
+        .with_columns(
+            # A covered fill has no naked notional whatever its price: nothing
+            # is bought or sold naked, so an unknown price cannot poison the
+            # running total.  A refused sell at an unknown price stays null:
+            # its USD exposure is unknown, never zero.
+            pl.when(pl.col("_naked_tokens") == 0.0)
+            .then(pl.lit(0.0))
+            .otherwise(pl.col("_naked_tokens") * price)
+            .alias("_naked_usd"),
+            pl.when(quantity > 0)
+            .then(quantity)
+            .otherwise(0.0)
+            .alias("_buy_tokens"),
+            pl.when(quantity < 0)
+            .then(-quantity)
+            .otherwise(0.0)
+            .alias("_sell_tokens"),
+            pl.when(quantity < 0)
+            .then(-quantity * price)
+            .otherwise(0.0)
+            .alias("_sell_usd"),
+            (quantity < 0)
+            .and_(price.is_null())
+            .cast(pl.Int64)
+            .alias("_unpriced_sell"),
+        )
     )
 
 
@@ -215,7 +243,9 @@ def inventory_coverage(
     ``wallets`` restricts the clamp to a subset *before* any arithmetic; the
     full tape is never clamped when only a panel's wallets are needed.
     ``naked_share`` is null when the wallet has no priced sell, and no other
-    field is ever imputed.
+    field is ever imputed.  A wallet with any unpriced sell also has a null
+    share: its sold notional is incomplete, so a priced ratio would be a lower
+    bound masquerading as the registered share.
     """
 
     _require_columns(events, EVENT_COLUMNS, "wallet events")
@@ -232,12 +262,16 @@ def inventory_coverage(
             pl.col("_naked_tokens").sum().alias("naked_tokens"),
             pl.col("_naked_usd").sum().alias("naked_notional_usd"),
             pl.col("_sell_usd").sum().alias("sell_notional_usd"),
+            pl.col("_unpriced_sell").sum().cast(pl.Int64).alias(
+                "unpriced_sell_fills"
+            ),
             pl.len().cast(pl.Int64).alias("n_fills"),
         )
         .with_columns(
             pl.when(
                 pl.col("sell_notional_usd").is_not_null()
                 & (pl.col("sell_notional_usd") > 0)
+                & (pl.col("unpriced_sell_fills") == 0)
             )
             .then(pl.col("naked_notional_usd") / pl.col("sell_notional_usd"))
             .otherwise(None)
@@ -253,12 +287,16 @@ def inventory_coverage(
 def fill_coverage(
     events: pl.DataFrame, *, wallets: Collection[str] | None = None
 ) -> pl.DataFrame:
-    """Per-fill naked tokens and USD, strictly causal within each wallet.
+    """Per-fill naked tokens and USD, strictly causal within each clamp group.
 
     Each row's ``naked_usd`` depends only on fills at or before it in the clamp
-    order, and ``cum_naked_usd`` is that row's running total per wallet.  The
-    output is sorted by ``(wallet, timestamp, log_index)`` so the causality is
-    visible without re-deriving the order.
+    order, and ``cum_naked_usd`` is that row's running total **per
+    ``(wallet, condition_id, token_symbol)`` group** -- a naked sell in one
+    market never marks a fill in another market uncovered.  A group with an
+    unknown-priced naked sell keeps a null cumulative figure from that fill
+    onward: unknown is not zero.  The output is sorted by
+    ``(wallet, condition_id, token_symbol, timestamp, log_index[, tie-break])``
+    so the causality is visible without re-deriving the order.
     """
 
     _require_columns(events, EVENT_COLUMNS, "wallet events")
@@ -275,14 +313,27 @@ def fill_coverage(
             pl.lit(None, dtype=pl.Float64).alias("cum_naked_usd"),
         )
 
-    fills = _clamped_events(restricted).with_columns(
-        pl.col("_naked_usd").fill_null(0.0).alias("_naked_usd_zero"),
-    )
-    return (
-        fills.with_columns(
-            pl.col("_naked_usd_zero")
+    group = list(_CLAMP_GROUP)
+    fills = (
+        _clamped_events(restricted)
+        .with_columns(
+            pl.col("_naked_usd").is_null().cast(pl.Int64).alias("_unknown_naked")
+        )
+        .with_columns(
+            pl.col("_naked_usd")
+            .fill_null(0.0)
             .cum_sum()
-            .over(["_wallet_key"])
+            .over(group)
+            .alias("_cum_known"),
+            pl.col("_unknown_naked")
+            .cum_sum()
+            .over(group)
+            .alias("_unknown_seen"),
+        )
+        .with_columns(
+            pl.when(pl.col("_unknown_seen") > 0)
+            .then(pl.lit(None, dtype=pl.Float64))
+            .otherwise(pl.col("_cum_known"))
             .alias("cum_naked_usd"),
         )
         .with_columns(
@@ -290,9 +341,12 @@ def fill_coverage(
             pl.col("_naked_tokens").alias("naked_tokens"),
             pl.col("_naked_usd").alias("naked_usd"),
         )
-        .select(*FILL_COVERAGE_COLUMNS)
-        .sort(["wallet", "timestamp", "log_index"])
     )
+    tie_break = _order_tie_break(fills.columns)
+    order = ["wallet", "condition_id", "token_symbol", "timestamp", "log_index"]
+    if tie_break is not None:
+        order.append(tie_break)
+    return fills.sort(order).select(*FILL_COVERAGE_COLUMNS)
 
 
 # ---------------------------------------------------------------------------
@@ -303,49 +357,59 @@ def fill_coverage(
 def bucket_label(naked_share: float | None) -> str:
     """Fixed pre-registered bucket for one share; never tuned.
 
-    ``None`` and non-positive values are ``zero`` (a share cannot be negative,
-    so a negative is floating-point noise on a clean wallet).  Non-finite
-    values are ``unknown``; a share above 1 lands in ``gt_20pct`` rather than
-    being clamped, because the bucket bounds are fixed.
+    ``None`` is ``not_applicable``: a wallet with no priced sell has no share
+    and is never coerced to clean.  Non-positive values are ``clean`` (a share
+    cannot be negative, so a negative is floating-point noise on a clean
+    wallet).  Non-finite values are ``unknown``; a share above 1 lands in
+    ``naked`` rather than being clamped silently, because the bucket bounds
+    are fixed and the caller counts the defect.
     """
 
     if naked_share is None:
-        return "zero"
+        return NOT_APPLICABLE_BUCKET
     value = float(naked_share)
     if not math.isfinite(value):
         return UNKNOWN_BUCKET
     if value <= 0.0:
-        return "zero"
+        return "clean"
     if value <= 0.05:
-        return "le_5pct"
+        return "near_clean"
     if value <= 0.2:
-        return "le_20pct"
-    return "gt_20pct"
+        return "partial"
+    return "naked"
 
 
 def _bucket_expr() -> pl.Expr:
     share = pl.col("naked_share")
     return (
         pl.when(share.is_null())
-        .then(pl.lit(UNKNOWN_BUCKET, dtype=pl.Utf8))
+        .then(pl.lit(NOT_APPLICABLE_BUCKET, dtype=pl.Utf8))
         .when(share.is_nan() | share.is_infinite())
         .then(pl.lit(UNKNOWN_BUCKET, dtype=pl.Utf8))
         .when(share <= 0.0)
-        .then(pl.lit("zero", dtype=pl.Utf8))
+        .then(pl.lit("clean", dtype=pl.Utf8))
         .when(share <= 0.05)
-        .then(pl.lit("le_5pct", dtype=pl.Utf8))
+        .then(pl.lit("near_clean", dtype=pl.Utf8))
         .when(share <= 0.2)
-        .then(pl.lit("le_20pct", dtype=pl.Utf8))
-        .otherwise(pl.lit("gt_20pct", dtype=pl.Utf8))
+        .then(pl.lit("partial", dtype=pl.Utf8))
+        .otherwise(pl.lit("naked", dtype=pl.Utf8))
     )
+
+
+def tie_break_column(columns: Iterable[str]) -> str | None:
+    """Public alias of the tape clamp's tie-break precedence, or ``None``."""
+
+    return _order_tie_break(columns)
 
 
 def attach_buckets(panel: pl.DataFrame, coverage: pl.DataFrame) -> pl.DataFrame:
     """Join wallet coverage onto panel fills without changing the row count.
 
-    Adds ``naked_share`` (null when the wallet has no coverage row),
-    ``bucket`` (``unknown`` for a missing coverage row -- missing is not
-    clean) and ``covered`` (true only when the share is exactly zero).
+    Adds ``naked_share`` (null when the wallet has no priced sell),
+    ``wallet_bucket`` (``not_applicable`` for a null share, ``unknown`` for a
+    missing coverage row -- missing is not clean) and ``wallet_covered`` (true
+    only when the wallet share is exactly zero).  The row-level ``row_covered``
+    flag is a separate question and is never written here.
     """
 
     _require_columns(panel, ("wallet",), "panel")
@@ -356,6 +420,7 @@ def attach_buckets(panel: pl.DataFrame, coverage: pl.DataFrame) -> pl.DataFrame:
     lookup = coverage.select(
         _wallet_key().alias("_wallet_key"),
         pl.col("naked_share").cast(pl.Float64),
+        pl.lit(True).alias("_has_coverage"),
     )
     joined = (
         panel.with_columns(_wallet_key().alias("_wallet_key"))
@@ -365,12 +430,15 @@ def attach_buckets(panel: pl.DataFrame, coverage: pl.DataFrame) -> pl.DataFrame:
     if joined.height != panel.height:
         raise ValueError("coverage join changed the panel row count")
     return joined.with_columns(
-        _bucket_expr().alias("bucket"),
+        pl.when(pl.col("_has_coverage").is_null())
+        .then(pl.lit(UNKNOWN_BUCKET, dtype=pl.Utf8))
+        .otherwise(_bucket_expr())
+        .alias("wallet_bucket"),
         (
             pl.col("naked_share").is_not_null()
             & (pl.col("naked_share") == 0.0)
-        ).alias("covered"),
-    )
+        ).alias("wallet_covered"),
+    ).drop("_has_coverage")
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +468,7 @@ def bucket_summary(
     markout_columns = [_markout_column(horizon) for horizon in horizons]
     _require_columns(
         panel_with_buckets,
-        ("bucket", "role", "wallet", "cost_usd", *markout_columns),
+        ("wallet_bucket", "role", "wallet", "cost_usd", *markout_columns),
         "panel with buckets",
     )
 
@@ -415,7 +483,7 @@ def bucket_summary(
     for bucket in BUCKET_LABELS:
         for role in roles:
             cell = panel_with_buckets.filter(
-                (pl.col("bucket") == bucket) & (pl.col("role") == role)
+                (pl.col("wallet_bucket") == bucket) & (pl.col("role") == role)
             )
             entry: dict[str, object] = {
                 "bucket": bucket,
@@ -449,6 +517,46 @@ def bucket_summary(
 
 def _stable_sum(values: Sequence[float | None]) -> float:
     return math.fsum(float(value) for value in values if value is not None)
+
+
+def wallet_bucket_counts(
+    panel_with_buckets: pl.DataFrame,
+) -> pl.DataFrame:
+    """Wallet and fill counts for every label, including the non-bucket rows.
+
+    ``clean``/``near_clean``/``partial``/``naked`` are the registered wallet
+    buckets; ``not_applicable`` carries the wallets with no priced sell (their
+    fill count is reported but they contribute no fill to the registered
+    markout table) and ``unknown`` carries panel wallets with no coverage row.
+    The priced bucket counts reconcile with the priced-sell wallet count.
+    """
+
+    _require_columns(
+        panel_with_buckets,
+        ("wallet_bucket", "wallet", "markout_bp_30s"),
+        "panel with buckets",
+    )
+    schema = {
+        "bucket": pl.Utf8,
+        "n_wallets": pl.Int64,
+        "n_fills": pl.Int64,
+        "n_markout_bp_30s": pl.Int64,
+    }
+    rows: list[dict[str, object]] = []
+    labels = (*BUCKET_LABELS, NOT_APPLICABLE_BUCKET, UNKNOWN_BUCKET)
+    for bucket in labels:
+        cell = panel_with_buckets.filter(pl.col("wallet_bucket") == bucket)
+        rows.append(
+            {
+                "bucket": bucket,
+                "n_wallets": int(cell["wallet"].n_unique()),
+                "n_fills": int(cell.height),
+                "n_markout_bp_30s": int(
+                    cell["markout_bp_30s"].is_not_null().sum()
+                ),
+            }
+        )
+    return pl.DataFrame(rows, schema=schema)
 
 
 def _summary_frame(

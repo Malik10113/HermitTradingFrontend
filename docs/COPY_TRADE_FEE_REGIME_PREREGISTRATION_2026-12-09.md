@@ -32,7 +32,7 @@ contract-level ways. Each defect is corrected in the section named:
 2. §9 named `copy_trade_fee_regime.json` (schema `copy_trade_fee_regime_v1`)
    and a per-trade parquet. The runner writes
    `copy_trade_fee_rescore.json` (schema `copy_trade_fee_rescore_v1`,
-   `schema_version` 2) and `copy_trade_fee_rescore_note.md`, and it writes no
+   `schema_version` 3) and `copy_trade_fee_rescore_note.md`, and it writes no
    per-trade parquet. Corrected in §9.
 3. §2 and §5 said maker fills pay zero while the re-score charged every row,
    including makers. The panel runner now gates on `role`: taker rows are
@@ -317,12 +317,15 @@ A fee result is accepted only if all of the following hold:
    four regimes, and the `gross` regime's net-after equals its net-excl. Gross
    and slippage are read from the frozen attribution artifact, not recomputed.
 9. The artifact path, schema id and `schema_version` named in §9 exist and
-   match. No per-trade parquet is required and none is claimed.
+   match. No per-trade parquet is required and none is claimed. The artifact
+   also exports `trades_identity_mismatch_count`,
+   `trades_identity_max_abs_delta_usd` and `trades_identity_tolerance_usd`;
+   a non-zero published-basis identity delta now fails the run closed (F1G-001).
 
 ## 9. Artifacts
 
 - `var/factors/copy_trade_fee_rescore.json` — schema
-  `copy_trade_fee_rescore_v1`, `schema_version` 2. It carries:
+  `copy_trade_fee_rescore_v1`, `schema_version` 3. It carries:
   - `regimes` (the four accepted labels) and `regime_badges`;
   - `trades`: per regime, per `(cohort, delay_seconds, decision_month)` rows
     with `n_trades`, `n_fees_present`, `n_fees_null`, `n_money_priced`,

@@ -16,6 +16,25 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-09  Fee regimes, clean-wallet and duplicate audit
+
+- **Changed:** added the fee/rebate regime math and a gross/constant/historical re-score, a
+  fill-level clean-wallet coverage audit, a full-set NegRisk conversion attribution module, and a
+  duplicate-position skip audit; corrected the two pre-registrations to the shipped behaviour and
+  fixed the review findings. Session master:
+  `docs/SESSION_MASTER_2026-12-09_FEE_AND_LEDGER_DIAGNOSTICS.md`.
+- **Why:** the fee assumption was stale, the only positive copy-trade evidence was the taker
+  markout, and the ledger defect made the clean subset and the duplicate-rule cost unmeasured.
+- **Measured:** maker panel fills pay zero fees; cohort A at 30 s moves from −7,591.25 USD gross to
+  −13,106.73 USD at a constant 0.05 (5,389.09 fees) and −10,951.09 at 0.03; the taker panel
+  markout is +72.55 bp gross, −85.58 bp net at 0.05 and +47.20 bp net under the historical
+  schedule. Strict clean wallets are 0/304; covered taker fills are +74.92 bp [42.09, 123.07].
+  The duplicate audit reproduces 1,558 fills and 58,195 skips, with 45,526 true duplicates and
+  12,669 re-entries; filled-first 30 s markout is −3.68 bp against −6.66 bp for skipped signals.
+- **Notes:** conversion attribution has no real-data run yet because the activity/snapshot files
+  are absent. Fees are not a profitability claim. `scripts/test_domains.sh --all` is green except
+  e2e (no built app).
+
 ## 2026-12-09  Role split, event panel and capture curve
 
 - **Changed:** added `backend/data/copy_trade/roles.py` + `scripts/copy_trade_role_split.py`,

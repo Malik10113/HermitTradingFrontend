@@ -132,3 +132,26 @@ Two defects in that measurement must be read with it, both recorded rather than 
   reason to be pessimistic that is stronger than the earlier negative grid results: you can tell
   when to act, but not which way, and two thirds of the move is gone by the time you can.
 - Nothing position-based, nothing PnL-selected, no new delay/stop/sizing grid.
+
+## 8. Direction, corrected (v3)
+
+v2's direction model was uninterpretable: `m0_price`, the markout's own anchor, was a feature, and
+the deciles were means of a distribution ranging over four orders of magnitude. v3 removes the anchor
+and switches the decile statistic to the median with per-month 1%/99% winsorisation, registered
+before fitting.
+
+Result: **not directional**. Pooled AUC 0.5847, decile Spearman on medians **−1.0**, top-decile
+winsorised mean 161.93 bp [9.71, 198.72] against 367.46 bp overall, raw top-decile median 109.89 bp,
+n = 27,976.
+
+Two honest notes:
+- The AUC rose from 0.5646 to 0.5847 after removing the anchor, contrary to the registration's
+  expectation that removing a feature "can only lower" it. Removing a noisy, post-fill feature helped
+  the ranking, which is a reminder that leakage can hurt as well as help.
+- The decile ordering is **inverted** (Spearman −1.0) while the AUC stays above 0.5: the score ranks
+  *hit rate* slightly better than chance but the markout ordering runs the wrong way. That inversion
+  is unexplained and is recorded as such rather than chased with a sign flip, which would be a
+  post-hoc threshold search.
+
+The direction question is now closed for this feature set: a copier can tell when a wallet acts, not
+which way the price will move.

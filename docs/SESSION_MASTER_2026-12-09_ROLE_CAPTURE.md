@@ -78,3 +78,16 @@
    score, then measure the next fill's markout. That avoids the fill-direction framing entirely.
 3. When the fetch lands: reconciliation, then exposure signals labelled ledger-dependent.
 4. No portfolios until a direction signal exists and survives costs.
+
+## Final state (end of the autonomous day)
+
+- `03b2aa6` direction v3 (anchor removed, median deciles, winsorised): **not directional**, AUC
+  0.5847, median Spearman −1.0, top decile 161.93 bp vs 367.46 bp overall. The inversion is recorded
+  as unexplained, not sign-flipped.
+- Fetch: restarted with wallets ordered **smallest-first by tape fill count**
+  (`var/onchain/wallets_small_first.json`) because the sorted order began with multi-GB wallets and
+  never completed one. Probe with three small wallets and one date completed end to end (activity
+  786 KB, snapshots 10 KB), so the snapshot path is sound; the earlier failures were heavy-wallet
+  page timeouts under the 2 h attempt cap.
+- No portfolio work was started, by design: direction is not forecastable and the capture curve says
+  two thirds of the move is gone at a 5 s delay.

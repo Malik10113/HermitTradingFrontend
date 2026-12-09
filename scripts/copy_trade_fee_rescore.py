@@ -66,6 +66,7 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "shares_settled",
     "wallet_leg_gross_usd",
     "gross_pnl_usd",
+    "slippage_cost_usd",
     "net_pnl_excl_fees_usd",
 )
 
@@ -112,9 +113,13 @@ LIMITATIONS: tuple[str, ...] = (
     "A null fee is never a zero fee: rows with a missing or invalid price or "
     "share are excluded from net sums and counted. A zero-rate regime is the "
     "one exemption: its fee is zero by definition and needs no price.",
-    "Trade-table money columns are summed over the priced rows only, so "
-    "gross - slippage - fees = net to the stored precision. The all-rows gross "
-    "and net-excl sums are shown separately so a null-fee row stays visible.",
+    "Trade-table money columns are summed over the price-valid rows, the rows "
+    "whose stored entry and exit prices and share counts can be priced under "
+    "every regime, so gross and net-excl are identical across regimes and "
+    "gross - slippage - fees = net to the stored precision. The all-rows "
+    "gross and net-excl sums, the fee charged to a row with no stored net and "
+    "the total fee charged are shown in their own columns so a null-fee row "
+    "stays visible.",
     "The maker-rebate ledger is out of scope for this artifact and is never "
     "netted into a taker net; the script refuses a maker_rebate regime.",
     "No order was placed, no venue credential exists and no fund moved. "
@@ -198,6 +203,8 @@ def build_artifact(
     panel_aggregates: dict[str, list[dict[str, Any]]] = {}
     badges: dict[str, str] = {}
     statuses: dict[str, dict[str, int]] = {}
+    panel_statuses: dict[str, dict[str, int]] = {}
+    slippage_sources: dict[str, dict[str, int]] = {}
     for regime in regimes:
         rescored_trades = fee_rescore.rescore_trades(
             trades, regime, settlement_fee_rate=SETTLEMENT_FEE_RATE
@@ -212,6 +219,18 @@ def build_artifact(
             rescored_trades.group_by("fee_status")
             .len()
             .sort("fee_status")
+            .to_dicts()
+        )
+        panel_statuses[regime] = (
+            rescored_panel.group_by("fee_status")
+            .len()
+            .sort("fee_status")
+            .to_dicts()
+        )
+        slippage_sources[regime] = (
+            rescored_trades.group_by("slippage_source")
+            .len()
+            .sort("slippage_source")
             .to_dicts()
         )
 
@@ -237,6 +256,14 @@ def build_artifact(
         "fee_status_counts": {
             regime: {str(row["fee_status"]): int(row["len"]) for row in rows}
             for regime, rows in statuses.items()
+        },
+        "panel_fee_status_counts": {
+            regime: {str(row["fee_status"]): int(row["len"]) for row in rows}
+            for regime, rows in panel_statuses.items()
+        },
+        "slippage_source_counts": {
+            regime: {str(row["slippage_source"]): int(row["len"]) for row in rows}
+            for regime, rows in slippage_sources.items()
         },
         "inputs": {
             "trades": {
@@ -291,20 +318,26 @@ def render_note(artifact: dict[str, Any]) -> str:
         "",
         "## Trades (post-hoc re-score of fixed trades)",
         "",
-        "| regime | cohort | delay s | month | trades | fees null | gross USD | "
-        "slippage USD | net excl fees USD | fees USD | net after fees USD | "
-        "fee bps | net ROI |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| regime | cohort | delay s | month | trades | priced | fees null | "
+        "gross USD | gross all rows USD | slippage USD | net excl fees USD | "
+        "net excl all rows USD | fees USD | fees no net USD | fees charged USD | "
+        "net after fees USD | fee bps | net ROI |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for regime, rows in artifact["trades"].items():
         for row in rows:
             lines.append(
                 f"| {regime} | {row.get('cohort')} | {row.get('delay_seconds')} | "
                 f"{row.get('decision_month')} | {row['n_trades']:,} | "
-                f"{row['n_fees_null']:,} | {_fmt(row['gross_pnl_usd'], 2)} | "
+                f"{row['n_price_valid']:,} | {row['n_fees_null']:,} | "
+                f"{_fmt(row['gross_pnl_usd'], 2)} | "
+                f"{_fmt(row.get('gross_pnl_all_rows_usd'), 2)} | "
                 f"{_fmt(row.get('slippage_cost_usd'), 2)} | "
                 f"{_fmt(row.get('net_pnl_excl_fees_usd'), 2)} | "
+                f"{_fmt(row.get('net_pnl_excl_all_rows_usd'), 2)} | "
                 f"{_fmt(row['fees_usd'], 2)} | "
+                f"{_fmt(row.get('fees_without_net_usd'), 2)} | "
+                f"{_fmt(row.get('fees_charged_usd'), 2)} | "
                 f"{_fmt(row['net_pnl_after_fees_usd'], 2)} | "
                 f"{_fmt_bp(row['fee_bps_of_notional'])} | "
                 f"{_fmt(row['net_roi_on_notional'], 6)} |"
@@ -312,8 +345,12 @@ def render_note(artifact: dict[str, Any]) -> str:
     lines += [
         "",
         "Net is gross minus slippage minus the modelled fee, always with its "
-        "regime badge. The money columns use the priced rows only, so "
-        "gross - slippage - fees = net on every line; a null-fee row is counted "
+        "regime badge. The priced money columns (gross, slippage, net-excl, "
+        "fees, net-after) use the price-valid rows, the common row set under "
+        "every regime, so gross and net-excl are comparable across regimes and "
+        "gross - slippage - fees = net on every line. A fee charged to a row "
+        "with no stored net is shown in its own column; the all-rows gross and "
+        "net-excl sums keep the excluded rows visible. A null fee is counted "
         "and excluded from net, never treated as zero.",
         "",
         "## Panel (entry-fee-adjusted markout)",
@@ -345,7 +382,17 @@ def render_note(artifact: dict[str, Any]) -> str:
         rendered = ", ".join(
             f"{status} {count:,}" for status, count in sorted(counts.items())
         )
-        lines.append(f"- `{regime}`: {rendered if rendered else 'no rows'}")
+        lines.append(f"- trades `{regime}`: {rendered if rendered else 'no rows'}")
+    for regime, counts in artifact.get("panel_fee_status_counts", {}).items():
+        rendered = ", ".join(
+            f"{status} {count:,}" for status, count in sorted(counts.items())
+        )
+        lines.append(f"- panel `{regime}`: {rendered if rendered else 'no rows'}")
+    for regime, counts in artifact.get("slippage_source_counts", {}).items():
+        rendered = ", ".join(
+            f"{status} {count:,}" for status, count in sorted(counts.items())
+        )
+        lines.append(f"- slippage source `{regime}`: {rendered if rendered else 'no rows'}")
     lines += [
         "",
         "## Limits",

@@ -35,6 +35,7 @@ TRADE_SCHEMA: dict[str, pl.DataType] = {
     "shares_settled": pl.Float64,
     "wallet_leg_gross_usd": pl.Float64,
     "gross_pnl_usd": pl.Float64,
+    "slippage_cost_usd": pl.Float64,
     "net_pnl_excl_fees_usd": pl.Float64,
 }
 
@@ -251,7 +252,10 @@ def test_gross_regime_keeps_a_stored_net_when_exit_price_is_out_of_range() -> No
     scored = fee_rescore.rescore_trades(trades, "gross")
     row = scored.row(0, named=True)
     assert row["fees_usd"] == 0.0
-    assert row["fee_status"] == "priced"
+    # The fee is zero by definition, but the row is still not price-valid: the
+    # same row must stay out of the common priced sums under every regime.
+    assert row["fee_status"] == "exit_unpriced"
+    assert row["price_valid"] is False
     assert row["net_pnl_after_fees_usd"] == pytest.approx(10.0)
 
     costed = fee_rescore.rescore_trades(trades, "cost_5pct").row(0, named=True)
@@ -263,10 +267,68 @@ def test_row_level_net_identity() -> None:
     trades = _frame([_trade(gross_pnl_usd=10.5, net_pnl_excl_fees_usd=9.25)], TRADE_SCHEMA)
     row = fee_rescore.rescore_trades(trades, "cost_5pct").row(0, named=True)
     assert row["slippage_cost_usd"] == pytest.approx(1.25)
+    assert row["slippage_source"] == "derived"
+    assert row["slippage_mismatch"] is False
     assert row["gross_pnl_usd"] - row["slippage_cost_usd"] == pytest.approx(
         row["net_pnl_excl_fees_usd"]
     )
     assert row["net_pnl_after_fees_usd"] == row["net_pnl_excl_fees_usd"] - row["fees_usd"]
+
+
+def test_stored_slippage_wins_and_flags_a_mismatch() -> None:
+    # The artifact stores 0.50 even though gross - net_excl is 1.25.  The stored
+    # value is authoritative and the disagreement is reported, not overwritten.
+    trades = _frame(
+        [
+            _trade(
+                gross_pnl_usd=10.0,
+                net_pnl_excl_fees_usd=9.25,
+                slippage_cost_usd=0.50,
+            )
+        ],
+        TRADE_SCHEMA,
+    )
+    row = fee_rescore.rescore_trades(trades, "cost_5pct").row(0, named=True)
+    assert row["slippage_cost_usd"] == pytest.approx(0.50)
+    assert row["slippage_source"] == "stored"
+    assert row["slippage_mismatch"] is True
+    assert row["net_pnl_excl_fees_usd"] == pytest.approx(9.25)
+    assert row["net_pnl_after_fees_usd"] == pytest.approx(9.25 - 1.25)
+
+
+def test_stored_slippage_is_published_without_derivation() -> None:
+    trades = _frame(
+        [_trade(gross_pnl_usd=10.0, net_pnl_excl_fees_usd=10.0, slippage_cost_usd=0.25)],
+        TRADE_SCHEMA,
+    )
+    row = fee_rescore.rescore_trades(trades, "gross").row(0, named=True)
+    assert row["slippage_cost_usd"] == pytest.approx(0.25)
+    assert row["slippage_source"] == "stored"
+    assert row["slippage_mismatch"] is True
+    assert row["net_pnl_after_fees_usd"] == pytest.approx(10.0)
+
+
+def test_derived_slippage_when_the_input_column_is_absent() -> None:
+    trades = _frame(
+        [_trade(gross_pnl_usd=10.5, net_pnl_excl_fees_usd=9.25)], TRADE_SCHEMA
+    ).drop("slippage_cost_usd")
+    row = fee_rescore.rescore_trades(trades, "cost_5pct").row(0, named=True)
+    assert row["slippage_cost_usd"] == pytest.approx(1.25)
+    assert row["slippage_source"] == "derived"
+
+
+def test_non_finite_money_column_fails_loudly() -> None:
+    trades = _frame(
+        [_trade(net_pnl_excl_fees_usd=float("nan"))], TRADE_SCHEMA
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        fee_rescore.rescore_trades(trades, "cost_5pct")
+
+
+def test_missing_gross_column_fails_loudly() -> None:
+    trades = _frame([_trade()], TRADE_SCHEMA).drop("gross_pnl_usd")
+    with pytest.raises(KeyError, match="gross_pnl_usd"):
+        fee_rescore.rescore_trades(trades, "cost_5pct")
 
 
 def test_maker_rebate_is_refused_by_the_rescore() -> None:
@@ -443,6 +505,35 @@ def test_panel_null_role_is_not_silently_priced() -> None:
     assert row["fee_status"] == "role_missing"
 
 
+@pytest.mark.parametrize("role", ["unknown", "mixed", "mm", "TAKER_PENDING"])
+def test_panel_unknown_role_is_unpriced_not_maker_exempt(role: str) -> None:
+    panel = _frame([_panel_row(role=role)], PANEL_SCHEMA)
+    row = fee_rescore.rescore_panel(panel, "cost_5pct").row(0, named=True)
+    assert row["fee_entry_usd"] is None
+    assert row["fee_bps_entry"] is None
+    assert row["fee_status"] == "role_missing"
+
+
+def test_panel_statuses_stay_inside_the_registered_vocabulary() -> None:
+    panel = _frame(
+        [
+            _panel_row(role="taker"),
+            _panel_row(role="maker"),
+            _panel_row(role=None),
+            _panel_row(role="taker", exec_price=None),
+            _panel_row(role="taker", exec_price=1.5),
+            _panel_row(role="taker", shares=None),
+            _panel_row(
+                role="taker", timestamp=None, league=None
+            ),
+        ],
+        PANEL_SCHEMA,
+    )
+    for regime in ("gross", "cost_5pct", "cost_3pct", "historical"):
+        scored = fee_rescore.rescore_panel(panel, regime)
+        assert set(scored["fee_status"].to_list()) <= fee_rescore.PANEL_STATUS_VOCABULARY
+
+
 def test_gross_panel_does_not_need_a_price() -> None:
     panel = _frame(
         [_panel_row(exec_price=None, markout_bp_30s=15.0)],
@@ -547,6 +638,55 @@ def test_aggregate_trades_sums_exactly() -> None:
     assert row["regime_badge"] == "cost_5pct"
 
 
+def test_aggregate_money_is_identical_across_regimes() -> None:
+    # One row whose wallet-sell exit price is out of range (0.50 + 50.02/100 =
+    # 1.0002) and one clean settlement row.  The invalid row must stay out of
+    # the priced sums under every regime, so gross and net-excl cannot move
+    # with the rate; only the fee and net-after columns differ.
+    trades = _frame(
+        [
+            _trade(),
+            _trade(
+                exit_kind="wallet_sell",
+                shares_sold=100.0,
+                shares_settled=0.0,
+                wallet_leg_gross_usd=50.02,
+                gross_pnl_usd=4.0,
+                net_pnl_excl_fees_usd=4.0,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    regimes = ("gross", "cost_5pct", "cost_3pct", "historical")
+    rows = {
+        regime: fee_rescore.aggregate_trades(
+            fee_rescore.rescore_trades(trades, regime)
+        ).row(0, named=True)
+        for regime in regimes
+    }
+    gross = {regime: rows[regime]["gross_pnl_usd"] for regime in regimes}
+    net_excl = {regime: rows[regime]["net_pnl_excl_fees_usd"] for regime in regimes}
+    gross_all = {regime: rows[regime]["gross_pnl_all_rows_usd"] for regime in regimes}
+    assert len(set(gross.values())) == 1
+    assert len(set(net_excl.values())) == 1
+    assert len(set(gross_all.values())) == 1
+    assert gross["gross"] == pytest.approx(10.0)
+    assert net_excl["gross"] == pytest.approx(10.0)
+    assert gross_all["gross"] == pytest.approx(14.0)
+    assert {rows[regime]["n_price_valid"] for regime in regimes} == {1}
+    assert {rows[regime]["n_money_priced"] for regime in regimes} == {1}
+    # Net-after is net-excl minus the fee: it is the only aggregate that moves.
+    assert rows["gross"]["net_pnl_after_fees_usd"] == pytest.approx(10.0)
+    assert rows["cost_5pct"]["net_pnl_after_fees_usd"] == pytest.approx(10.0 - 1.25)
+    assert rows["cost_3pct"]["net_pnl_after_fees_usd"] == pytest.approx(10.0 - 0.75)
+    assert rows["historical"]["net_pnl_after_fees_usd"] == pytest.approx(10.0 - 0.75)
+    for regime in regimes:
+        row = rows[regime]
+        assert row["gross_pnl_usd"] - row["slippage_cost_usd"] - row["fees_usd"] == (
+            pytest.approx(row["net_pnl_after_fees_usd"], abs=1e-9)
+        )
+
+
 def test_aggregate_trades_splits_a_fee_that_has_no_net() -> None:
     # An unresolved trade has an entry fee but no exit leg, hence no stored net.
     trades = _frame(
@@ -644,6 +784,76 @@ def test_artifact_and_note_are_deterministic(script, tmp_path: Path) -> None:
     assert first["settlement_fee_rate"] == 0.0
     assert set(first["trades"]) == {"gross", "cost_5pct", "historical"}
     assert "not available" not in first_note.split("## Trades", 1)[0]
+
+
+def test_note_shows_the_charged_total_beside_the_priced_fee(
+    script, tmp_path: Path
+) -> None:
+    # One fee-bearing row with a stored net plus one unresolved row that is
+    # charged 1.25 but has no stored net: the priced fee column shows 1.25 and
+    # the charged total must still read 2.50.
+    trades = _frame(
+        [
+            _trade(),
+            _trade(
+                exit_kind="unresolved",
+                shares_sold=0.0,
+                shares_settled=0.0,
+                gross_pnl_usd=None,
+                net_pnl_excl_fees_usd=None,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    panel = _frame([_panel_row()], PANEL_SCHEMA)
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    trades.write_parquet(trades_path)
+    panel.write_parquet(panel_path)
+    artifact = script.build_artifact(
+        trades=trades,
+        panel=panel,
+        trades_path=trades_path,
+        panel_path=panel_path,
+        regimes=["cost_5pct"],
+    )
+    row = artifact["trades"]["cost_5pct"][0]
+    assert row["n_trades"] == 2
+    assert row["n_price_valid"] == 2
+    assert row["n_money_priced"] == 1
+    assert row["fees_usd"] == pytest.approx(1.25)
+    assert row["fees_without_net_usd"] == pytest.approx(1.25)
+    assert row["fees_charged_usd"] == pytest.approx(2.50)
+    note = script.render_note(artifact)
+    trades_section = note.split("## Trades", 1)[1].split("## Panel", 1)[0]
+    assert "2.50" in trades_section
+    assert "fees no net USD" in trades_section
+    assert "net excl all rows USD" in trades_section
+
+
+def test_artifact_exports_panel_fee_status_counts(script, tmp_path: Path) -> None:
+    trades = _frame([_trade()], TRADE_SCHEMA)
+    panel = _frame(
+        [_panel_row(role="maker"), _panel_row(role=None), _panel_row(role="taker")],
+        PANEL_SCHEMA,
+    )
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    trades.write_parquet(trades_path)
+    panel.write_parquet(panel_path)
+    artifact = script.build_artifact(
+        trades=trades,
+        panel=panel,
+        trades_path=trades_path,
+        panel_path=panel_path,
+        regimes=["cost_5pct"],
+    )
+    panel_counts = artifact["panel_fee_status_counts"]["cost_5pct"]
+    assert panel_counts["maker_exempt"] == 1
+    assert panel_counts["role_missing"] == 1
+    assert panel_counts["priced"] == 1
+    note = script.render_note(artifact)
+    assert "panel `cost_5pct`" in note
 
 
 def test_script_rejects_unknown_regime(script, tmp_path: Path) -> None:

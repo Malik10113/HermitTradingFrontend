@@ -201,3 +201,24 @@ Read-only audit of `../FundedBetBacktesting/data/cache/orderbooks_compact` (regi
 Consequence: the Book profile is worth building for 2026 signals only, with an explicit
 `no_book_coverage` fallback for 2025 and the missing months — and the preflight must report the
 window rather than a blanket "none".
+
+## 11. Profile maths: one source, no per-trade dicts in the grid path
+
+`model.apply_profile` copied every trade into a ~25-key dict to produce nine numbers, and
+`_aggregate` then built a bucket dict per trade per profile from four of them. The arithmetic now
+lives in `model.profile_values(trade, profile)` returning a `ProfileValues` named tuple;
+`apply_profile` builds its dicts from that same call, so the artifact path and the grid path share
+one implementation. With `collect_trades=False` the grid accumulates a list of those tuples per
+profile and never calls `apply_profile` or builds a bucket dict.
+
+Measured with 50 interleaved rounds, `collect_trades=False`, medians: **10.13 → 7.75 ms (1.31×)**
+on a 400-trade configuration and **80.81 → 61.31 ms (1.32×)** on 2,982 trades, with the harness
+asserting block equality between the pre-change and post-change module on both sizes. Together
+with §9 that is roughly **1.5×** on the aggregation half of a configuration. The remaining cost is
+the 47-key trade dict built in `simulate` and the per-trade monthly/wallet accumulation, both of
+which the aggregation genuinely reads.
+
+Equality is pinned twice: `profile_values` fields are asserted `==` (bit equality) against the
+single dict `apply_profile` returns for sell, settlement, unresolved and zero-share shapes, and
+the existing whole-block parity test plus the literal `net == 998.0` / `gross == 1000.0` rows are
+untouched.

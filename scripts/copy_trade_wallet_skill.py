@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Wallet-level skill persistence: trailing markout deciles.
+"""Wallet-level skill persistence: trailing markout deciles (v2, 300 s).
 
-Implements ``docs/COPY_TRADE_WALLET_SKILL_PREREGISTRATION_2026-12-09.md``.
-Among cohort A taker fills with a non-null 30 s markout, each fill is scored by
+Implements ``docs/COPY_TRADE_WALLET_SKILL_PREREGISTRATION_V2_2026-12-09.md``.
+Among cohort A taker fills with a non-null 300 s markout, each fill is scored by
 its wallet's notional-weighted, ±5,000 bp-clipped markout over the prior 30
 days; deciles of that score are compared on the current fill's markout.  The
-artifact records the decile table, the per-month breakdown, the Spearman
-correlation between decile index and decile median, and the seeded stationary
-block-bootstrap interval of the top-minus-bottom median difference.  The note
-is rendered from the artifact alone.
+headline statistic is the decile's winsorised mean (1%/99% within the decile),
+with the hit rate among non-zero movers as the second check; medians are kept
+for reference only.  The artifact records the decile table, the per-month
+breakdown, the Spearman correlation between decile index and decile winsorised
+mean, the seeded stationary block-bootstrap interval of the top-minus-bottom
+winsorised-mean difference, and the zero share that decides whether the metric
+is usable at all.  The note is rendered from the artifact alone.
 
 Research only: the panel and membership are read-only; no orders, no venue
 credentials, no fund movement.  Cohort A was selected with hindsight, so this
@@ -45,10 +48,12 @@ DEFAULT_MEMBERSHIP = Path(config.FACTORS_DIR) / "walkforward_consistency.json"
 DEFAULT_OUT = Path(config.FACTORS_DIR) / "copy_trade_wallet_skill.json"
 DEFAULT_NOTE = Path(config.FACTORS_DIR) / "copy_trade_wallet_skill_note.md"
 PREREGISTRATION = (
-    ROOT / "docs" / "COPY_TRADE_WALLET_SKILL_PREREGISTRATION_2026-12-09.md"
+    ROOT
+    / "docs"
+    / "COPY_TRADE_WALLET_SKILL_PREREGISTRATION_V2_2026-12-09.md"
 )
 
-SCHEMA = "copy_trade_wallet_skill_v1"
+SCHEMA = "copy_trade_wallet_skill_v2"
 LABEL = "copy_trade_wallet_skill"
 
 PANEL_COLUMNS: tuple[str, ...] = (
@@ -57,7 +62,7 @@ PANEL_COLUMNS: tuple[str, ...] = (
     "timestamp",
     "role",
     "cost_usd",
-    "markout_bp_30s",
+    "markout_bp_300s",
 )
 
 LIMITATIONS: tuple[str, ...] = (
@@ -67,8 +72,12 @@ LIMITATIONS: tuple[str, ...] = (
     "30 days of each wallet's history are unscoreable by construction.",
     "Decile assignment uses the full sample distribution of the trailing score; "
     "it describes this frozen panel and is not a walk-forward selection rule.",
-    "The Spearman statistic is computed over ten decile medians, so it has low "
-    "power; the bootstrap interval is reported alongside it.",
+    "The Spearman statistic is computed over ten decile winsorised means, so it "
+    "has low power; the bootstrap interval and the mover hit-rate check are "
+    "reported alongside it.",
+    "The winsorised mean clips each decile at its own 1%/99% quantiles, so a "
+    "single extreme fill cannot carry a cell; it is noisier than a median and "
+    "is paired with the mover hit rate rather than used alone.",
     "Markouts are clipped to ±5,000 bp before averaging; the clip is fixed in "
     "the pre-registration, not tuned.",
 )
@@ -125,14 +134,14 @@ def load_panel(path: Path) -> pl.DataFrame:
 
 
 def build_universe(panel: pl.DataFrame, wallets: set[str]) -> pl.DataFrame:
-    """Cohort A taker fills with a 30 s markout, sorted causally."""
+    """Cohort A taker fills with a 300 s markout, sorted causally."""
 
     frame = panel.with_columns(pl.col("wallet").cast(pl.String).str.to_lowercase())
     return (
         frame.filter(
             pl.col("wallet").is_in(sorted(wallets))
             & (pl.col("role") == "taker")
-            & pl.col("markout_bp_30s").is_not_null()
+            & pl.col("markout_bp_300s").is_not_null()
             & pl.col("timestamp").is_not_null()
             & pl.col("cost_usd").is_not_null()
         )
@@ -147,41 +156,59 @@ def build_universe(panel: pl.DataFrame, wallets: set[str]) -> pl.DataFrame:
 
 
 def _spearman(deciles: list[dict[str, Any]]) -> float | None:
+    """Spearman(decile index, decile winsorised mean) — the v2 statistic."""
+
     from backend.data.copy_trade.wallet_skill import _spearman as spearman
 
     if len(deciles) < 2:
         return None
     return spearman(
         [float(cell["decile"]) for cell in deciles],
-        [float(cell["median_markout_bp"]) for cell in deciles],
+        [float(cell["winsorised_mean_markout_bp"]) for cell in deciles],
     )
 
 
 def _top_minus_bottom(
     scored: pl.DataFrame, deciles: list[dict[str, Any]]
-) -> tuple[float | None, list[float] | None]:
-    from backend.data.copy_trade.wallet_skill import top_minus_bottom_interval
+) -> dict[str, Any]:
+    from backend.data.copy_trade.wallet_skill import (
+        MARKOUT_COLUMN,
+        _winsorised_mean,
+        top_minus_bottom_interval,
+    )
 
+    empty: dict[str, Any] = {
+        "winsorised_mean_bp": None,
+        "median_bp": None,
+        "ci": None,
+    }
     if len(deciles) < 2:
-        return None, None
+        return empty
     frame = scored.filter(pl.col("trailing_score").is_not_null()).sort(
         ["trailing_score", "wallet", "timestamp"]
     )
     n = frame.height
     bottom_end = n // len(deciles)
     top_start = (len(deciles) - 1) * n // len(deciles)
+    if bottom_end <= 0 or top_start >= n:
+        return empty
     # Chronological order within each side, matching the bootstrap convention.
     bottom = frame.head(bottom_end).sort(["timestamp", "wallet"])
     top = frame.slice(top_start, n - top_start).sort(["timestamp", "wallet"])
-    difference = float(
-        top["markout_bp_30s"].cast(pl.Float64).median()
-        - bottom["markout_bp_30s"].cast(pl.Float64).median()
+    bottom_marks = bottom[MARKOUT_COLUMN].cast(pl.Float64).to_list()
+    top_marks = top[MARKOUT_COLUMN].cast(pl.Float64).to_list()
+    winsorised = _winsorised_mean(top_marks) - _winsorised_mean(bottom_marks)
+    median = float(top[MARKOUT_COLUMN].cast(pl.Float64).median()) - float(
+        bottom[MARKOUT_COLUMN].cast(pl.Float64).median()
     )
-    interval = top_minus_bottom_interval(
-        bottom["markout_bp_30s"].cast(pl.Float64).to_list(),
-        top["markout_bp_30s"].cast(pl.Float64).to_list(),
-    )
-    return difference, (None if interval is None else [interval[0], interval[1]])
+    interval = top_minus_bottom_interval(bottom_marks, top_marks)
+    return {
+        "winsorised_mean_bp": float(round(winsorised, 6)),
+        "median_bp": float(round(median, 6)),
+        "ci": None
+        if interval is None
+        else [float(round(interval[0], 6)), float(round(interval[1], 6))],
+    }
 
 
 def build_artifact(
@@ -194,16 +221,18 @@ def build_artifact(
     deciles = wallet_skill.decile_table(scored)
     scoreable = scored.filter(pl.col("trailing_score").is_not_null())
 
+    if universe.height:
+        zero_share = float((universe["markout_bp_300s"] == 0.0).mean())
+    else:
+        zero_share = None
+
     spearman = _spearman(deciles)
-    difference, interval = _top_minus_bottom(scored, deciles)
-    summary = {
+    difference = _top_minus_bottom(scored, deciles)
+    summary: dict[str, Any] = {
+        "zero_share": None if zero_share is None else float(round(zero_share, 6)),
         "spearman": None if spearman is None else float(round(spearman, 6)),
-        "top_minus_bottom": {
-            "median_bp": None if difference is None else float(round(difference, 6)),
-            "ci": None
-            if interval is None
-            else [float(round(interval[0], 6)), float(round(interval[1], 6))],
-        },
+        "top_minus_bottom": difference,
+        "hit_rate_movers": [cell["hit_rate_movers"] for cell in deciles],
     }
 
     monthly: list[dict[str, Any]] = []
@@ -217,7 +246,7 @@ def build_artifact(
             block = tagged.filter(pl.col("month") == month)
             cells = wallet_skill.decile_table(block)
             month_spearman = _spearman(cells)
-            month_difference, month_interval = _top_minus_bottom(block, cells)
+            month_difference = _top_minus_bottom(block, cells)
             monthly.append(
                 {
                     "month": month,
@@ -225,33 +254,23 @@ def build_artifact(
                     "spearman": None
                     if month_spearman is None
                     else float(round(month_spearman, 6)),
-                    "top_minus_bottom": {
-                        "median_bp": None
-                        if month_difference is None
-                        else float(round(month_difference, 6)),
-                        "ci": None
-                        if month_interval is None
-                        else [
-                            float(round(month_interval[0], 6)),
-                            float(round(month_interval[1], 6)),
-                        ],
-                    },
+                    "top_minus_bottom": month_difference,
                 }
             )
 
     limitations = list(LIMITATIONS)
-    if universe.height:
-        zero_share = float((universe["markout_bp_30s"] == 0.0).mean())
-        if zero_share >= 0.5:
-            limitations.insert(
-                0,
-                f"{zero_share:.1%} of universe fills have a markout of exactly "
-                "zero, so the decile median is flat at zero across cells and the "
-                "Spearman statistic can be undefined.",
-            )
+    if zero_share is not None and zero_share >= 0.5:
+        limitations.insert(
+            0,
+            f"{zero_share:.1%} of universe fills have a 300 s markout of exactly "
+            "zero, so the reference decile median is flat at zero across cells "
+            "and the median Spearman can be undefined; the winsorised mean and "
+            "the mover hit rate are the v2 statistic.",
+        )
 
     artifact: dict[str, Any] = {
         "schema": SCHEMA,
+        "registration": "v2",
         "preregistration": {
             "path": _relative(preregistration_path),
             "sha256": _sha256_file(preregistration_path),
@@ -266,9 +285,11 @@ def build_artifact(
             "fills": int(universe.height),
             "scoreable_fills": int(scoreable.height),
         },
+        "zero_share": summary["zero_share"],
         "deciles": deciles,
         "monthly": monthly,
         "spearman": summary["spearman"],
+        "hit_rate_movers": summary["hit_rate_movers"],
         "top_minus_bottom": summary["top_minus_bottom"],
         "verdict": wallet_skill.verdict(summary),
         "limitations": limitations,
@@ -297,47 +318,52 @@ def _fmt_ci(value: Any) -> str:
 
 def render_note(artifact: dict[str, Any]) -> str:
     universe = artifact["universe"]
+    zero_share = artifact.get("zero_share")
+    zero_text = "not available" if zero_share is None else f"{zero_share:.1%}"
     lines = [
-        "# Wallet-level markout persistence — results",
+        "# Wallet-level markout persistence — results (v2, 300 s)",
         "",
         "> Generated from the artifact. All numbers come from "
         "`var/factors/copy_trade_wallet_skill.json`; nothing here is a "
         "profitability claim.",
         "",
         f"- verdict: **{artifact['verdict']}**",
-        f"- Spearman(decile index, decile median): {_fmt(artifact['spearman'])}",
-        "- top-minus-bottom median 30 s markout: "
-        f"{_fmt(artifact['top_minus_bottom']['median_bp'])} bp, 5% stationary "
-        f"block-bootstrap interval {_fmt_ci(artifact['top_minus_bottom']['ci'])}",
+        f"- Spearman(decile index, decile winsorised mean): "
+        f"{_fmt(artifact['spearman'])}",
+        "- top-minus-bottom winsorised mean 300 s markout: "
+        f"{_fmt(artifact['top_minus_bottom']['winsorised_mean_bp'])} bp, 5% "
+        f"stationary block-bootstrap interval "
+        f"{_fmt_ci(artifact['top_minus_bottom']['ci'])}",
+        f"- share of cohort 300 s markouts exactly zero: {zero_text}",
         f"- cohort A taker fills: {universe['fills']:,} "
         f"({universe['scoreable_fills']:,} scoreable, "
         f"{universe['wallets']:,} wallets)",
         "",
         "## Decile table (lowest score first)",
         "",
-        "| decile | n | median bp | winsorised mean bp | hit rate | score lo | score hi |",
+        "| decile | n | winsorised mean bp | median bp | hit rate movers | score lo | score hi |",
         "|---|---|---|---|---|---|---|",
     ]
     for cell in artifact["deciles"]:
         lines.append(
             f"| {cell['decile']} | {cell['n']} | "
-            f"{_fmt(cell['median_markout_bp'])} | "
             f"{_fmt(cell['winsorised_mean_markout_bp'])} | "
-            f"{_fmt(cell['hit_rate'])} | {_fmt(cell['score_lo'])} | "
+            f"{_fmt(cell['median_markout_bp'])} | "
+            f"{_fmt(cell['hit_rate_movers'])} | {_fmt(cell['score_lo'])} | "
             f"{_fmt(cell['score_hi'])} |"
         )
     lines += [
         "",
         "## Per-month breakdown",
         "",
-        "| month | scoreable fills | Spearman | top-minus-bottom bp | 95% CI |",
+        "| month | scoreable fills | Spearman | top-minus-bottom winsorised mean bp | 95% CI |",
         "|---|---|---|---|---|",
     ]
     for cell in artifact["monthly"]:
         lines.append(
             f"| {cell['month']} | {cell['scoreable_fills']} | "
             f"{_fmt(cell['spearman'])} | "
-            f"{_fmt(cell['top_minus_bottom']['median_bp'])} | "
+            f"{_fmt(cell['top_minus_bottom']['winsorised_mean_bp'])} | "
             f"{_fmt_ci(cell['top_minus_bottom']['ci'])} |"
         )
     lines += ["", "## Limits", ""]
@@ -403,8 +429,9 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"{LABEL}: verdict={artifact['verdict']} "
         f"spearman={artifact['spearman']} "
-        f"top_minus_bottom={artifact['top_minus_bottom']['median_bp']} "
+        f"top_minus_bottom={artifact['top_minus_bottom']['winsorised_mean_bp']} "
         f"ci={artifact['top_minus_bottom']['ci']} "
+        f"zero_share={artifact['zero_share']} "
         f"scoreable={artifact['universe']['scoreable_fills']}"
     )
     print(f"{LABEL}: wrote {args.out}")

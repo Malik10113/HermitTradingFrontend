@@ -1,0 +1,260 @@
+{
+  "schema": "copy_trade_event_hedging_preregistration_v2",
+  "status": "frozen",
+  "created_utc": "2026-12-10T00:00:00Z",
+  "supersedes": {
+    "path": "docs/copy_trade_event_hedging_preregistration_2026-12-09.json",
+    "reason": "review found the own-fill tie carve-out, estimand, Cohort B mechanics, zero-evidence policy, table scopes, cluster unit and cluster floor under-specified",
+    "v1_disposition": "left on disk unchanged; v1 stays readable as the document the first run was executed against"
+  },
+  "precedence": "written and committed before any corrected figure is produced; the run records the digest of this file that it read, never a cached value",
+  "objective": "descriptive measurement of whether the followed wallet's match-level event book is hedged when its copy signal fires",
+  "data_sources": {
+    "panel_path": "var/research/copy_trade_panel.parquet",
+    "event_frame_path": "var/factors/trader_tape_events.parquet",
+    "panel_schema": "copy_trade_panel.v1",
+    "chain_ledger": "not used; the wallet chain fetch is incomplete",
+    "network": "none"
+  },
+  "universe": {
+    "unit": "one panel signal row (cohort-wallet BUY fill), after the exclusions registered below",
+    "cohort_b_exclusion": {
+      "source": "backend/data/copy_trade/model.py COHORT_B_WALLETS",
+      "wallets": [
+        "0xdc876e6873772d38716fda7f2452a78d426d7ab6",
+        "0x37e053beabee77acc15e641dfe8e395b2b2d024e",
+        "0x8b3234f9027f4e994e949df4b48b90ab79015950",
+        "0x2c335066fe58fe9237c3d3dc7b275c2a034a0563",
+        "0x71cd52a9bf9121cf8376ba13999468f5d659912d"
+      ],
+      "action": "excluded_and_counted",
+      "scope": "every panel row whose wallet is in this tuple, in every table and in every arm; the panel builder unions these wallets and this study removes them",
+      "counted_as": "cohort_b"
+    },
+    "membership": "union of membership variants as built into the panel, minus Cohort B; no month, variant or league filter",
+    "date_bounds": {
+      "min_utc": "2024-08-13T19:19:00Z",
+      "max_utc": "2026-10-03T17:20:29Z",
+      "role": "description_of_the_frozen_panel, not_a_filter",
+      "rule": "a rebuilt panel with different bounds requires a new registration"
+    }
+  },
+  "event_definition": {
+    "match_key": "tape match_key, reached through condition_id -> (match_key, leg)",
+    "legs": [
+      "home",
+      "away",
+      "draw"
+    ],
+    "one_condition_per_leg": true,
+    "violation_policy": "reject_run",
+    "one_condition_per_leg_rule": "two distinct condition_ids mapped to the same (match_key, leg) abort the run before any table is written; shares are never summed across a duplicate pair and never silently overwritten",
+    "one_condition_per_leg_error_code": "duplicate_condition_per_leg",
+    "condition_leg_source": "tape"
+  },
+  "book": {
+    "ordering": [
+      "timestamp",
+      "log_index",
+      "tx_fingerprint"
+    ],
+    "tx_fingerprint_order": "numeric_uint64",
+    "ordering_note": "the three keys are compared in that order, with tx_fingerprint compared as an unsigned 64-bit integer; the signal's own key comes from the panel row's timestamp plus its tape event, and only strictly smaller keys enter the book",
+    "strict_before_signal": true,
+    "same_second_policy": "excluded_and_counted",
+    "own_fill": {
+      "identify_by": [
+        "condition_id",
+        "token_symbol",
+        "side",
+        "price",
+        "shares",
+        "cost_usd"
+      ],
+      "side": "BUY",
+      "tolerance": {
+        "price": 1e-09,
+        "shares": 1e-06,
+        "cost_usd": 1e-06
+      },
+      "rule": "the signal's own tape fill is identified by (condition_id, token_symbol, BUY, price, shares, cost_usd) within a float tolerance and is never counted as a tie; at most one event is removed per signal; if no event matches, every same-second event is a tie",
+      "counted_as": "the removed own fill is not a counter; it is excluded from the tie test only"
+    },
+    "share_source": "signed_tokens_absolute_when_present_else_cost_usd_over_exec_price",
+    "share_source_precedence": "no_imputation",
+    "share_source_rule": "abs(signed_tokens) is used when it is present and non-zero; cost_usd/exec_price is used only when signed_tokens is null or zero; a row with neither is dropped and counted as invalid_signal_row and contributes no shares to either arm",
+    "accounting": "InventoryBook per condition; sells clip to the held balance; unmatched sell shares are counted, never fabricated; YES and NO are tracked separately and a complement purchase is not an exit"
+  },
+  "hedge_definition": {
+    "event_hedged": "yes_shares > epsilon in at least 2 distinct legs of the same match_key at the signal",
+    "epsilon": 1e-09,
+    "yes_legs_threshold": 2,
+    "legs_held_counts": "either side",
+    "legs_held_rule": "legs_held counts a leg when either its YES or its NO balance clears epsilon; event_hedged is decided by the YES balance alone, so a row can have legs_held = 2 or 3 and still be not event-hedged",
+    "zero_evidence": {
+      "test": "pre_signal_events",
+      "pre_signal_events": 0,
+      "classification": "excluded_and_counted",
+      "reason_key": "no_pre_signal_events",
+      "rule": "a mapped signal with zero strictly-before fills for its match is not scored as unhedged; it carries no evidence about the book and is excluded and counted"
+    },
+    "comparator_label": "not event-hedged",
+    "comparator_rule": "the control cell is 'not event-hedged'; it is never labelled 'single-leg'",
+    "not_reported": "the condition-level hedge_effect from copy_trade_wallet_inventory is not re-reported"
+  },
+  "eligibility": {
+    "book_eligible": "mapped condition AND no same-second tie AND pre_signal_events > 0",
+    "primary": "book_eligible AND reachable markout at 30 s",
+    "settlement": "book_eligible AND known settlement; markout reachability is irrelevant",
+    "mix": "book_eligible",
+    "mix_note": "event_hedge_mix and its legs_held table describe the book-eligible population, not all panel signals and not the primary rows"
+  },
+  "outcomes": {
+    "primary": {
+      "column": "markout_bp_30s",
+      "estimand": "difference in means, event_hedged minus not event-hedged",
+      "arms_reported": true,
+      "unit": "bp",
+      "cluster": "match_key",
+      "interval": "percentile",
+      "sign_order_note": "positive means the event-hedged arm has the higher mean markout",
+      "markout_note": "gross of fees and spread; the panel schema copy_trade_panel.v1 defines the mark computed from the signal timestamp plus 30 s; it is not a tradable return"
+    },
+    "secondary": {
+      "column": "settlement_pnl_usd",
+      "definition": "shares*token_settlement-cost_usd",
+      "requires": "settlement_known",
+      "aggregate": "mean",
+      "unit": "usd_per_signal",
+      "cluster": "match_key",
+      "interval": "percentile",
+      "rule": "only known settlements enter; unresolved settlements are counted, never zeroed"
+    }
+  },
+  "estimation": {
+    "n_boot": 1000,
+    "seed": 0,
+    "alpha": 0.05,
+    "interval_role": "descriptive",
+    "cluster": "match_key",
+    "cluster_unit_note": "match_key is the treatment unit; wallet-level dependence is acknowledged in limitations and is not resampled",
+    "interval": "percentile",
+    "min_n": 30,
+    "min_n_scope": "per arm per outcome cell",
+    "min_clusters": 2,
+    "min_clusters_scope": "per arm per outcome cell",
+    "insufficient_reason": "below_min_n_or_min_clusters",
+    "multiplicity": "none_single_primary_contrast",
+    "knobs": "fixed_by_registration_no_cli_override",
+    "knob_rule": "n_boot, seed, alpha, the cluster key and both floors are read from this file; a CLI override rejects the run rather than silently changing the estimate"
+  },
+  "missing_data_policy": {
+    "vocabulary": {
+      "excluded_and_counted": "the row leaves every population listed in tables for that rule and one counter is incremented",
+      "counted_not_zeroed": "the row stays out of the estimate but its count is reported; no outcome value is invented for it",
+      "dropped_and_counted": "the row is removed while the event frame is read, one counter is incremented, and it can never appear in any table"
+    },
+    "precedence": "rules are applied in the key order below; each row is counted once, under the first rule it fails",
+    "unmapped_condition": {
+      "action": "excluded_and_counted",
+      "tables": "all_tables"
+    },
+    "invalid_signal_row": {
+      "action": "excluded_and_counted",
+      "tables": "all_tables",
+      "rule": "null wallet or null timestamp"
+    },
+    "cohort_b": {
+      "action": "excluded_and_counted",
+      "tables": "all_tables"
+    },
+    "same_second_tie": {
+      "action": "excluded_and_counted",
+      "tables": [
+        "event_hedge_mix",
+        "markout_by_event_hedge",
+        "settlement_by_event_hedge"
+      ],
+      "rule": "applies after the own-fill carve-out; only remaining same-second events make a tie"
+    },
+    "no_pre_signal_events": {
+      "action": "excluded_and_counted",
+      "tables": [
+        "event_hedge_mix",
+        "markout_by_event_hedge",
+        "settlement_by_event_hedge"
+      ]
+    },
+    "unreachable_mark": {
+      "action": "excluded_and_counted",
+      "tables": [
+        "markout_by_event_hedge",
+        "markout_difference"
+      ]
+    },
+    "unresolved_settlement": {
+      "action": "counted_not_zeroed",
+      "tables": [
+        "settlement_by_event_hedge"
+      ]
+    },
+    "invalid_event_row": {
+      "action": "dropped_and_counted",
+      "tables": "all_tables",
+      "counters": [
+        "null_match_key",
+        "invalid_price",
+        "invalid_shares",
+        "invalid_side"
+      ]
+    },
+    "unresolved_outcome": "counted_not_zeroed",
+    "reconciliation": "each exclusion counter plus the included rows of a table equals the population that table declares; markout_difference is computed on the primary rows only"
+  },
+  "tables": [
+    "event_hedge_mix",
+    "markout_by_event_hedge",
+    "markout_difference",
+    "settlement_by_event_hedge",
+    "missing_counts",
+    "data_quality"
+  ],
+  "artifact": {
+    "schema": "copy_trade_event_hedging_v2",
+    "json": "var/factors/copy_trade_event_hedging_v2.json",
+    "parquet": "var/factors/copy_trade_event_hedging_v2_trades.parquet",
+    "note": "var/factors/copy_trade_event_hedging_v2_note.md",
+    "root_fields": [
+      "registration_digest",
+      "data_version",
+      "git_sha",
+      "estimation"
+    ],
+    "root_field_rule": "registration_digest is the SHA-256 this file had when the run started; data_version carries the panel and event-frame versions with their builder version; git_sha is the commit the run executed at; estimation echoes the registered knobs actually used",
+    "estimation_echo": "n_boot, seed, alpha, cluster, interval, min_n, min_clusters, interval_role"
+  },
+  "determinism": {
+    "wall_clock_inputs": "none except the git SHA",
+    "canonical_json": "sorted keys, no spaces, allow_nan false",
+    "canonical_hash_input": "the canonical form of this document, so a semantic edit changes the digest and a whitespace edit does not",
+    "atomic_write": true,
+    "row_order": "written in a fixed order: by match_key, then timestamp, then log_index, then tx_fingerprint"
+  },
+  "claims": {
+    "profitability_claim": false,
+    "significance_claim": false,
+    "ml_model": false,
+    "diagnostic_only": true
+  },
+  "limitations": {
+    "ledger": "no chain ledger: transfers, merges and conversions are unobserved, so the reconstructed book is a lower bound on what the wallet held",
+    "naked_sells": "the tape records no conversion, merge or CTF event; the measured naked-sell class and its denominators are registered in docs/DATA_REGISTER.md and are not restated as a number here; a sell with no recorded buy has cause unknown and buys are never fabricated",
+    "book": "there is no L2 book for this data, so no spread, depth or book-walk cost claim is possible",
+    "cohorts": "Cohort B wallets are present in the panel builder because it unions them; this study removes them and counts them, and the removal is a rule of this registration, not of the panel",
+    "universe": "the universe is the union of membership variants with no date filter; the registered date bounds describe the frozen panel, and a rebuilt panel needs a new registration",
+    "cluster": "the cluster is match_key, so repeated signals from one wallet stay dependent across clusters; the interval is descriptive, not a significance test",
+    "costs": "no fee, slippage, delay, sizing or capacity is applied; nothing here is a causal or profitability claim",
+    "zero_evidence": "a mapped signal with zero pre-signal fills is excluded, not scored as unhedged",
+    "inference": "one descriptive contrast, no grid and no subgroup search; a non-result is reported as a non-result"
+  }
+}

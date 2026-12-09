@@ -271,6 +271,7 @@ def test_fetch_writes_canonical_parquet_and_manifest(tmp_path):
         "start",
         "dates",
         "rps",
+        "page_size",
         "membership",
         "variant",
         "max_wallets",
@@ -278,6 +279,7 @@ def test_fetch_writes_canonical_parquet_and_manifest(tmp_path):
     assert manifest["params"]["start"] == 1
     assert manifest["params"]["dates"] == [D1, D2]
     assert manifest["params"]["rps"] == 15
+    assert manifest["params"]["page_size"] == SCRIPT.DEFAULT_PAGE_SIZE
     assert manifest["params"]["variant"] is None
     assert manifest["params"]["max_wallets"] is None
     assert set(manifest["wallets"]) == {"count", "sha256"}
@@ -302,7 +304,9 @@ def test_fetch_writes_canonical_parquet_and_manifest(tmp_path):
 
     # The checkpoint records a clean finish and the same counters.
     checkpoint = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
-    assert checkpoint["current"] is None
+    assert checkpoint["schema"] == SCRIPT.CHECKPOINT_SCHEMA
+    assert "current" not in checkpoint
+    assert checkpoint["pending"] == {}
     assert checkpoint["completed_wallets"] == [W1, W2]
 
 
@@ -409,11 +413,8 @@ def test_resume_skips_completed_wallet_and_continues_mid_wallet(tmp_path):
         (interrupted_dir / "checkpoint.json").read_text(encoding="utf-8")
     )
     assert checkpoint["completed_wallets"] == [W1]
-    assert checkpoint["current"] == {
-        "wallet": W2,
-        "phase": "activity",
-        "cursor": "activity-W2-1",
-        "date": None,
+    assert checkpoint["pending"] == {
+        W2: {"phase": "activity", "date": None, "cursor": "activity-W2-1"}
     }
 
     # Second run: W1 is never fetched again and W2 starts at its stored cursor.
@@ -441,10 +442,188 @@ def test_resume_skips_completed_wallet_and_continues_mid_wallet(tmp_path):
     )["data_version"]
 
 
+class QuotaAPI:
+    """``FakeAPI`` that only lets a per-wallet number of page calls through.
+
+    Once a wallet's quota is spent every further call raises ``TransportError``,
+    so the fetcher exhausts ``MAX_ATTEMPTS`` and moves on to the next wallet --
+    both wallets are left mid-fetch by one run.
+    """
+
+    def __init__(self, activity, snapshots, quota):
+        self.inner = FakeAPI(activity, snapshots)
+        self.quota = dict(quota)
+        self.calls = self.inner.calls
+
+    def __call__(self, path, params):
+        wallet = params.get("user")
+        if path in ("/activity", "/positions/snapshot") and wallet is not None:
+            remaining = self.quota.get(wallet, 0)
+            if remaining <= 0:
+                self.calls.append((path, dict(params)))
+                raise SCRIPT.TransportError(503, "slow page")
+            self.quota[wallet] = remaining - 1
+        return self.inner(path, params)
+
+
+def _checkpoint(out_dir):
+    return json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+
+
+def test_resume_continues_every_interrupted_wallet(tmp_path):
+    membership = _membership(tmp_path, [W1, W2])
+
+    # Uninterrupted reference run.
+    reference_dir = tmp_path / "reference"
+    reference = FakeAPI(*_fixture())
+    assert _run(SCRIPT, _argv(membership, reference_dir, D1), reference) == 0
+    expected_activity = _read(reference_dir / "activity.parquet").height
+    expected_snapshots = _read(reference_dir / "snapshots.parquet").height
+
+    # Run one: W1 stages its first activity page then fails on page two; W2
+    # fails before its first page.  Both stay pending.
+    out_dir = tmp_path / "interrupted"
+    first = QuotaAPI(*_fixture(), quota={W1: 1, W2: 0})
+    assert _run(SCRIPT, _argv(membership, out_dir, D1), first) == 1
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["schema"] == SCRIPT.CHECKPOINT_SCHEMA
+    assert checkpoint["completed_wallets"] == []
+    assert checkpoint["pending"] == {
+        W1: {"phase": "activity", "date": None, "cursor": "activity-W1-1"},
+        W2: {"phase": "activity", "date": None, "cursor": None},
+    }
+    assert checkpoint["requests"]["failed"] == [W1, W2]
+    staged = SCRIPT._read_jsonl(out_dir / ".staging" / f"activity-{W1}.jsonl")
+    assert len(staged) == 2
+
+    # Run two: neither wallet refetches a page it already staged, W2 starts from
+    # page one, and the result matches the uninterrupted run.
+    resumed = FakeAPI(*_fixture())
+    argv = _argv(membership, out_dir, D1) + ["--resume"]
+    assert _run(SCRIPT, argv, resumed) == 0
+
+    w1_pages = [p for path, p in resumed.calls if path == "/activity" and p["user"] == W1]
+    w2_pages = [p for path, p in resumed.calls if path == "/activity" and p["user"] == W2]
+    assert [p.get("cursor") for p in w1_pages] == ["activity-W1-1"]
+    assert [p.get("cursor") for p in w2_pages] == [None, "activity-W2-1"]
+
+    assert _read(out_dir / "activity.parquet").height == expected_activity
+    assert _read(out_dir / "snapshots.parquet").height == expected_snapshots
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["pending"] == {}
+    assert checkpoint["completed_wallets"] == [W1, W2]
+    assert checkpoint["requests"]["failed"] == []
+
+
+def test_failed_wallet_keeps_its_cursor_for_the_next_attempt(tmp_path):
+    membership = _membership(tmp_path, [W1])
+
+    out_dir = tmp_path / "out"
+    failing = [SCRIPT.TransportError(500, "boom") for _ in range(SCRIPT.MAX_ATTEMPTS)]
+    api = FakeAPI(
+        *_fixture(two_wallets=False),
+        errors={("activity", W1, "activity-W1-1"): failing},
+    )
+    assert _run(SCRIPT, _argv(membership, out_dir, D1), api) == 1
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["pending"] == {
+        W1: {"phase": "activity", "date": None, "cursor": "activity-W1-1"}
+    }
+    assert checkpoint["requests"]["failed"] == [W1]
+    assert checkpoint["completed_wallets"] == []
+    assert len(SCRIPT._read_jsonl(out_dir / ".staging" / f"activity-{W1}.jsonl")) == 2
+
+    # The healthy retry resumes at page two: page one is never requested again.
+    retried = FakeAPI(*_fixture(two_wallets=False))
+    assert _run(SCRIPT, _argv(membership, out_dir, D1) + ["--resume"], retried) == 0
+    w1_pages = [p for path, p in retried.calls if path == "/activity"]
+    assert w1_pages[0]["cursor"] == "activity-W1-1"
+    assert all(p.get("cursor") is not None for p in w1_pages)
+    assert _read(out_dir / "activity.parquet").height == 3
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["pending"] == {}
+    assert checkpoint["completed_wallets"] == [W1]
+    assert checkpoint["requests"]["failed"] == []
+
+
+def test_legacy_checkpoint_v1_is_upgraded(tmp_path):
+    membership = _membership(tmp_path, [W1])
+    activity, snapshots = _fixture(two_wallets=False)
+    out_dir = tmp_path / "v1"
+    staging = out_dir / ".staging"
+    staging.mkdir(parents=True)
+    staged_rows = activity[W1][0]["data"]
+    (staging / f"activity-{W1}.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in staged_rows), encoding="utf-8"
+    )
+    legacy = {
+        "schema": SCRIPT.CHECKPOINT_SCHEMA_V1,
+        "wallets_sha256": SCRIPT._wallet_digest([W1]),
+        "dates": [D1],
+        "completed_wallets": [],
+        "current": {
+            "wallet": W1,
+            "phase": "activity",
+            "cursor": "activity-W1-1",
+            "date": None,
+        },
+        "requests": {"activity_pages": 1, "snapshot_pages": 0, "retries": 0, "failed": []},
+    }
+    (out_dir / "checkpoint.json").write_text(json.dumps(legacy), encoding="utf-8")
+
+    resumed = FakeAPI(activity, snapshots)
+    assert _run(SCRIPT, _argv(membership, out_dir, D1) + ["--resume"], resumed) == 0
+
+    calls = [p for path, p in resumed.calls if path == "/activity"]
+    assert calls and all(p.get("cursor") is not None for p in calls)
+    assert calls[0]["cursor"] == "activity-W1-1"
+    assert _read(out_dir / "activity.parquet").height == 3
+
+    checkpoint = _checkpoint(out_dir)
+    assert checkpoint["schema"] == SCRIPT.CHECKPOINT_SCHEMA
+    assert "current" not in checkpoint
+    assert checkpoint["pending"] == {}
+    assert checkpoint["completed_wallets"] == [W1]
+
+
+def test_page_size_is_recorded_and_used(tmp_path):
+    api = FakeAPI(*_fixture(two_wallets=False))
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    argv = _argv(membership, out_dir, D1) + ["--page-size", "250"]
+
+    assert _run(SCRIPT, argv, api) == 0
+
+    page_calls = [
+        params
+        for path, params in api.calls
+        if path in ("/activity", "/positions/snapshot")
+    ]
+    assert page_calls
+    assert {params["limit"] for params in page_calls} == {250}
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["params"]["page_size"] == 250
+
+
+@pytest.mark.parametrize("page_size", ["50", "2000"])
+def test_out_of_range_page_size_exits_two(tmp_path, capsys, page_size):
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    argv = _argv(membership, out_dir, D1) + ["--page-size", page_size]
+    assert _run(SCRIPT, argv, FakeAPI(*_fixture())) == 2
+    captured = capsys.readouterr()
+    assert "--page-size" in captured.err
+    assert "Traceback" not in captured.err
+    assert not out_dir.exists()
+
+
 # ---------------------------------------------------------------------------
 # Plan and input failures
 # ---------------------------------------------------------------------------
-
 
 def test_dry_run_prints_plan_and_writes_nothing(tmp_path, capsys):
     membership = _membership(tmp_path, [W1, W2])

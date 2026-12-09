@@ -12,6 +12,7 @@ Usage:
     uv run python scripts/fetch_wallet_inventory.py --wallets <path> --dry-run
     uv run python scripts/fetch_wallet_inventory.py --membership <path> --resume
     uv run python scripts/fetch_wallet_inventory.py --wallets <path> --page-size 250
+    uv run python scripts/fetch_wallet_inventory.py --wallets <path> --workers 4
 
 Research only: no orders, no venue credentials, no profitability claim.
 """
@@ -25,7 +26,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date as Date
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,6 +52,8 @@ __all__ = [
     "API_BASE",
     "FETCH_SCHEMA",
     "MAX_ATTEMPTS",
+    "MAX_WORKERS",
+    "MIN_WORKERS",
     "RETRY_BACKOFF",
     "TransportError",
     "_RateLimiter",
@@ -95,6 +100,13 @@ USER_AGENT = "hermit-research/1.0 (local personal research; data-api v2)"
 MIN_RPS = 1
 MAX_RPS = 20
 DEFAULT_RPS = 15
+
+#: Wallets are independent, so the acquisition can fan out across a small pool.
+#: Every worker shares one token bucket, so the request rate does not change with
+#: the worker count -- only the latency overlap does.
+MIN_WORKERS = 1
+MAX_WORKERS = 8
+DEFAULT_WORKERS = 1
 
 #: Default checkpoint window: the last day of every month from 2024-08 to
 #: 2026-10 inclusive (the study's activity window).
@@ -227,7 +239,14 @@ def _default_transport(
 
 
 class _RateLimiter:
-    """One shared token bucket across every endpoint (``rps`` requests/second)."""
+    """One shared token bucket across every endpoint and every wallet worker.
+
+    ``acquire`` and ``sleep`` both hold a lock for the whole reservation, so the
+    combined request rate across workers can never exceed ``rps``: a worker
+    cannot reserve a slot while another is sleeping through its own.  The
+    optional ``on_acquire`` hook fires after a slot is reserved, still under the
+    lock, so a test can timestamp acquisitions without racing the scheduler.
+    """
 
     def __init__(
         self,
@@ -235,32 +254,39 @@ class _RateLimiter:
         *,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
+        on_acquire: Callable[[], None] | None = None,
     ) -> None:
         if not MIN_RPS <= int(rps) <= MAX_RPS:
             raise ValueError(f"rps must be between {MIN_RPS} and {MAX_RPS}")
         self._interval = 1.0 / float(rps)
         self._sleep = sleep
         self._clock = clock
+        self._on_acquire = on_acquire
+        self._lock = threading.Lock()
         self._next = float("-inf")
 
     def acquire(self) -> None:
-        now = self._clock()
-        wait = self._next - now
-        if wait > 0:
-            self._sleep(wait)
+        with self._lock:
             now = self._clock()
-        self._next = max(now, self._next) + self._interval
+            wait = self._next - now
+            if wait > 0:
+                self._sleep(wait)
+                now = self._clock()
+            self._next = max(now, self._next) + self._interval
+            if self._on_acquire is not None:
+                self._on_acquire()
 
     def sleep(self, seconds: float) -> None:
         if seconds > 0:
-            self._sleep(seconds)
-            self._next = max(self._next, self._clock() + self._interval)
+            with self._lock:
+                self._sleep(seconds)
+                self._next = max(self._next, self._clock() + self._interval)
 
 
 def _request(
     transport: Callable[[str, Mapping[str, Any]], dict[str, Any]],
     limiter: _RateLimiter,
-    counters: dict[str, Any],
+    counters: "_Counters",
     path: str,
     params: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -275,7 +301,7 @@ def _request(
             last = exc
             if attempt + 1 >= MAX_ATTEMPTS:
                 break
-            counters["retries"] = int(counters.get("retries", 0)) + 1
+            counters.bump("retries")
             delay = RETRY_BACKOFF[attempt]
             if exc.status == 429 and exc.retry_after is not None:
                 delay = max(min(exc.retry_after, RETRY_AFTER_CAP_S), delay)
@@ -472,6 +498,164 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# Shared run state
+# ---------------------------------------------------------------------------
+
+
+class _Counters:
+    """Lock-guarded view of the request counters handed to the fetch helpers.
+
+    Only the mutation surface is exposed: every bump goes through the run
+    state's single lock, so parallel workers cannot lose an increment or
+    interleave a read-modify-write.
+    """
+
+    def __init__(self, state: "_RunState") -> None:
+        self._state = state
+
+    def bump(self, key: str, amount: int = 1) -> None:
+        self._state.bump(key, amount)
+
+    def record_skipped(self, day: str) -> None:
+        self._state.record_skipped(day)
+
+
+class _RunState:
+    """Everything a wallet worker mutates, behind one lock.
+
+    ``pending``, ``completed_wallets``, the request counters and every
+    ``checkpoint.json`` write are read or written only while the lock is held.
+    The artifact writers that run after the wallet loop receive plain snapshots,
+    so completion order can never leak into a file.
+    """
+
+    def __init__(
+        self,
+        *,
+        checkpoint_path: Path,
+        wallets: Sequence[str],
+        dates: Sequence[str],
+        completed: Sequence[str],
+        pending: Mapping[str, Mapping[str, Any]],
+        counters: Mapping[str, Any],
+    ) -> None:
+        self._lock = threading.Lock()
+        self._checkpoint_path = Path(checkpoint_path)
+        self._wallets = list(wallets)
+        self._dates = list(dates)
+        self._completed: list[str] = [str(wallet) for wallet in completed]
+        self._pending: dict[str, dict[str, Any]] = {
+            str(wallet): dict(entry) for wallet, entry in pending.items()
+        }
+        self._counters: dict[str, Any] = {
+            "activity_pages": int(counters.get("activity_pages", 0)),
+            "snapshot_pages": int(counters.get("snapshot_pages", 0)),
+            "retries": int(counters.get("retries", 0)),
+            "failed": [str(wallet) for wallet in counters.get("failed", [])],
+            "skipped_dates": [str(day) for day in counters.get("skipped_dates", [])],
+        }
+
+    def counters_view(self) -> _Counters:
+        return _Counters(self)
+
+    # -- counter mutations -------------------------------------------------
+
+    def bump(self, key: str, amount: int = 1) -> None:
+        with self._lock:
+            self._counters[key] = int(self._counters.get(key, 0)) + int(amount)
+
+    def record_skipped(self, day: str) -> None:
+        with self._lock:
+            skipped = self._counters.setdefault("skipped_dates", [])
+            if day not in skipped:
+                skipped.append(day)
+
+    # -- per-wallet state --------------------------------------------------
+
+    def is_completed(self, wallet: str) -> bool:
+        with self._lock:
+            return wallet in self._completed
+
+    def pending_entry(self, wallet: str) -> dict[str, Any] | None:
+        with self._lock:
+            entry = self._pending.get(wallet)
+            return dict(entry) if entry is not None else None
+
+    def set_pending(self, wallet: str, entry: Mapping[str, Any]) -> None:
+        with self._lock:
+            self._pending[wallet] = dict(entry)
+            self._save_locked()
+
+    def clear_pending(self, wallet: str) -> None:
+        with self._lock:
+            self._pending.pop(wallet, None)
+            self._save_locked()
+
+    def record_failure(self, wallet: str) -> None:
+        """Keep the wallet's pending entry, mark it failed, and checkpoint."""
+
+        with self._lock:
+            if wallet not in self._counters["failed"]:
+                self._counters["failed"].append(wallet)
+            self._save_locked()
+
+    def complete(self, wallet: str) -> None:
+        with self._lock:
+            self._pending.pop(wallet, None)
+            if wallet not in self._completed:
+                self._completed.append(wallet)
+            failed = self._counters["failed"]
+            if wallet in failed:
+                failed.remove(wallet)
+            self._save_locked()
+
+    def save(self) -> None:
+        with self._lock:
+            self._save_locked()
+
+    # -- snapshots ---------------------------------------------------------
+
+    def counters_snapshot(self) -> dict[str, Any]:
+        """Plain counters with ``failed`` in wallet order, not completion order."""
+
+        with self._lock:
+            return self._snapshot_locked()
+
+    def pending_snapshot(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {wallet: dict(entry) for wallet, entry in self._pending.items()}
+
+    def _snapshot_locked(self) -> dict[str, Any]:
+        counters: dict[str, Any] = {
+            key: (list(value) if isinstance(value, list) else value)
+            for key, value in self._counters.items()
+        }
+        counters["failed"] = self._ordered(self._counters["failed"])
+        counters["skipped_dates"] = sorted(set(self._counters["skipped_dates"]))
+        return counters
+
+    def _ordered(self, wallets: Iterable[str]) -> list[str]:
+        members = set(wallets)
+        ordered = [wallet for wallet in self._wallets if wallet in members]
+        # A wallet can only be outside ``self._wallets`` through a malformed
+        # checkpoint; keep it visible and deterministic rather than dropping it.
+        ordered.extend(sorted(members - set(self._wallets)))
+        return ordered
+
+    def _save_locked(self) -> None:
+        _atomic_write_json(
+            self._checkpoint_path,
+            _checkpoint_payload(
+                wallets=self._wallets,
+                dates=self._dates,
+                completed=self._ordered(self._completed),
+                pending=self._pending,
+                counters=self._snapshot_locked(),
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
 # Fetch
 # ---------------------------------------------------------------------------
 
@@ -479,7 +663,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 def _fetch_activity(
     transport: Callable[[str, Mapping[str, Any]], dict[str, Any]],
     limiter: _RateLimiter,
-    counters: dict[str, Any],
+    counters: "_Counters",
     wallet: str,
     *,
     cursor: str | None,
@@ -499,7 +683,7 @@ def _fetch_activity(
             params["cursor"] = cursor
         payload = _request(transport, limiter, counters, ACTIVITY_PATH, params)
         rows = _payload_rows(payload)
-        counters["activity_pages"] = int(counters.get("activity_pages", 0)) + 1
+        counters.bump("activity_pages")
         cursor = _next_cursor(payload)
         on_page(rows, cursor)
         if cursor is None:
@@ -509,7 +693,7 @@ def _fetch_activity(
 def _fetch_snapshots(
     transport: Callable[[str, Mapping[str, Any]], dict[str, Any]],
     limiter: _RateLimiter,
-    counters: dict[str, Any],
+    counters: "_Counters",
     wallet: str,
     dates: Sequence[str],
     *,
@@ -539,13 +723,11 @@ def _fetch_snapshots(
                     # days (it answers 400 outside it). A date the API refuses is
                     # not a wallet failure: record it and move on, so one bad
                     # date cannot block every wallet in the run.
-                    skipped = counters.setdefault("skipped_dates", [])
-                    if day not in skipped:
-                        skipped.append(day)
+                    counters.record_skipped(day)
                     break
                 raise
             rows = _payload_rows(payload)
-            counters["snapshot_pages"] = int(counters.get("snapshot_pages", 0)) + 1
+            counters.bump("snapshot_pages")
             page_cursor = _next_cursor(payload)
             on_page(day, rows, page_cursor)
             if page_cursor is None:
@@ -684,6 +866,9 @@ def _checkpoint_payload(
     pending: Mapping[str, Mapping[str, Any]],
     counters: Mapping[str, Any],
 ) -> dict[str, Any]:
+    failed_set = {str(wallet) for wallet in counters.get("failed", [])}
+    failed = [wallet for wallet in wallets if wallet in failed_set]
+    failed.extend(sorted(failed_set - set(wallets)))
     return {
         "schema": CHECKPOINT_SCHEMA,
         "wallets_sha256": _wallet_digest(wallets),
@@ -701,7 +886,7 @@ def _checkpoint_payload(
             "activity_pages": int(counters.get("activity_pages", 0)),
             "snapshot_pages": int(counters.get("snapshot_pages", 0)),
             "retries": int(counters.get("retries", 0)),
-            "failed": list(counters.get("failed", [])),
+            "failed": failed,
             "skipped_dates": sorted(set(counters.get("skipped_dates", []))),
         },
     }
@@ -725,6 +910,12 @@ def _write_outputs(
     """Assemble the staging rows into the canonical parquet pair and manifest."""
 
     wallet_set = set(wallets)
+    failed_set = {str(wallet) for wallet in counters.get("failed", [])}
+    # Wallet order, never completion order: two runs of the same inputs must
+    # byte-identically agree on the manifest and the checkpoint.
+    ordered_failed = [wallet for wallet in wallets if wallet in failed_set]
+    ordered_failed.extend(sorted(failed_set - wallet_set))
+    completed = [wallet for wallet in wallets if wallet not in failed_set]
     activity_rows: list[dict[str, Any]] = []
     snapshot_rows: list[dict[str, Any]] = []
     if staging.exists():
@@ -771,7 +962,7 @@ def _write_outputs(
             "activity_pages": int(counters.get("activity_pages", 0)),
             "snapshot_pages": int(counters.get("snapshot_pages", 0)),
             "retries": int(counters.get("retries", 0)),
-            "failed": list(counters.get("failed", [])),
+            "failed": ordered_failed,
             "skipped_dates": sorted(set(counters.get("skipped_dates", []))),
         },
         "files": {
@@ -789,7 +980,7 @@ def _write_outputs(
         _checkpoint_payload(
             wallets=wallets,
             dates=dates,
-            completed=[wallet for wallet in wallets if wallet not in counters.get("failed", [])],
+            completed=completed,
             pending=pending,
             counters=counters,
         ),
@@ -826,11 +1017,133 @@ def _resume_pending(previous: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return pending
 
 
+def _process_wallet(
+    wallet: str,
+    *,
+    state: _RunState,
+    counters: _Counters,
+    transport: Callable[[str, Mapping[str, Any]], dict[str, Any]],
+    limiter: _RateLimiter,
+    staging: Path,
+    dates: Sequence[str],
+    page_size: int,
+) -> None:
+    """Fetch one wallet end to end: its activity walk then its snapshot dates.
+
+    A wallet is the unit of parallelism: its own pages and dates run in order,
+    so the per-wallet cursor semantics are exactly those of the sequential run.
+    Every shared mutation goes through ``state``, which also serialises the
+    checkpoint write behind each staged page.
+    """
+
+    if state.is_completed(wallet):
+        state.clear_pending(wallet)
+        return
+
+    store = _Staging(staging, wallet)
+    entry = state.pending_entry(wallet)
+    if entry is None:
+        # A wallet with no pending entry has nothing staged: start at page 1.
+        store.reset()
+        entry = {"phase": "activity", "date": None, "cursor": None}
+        state.set_pending(wallet, entry)
+
+    def activity_sink(rows: list[Mapping[str, Any]], next_cursor: str | None) -> None:
+        store.append(store.activity, rows)
+        state.set_pending(wallet, {"phase": "activity", "date": None, "cursor": next_cursor})
+
+    def snapshot_sink(
+        day: str, rows: list[Mapping[str, Any]], next_cursor: str | None
+    ) -> None:
+        tagged = []
+        for row in rows:
+            record = dict(row)
+            record.setdefault("date", day)
+            # Snapshot rows carry no wallet of their own: the address is the
+            # request anchor, so it is stamped here or every row is dropped
+            # when the staging files are assembled.
+            record.setdefault("wallet", wallet)
+            tagged.append(record)
+        store.append(store.snapshots, tagged)
+        # A finished date moves the entry to the *next* date: the resumed run
+        # must not ask again for pages it already staged on this one.
+        following: str | None = None
+        if next_cursor is None:
+            position = dates.index(day) + 1
+            if position < len(dates):
+                following = dates[position]
+        if following is not None:
+            state.set_pending(
+                wallet, {"phase": "snapshots", "date": following, "cursor": None}
+            )
+        else:
+            state.set_pending(
+                wallet, {"phase": "snapshots", "date": day, "cursor": next_cursor}
+            )
+
+    phase = str(entry.get("phase") or "activity")
+    activity_cursor: str | None = None
+    snapshot_index = 0
+    snapshot_cursor: str | None = None
+    if phase == "activity":
+        activity_cursor = entry.get("cursor")
+    else:
+        stored_date = entry.get("date")
+        snapshot_cursor = entry.get("cursor")
+        if stored_date in dates:
+            snapshot_index = dates.index(stored_date)
+        else:
+            snapshot_index = 0
+            snapshot_cursor = None
+
+    try:
+        if phase == "activity":
+            _fetch_activity(
+                transport,
+                limiter,
+                counters,
+                wallet,
+                cursor=activity_cursor,
+                on_page=activity_sink,
+                page_size=page_size,
+            )
+            # Activity is finished: advance the entry before the first
+            # snapshot request, so a failure on that boundary resumes at the
+            # snapshots instead of replaying every activity page.
+            if dates:
+                state.set_pending(
+                    wallet, {"phase": "snapshots", "date": dates[0], "cursor": None}
+                )
+        _fetch_snapshots(
+            transport,
+            limiter,
+            counters,
+            wallet,
+            dates,
+            start_index=snapshot_index,
+            cursor=snapshot_cursor,
+            on_page=snapshot_sink,
+            page_size=page_size,
+        )
+    except TransportError:
+        # Keep the staged pages and the cursor: a page is only appended after
+        # it was received in full, so a resume continues mid-wallet instead
+        # of re-downloading a wallet that may already hold a million rows.
+        # The pending entry stays put, cursor pointing at the page that
+        # failed, so the next --resume retries exactly that page.  The other
+        # workers are untouched: this exception never leaves the worker.
+        state.record_failure(wallet)
+        return
+
+    state.complete(wallet)
+
+
 def run(
     args: argparse.Namespace,
     *,
     transport: Callable[[str, Mapping[str, Any]], dict[str, Any]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
     out_dir = Path(args.out_dir)
     membership_path = Path(args.membership) if args.membership else None
@@ -850,7 +1163,8 @@ def run(
             print(line)
         return 0
 
-    limiter = _RateLimiter(args.rps, sleep=sleep)
+    limiter = _RateLimiter(args.rps, sleep=sleep, clock=clock)
+    workers = int(getattr(args, "workers", DEFAULT_WORKERS))
     transport = transport if transport is not None else _default_transport()
     staging = out_dir / ".staging"
 
@@ -908,151 +1222,50 @@ def run(
                     path.unlink()
         counters["failed"] = []
 
+    state = _RunState(
+        checkpoint_path=checkpoint_path,
+        wallets=wallets,
+        dates=dates,
+        completed=completed,
+        pending=pending,
+        counters=counters,
+    )
+    counters_view = state.counters_view()
+
     # The status block is advisory metadata; fetch it once before the wallet loop.
-    status_payload = _request(transport, limiter, counters, STATUS_PATH, {})
+    status_payload = _request(transport, limiter, counters_view, STATUS_PATH, {})
     status = status_payload.get("data")
     if not isinstance(status, Mapping):
         status = {}
 
-    def save_checkpoint() -> None:
-        _atomic_write_json(
-            checkpoint_path,
-            _checkpoint_payload(
-                wallets=wallets,
-                dates=dates,
-                completed=completed,
-                pending=pending,
-                counters=counters,
-            ),
-        )
-
-    save_checkpoint()
+    state.save()
 
     page_size = int(args.page_size)
-    failed: list[str] = list(counters["failed"])
-    for wallet in wallets:
-        if wallet in completed:
-            pending.pop(wallet, None)
-            continue
-        store = _Staging(staging, wallet)
-        entry = pending.get(wallet)
-        if entry is None:
-            # A wallet with no pending entry has nothing staged: start at page 1.
-            store.reset()
-            entry = {"phase": "activity", "date": None, "cursor": None}
-            pending[wallet] = entry
-            save_checkpoint()
 
-        def activity_sink(
-            rows: list[Mapping[str, Any]],
-            next_cursor: str | None,
-            *,
-            _wallet: str = wallet,
-            _store: _Staging = store,
-        ) -> None:
-            _store.append(_store.activity, rows)
-            pending[_wallet] = {"phase": "activity", "date": None, "cursor": next_cursor}
-            save_checkpoint()
+    def process(wallet: str) -> None:
+        _process_wallet(
+            wallet,
+            state=state,
+            counters=counters_view,
+            transport=transport,
+            limiter=limiter,
+            staging=staging,
+            dates=dates,
+            page_size=page_size,
+        )
 
-        def snapshot_sink(
-            day: str,
-            rows: list[Mapping[str, Any]],
-            next_cursor: str | None,
-            *,
-            _wallet: str = wallet,
-            _store: _Staging = store,
-        ) -> None:
-            tagged = []
-            for row in rows:
-                record = dict(row)
-                record.setdefault("date", day)
-                # Snapshot rows carry no wallet of their own: the address is the
-                # request anchor, so it is stamped here or every row is dropped
-                # when the staging files are assembled.
-                record.setdefault("wallet", _wallet)
-                tagged.append(record)
-            _store.append(_store.snapshots, tagged)
-            # A finished date moves the entry to the *next* date: the resumed run
-            # must not ask again for pages it already staged on this one.
-            following: str | None = None
-            if next_cursor is None:
-                position = dates.index(day) + 1
-                if position < len(dates):
-                    following = dates[position]
-            if following is not None:
-                pending[_wallet] = {"phase": "snapshots", "date": following, "cursor": None}
-            else:
-                pending[_wallet] = {"phase": "snapshots", "date": day, "cursor": next_cursor}
-            save_checkpoint()
+    # The pool is the only difference between a sequential and a parallel run:
+    # ``--workers 1`` is this same worker function with a single thread, so a
+    # wallet's pages and dates always stay in order inside its own worker.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for _ in pool.map(process, wallets):
+            pass
 
-        phase = str(entry.get("phase") or "activity")
-        activity_cursor: str | None = None
-        snapshot_index = 0
-        snapshot_cursor: str | None = None
-        if phase == "activity":
-            activity_cursor = entry.get("cursor")
-        else:
-            stored_date = entry.get("date")
-            snapshot_cursor = entry.get("cursor")
-            if stored_date in dates:
-                snapshot_index = dates.index(stored_date)
-            else:
-                snapshot_index = 0
-                snapshot_cursor = None
+    # Wallet order, never completion order: it is what the artifact writers see.
+    counters = state.counters_snapshot()
+    pending = state.pending_snapshot()
+    failed = list(counters["failed"])
 
-        try:
-            if phase == "activity":
-                _fetch_activity(
-                    transport,
-                    limiter,
-                    counters,
-                    wallet,
-                    cursor=activity_cursor,
-                    on_page=activity_sink,
-                    page_size=page_size,
-                )
-                # Activity is finished: advance the entry before the first
-                # snapshot request, so a failure on that boundary resumes at the
-                # snapshots instead of replaying every activity page.
-                if dates:
-                    pending[wallet] = {"phase": "snapshots", "date": dates[0], "cursor": None}
-                    save_checkpoint()
-            _fetch_snapshots(
-                transport,
-                limiter,
-                counters,
-                wallet,
-                dates,
-                start_index=snapshot_index,
-                cursor=snapshot_cursor,
-                on_page=snapshot_sink,
-                page_size=page_size,
-            )
-        except TransportError as exc:
-            # Keep the staged pages and the cursor: a page is only appended after
-            # it was received in full, so a resume continues mid-wallet instead
-            # of re-downloading a wallet that may already hold a million rows.
-            # The pending entry stays put, cursor pointing at the page that
-            # failed, so the next --resume retries exactly that page.
-            if wallet not in failed:
-                failed.append(wallet)
-            counters["failed"] = list(failed)
-            counters["interrupted"] = {
-                "wallet": wallet,
-                "phase": str(pending.get(wallet, {}).get("phase")),
-                "error": str(exc),
-            }
-            save_checkpoint()
-            continue
-
-        completed.append(wallet)
-        pending.pop(wallet, None)
-        if wallet in failed:
-            failed.remove(wallet)
-        counters["failed"] = list(failed)
-        save_checkpoint()
-
-    counters["failed"] = list(failed)
     manifest = _write_outputs(
         out_dir,
         staging=staging,
@@ -1094,6 +1307,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-wallets", type=int, default=None, help="cap the wallet set")
     parser.add_argument("--rps", type=int, default=DEFAULT_RPS, help="requests per second (1..20)")
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help=f"concurrent wallet workers sharing one rate limit ({MIN_WORKERS}..{MAX_WORKERS})",
+    )
+    parser.add_argument(
         "--page-size",
         type=int,
         default=DEFAULT_PAGE_SIZE,
@@ -1115,11 +1334,18 @@ def main(
     *,
     transport: Callable[[str, Mapping[str, Any]], dict[str, Any]] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     if not MIN_RPS <= args.rps <= MAX_RPS:
         print(f"error: --rps must be between {MIN_RPS} and {MAX_RPS}", file=sys.stderr)
+        return 2
+    if not MIN_WORKERS <= args.workers <= MAX_WORKERS:
+        print(
+            f"error: --workers must be between {MIN_WORKERS} and {MAX_WORKERS}",
+            file=sys.stderr,
+        )
         return 2
     if not MIN_PAGE_SIZE <= args.page_size <= MAX_PAGE_SIZE:
         print(
@@ -1131,7 +1357,7 @@ def main(
         print("error: --max-wallets must be >= 1", file=sys.stderr)
         return 2
     try:
-        return run(args, transport=transport, sleep=sleep)
+        return run(args, transport=transport, sleep=sleep, clock=clock)
     except UsageError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

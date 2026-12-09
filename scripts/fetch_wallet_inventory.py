@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import http.client
 import hashlib
 import json
 import os
@@ -227,6 +228,11 @@ def _default_transport(
             ) from None
         except urlerror.URLError as exc:  # pragma: no cover - real network only
             raise TransportError(0, str(exc.reason)) from None
+        except (OSError, http.client.HTTPException) as exc:
+            # A reset mid-read arrives as ConnectionResetError / RemoteDisconnected,
+            # neither of which is a URLError. Left unwrapped it escaped the per-wallet
+            # handler and aborted the whole run, losing the in-flight page every time.
+            raise TransportError(0, f"{type(exc).__name__}: {exc}") from None
         try:
             payload = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:  # pragma: no cover

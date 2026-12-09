@@ -1,0 +1,120 @@
+{
+  "schema": "copy_trade_event_hedging_preregistration_v1",
+  "status": "frozen",
+  "created_utc": "2026-12-09T00:00:00Z",
+  "objective": "descriptive measurement of whether the followed wallet's match-level event book is hedged when its copy signal fires",
+  "data_sources": {
+    "panel_path": "var/research/copy_trade_panel.parquet",
+    "event_frame_path": "var/factors/trader_tape_events.parquet",
+    "panel_schema": "copy_trade_panel.v1",
+    "chain_ledger": "not used; the wallet chain fetch is incomplete",
+    "network": "none"
+  },
+  "universe": {
+    "unit": "one panel signal row (cohort-wallet BUY fill)",
+    "date_min_utc": "2024-08-13T19:19:00Z",
+    "date_max_utc": "2026-10-03T17:20:29Z",
+    "membership": "union of membership variants as built into the panel; no month or variant filter",
+    "cohort_b": "excluded; fixed hindsight set, not a selector"
+  },
+  "event_definition": {
+    "match_key": "tape match_key",
+    "legs": [
+      "home",
+      "away",
+      "draw"
+    ],
+    "one_condition_per_leg": true,
+    "condition_leg_source": "tape condition_id -> (match_key, leg)"
+  },
+  "book": {
+    "ordering": [
+      "timestamp",
+      "log_index",
+      "tx_fingerprint"
+    ],
+    "strict_before_signal": true,
+    "same_second_policy": "excluded_and_counted",
+    "accounting": "InventoryBook per condition; sells clip to held shares; unmatched sell shares counted, never fabricated",
+    "share_source": "abs(signed_tokens) or cost_usd/exec_price",
+    "complement_policy": "YES and NO tracked separately; a complement purchase is not an exit"
+  },
+  "hedge_definition": {
+    "event_hedged": "yes_shares > 1e-9 in at least 2 distinct legs of the same match_key at the signal",
+    "epsilon": 1e-9,
+    "yes_legs_threshold": 2,
+    "diagnostics": [
+      "legs_held",
+      "yes_legs",
+      "no_legs",
+      "yes_share_total",
+      "no_share_total"
+    ],
+    "not_reported": "the condition-level hedge_effect from copy_trade_wallet_inventory is not re-reported"
+  },
+  "outcomes": {
+    "primary": {
+      "column": "markout_bp_30s",
+      "unit": "bp",
+      "aggregate": "mean",
+      "cluster": "condition_id"
+    },
+    "secondary": {
+      "column": "settlement_pnl_usd",
+      "definition": "shares*token_settlement-cost_usd",
+      "requires": "settlement_known"
+    },
+    "missing": {
+      "unreachable_mark": "excluded_counted",
+      "unresolved_settlement": "counted_not_zeroed"
+    }
+  },
+  "estimation": {
+    "n_boot": 1000,
+    "seed": 0,
+    "alpha": 0.05,
+    "cluster": "condition_id",
+    "interval": "percentile",
+    "multiplicity": "none_single_primary_contrast",
+    "min_n": 30
+  },
+  "missing_data_policy": {
+    "unmapped_condition": "excluded_counted",
+    "same_second_tie": "excluded_counted",
+    "unreachable_mark": "excluded_counted",
+    "unresolved_outcome": "counted_not_zeroed",
+    "invalid_event_row": "dropped_counted"
+  },
+  "tables": [
+    "event_hedge_mix",
+    "markout_by_event_hedge",
+    "settlement_by_event_hedge",
+    "missing_counts",
+    "data_quality"
+  ],
+  "artifact": {
+    "schema": "copy_trade_event_hedging_v1",
+    "json": "var/factors/copy_trade_event_hedging.json",
+    "trades_parquet": "var/factors/copy_trade_event_hedging_trades.parquet",
+    "note": "var/factors/copy_trade_event_hedging_note.md"
+  },
+  "determinism": {
+    "wall_clock_inputs": "none except the git SHA",
+    "canonical_json": "sorted keys, no spaces, allow_nan false",
+    "atomic_write": true
+  },
+  "claims": {
+    "profitability_claim": false,
+    "significance_claim": false,
+    "ml_model": false,
+    "diagnostic_only": true
+  },
+  "limitations": {
+    "ledger": "no conversion, merge or transfer ledger; observed inventory is a lower bound on what the wallet held",
+    "naked_sells": "the tape has no conversion events and 81.1% of sell USD is fill-level naked; a sell with no recorded buy has cause unknown and buys are never fabricated",
+    "book": "2025 and earlier have no L2 book; no spread, depth or book-walk cost claim is possible",
+    "cohorts": "Cohort B is hindsight and not tradeable; the panel is a union of membership variants",
+    "lifecycle": "phase may be unknown where match_lifecycle has no row; no nominal duration is substituted",
+    "inference": "one descriptive contrast, no grid, no subgroup search; a non-result is reported as a non-result"
+  }
+}

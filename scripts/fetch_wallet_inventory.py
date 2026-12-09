@@ -11,6 +11,7 @@ Usage:
     uv run python scripts/fetch_wallet_inventory.py --membership <path>
     uv run python scripts/fetch_wallet_inventory.py --wallets <path> --dry-run
     uv run python scripts/fetch_wallet_inventory.py --membership <path> --resume
+    uv run python scripts/fetch_wallet_inventory.py --wallets <path> --page-size 250
 
 Research only: no orders, no venue credentials, no profitability claim.
 """
@@ -64,7 +65,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 API_BASE = "https://data-api.polymarket.com/v2"
 FETCH_SCHEMA = "copy_trade_onchain_fetch_v1"
-CHECKPOINT_SCHEMA = "copy_trade_onchain_checkpoint_v1"
+#: v2 keeps one ``pending`` entry per unfinished wallet, so a run that fails
+#: mid-wallet resumes every wallet from its own cursor instead of restarting the
+#: single in-flight one.  v1 carried a lone ``current`` slot and is still read.
+CHECKPOINT_SCHEMA = "copy_trade_onchain_checkpoint_v2"
+CHECKPOINT_SCHEMA_V1 = "copy_trade_onchain_checkpoint_v1"
 
 DEFAULT_OUT_DIR = ROOT / "var" / "onchain"
 DEFAULT_MEMBERSHIP = ROOT / "var" / "factors" / "walkforward_consistency.json"
@@ -75,6 +80,10 @@ STATUS_PATH = "/status"
 
 ACTIVITY_LIMIT = 1000
 SNAPSHOT_LIMIT = 1000
+#: Page size is a CLI knob; smaller pages mean a slow page loses less work.
+DEFAULT_PAGE_SIZE = 500
+MIN_PAGE_SIZE = 100
+MAX_PAGE_SIZE = 1000
 MAX_ATTEMPTS = 5
 #: Backoff between attempts, indexed by the attempt that just failed.
 RETRY_BACKOFF: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0)
@@ -459,13 +468,14 @@ def _fetch_activity(
     *,
     cursor: str | None,
     on_page: Callable[[list[Mapping[str, Any]], str | None], None],
+    page_size: int = ACTIVITY_LIMIT,
 ) -> None:
     """Full history (``start=1``), oldest first, following ``next_cursor``."""
 
     while True:
         params: dict[str, Any] = {
             "user": wallet,
-            "limit": ACTIVITY_LIMIT,
+            "limit": int(page_size),
             "start": 1,
             "sort_direction": "ASC",
         }
@@ -490,6 +500,7 @@ def _fetch_snapshots(
     start_index: int = 0,
     cursor: str | None = None,
     on_page: Callable[[str, list[Mapping[str, Any]], str | None], None],
+    page_size: int = SNAPSHOT_LIMIT,
 ) -> None:
     """One request per ``(wallet, date)`` plus cursor pages."""
 
@@ -500,7 +511,7 @@ def _fetch_snapshots(
             params: dict[str, Any] = {
                 "user": wallet,
                 "date": day,
-                "limit": SNAPSHOT_LIMIT,
+                "limit": int(page_size),
             }
             if page_cursor is not None:
                 params["cursor"] = page_cursor
@@ -642,7 +653,7 @@ def _checkpoint_payload(
     wallets: Sequence[str],
     dates: Sequence[str],
     completed: Sequence[str],
-    current: Mapping[str, Any] | None,
+    pending: Mapping[str, Mapping[str, Any]],
     counters: Mapping[str, Any],
 ) -> dict[str, Any]:
     return {
@@ -650,7 +661,14 @@ def _checkpoint_payload(
         "wallets_sha256": _wallet_digest(wallets),
         "dates": list(dates),
         "completed_wallets": list(completed),
-        "current": dict(current) if current is not None else None,
+        "pending": {
+            str(wallet): {
+                "phase": str(entry.get("phase") or "activity"),
+                "date": entry.get("date"),
+                "cursor": entry.get("cursor"),
+            }
+            for wallet, entry in dict(pending).items()
+        },
         "requests": {
             "activity_pages": int(counters.get("activity_pages", 0)),
             "snapshot_pages": int(counters.get("snapshot_pages", 0)),
@@ -670,8 +688,10 @@ def _write_outputs(
     variant: str | None,
     max_wallets: int | None,
     rps: int,
+    page_size: int,
     status: Mapping[str, Any],
     counters: Mapping[str, Any],
+    pending: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Assemble the staging rows into the canonical parquet pair and manifest."""
 
@@ -712,6 +732,7 @@ def _write_outputs(
             "start": 1,
             "dates": list(dates),
             "rps": int(rps),
+            "page_size": int(page_size),
             "membership": membership,
             "variant": variant,
             "max_wallets": max_wallets,
@@ -739,11 +760,38 @@ def _write_outputs(
             wallets=wallets,
             dates=dates,
             completed=[wallet for wallet in wallets if wallet not in counters.get("failed", [])],
-            current=None,
+            pending=pending,
             counters=counters,
         ),
     )
     return manifest
+
+
+def _resume_pending(previous: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Per-wallet resume state from a v2 checkpoint, or its legacy v1 ``current``.
+
+    A v1 checkpoint names only the wallet that was in flight; that one entry is
+    carried over verbatim so its cursor is never lost.
+    """
+
+    pending: dict[str, dict[str, Any]] = {}
+    stored = previous.get("pending")
+    if isinstance(stored, Mapping):
+        entries: Iterable[tuple[str, Any]] = stored.items()
+    else:
+        legacy = previous.get("current")
+        if not isinstance(legacy, Mapping) or not isinstance(legacy.get("wallet"), str):
+            return pending
+        entries = [(str(legacy["wallet"]), legacy)]
+    for wallet, entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        pending[str(wallet)] = {
+            "phase": str(entry.get("phase") or "activity"),
+            "date": entry.get("date"),
+            "cursor": entry.get("cursor"),
+        }
+    return pending
 
 
 def run(
@@ -778,7 +826,10 @@ def run(
         "failed": [],
     }
     completed: list[str] = []
-    current: dict[str, Any] | None = None
+    #: One entry per unfinished wallet: ``{phase, date, cursor}``.  Every page
+    #: advances the entry, so a resume continues from the exact page that failed
+    #: for *each* wallet instead of restarting the last one in flight.
+    pending: dict[str, dict[str, Any]] = {}
     wallets_sha = _wallet_digest(wallets)
 
     checkpoint_path = out_dir / "checkpoint.json"
@@ -795,8 +846,9 @@ def run(
         ):
             resume = True
             completed = [str(w) for w in previous.get("completed_wallets") or []]
-            resumed_current = previous.get("current")
-            current = dict(resumed_current) if isinstance(resumed_current, Mapping) else None
+            pending = _resume_pending(previous)
+            for wallet in completed:
+                pending.pop(wallet, None)
             resumed_requests = previous.get("requests")
             if isinstance(resumed_requests, Mapping):
                 counters["activity_pages"] = int(resumed_requests.get("activity_pages") or 0)
@@ -805,7 +857,7 @@ def run(
                 counters["failed"] = [str(w) for w in resumed_requests.get("failed") or []]
     if not resume:
         completed = []
-        current = None
+        pending = {}
         if staging.exists():
             for path in staging.iterdir():
                 if path.is_file():
@@ -825,22 +877,26 @@ def run(
                 wallets=wallets,
                 dates=dates,
                 completed=completed,
-                current=current,
+                pending=pending,
                 counters=counters,
             ),
         )
 
     save_checkpoint()
 
+    page_size = int(args.page_size)
     failed: list[str] = list(counters["failed"])
     for wallet in wallets:
         if wallet in completed:
+            pending.pop(wallet, None)
             continue
         store = _Staging(staging, wallet)
-        resuming_wallet = bool(current and current.get("wallet") == wallet)
-        if not resuming_wallet:
+        entry = pending.get(wallet)
+        if entry is None:
+            # A wallet with no pending entry has nothing staged: start at page 1.
             store.reset()
-            current = {"wallet": wallet, "phase": "activity", "cursor": None, "date": None}
+            entry = {"phase": "activity", "date": None, "cursor": None}
+            pending[wallet] = entry
             save_checkpoint()
 
         def activity_sink(
@@ -850,9 +906,8 @@ def run(
             _wallet: str = wallet,
             _store: _Staging = store,
         ) -> None:
-            nonlocal current
             _store.append(_store.activity, rows)
-            current = {"wallet": _wallet, "phase": "activity", "cursor": next_cursor, "date": None}
+            pending[_wallet] = {"phase": "activity", "date": None, "cursor": next_cursor}
             save_checkpoint()
 
         def snapshot_sink(
@@ -863,7 +918,6 @@ def run(
             _wallet: str = wallet,
             _store: _Staging = store,
         ) -> None:
-            nonlocal current
             tagged = []
             for row in rows:
                 record = dict(row)
@@ -874,25 +928,23 @@ def run(
                 record.setdefault("wallet", _wallet)
                 tagged.append(record)
             _store.append(_store.snapshots, tagged)
-            current = {"wallet": _wallet, "phase": "snapshots", "date": day, "cursor": next_cursor}
+            pending[_wallet] = {"phase": "snapshots", "date": day, "cursor": next_cursor}
             save_checkpoint()
 
-        phase = "activity"
+        phase = str(entry.get("phase") or "activity")
         activity_cursor: str | None = None
         snapshot_index = 0
         snapshot_cursor: str | None = None
-        if resuming_wallet and current is not None:
-            phase = str(current.get("phase") or "activity")
-            if phase == "activity":
-                activity_cursor = current.get("cursor")
+        if phase == "activity":
+            activity_cursor = entry.get("cursor")
+        else:
+            stored_date = entry.get("date")
+            snapshot_cursor = entry.get("cursor")
+            if stored_date in dates:
+                snapshot_index = dates.index(stored_date)
             else:
-                stored_date = current.get("date")
-                snapshot_cursor = current.get("cursor")
-                if stored_date in dates:
-                    snapshot_index = dates.index(stored_date)
-                else:
-                    snapshot_index = 0
-                    snapshot_cursor = None
+                snapshot_index = 0
+                snapshot_cursor = None
 
         try:
             if phase == "activity":
@@ -903,6 +955,7 @@ def run(
                     wallet,
                     cursor=activity_cursor,
                     on_page=activity_sink,
+                    page_size=page_size,
                 )
             _fetch_snapshots(
                 transport,
@@ -913,27 +966,30 @@ def run(
                 start_index=snapshot_index,
                 cursor=snapshot_cursor,
                 on_page=snapshot_sink,
+                page_size=page_size,
             )
         except TransportError as exc:
             # Keep the staged pages and the cursor: a page is only appended after
             # it was received in full, so a resume continues mid-wallet instead
             # of re-downloading a wallet that may already hold a million rows.
+            # The pending entry stays put, cursor pointing at the page that
+            # failed, so the next --resume retries exactly that page.
             if wallet not in failed:
                 failed.append(wallet)
             counters["failed"] = list(failed)
             counters["interrupted"] = {
                 "wallet": wallet,
-                "phase": str(current.get("phase")) if current else None,
+                "phase": str(pending.get(wallet, {}).get("phase")),
                 "error": str(exc),
             }
             save_checkpoint()
             continue
 
         completed.append(wallet)
+        pending.pop(wallet, None)
         if wallet in failed:
             failed.remove(wallet)
         counters["failed"] = list(failed)
-        current = None
         save_checkpoint()
 
     counters["failed"] = list(failed)
@@ -946,10 +1002,12 @@ def run(
         variant=args.variant,
         max_wallets=args.max_wallets,
         rps=args.rps,
+        page_size=page_size,
         status=status,
         counters=counters,
+        pending=pending,
     )
-    if not failed and staging.exists():
+    if not failed and not pending and staging.exists():
         for path in staging.iterdir():
             if path.is_file():
                 path.unlink()
@@ -958,7 +1016,7 @@ def run(
         except OSError:
             pass
     _ = manifest
-    if failed and not args.allow_partial:
+    if (failed or pending) and not args.allow_partial:
         return 1
     return 0
 
@@ -975,6 +1033,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dates", default=None, help="comma-separated YYYY-MM-DD snapshot dates")
     parser.add_argument("--max-wallets", type=int, default=None, help="cap the wallet set")
     parser.add_argument("--rps", type=int, default=DEFAULT_RPS, help="requests per second (1..20)")
+    parser.add_argument(
+        "--page-size",
+        type=int,
+        default=DEFAULT_PAGE_SIZE,
+        help=f"rows per activity/snapshot page ({MIN_PAGE_SIZE}..{MAX_PAGE_SIZE})",
+    )
     parser.add_argument("--resume", action="store_true", help="continue from checkpoint.json")
     parser.add_argument("--dry-run", action="store_true", help="print the plan and exit")
     parser.add_argument("--allow-partial", action="store_true", help="exit 0 when a wallet failed")
@@ -991,6 +1055,12 @@ def main(
     args = parser.parse_args(list(argv) if argv is not None else None)
     if not MIN_RPS <= args.rps <= MAX_RPS:
         print(f"error: --rps must be between {MIN_RPS} and {MAX_RPS}", file=sys.stderr)
+        return 2
+    if not MIN_PAGE_SIZE <= args.page_size <= MAX_PAGE_SIZE:
+        print(
+            f"error: --page-size must be between {MIN_PAGE_SIZE} and {MAX_PAGE_SIZE}",
+            file=sys.stderr,
+        )
         return 2
     if args.max_wallets is not None and args.max_wallets < 1:
         print("error: --max-wallets must be >= 1", file=sys.stderr)

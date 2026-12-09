@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Run the anticipation model and write its artifact.
+
+Implements ``docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_2026-12-09.md``: is
+a cohort A taker fill predictable from public state strictly before the
+prediction instant?  The runner reads the frozen event panel and the tape's
+print series read-only, samples the pre-registered case-control buckets, runs
+the monthly walk-forward and writes a deterministic artifact whose case-control
+probabilities are **not** calibrated and imply no profitability.
+
+Research only: no orders, no venue credentials, no fund movement.  The panel
+and tape are never written to; the artifact and its note are written atomically
+and the note is rendered from the artifact alone.
+
+Usage:
+    uv run python scripts/copy_trade_anticipate.py
+    uv run python scripts/copy_trade_anticipate.py --panel … --membership … \
+        --events … --out … --note …
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from backend import config
+from backend.data.copy_trade import anticipate
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PANEL = Path(config.VAR_DIR) / "research" / "copy_trade_panel.parquet"
+DEFAULT_MEMBERSHIP = Path(config.FACTORS_DIR) / "walkforward_consistency.json"
+DEFAULT_EVENTS = Path(config.FACTORS_DIR) / "trader_tape_events.parquet"
+DEFAULT_OUT = Path(config.FACTORS_DIR) / "copy_trade_anticipation.json"
+DEFAULT_NOTE = Path(config.FACTORS_DIR) / "copy_trade_anticipation_note.md"
+PREREGISTRATION = (
+    ROOT / "docs" / "COPY_TRADE_ANTICIPATION_PREREGISTRATION_2026-12-09.md"
+)
+
+SCHEMA = "copy_trade_anticipation_v1"
+LABEL = "copy_trade_anticipation"
+
+PANEL_COLUMNS: tuple[str, ...] = (
+    "wallet",
+    "token_id",
+    "condition_id",
+    "token_symbol",
+    "timestamp",
+    "role",
+    "cost_usd",
+    "phase",
+    "time_to_kickoff_s",
+)
+
+
+# ---------------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------------
+
+
+def _fail(message: str) -> int:
+    print(f"{LABEL}: {message}", file=sys.stderr)
+    return 2
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _relative(path: Path) -> str:
+    resolved = path.resolve()
+    for base in (ROOT, Path(config.VAR_DIR).resolve().parent):
+        try:
+            return str(resolved.relative_to(base))
+        except ValueError:
+            continue
+    return str(path)
+
+
+def load_cohort_wallets(path: Path) -> set[str]:
+    """Every wallet that appears in any variant and month of the memberships."""
+
+    document = json.loads(path.read_text(encoding="utf-8"))
+    memberships = document.get("memberships")
+    if not isinstance(memberships, dict) or not memberships:
+        raise ValueError("membership artifact has no 'memberships' block")
+    wallets: set[str] = set()
+    for variant in memberships.values():
+        if not isinstance(variant, dict):
+            raise ValueError("membership variants must map month -> wallets")
+        for month_wallets in variant.values():
+            wallets.update(str(wallet).lower() for wallet in month_wallets)
+    if not wallets:
+        raise ValueError("membership artifact lists no wallets")
+    return wallets
+
+
+def load_panel(path: Path) -> pl.DataFrame:
+    return pl.read_parquet(path, columns=list(PANEL_COLUMNS))
+
+
+def build_prices(events_path: Path, mapping: pl.DataFrame) -> pl.DataFrame:
+    """Print series and observed lifecycle schedule for the panel's tokens.
+
+    ``token_id`` is taken from the panel's own ``(condition_id,
+    token_symbol)`` mapping, so the price index joins the panel without a
+    translation table.  Dates come from the tape's observed lifecycle columns;
+    a missing kickoff stays null and yields ``phase = unknown`` downstream.
+    """
+
+    conditions = sorted(mapping["condition_id"].unique().to_list())
+    prints = (
+        pl.scan_parquet(events_path)
+        .select(["condition_id", "token_symbol", "timestamp", "exec_price"])
+        .filter(pl.col("condition_id").is_in(conditions))
+        .join(mapping.lazy(), on=["condition_id", "token_symbol"], how="inner")
+        .select(
+            pl.col("token_id").cast(pl.Int64),
+            pl.col("timestamp").cast(pl.Int64),
+            pl.col("exec_price").cast(pl.Float64).alias("price"),
+        )
+        .unique(subset=["token_id", "timestamp", "price"], keep="first")
+        .collect()
+    )
+    schedule = (
+        pl.scan_parquet(events_path)
+        .select(["condition_id", "actual_kickoff_utc", "actual_end_utc"])
+        .filter(pl.col("condition_id").is_in(conditions))
+        .unique()
+        .collect()
+        .join(mapping, on="condition_id", how="inner")
+        .select(
+            pl.col("token_id").cast(pl.Int64),
+            pl.col("actual_kickoff_utc").dt.epoch("s").cast(pl.Int64).alias("kickoff_ts"),
+            pl.col("actual_end_utc").dt.epoch("s").cast(pl.Int64).alias("end_ts"),
+        )
+        .group_by("token_id")
+        .agg(pl.col("kickoff_ts").max(), pl.col("end_ts").max())
+    )
+    return prints.join(schedule, on="token_id", how="left").sort(
+        ["token_id", "timestamp", "price"]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Artifact
+# ---------------------------------------------------------------------------
+
+
+def build_artifact(
+    *,
+    panel_path: Path,
+    membership_path: Path,
+    events_path: Path,
+    preregistration_path: Path,
+) -> dict[str, Any]:
+    panel = load_panel(panel_path)
+    cohort_a = load_cohort_wallets(membership_path)
+    cohort = panel.filter(
+        pl.col("wallet").str.to_lowercase().is_in(sorted(cohort_a))
+    )
+    if cohort.height == 0:
+        raise ValueError("no cohort A wallet appears in the panel")
+
+    mapping = (
+        cohort.select(["condition_id", "token_symbol", "token_id"])
+        .unique()
+        .sort(["condition_id", "token_symbol"])
+    )
+    prices = build_prices(events_path, mapping)
+    if prices.height == 0:
+        raise ValueError("no print for any cohort token")
+
+    dataset = anticipate.sample_buckets(cohort, prices)
+    summary = anticipate.walk_forward(dataset)
+    verdict = anticipate.verdict(summary)
+
+    positives = int(dataset.filter(pl.col("label") == 1).height)
+    negatives = int(dataset.filter(pl.col("label") == 0).height)
+
+    limitations = [
+        "Case-control 1:4 sampling is not the population base rate: the "
+        "reported probabilities and Brier skill describe the sampled set and "
+        "are not calibrated probabilities. AUC and lift are the primary "
+        "statistics.",
+        "The tape is whole-second, so '5 s before' is one to five seconds "
+        "before the fill, not a sub-second instant.",
+        "A missing feature is set to the training fold's median before "
+        "standardisation; every row is scored, the median is a training-fold "
+        "statistic applied unchanged to the test fold, and no test-fold "
+        "information is used. A null is never replaced by a fabricated zero.",
+        "A positive result says the fill is predictable in rank, not that "
+        "acting on it is profitable; the costed evaluation is a later, "
+        "separately registered measurement. No fee, slippage or impact is "
+        "modelled here.",
+        "Only cohort A (the consistency memberships) is used. The cohort was "
+        "selected with hindsight over the same tape, so the wallet set is not "
+        "an out-of-sample population even though the monthly split is.",
+        "Negatives are uniform buckets over each token's observed print span; "
+        "a bucket within 60 s of any cohort fill, or inside its own 5 s "
+        "prediction window, is dropped rather than replaced.",
+        "Phase and time-to-kickoff come from the observed ESPN lifecycle "
+        "schedule only; a missing kickoff row yields phase unknown, never a "
+        "nominal duration.",
+        "The model is a fixed L2 logistic on the ten frozen features; no "
+        "feature selection, hyper-parameter search or second model was run.",
+    ]
+
+    return {
+        "schema": SCHEMA,
+        "preregistration": {
+            "path": _relative(preregistration_path),
+            "sha256": _sha256_file(preregistration_path),
+        },
+        "panel": {
+            "path": _relative(panel_path),
+            "sha256_16": _sha256_file(panel_path)[:16],
+        },
+        "dataset": {
+            "positives": positives,
+            "negatives": negatives,
+            "features": list(anticipate.FEATURES),
+        },
+        "summary": summary,
+        "verdict": verdict,
+        "limitations": limitations,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Note
+# ---------------------------------------------------------------------------
+
+
+def _fmt(value: Any, digits: int = 3) -> str:
+    if value is None:
+        return "not available"
+    return f"{float(value):,.{digits}f}"
+
+
+def render_note(artifact: dict[str, Any]) -> str:
+    """Render the note from the artifact alone; no number is typed by hand."""
+
+    summary = artifact["summary"]
+    dataset = artifact["dataset"]
+    monthly = summary["monthly"]
+    lines: list[str] = [
+        "# Anticipation model — result (2026-12-09)",
+        "",
+        "> Generated by `scripts/copy_trade_anticipate.py` from "
+        "`var/factors/copy_trade_anticipation.json`; every number below is "
+        "read from that artifact. Rank evidence only: the case-control "
+        "probabilities are not calibrated and nothing here says a strategy is "
+        "profitable. No order was placed and no fund moved.",
+        "",
+        "## Question",
+        "",
+        "Can a cohort A taker fill be ranked above a same-token bucket with no "
+        "cohort fill, using only public state strictly before the prediction "
+        "instant (`fill_ts - 5 s`)?",
+        "",
+        "## Verdict",
+        "",
+        f"**{artifact['verdict'].replace('_', ' ')}** — pooled out-of-fold "
+        f"AUC {_fmt(summary['pooled_auc'])}, Brier skill "
+        f"{_fmt(summary['brier_skill'])}, top-decile lift "
+        f"{_fmt(summary['top_decile_lift'])} over {summary['pooled_n']:,} "
+        "scored rows.",
+        "",
+        "## Dataset",
+        "",
+        f"- positives {dataset['positives']:,}; negatives "
+        f"{dataset['negatives']:,}",
+        f"- features: {', '.join('`' + name + '`' for name in dataset['features'])}",
+        "",
+        "## Monthly walk-forward",
+        "",
+        "| month | AUC | n | positives |",
+        "|---|---|---|---|",
+    ]
+    for cell in monthly:
+        lines.append(
+            f"| {cell['month']} | {_fmt(cell['auc'])} | "
+            f"{cell['n']:,} | {cell['positives']:,} |"
+        )
+    lines += [
+        "",
+        "## Calibration",
+        "",
+        f"- slope {_fmt(summary['calibration_slope'])}",
+        f"- intercept {_fmt(summary['calibration_intercept'])}",
+        "",
+        "## Limits",
+        "",
+    ]
+    lines += [f"- {item}" for item in artifact["limitations"]]
+    lines += [
+        "",
+        "## Provenance",
+        "",
+        f"- pre-registration `{artifact['preregistration']['path']}` "
+        f"sha256 `{artifact['preregistration']['sha256']}`",
+        f"- panel `{artifact['panel']['path']}` sha256[:16] "
+        f"`{artifact['panel']['sha256_16']}`",
+        "",
+        f"Schema `{artifact['schema']}`.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--panel", type=Path, default=DEFAULT_PANEL)
+    parser.add_argument("--membership", type=Path, default=DEFAULT_MEMBERSHIP)
+    parser.add_argument("--events", type=Path, default=DEFAULT_EVENTS)
+    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
+    args = parser.parse_args(argv)
+
+    for path, label in (
+        (args.panel, "panel"),
+        (args.membership, "membership"),
+        (args.events, "events"),
+        (PREREGISTRATION, "preregistration"),
+    ):
+        if not path.is_file():
+            return _fail(f"missing {label} input: {path}")
+
+    try:
+        artifact = build_artifact(
+            panel_path=args.panel,
+            membership_path=args.membership,
+            events_path=args.events,
+            preregistration_path=PREREGISTRATION,
+        )
+    except (OSError, ValueError) as error:
+        return _fail(f"cannot build artifact: {error}")
+
+    payload = json.dumps(artifact, sort_keys=True, indent=2) + "\n"
+    _write_atomic(args.out, payload)
+    _write_atomic(args.note, render_note(artifact))
+
+    summary = artifact["summary"]
+    print(
+        f"{LABEL}: verdict={artifact['verdict']} "
+        f"auc={summary['pooled_auc']} brier_skill={summary['brier_skill']} "
+        f"months={len(summary['monthly'])} pooled_n={summary['pooled_n']}"
+    )
+    print(f"{LABEL}: wrote {args.out} and {args.note}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

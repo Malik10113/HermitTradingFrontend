@@ -155,3 +155,26 @@ Two honest notes:
 
 The direction question is now closed for this feature set: a copier can tell when a wallet acts, not
 which way the price will move.
+
+## 9. Acquisition: the checkpoint window and two resume holes
+
+The on-chain reconciliation is now the only gated input, and three defects were found and fixed
+while trying to make it run:
+
+1. **The snapshot route only serves a rolling window of closed days, from 2025-12-31 onward.** Every
+   2025 date returns `400 date must be a closed UTC day between 2025-12-31 and 2026-12-08`. The
+   fetcher treated that as a transport failure, retried five times and marked the wallet failed, so
+   **no wallet could ever complete** — the first 2025 date killed every one. A 4xx on a snapshot date
+   is now a recorded skip (`requests.skipped_dates`), not a wallet failure, and the date grid was
+   changed to 2025-12-31 … 2026-11-30 month ends.
+2. **Resume boundaries** advanced only on the last page of a phase, so a failure on the first
+   snapshot request replayed every activity page, and a failure on date `D+1` replayed all of `D`.
+   Both boundaries now advance to the next phase/date before the request.
+3. **Wallet order.** The fetcher sorts the wallet set, so a long acquisition began with the
+   multi-gigabyte histories and never banked a completion. `--preserve-order` keeps the `--wallets`
+   file order, and the run now processes cheap wallets first
+   (`var/onchain/wallets_small_first.json`, 304 wallets by tape fill count).
+
+Consequence for the ledger: **reconciliation checkpoints exist for 2026 only**, and any
+explained-vs-unexplained number is a 2026 measurement. The activity feed has full history, so the
+ledger can still be replayed from 2024; only the checkpoint dates are windowed.

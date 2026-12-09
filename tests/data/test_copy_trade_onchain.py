@@ -19,11 +19,13 @@ from backend.data.copy_trade.onchain import (
     LEDGER_COLUMNS,
     SNAPSHOT_COLUMNS,
     SHARE_EPSILON,
+    TOKEN_MAP_COLUMNS,
     balance_at,
     normalise_activity,
     normalise_snapshots,
     reconcile,
     replay_balances,
+    tape_trades_frame,
 )
 
 WALLET = "0x" + "ab" * 20
@@ -511,3 +513,206 @@ def test_reconcile_cuts_at_the_utc_day_end_not_the_day_start() -> None:
     assert by_date[NEXT_DAY]["abs_residual_shares"] == 0.0
     assert report["checkpoints"] == 2
     assert report["summary"]["matched_tokens"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Tape-sourced trades
+# ---------------------------------------------------------------------------
+
+TAPE_CONDITION = "0x" + "11" * 20
+TAPE_CONDITION_OTHER = "0x" + "22" * 20
+TOKEN_YES = "1111111111111111111111111111111111111111"
+TOKEN_NO = "2222222222222222222222222222222222222222"
+TOKEN_YES_OTHER = "3333333333333333333333333333333333333333"
+
+
+def token_map_frame(*rows: dict[str, object]) -> pl.DataFrame:
+    base: dict[str, object] = {
+        "condition_id": TAPE_CONDITION,
+        "token_id": TOKEN_YES,
+        "outcome_index": 0,
+        "outcome": "Yes",
+        "neg_risk": False,
+    }
+    records = []
+    for row in rows:
+        record = dict(base)
+        record.update(row)
+        records.append(record)
+    if not records:
+        records.append(base)
+    return pl.DataFrame(records, schema_overrides={
+        "condition_id": pl.Utf8,
+        "token_id": pl.Utf8,
+        "outcome_index": pl.Int32,
+        "outcome": pl.Utf8,
+        "neg_risk": pl.Boolean,
+    })
+
+
+def tape_frame(*rows: dict[str, object]) -> pl.DataFrame:
+    return pl.DataFrame(list(rows), schema_overrides={
+        "wallet": pl.Utf8,
+        "condition_id": pl.Utf8,
+        "token_symbol": pl.Utf8,
+        "side": pl.Utf8,
+        "timestamp": pl.Int64,
+        "exec_price": pl.Float64,
+        "cost_usd": pl.Float64,
+        "signed_tokens": pl.Float64,
+    })
+
+
+def tape_row(**overrides: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "wallet": WALLET,
+        "condition_id": TAPE_CONDITION,
+        "token_symbol": "YES",
+        "side": "BUY",
+        "timestamp": 100,
+        "exec_price": 0.4,
+        "cost_usd": 2.0,
+        "signed_tokens": 5.0,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_tape_trades_map_yes_and_no_to_token_ids() -> None:
+    token_map = token_map_frame(
+        {"token_id": TOKEN_YES, "outcome_index": 0, "outcome": "Yes"},
+        {
+            "token_id": TOKEN_NO,
+            "outcome_index": 1,
+            "outcome": "No",
+        },
+    )
+    tape = tape_frame(
+        tape_row(timestamp=100, side="BUY", signed_tokens=5.0, cost_usd=2.0),
+        tape_row(
+            timestamp=200,
+            token_symbol="NO",
+            side="SELL",
+            exec_price=0.6,
+            cost_usd=1.8,
+            signed_tokens=-3.0,
+        ),
+        tape_row(
+            wallet=OTHER_WALLET,
+            timestamp=300,
+            signed_tokens=None,
+            exec_price=0.5,
+            cost_usd=1.0,
+        ),
+    )
+
+    frame, report = tape_trades_frame(
+        tape, wallets=[WALLET, OTHER_WALLET], token_map=token_map
+    )
+
+    assert frame.columns == list(ACTIVITY_COLUMNS)
+    assert frame.height == 3
+    assert frame["wallet"].to_list() == [WALLET, WALLET, OTHER_WALLET]
+    assert frame["token_id"].to_list() == [TOKEN_YES, TOKEN_NO, TOKEN_YES]
+    assert frame["type"].to_list() == ["TRADE", "TRADE", "TRADE"]
+    assert frame["side"].to_list() == ["BUY", "SELL", "BUY"]
+    # ``size`` is always the absolute share count; the side carries the sign.
+    assert frame["size"].to_list() == pytest.approx([5.0, 3.0, 2.0])
+    assert frame["usdc_size"].to_list() == pytest.approx([2.0, 1.8, 1.0])
+    assert frame["price"].to_list() == pytest.approx([0.4, 0.6, 0.5])
+    assert frame["outcome_index"].to_list() == [0, 1, 0]
+    assert frame["timestamp"].to_list() == [100, 200, 300]
+    assert frame["transaction_hash"].to_list() == ["", "", ""]
+    assert frame["event_slug"].to_list() == ["", "", ""]
+    assert frame["title"].to_list() == ["", "", ""]
+    assert report == {"rows": 3, "unmapped_rows": 0, "unmapped_conditions": []}
+
+
+def test_tape_trades_drop_unmapped_rows_and_never_guess() -> None:
+    tape = tape_frame(
+        tape_row(timestamp=100),
+        tape_row(
+            timestamp=200,
+            condition_id=TAPE_CONDITION_OTHER,
+            token_symbol="YES",
+        ),
+    )
+
+    frame, report = tape_trades_frame(
+        tape,
+        wallets=[WALLET],
+        token_map=token_map_frame(),
+    )
+
+    assert frame.height == 1
+    assert frame["token_id"].to_list() == [TOKEN_YES]
+    assert report["rows"] == 1
+    assert report["unmapped_rows"] == 1
+    assert report["unmapped_conditions"] == [TAPE_CONDITION_OTHER]
+
+
+def test_tape_trades_unmapped_condition_list_is_sorted_and_capped_at_twenty() -> None:
+    rows = [
+        tape_row(
+            timestamp=index,
+            condition_id=f"0x{index:040x}",
+            token_symbol="YES",
+        )
+        for index in range(25)
+    ]
+
+    frame, report = tape_trades_frame(
+        tape_frame(*rows),
+        wallets=[WALLET],
+        token_map=token_map_frame(),
+    )
+
+    assert frame.height == 0
+    assert report["rows"] == 0
+    assert report["unmapped_rows"] == 25
+    conditions = report["unmapped_conditions"]
+    assert len(conditions) == 20
+    assert conditions == sorted(conditions)
+    assert conditions[0] == f"0x{0:040x}"
+
+
+def test_tape_trades_order_is_deterministic_and_scoped_to_wallets() -> None:
+    tape = tape_frame(
+        tape_row(timestamp=300, wallet=OTHER_WALLET),
+        tape_row(timestamp=200),
+        tape_row(timestamp=100),
+    )
+
+    first, report = tape_trades_frame(
+        tape, wallets=[WALLET, OTHER_WALLET], token_map=token_map_frame()
+    )
+    second, _ = tape_trades_frame(
+        tape, wallets=[WALLET, OTHER_WALLET], token_map=token_map_frame()
+    )
+
+    assert first.equals(second)
+    assert first["timestamp"].to_list() == [100, 200, 300]
+    assert report["rows"] == 3
+
+    scoped, scoped_report = tape_trades_frame(
+        tape, wallets=[WALLET], token_map=token_map_frame()
+    )
+    assert scoped["wallet"].to_list() == [WALLET, WALLET]
+    assert scoped_report["rows"] == 2
+
+
+def test_tape_trades_no_wallets_emits_an_empty_canonical_frame() -> None:
+    frame, report = tape_trades_frame(
+        tape_frame(tape_row()), wallets=[], token_map=token_map_frame()
+    )
+
+    assert frame.columns == list(ACTIVITY_COLUMNS)
+    assert frame.height == 0
+    assert report == {"rows": 0, "unmapped_rows": 0, "unmapped_conditions": []}
+
+
+def test_tape_trades_missing_column_is_named() -> None:
+    tape = tape_frame(tape_row()).drop("signed_tokens")
+
+    with pytest.raises(ValueError, match="signed_tokens"):
+        tape_trades_frame(tape, wallets=[WALLET], token_map=token_map_frame())

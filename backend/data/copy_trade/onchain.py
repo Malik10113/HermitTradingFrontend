@@ -32,11 +32,14 @@ __all__ = [
     "SNAPSHOT_COLUMNS",
     "SNAPSHOT_SCHEMA",
     "SHARE_EPSILON",
+    "TOKEN_MAP_COLUMNS",
+    "TOKEN_MAP_SCHEMA",
     "balance_at",
     "normalise_activity",
     "normalise_snapshots",
     "reconcile",
     "replay_balances",
+    "tape_trades_frame",
 ]
 
 SHARE_EPSILON = 1e-9
@@ -44,6 +47,7 @@ SHARE_EPSILON = 1e-9
 ACTIVITY_SCHEMA = "copy_trade_onchain_activity_v1"
 SNAPSHOT_SCHEMA = "copy_trade_onchain_snapshots_v1"
 LEDGER_SCHEMA = "copy_trade_onchain_ledger_v1"
+TOKEN_MAP_SCHEMA = "copy_trade_token_map_v1"
 
 #: Canonical activity columns, in storage order.  ``token_id`` is a decimal
 #: ERC-1155 id as a string; ``size`` is outcome shares; ``usdc_size`` is the
@@ -109,6 +113,16 @@ APPLIED_TYPES: tuple[str, ...] = ("TRADE", "SPLIT", "MERGE", "REDEEM")
 
 LEDGER_COLUMNS: tuple[str, ...] = ("wallet", "token_id", "shares", "trade_shares", "split_shares", "merge_shares", "redeem_shares")
 
+#: The bridge between a tape row (``condition_id`` + YES/NO ``token_symbol``)
+#: and the decimal ERC-1155 ``token_id`` every activity row carries.
+TOKEN_MAP_COLUMNS: tuple[str, ...] = (
+    "condition_id",
+    "token_id",
+    "outcome_index",
+    "outcome",
+    "neg_risk",
+)
+
 
 @dataclass(frozen=True)
 class LedgerBalance:
@@ -159,6 +173,14 @@ _LEDGER_DTYPES: dict[str, pl.DataType] = {
     "split_shares": pl.Float64(),
     "merge_shares": pl.Float64(),
     "redeem_shares": pl.Float64(),
+}
+
+TOKEN_MAP_DTYPES: dict[str, pl.DataType] = {
+    "condition_id": pl.Utf8(),
+    "token_id": pl.Utf8(),
+    "outcome_index": pl.Int32(),
+    "outcome": pl.Utf8(),
+    "neg_risk": pl.Boolean(),
 }
 
 #: String spellings of "no value" seen in JSON feeds; all become ``None`` for
@@ -326,6 +348,206 @@ def normalise_activity(rows: Sequence[Mapping[str, Any]]) -> pl.DataFrame:
         ["wallet", "timestamp", "type", "transaction_hash", "token_id"],
         nulls_last=True,
     ).unique(subset=list(ACTIVITY_COLUMNS), keep="first", maintain_order=True)
+
+
+def _index_order(value: Any) -> int:
+    """Sort key for ``outcome_index``; a malformed value sorts first, never raises."""
+
+    if value is None:
+        return -1
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return -1
+
+
+def _token_reference(
+    token_map: pl.DataFrame | Sequence[Mapping[str, Any]] | Mapping[Any, Any],
+) -> dict[tuple[str, str], tuple[str, int | None]]:
+    """``(condition_id, YES|NO)`` -> ``(token_id, outcome_index)``.
+
+    A condition can appear under more than one token module on the endpoint, so
+    rows are ordered deterministically and the first token id wins.  The
+    ``(condition, outcome)`` and ``(condition, outcome_index)`` keys both resolve
+    to the same token, and ``YES``/``NO`` are compared case-insensitively.
+    """
+
+    rows: Sequence[Mapping[str, Any]]
+    if isinstance(token_map, pl.DataFrame):
+        rows = token_map.to_dicts()
+    elif isinstance(token_map, Mapping):
+        reference: dict[tuple[str, str], tuple[str, int | None]] = {}
+        for key in sorted(
+            token_map, key=lambda item: (str(item[0]).lower(), str(item[1]).upper())
+        ):
+            condition = str(key[0]).strip().lower()
+            symbol = str(key[1]).strip().upper()
+            value = token_map[key]
+            if isinstance(value, Mapping):
+                token_id = _text(value.get("token_id")).strip()
+                raw_index = value.get("outcome_index")
+            elif isinstance(value, (tuple, list)):
+                token_id = _text(value[0]).strip() if value else ""
+                raw_index = value[1] if len(value) > 1 else None
+            else:
+                token_id = _text(value).strip()
+                raw_index = None
+            if not condition or not token_id:
+                continue
+            try:
+                index = None if raw_index is None else int(raw_index)
+            except (TypeError, ValueError):
+                index = None
+            reference.setdefault((condition, symbol), (token_id, index))
+        return reference
+    else:
+        rows = token_map
+
+    ordered = sorted(
+        rows,
+        key=lambda row: (
+            _text(row.get("condition_id")).strip().lower(),
+            _index_order(row.get("outcome_index")),
+            _text(row.get("token_id")),
+        ),
+    )
+    reference: dict[tuple[str, str], tuple[str, int | None]] = {}
+    for row in ordered:
+        condition = _text(row.get("condition_id")).strip().lower()
+        token_id = _text(row.get("token_id")).strip()
+        if not condition or not token_id:
+            continue
+        outcome_index = row.get("outcome_index")
+        index: int | None
+        try:
+            index = None if outcome_index is None else int(outcome_index)
+        except (TypeError, ValueError):
+            index = None
+        outcome = _text(row.get("outcome")).strip().upper()
+        if outcome:
+            reference.setdefault((condition, outcome), (token_id, index))
+        if index in (0, 1):
+            symbol = "YES" if index == 0 else "NO"
+            reference.setdefault((condition, symbol), (token_id, index))
+    return reference
+
+
+def _exact_int(value: Any, *, field: str, position: int) -> int | None:
+    """An exact integer, or ``None`` for a missing value; fractional is a bug."""
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"tape[{position}] {field} must be an integer, got bool {value!r}")
+    number = float(value)
+    if not math.isfinite(number) or not number.is_integer():
+        raise ValueError(f"tape[{position}] {field} must be an integer, got {value!r}")
+    return int(number)
+
+
+_TAPE_COLUMNS: tuple[str, ...] = (
+    "wallet",
+    "condition_id",
+    "token_symbol",
+    "side",
+    "timestamp",
+    "exec_price",
+    "cost_usd",
+    "signed_tokens",
+)
+
+
+def tape_trades_frame(
+    tape: pl.DataFrame,
+    *,
+    wallets: Sequence[str],
+    token_map: pl.DataFrame | Sequence[Mapping[str, Any]],
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Turn tape fills into canonical ``ACTIVITY_COLUMNS`` ``TRADE`` rows.
+
+    The scoped ``/v2/activity`` fetch omits ``TRADE`` rows; the football tape
+    supplies them.  A tape row names its outcome by ``token_symbol`` (``YES`` or
+    ``NO``), so the decimal ERC-1155 ``token_id`` comes from ``token_map`` on
+    ``(condition_id, token_symbol)``.  A row whose condition is absent from the
+    map is **dropped and counted** -- never guessed.
+
+    ``size`` is ``abs(signed_tokens)`` and falls back to
+    ``abs(cost_usd / exec_price)`` when the signed size is missing or zero.
+    ``side`` is stored verbatim; :func:`replay_balances` gives it the sign.
+
+    Returns the frame (ordered by ``wallet, timestamp, token_id``) and a report
+    ``{"rows", "unmapped_rows", "unmapped_conditions"}`` whose condition list is
+    the first 20 unmapped conditions in sorted order.
+    """
+
+    wallet_list = tuple(dict.fromkeys(str(wallet) for wallet in wallets))
+    reference = _token_reference(token_map)
+
+    records: list[dict[str, Any]] = []
+    unmapped_rows = 0
+    unmapped_conditions: set[str] = set()
+
+    if tape.height and wallet_list:
+        missing = [column for column in _TAPE_COLUMNS if column not in tape.columns]
+        if missing:
+            raise ValueError(
+                "tape is missing required column(s): " + ", ".join(missing)
+            )
+        scoped = tape.filter(
+            pl.col("wallet").cast(pl.Utf8).is_in(list(wallet_list))
+        )
+        for position, row in enumerate(scoped.iter_rows(named=True)):
+            condition = _text(row["condition_id"]).strip().lower()
+            symbol = _text(row["token_symbol"]).strip().upper()
+            found = reference.get((condition, symbol))
+            if found is None:
+                unmapped_rows += 1
+                if condition:
+                    unmapped_conditions.add(condition)
+                continue
+            token_id, outcome_index = found
+
+            cost = _finite_or_none(row["cost_usd"])
+            price = _finite_or_none(row["exec_price"])
+            signed = _finite_or_none(row["signed_tokens"])
+            if signed is not None and abs(signed) > 0:
+                size: float | None = abs(signed)
+            elif cost is not None and price not in (None, 0.0):
+                size = abs(cost) / abs(price)
+            else:
+                size = None
+
+            records.append(
+                {
+                    "wallet": _text(row["wallet"]),
+                    "timestamp": _exact_int(
+                        row["timestamp"], field="timestamp", position=position
+                    ),
+                    "type": "TRADE",
+                    "condition_id": condition,
+                    "token_id": token_id,
+                    "side": _text(row["side"]),
+                    "size": size,
+                    "usdc_size": None if cost is None else abs(cost),
+                    "price": price,
+                    "outcome_index": outcome_index,
+                    "transaction_hash": "",
+                    "event_slug": "",
+                    "title": "",
+                }
+            )
+
+    frame = _frame(records, _ACTIVITY_DTYPES).select(ACTIVITY_COLUMNS)
+    if frame.height:
+        frame = frame.sort(
+            ["wallet", "timestamp", "token_id"], nulls_last=True
+        )
+    report = {
+        "rows": int(frame.height),
+        "unmapped_rows": int(unmapped_rows),
+        "unmapped_conditions": sorted(unmapped_conditions)[:20],
+    }
+    return frame, report
 
 
 def normalise_snapshots(rows: Sequence[Mapping[str, Any]], *, date: str) -> pl.DataFrame:

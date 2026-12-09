@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+import polars as pl
+
 from backend import config
 from backend.data.copy_trade.onchain import (
     LEDGER_SCHEMA,
@@ -187,9 +189,15 @@ def paths(tmp_path: Path) -> dict[str, Path]:
     return _write_inputs(tmp_path)
 
 
-def _argv(paths: dict[str, Path], **overrides: Path) -> list[str]:
+def _argv(
+    paths: dict[str, Path],
+    *,
+    tape: Path | None = None,
+    token_map: Path | None = None,
+    **overrides: Path,
+) -> list[str]:
     selected = {**paths, **overrides}
-    return [
+    args = [
         "--activity",
         str(selected["activity"]),
         "--snapshots",
@@ -201,6 +209,11 @@ def _argv(paths: dict[str, Path], **overrides: Path) -> list[str]:
         "--note",
         str(selected["note"]),
     ]
+    if tape is not None:
+        args.extend(["--tape", str(tape)])
+    if token_map is not None:
+        args.extend(["--token-map", str(token_map)])
+    return args
 
 
 def _run(script, paths: dict[str, Path], **overrides: Path) -> int:
@@ -214,8 +227,9 @@ def test_happy_path_writes_the_exact_artifact(script, paths):
     assert raw.endswith(b"\n")
     artifact = json.loads(raw)
 
-    assert list(artifact) == ["fetch", "inputs", "report", "schema"]
+    assert list(artifact) == ["fetch", "inputs", "report", "schema", "trade_source"]
     assert artifact["schema"] == script.ARTIFACT_SCHEMA
+    assert artifact["trade_source"] == "activity"
     assert artifact["fetch"] == {
         "data_version": "d" * 64,
         "wallets_sha256": "a" * 64,
@@ -397,3 +411,206 @@ def test_worst_token_table_is_capped_at_ten(script, paths):
     ]
     assert len(rows) == 10
     assert rows[0].endswith("| 1.000000 | 0.000000 | 1.000000 |")
+
+
+# ---------------------------------------------------------------------------
+# Tape-sourced trades
+# ---------------------------------------------------------------------------
+
+TAPE_CONDITION = "0x" + "12" * 20
+TAPE_OTHER_CONDITION = "0x" + "34" * 20
+TAPE_YES = "4" + "0" * 39
+TAPE_NO = "4" + "0" * 38 + "1"
+
+
+def _write_tape_inputs(directory: Path) -> dict[str, Path]:
+    """A scoped feed with SPLIT only, a snapshot, the tape and the token map."""
+
+    split_rows = [
+        activity_row(
+            type="SPLIT",
+            condition_id=TAPE_CONDITION,
+            token_id=TAPE_YES,
+            side="",
+            size=4.0,
+            usdc_size=None,
+            price=None,
+            timestamp=50,
+            transaction_hash="0xs1",
+        ),
+        activity_row(
+            type="SPLIT",
+            condition_id=TAPE_CONDITION,
+            token_id=TAPE_NO,
+            side="",
+            size=4.0,
+            usdc_size=None,
+            price=None,
+            timestamp=50,
+            transaction_hash="0xs2",
+        ),
+    ]
+    snapshot_rows = [
+        snapshot_row(
+            asset=TAPE_YES,
+            condition_id=TAPE_CONDITION,
+            outcome="Yes",
+            size=10.0,
+            value=5.0,
+        ),
+        snapshot_row(
+            asset=TAPE_NO,
+            condition_id=TAPE_CONDITION,
+            outcome="No",
+            size=4.0,
+            value=0.4,
+        ),
+    ]
+    paths = _write_inputs(
+        directory, activity_rows=split_rows, snapshot_rows=snapshot_rows
+    )
+
+    tape = pl.DataFrame(
+        [
+            {
+                "wallet": WALLET_A,
+                "condition_id": TAPE_CONDITION,
+                "token_symbol": "YES",
+                "side": "BUY",
+                "timestamp": 100,
+                "exec_price": 0.5,
+                "cost_usd": 3.0,
+                "signed_tokens": 6.0,
+                "tx_fingerprint": "0xt1",
+                "log_index": 0,
+            },
+            {
+                "wallet": WALLET_A,
+                "condition_id": TAPE_OTHER_CONDITION,
+                "token_symbol": "YES",
+                "side": "BUY",
+                "timestamp": 200,
+                "exec_price": 0.5,
+                "cost_usd": 1.0,
+                "signed_tokens": 2.0,
+                "tx_fingerprint": "0xt2",
+                "log_index": 1,
+            },
+        ],
+        schema_overrides={
+            "wallet": pl.Utf8,
+            "condition_id": pl.Utf8,
+            "token_symbol": pl.Utf8,
+            "side": pl.Utf8,
+            "timestamp": pl.Int64,
+            "exec_price": pl.Float64,
+            "cost_usd": pl.Float64,
+            "signed_tokens": pl.Float64,
+            "tx_fingerprint": pl.Utf8,
+            "log_index": pl.Int64,
+        },
+    )
+    token_map = pl.DataFrame(
+        [
+            {
+                "condition_id": TAPE_CONDITION,
+                "token_id": TAPE_YES,
+                "outcome_index": 0,
+                "outcome": "Yes",
+                "neg_risk": False,
+            },
+            {
+                "condition_id": TAPE_CONDITION,
+                "token_id": TAPE_NO,
+                "outcome_index": 1,
+                "outcome": "No",
+                "neg_risk": False,
+            },
+        ],
+        schema_overrides={
+            "condition_id": pl.Utf8,
+            "token_id": pl.Utf8,
+            "outcome_index": pl.Int32,
+            "outcome": pl.Utf8,
+            "neg_risk": pl.Boolean,
+        },
+    )
+    paths["tape"] = directory / "tape.parquet"
+    paths["token_map"] = directory / "token_map.parquet"
+    tape.write_parquet(paths["tape"])
+    token_map.write_parquet(paths["token_map"])
+    return paths
+
+
+def test_tape_trades_close_the_scoped_feed_gap(script, tmp_path):
+    paths = _write_tape_inputs(tmp_path)
+
+    # Without the tape the feed carries only the SPLIT: 4 YES against a
+    # snapshot of 10, so the missing acquisition is a visible 6-share residual.
+    assert _run(script, paths) == 0
+    baseline = json.loads(paths["output"].read_bytes())
+    assert baseline["trade_source"] == "activity"
+    assert "tape_trades" not in baseline
+    assert baseline["report"]["summary"]["abs_residual_shares"] == pytest.approx(6.0)
+    assert baseline["report"]["summary"]["unexplained_fraction"] == pytest.approx(6.0 / 14.0)
+
+    # With the tape the 6-share BUY closes the gap exactly.
+    assert (
+        _run(script, paths, tape=paths["tape"], token_map=paths["token_map"]) == 0
+    )
+    artifact = json.loads(paths["output"].read_bytes())
+
+    assert list(artifact) == [
+        "fetch",
+        "inputs",
+        "limitations",
+        "report",
+        "schema",
+        "tape_trades",
+        "trade_source",
+    ]
+    assert artifact["trade_source"] == "tape"
+    assert artifact["inputs"]["activity_rows"] == 3
+    assert artifact["tape_trades"] == {
+        "rows": 1,
+        "unmapped_rows": 1,
+        "unmapped_conditions": [TAPE_OTHER_CONDITION],
+    }
+    assert artifact["limitations"] == [script.TAPE_LIMITATION]
+    assert "wallet-to-wallet transfer" in artifact["limitations"][0]
+
+    summary = artifact["report"]["summary"]
+    assert summary["abs_residual_shares"] == pytest.approx(0.0)
+    assert summary["unexplained_fraction"] == pytest.approx(0.0)
+    assert summary["by_type"]["TRADE"] == {"rows": 1, "shares": pytest.approx(6.0)}
+    assert summary["by_type"]["SPLIT"] == {"rows": 2, "shares": pytest.approx(8.0)}
+
+    note = paths["note"].read_text(encoding="utf-8")
+    assert "- Trade source: `tape`" in note
+    assert "## Tape-sourced trades" in note
+    assert "- Mapped trade rows: 1" in note
+    assert "- Unmapped rows dropped: 1" in note
+    assert f"`{TAPE_OTHER_CONDITION}`" in note
+    assert script.TAPE_LIMITATION in note
+
+
+def test_tape_run_is_byte_identical(script, tmp_path):
+    first = _write_tape_inputs(tmp_path / "first")
+    second = _write_tape_inputs(tmp_path / "second")
+
+    for paths in (first, second):
+        assert _run(script, paths, tape=paths["tape"], token_map=paths["token_map"]) == 0
+
+    assert first["output"].read_bytes() == second["output"].read_bytes()
+    assert first["note"].read_text(encoding="utf-8") == second["note"].read_text(
+        encoding="utf-8"
+    )
+
+
+def test_tape_without_token_map_exits_two(script, paths, capsys):
+    assert _run(script, paths, tape=paths["activity"]) == 2
+
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 1
+    assert "--tape and --token-map must be given together" in lines[0]
+    assert not paths["output"].exists()

@@ -15,6 +15,13 @@ Usage:
         --activity var/onchain/activity.parquet \
         --snapshots var/onchain/snapshots.parquet \
         --manifest var/onchain/manifest.json
+    uv run python scripts/copy_trade_onchain_reconcile.py \
+        --tape var/factors/tape.parquet \
+        --token-map var/onchain/token_map.parquet
+
+The tape flags fold the football tape's fills back into the scoped activity feed
+(which omits ``TRADE`` rows), mapping ``(condition_id, YES|NO)`` to the decimal
+ERC-1155 token id before the same reconciliation runs.
 """
 
 from __future__ import annotations
@@ -32,11 +39,23 @@ import polars as pl
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from backend.data.copy_trade.onchain import LEDGER_SCHEMA, reconcile  # noqa: E402
+from backend.data.copy_trade.onchain import (  # noqa: E402
+    ACTIVITY_COLUMNS,
+    LEDGER_SCHEMA,
+    TOKEN_MAP_COLUMNS,
+    reconcile,
+    tape_trades_frame,
+)
 
 ARTIFACT_SCHEMA = "copy_trade_onchain_reconciliation_v1"
 FETCH_SCHEMA = "copy_trade_onchain_fetch_v1"
 SCRIPT = "copy_trade_onchain_reconcile"
+#: Recorded verbatim in the artifact when tape trades are folded in: the tape is
+#: football-only, and the feed has no wallet-to-wallet ERC-1155 transfers.
+TAPE_LIMITATION = (
+    "the residual includes trades in markets outside the football tape and any "
+    "wallet-to-wallet transfer"
+)
 #: Worst-token rows shown in the note; the artifact keeps the full ``reconcile``
 #: slice of 50.
 NOTE_WORST_TOKENS = 10
@@ -221,6 +240,7 @@ def _render_note(artifact: Mapping[str, Any]) -> str:
         f"- Snapshot rows: {_fmt(inputs['snapshot_rows'])}",
         f"- Data version: `{fetch['data_version']}`",
         f"- Fetched at: `{fetch['fetched_at']}`",
+        f"- Trade source: `{artifact.get('trade_source', 'activity')}`",
         "",
         "## Aggregate residual",
         "",
@@ -296,6 +316,29 @@ def _render_note(artifact: Mapping[str, Any]) -> str:
         lines.append("Every token matched its checkpoint exactly.")
     lines.append("")
 
+    tape_trades = artifact.get("tape_trades")
+    if tape_trades:
+        lines.extend(
+            [
+                "## Tape-sourced trades",
+                "",
+                f"- Mapped trade rows: {_fmt(tape_trades['rows'])}",
+                f"- Unmapped rows dropped: {_fmt(tape_trades['unmapped_rows'])}",
+                "- Unmapped conditions: "
+                + (
+                    ", ".join(
+                        f"`{condition}`"
+                        for condition in tape_trades["unmapped_conditions"]
+                    )
+                    if tape_trades["unmapped_conditions"]
+                    else "none"
+                ),
+                "",
+                "> " + TAPE_LIMITATION,
+                "",
+            ]
+        )
+
     lines.extend(
         [
             "## Limits",
@@ -341,6 +384,36 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             f"snapshots file has no wallet/date rows: {args.snapshots}"
         )
 
+    tape_path = getattr(args, "tape", None)
+    token_map_path = getattr(args, "token_map", None)
+    if (tape_path is None) != (token_map_path is None):
+        raise ReconcileError("--tape and --token-map must be given together")
+
+    trade_source = "activity"
+    tape_report: dict[str, Any] | None = None
+    if tape_path is not None and token_map_path is not None:
+        tape = _read_parquet(Path(tape_path), label="tape")
+        token_map = _read_parquet(Path(token_map_path), label="token map")
+        missing = [
+            column for column in TOKEN_MAP_COLUMNS if column not in token_map.columns
+        ]
+        if missing:
+            raise ReconcileError(
+                f"token map {token_map_path} is missing column(s): "
+                + ", ".join(missing)
+            )
+        tape_frame, tape_report = tape_trades_frame(
+            tape, wallets=wallets, token_map=token_map
+        )
+        activity = pl.concat(
+            [activity.select(ACTIVITY_COLUMNS), tape_frame.select(ACTIVITY_COLUMNS)],
+            how="diagonal_relaxed",
+        ).sort(
+            ["wallet", "timestamp", "type", "transaction_hash", "token_id"],
+            nulls_last=True,
+        )
+        trade_source = "tape"
+
     report = reconcile(activity, snapshots, wallets=wallets, dates=dates)
     if report.get("schema") != LEDGER_SCHEMA:
         raise ReconcileError(
@@ -348,7 +421,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             f"expected {LEDGER_SCHEMA!r}"
         )
 
-    artifact = {
+    artifact: dict[str, Any] = {
         "schema": ARTIFACT_SCHEMA,
         "fetch": fetch,
         "inputs": {
@@ -358,7 +431,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "dates": len(dates),
         },
         "report": report,
+        "trade_source": trade_source,
     }
+    if tape_report is not None:
+        artifact["tape_trades"] = tape_report
+        artifact["limitations"] = [TAPE_LIMITATION]
     _write_artifact(args.output, artifact)
     _atomic_write_text(args.note, _render_note(artifact))
     return artifact
@@ -369,6 +446,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--activity", type=Path, default=DEFAULT_ACTIVITY)
     parser.add_argument("--snapshots", type=Path, default=DEFAULT_SNAPSHOTS)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument(
+        "--tape",
+        type=Path,
+        default=None,
+        help="football tape parquet supplying the TRADE rows the scoped feed omits",
+    )
+    parser.add_argument(
+        "--token-map",
+        type=Path,
+        default=None,
+        help="token map parquet from scripts/fetch_token_map.py (required with --tape)",
+    )
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
     return parser

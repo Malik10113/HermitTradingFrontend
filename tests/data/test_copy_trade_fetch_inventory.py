@@ -1214,3 +1214,16 @@ def test_worker_backoff_does_not_stall_the_shared_limiter():
     # Only the five acquires advanced the shared slot; the 15 s of backoff did not.
     assert limiter._next - limiter._clock() <= SCRIPT.MAX_ATTEMPTS * limiter._interval + 1e-6
     assert sum(slept) >= 15.0
+
+
+def test_socket_reset_is_a_retryable_transport_error(monkeypatch):
+    """A reset mid-read must not escape as a raw OSError and abort the run."""
+
+    def boom(*_a, **_k):
+        raise ConnectionResetError(104, "Connection reset by peer")
+
+    monkeypatch.setattr(SCRIPT.urlrequest, "urlopen", boom)
+    with pytest.raises(SCRIPT.TransportError) as info:
+        SCRIPT._default_transport()("/activity", {"user": W1})
+    assert info.value.status == 0
+    assert "ConnectionResetError" in str(info.value)

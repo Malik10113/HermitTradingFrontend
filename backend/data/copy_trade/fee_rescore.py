@@ -19,13 +19,20 @@ Accounting rules, all from
 
 * entry fee ``shares * rate * p * (1 - p)`` at ``copy_entry_vwap``;
 * wallet-sell exit fee on ``shares_sold`` at the derived exit token price
-  ``copy_entry_vwap + wallet_leg_gross_usd / shares_sold``;
+  ``copy_entry_vwap + wallet_leg_gross_usd / shares_sold``, where
+  ``wallet_leg_gross_usd`` is the copy's wallet-sell leg **PnL** (gross minus the
+  settlement leg), not proceeds;
 * settlement is fee-free in the base case (``settlement_fee_rate = 0``, an
   assumption, not a published certainty); a positive rate is charged on the
   par redemption notional ``shares_settled * 1.0``;
+* the taker fee is charged to ``role = "taker"`` rows only; a maker fill pays
+  zero (``fee_status = "maker_exempt"``) because the venue charges takers;
 * a missing or invalid price/share makes the whole row's fee ``None`` and
-  names the reason in ``fee_status`` -- a null fee is never a zero fee;
-* ``net_pnl_after_fees_usd = net_pnl_excl_fees_usd - fees_usd``; gross and
+  names the reason in ``fee_status`` -- a null fee is never a zero fee, except
+  under a zero-rate regime, where the fee is zero by definition and needs no
+  price;
+* ``net_pnl_after_fees_usd = net_pnl_excl_fees_usd - fees_usd``, and
+  ``net_pnl_excl_fees_usd = gross_pnl_usd - slippage_cost_usd``; gross and
   slippage are never recomputed.
 
 Every function is a pure function of its arguments: no file I/O, no clock, no
@@ -53,8 +60,12 @@ from backend.data.copy_trade.fee_regime import (
 
 __all__ = [
     "DEFAULT_TRADE_GROUP_COLS",
+    "NET_BASIS",
     "PANEL_HORIZONS",
     "RESCORE_SCHEMA",
+    "RESCORE_SCHEMA_VERSION",
+    "ROLE_MAKER",
+    "ROLE_TAKER",
     "aggregate_panel",
     "aggregate_trades",
     "regime_badges",
@@ -64,6 +75,16 @@ __all__ = [
 
 #: Schema label of the re-score contract.
 RESCORE_SCHEMA: Final[str] = "copy_trade_fee_rescore_v1"
+
+#: Additive schema revision of :data:`RESCORE_SCHEMA`.
+RESCORE_SCHEMA_VERSION: Final[int] = 2
+
+#: The accounting basis of every published net column.
+NET_BASIS: Final[str] = "gross - slippage - fees"
+
+#: Panel roles; the venue charges a taker fee only.
+ROLE_TAKER: Final[str] = "taker"
+ROLE_MAKER: Final[str] = "maker"
 
 #: Default grouping for :func:`aggregate_trades`.
 DEFAULT_TRADE_GROUP_COLS: Final[tuple[str, ...]] = (
@@ -87,6 +108,8 @@ STATUS_ENTRY_INVALID: Final[str] = "entry_invalid"
 STATUS_EXIT_UNPRICED: Final[str] = "exit_unpriced"
 STATUS_EXIT_INVALID: Final[str] = "exit_invalid"
 STATUS_BOTH_UNPRICED: Final[str] = "entry_and_exit_unpriced"
+STATUS_MAKER_EXEMPT: Final[str] = "maker_exempt"
+STATUS_ROLE_MISSING: Final[str] = "role_missing"
 
 _TRADE_REQUIRED: Final[tuple[str, ...]] = (
     "shares",
@@ -112,11 +135,16 @@ _PANEL_REQUIRED: Final[tuple[str, ...]] = (
 
 
 def _resolve_regime(regime: FeeRegime | str) -> FeeRegime:
-    if isinstance(regime, FeeRegime):
-        return regime
     if isinstance(regime, str):
-        return regime_by_id(regime)
-    raise TypeError(f"regime must be a FeeRegime or a regime id string, got {type(regime)!r}")
+        regime = regime_by_id(regime)
+    if not isinstance(regime, FeeRegime):
+        raise TypeError(f"regime must be a FeeRegime or a regime id string, got {type(regime)!r}")
+    if regime.kind == "maker_rebate":
+        raise ValueError(
+            "maker_rebate is a role-conditional rebate ledger, not a taker fee "
+            "regime; it is out of scope for this re-score"
+        )
+    return regime
 
 
 def _optional_float(value: Any) -> float | None:
@@ -181,6 +209,20 @@ def _fee_or_none(
         return None, True
 
 
+def _fee_for_leg(
+    shares: float | None, price: float | None, rate: float | None
+) -> tuple[float | None, bool]:
+    """One leg's fee; a zero-rate regime pays zero without needing a price."""
+
+    if rate == 0.0:
+        return 0.0, False
+    return _fee_or_none(shares, price, rate)
+
+
+def _is_taker(role: Any) -> bool:
+    return isinstance(role, str) and role.strip().lower() == ROLE_TAKER
+
+
 # ---------------------------------------------------------------------------
 # Trades
 # ---------------------------------------------------------------------------
@@ -237,6 +279,11 @@ def rescore_trades(
     )
     cost_values = trades["entry_cost_usd"].to_list()
     net_values = trades["net_pnl_excl_fees_usd"].to_list()
+    gross_values = (
+        trades["gross_pnl_usd"].to_list()
+        if "gross_pnl_usd" in trades.columns
+        else [None] * trades.height
+    )
     exit_kind_values = trades["exit_kind"].to_list()
     wallet_leg_values = trades["wallet_leg_gross_usd"].to_list()
 
@@ -246,6 +293,7 @@ def rescore_trades(
     exit_fees: list[float | None] = []
     fees: list[float | None] = []
     nets: list[float | None] = []
+    slippages: list[float | None] = []
     entry_bps: list[float | None] = []
     exit_bps: list[float | None] = []
     statuses: list[str] = []
@@ -266,7 +314,7 @@ def rescore_trades(
         regime_ids.append(resolved.id)
         rates.append(rate)
 
-        entry_fee, entry_invalid = _fee_or_none(shares, price, rate)
+        entry_fee, entry_invalid = _fee_for_leg(shares, price, rate)
 
         exit_fee: float | None = None
         exit_invalid = False
@@ -281,7 +329,7 @@ def rescore_trades(
             sell_fee: float | None = 0.0
             if sold is not None and sold > 0.0:
                 exit_price = _derive_exit_price(price, wallet_leg_values[index], sold)
-                sell_fee, exit_invalid = _fee_or_none(sold, exit_price, rate)
+                sell_fee, exit_invalid = _fee_for_leg(sold, exit_price, rate)
                 if sell_fee is None and not exit_invalid:
                     exit_unpriced = True
             settle_fee: float | None = 0.0
@@ -295,6 +343,15 @@ def rescore_trades(
                 exit_fee = None
             else:
                 exit_fee = sell_fee + settle_fee
+
+        if rate == 0.0 and settlement_fee_rate == 0.0:
+            # A zero-rate regime is fee-free by definition: the fee never needs
+            # a price, so a stored net is never nulled by an unpriceable leg.
+            entry_fee = 0.0
+            exit_fee = 0.0
+            entry_invalid = False
+            exit_invalid = False
+            exit_unpriced = False
 
         if entry_fee is None and exit_fee is None:
             status = STATUS_BOTH_UNPRICED if exit_kind != "unresolved" else (
@@ -320,6 +377,9 @@ def rescore_trades(
             if total_fee is None or net_values[index] is None
             else float(net_values[index]) - total_fee
         )
+        gross = _optional_float(gross_values[index])
+        net_excl = _optional_float(net_values[index])
+        slippage = None if gross is None or net_excl is None else gross - net_excl
 
         entry_notional = None if shares is None or price is None else shares * price
         entry_bps_value = (
@@ -345,21 +405,71 @@ def rescore_trades(
         exit_fees.append(exit_fee)
         fees.append(total_fee)
         nets.append(net)
+        slippages.append(slippage)
         entry_bps.append(entry_bps_value)
         exit_bps.append(exit_bps_value)
         statuses.append(status)
 
-    return trades.with_columns(
+    rescored = trades.with_columns(
         pl.Series("regime", regime_ids, dtype=pl.String),
         pl.Series("fee_rate", rates, dtype=pl.Float64),
         pl.Series("fee_entry_usd", entry_fees, dtype=pl.Float64),
         pl.Series("fee_exit_usd", exit_fees, dtype=pl.Float64),
         pl.Series("fees_usd", fees, dtype=pl.Float64),
+        pl.Series("slippage_cost_usd", slippages, dtype=pl.Float64),
         pl.Series("net_pnl_after_fees_usd", nets, dtype=pl.Float64),
         pl.Series("fee_bps_entry", entry_bps, dtype=pl.Float64),
         pl.Series("fee_bps_exit", exit_bps, dtype=pl.Float64),
         pl.Series("fee_status", statuses, dtype=pl.String),
     )
+    _check_net_identity(rescored)
+    return rescored
+
+
+#: Absolute tolerance for the published identities, in USD (1e-6 dollars).
+IDENTITY_TOLERANCE_USD: Final[float] = 1e-6
+
+
+def _check_net_identity(rescored: pl.DataFrame) -> None:
+    """Refuse a frame whose priced rows break ``gross - slippage - fees = net``.
+
+    The after-fee identity is exact by construction (the net is that
+    subtraction); the gross identity is checked to the stored precision because
+    ``slippage_cost_usd`` is derived from it.
+    """
+
+    children = {
+        name: rescored[name].to_list()
+        for name in (
+            "gross_pnl_usd",
+            "slippage_cost_usd",
+            "net_pnl_excl_fees_usd",
+            "fees_usd",
+            "net_pnl_after_fees_usd",
+        )
+        if name in rescored.columns
+    }
+    required = (
+        "gross_pnl_usd",
+        "slippage_cost_usd",
+        "net_pnl_excl_fees_usd",
+        "fees_usd",
+        "net_pnl_after_fees_usd",
+    )
+    if any(name not in children for name in required):
+        return
+    for row in range(rescored.height):
+        gross = _optional_float(children["gross_pnl_usd"][row])
+        slippage = _optional_float(children["slippage_cost_usd"][row])
+        net_excl = _optional_float(children["net_pnl_excl_fees_usd"][row])
+        fee = _optional_float(children["fees_usd"][row])
+        net_after = _optional_float(children["net_pnl_after_fees_usd"][row])
+        if None not in (gross, slippage, net_excl):
+            if abs((gross - slippage) - net_excl) > IDENTITY_TOLERANCE_USD:
+                raise ValueError(f"gross - slippage != net_excl at row {row}")
+        if None not in (net_excl, fee, net_after):
+            if abs((net_excl - fee) - net_after) > IDENTITY_TOLERANCE_USD:
+                raise ValueError(f"net_excl - fees != net_after at row {row}")
 
 
 def _derive_exit_price(
@@ -367,18 +477,20 @@ def _derive_exit_price(
 ) -> float | None:
     """Exit token price implied by the wallet-sell leg, or ``None``.
 
-    ``wallet_leg_gross_usd`` is the followed wallet's proceeds on the sold
-    shares, so the traded token's exit print is
-    ``entry_price + proceeds / shares_sold``.  The implied price must be a
-    probability; anything else is left unpriced rather than clamped.
+    ``wallet_leg_gross_usd`` is the copy's wallet-sell leg **PnL** -- gross PnL
+    minus the settlement leg, per ``copy_trade_entry_attribution.py`` -- not the
+    followed wallet's proceeds.  The traded token's exit print is therefore
+    ``entry_price + pnl / shares_sold``; using the entry price plus proceeds
+    would double-count the entry.  The implied price must be a probability;
+    anything else is left unpriced rather than clamped.
     """
 
     if entry_price is None or shares_sold <= 0.0:
         return None
-    proceeds = _optional_float(wallet_leg_gross_usd)
-    if proceeds is None:
+    pnl = _optional_float(wallet_leg_gross_usd)
+    if pnl is None:
         return None
-    price = entry_price + proceeds / shares_sold
+    price = entry_price + pnl / shares_sold
     if not 0.0 < price <= 1.0:
         return None
     return price
@@ -401,6 +513,10 @@ def rescore_panel(
     ``fee_status``, ``net_markout_bp_<h>`` and the labelled round-trip upper
     bound ``net_markout_roundtrip_bp_<h>`` for each horizon.  A null markout
     stays null.
+
+    The venue charges takers only: a ``role = "maker"`` fill pays zero, is
+    labelled ``maker_exempt`` and keeps its raw markout.  A zero-rate regime
+    likewise pays zero without needing a usable price.
     """
 
     _require_columns(panel, _PANEL_REQUIRED, "panel")
@@ -409,6 +525,7 @@ def rescore_panel(
 
     shares_values = panel["shares"].to_list()
     price_values = panel["exec_price"].to_list()
+    role_values = panel["role"].to_list()
     if historical:
         ts_values = panel["timestamp"].to_list() if "timestamp" in panel.columns else [None] * panel.height
         league_values = panel["league"].to_list() if "league" in panel.columns else [None] * panel.height
@@ -439,21 +556,40 @@ def rescore_panel(
         )
         shares = _optional_float(shares_values[index])
         price = _optional_float(price_values[index])
-        fee, invalid = _fee_or_none(shares, price, rate)
-        try:
-            bps = taker_fee_bps(price, rate)
-        except ValueError:
-            bps = None
-        if price is None:
-            status = "price_missing"
-        elif rate is None:
-            status = "rate_unpriced"
-        elif invalid or bps is None:
-            status = "price_invalid"
-        elif shares is None:
-            status = "shares_missing"
-        else:
+        role = role_values[index]
+        if role is not None and not isinstance(role, str):
+            role = str(role)
+        if role is None or not str(role).strip():
+            fee: float | None = None
+            bps: float | None = None
+            invalid = False
+            status = STATUS_ROLE_MISSING
+        elif not _is_taker(role):
+            fee = 0.0
+            bps = 0.0
+            invalid = False
+            status = STATUS_MAKER_EXEMPT
+        elif rate == 0.0:
+            fee = 0.0
+            bps = 0.0
+            invalid = False
             status = STATUS_PRICED
+        else:
+            fee, invalid = _fee_or_none(shares, price, rate)
+            try:
+                bps = taker_fee_bps(price, rate)
+            except ValueError:
+                bps = None
+            if price is None:
+                status = "price_missing"
+            elif rate is None:
+                status = "rate_unpriced"
+            elif invalid or bps is None:
+                status = "price_invalid"
+            elif shares is None:
+                status = "shares_missing"
+            else:
+                status = STATUS_PRICED
         regime_ids.append(resolved.id)
         rates.append(rate)
         fees.append(fee)
@@ -514,8 +650,18 @@ def aggregate_trades(
 
     Sums are computed with :func:`math.fsum` over the rows of the group, so
     the aggregate is the stable sum of the row values rather than a mean of
-    means.  Ratio denominators use only rows whose fee is present, so a null
-    fee never silently enters a net figure.
+    means.
+
+    The five money columns -- ``gross_pnl_usd``, ``slippage_cost_usd``,
+    ``net_pnl_excl_fees_usd``, ``fees_usd`` and ``net_pnl_after_fees_usd`` --
+    are summed over the same *priced* row set, the rows where gross, slippage,
+    fee and net are all present, so one table row satisfies
+    ``gross - slippage - fees = net`` (``net_basis``).  The full-population
+    gross and net-excl sums are published separately as
+    ``gross_pnl_all_rows_usd`` and ``net_pnl_excl_all_rows_usd`` so a null-fee
+    row stays visible instead of silently entering a net figure; a fee charged
+    to a row with no stored net is published as ``fees_without_net_usd`` rather
+    than folded into the identity.
     """
 
     _require_columns(
@@ -528,6 +674,7 @@ def aggregate_trades(
     fees = rescored["fees_usd"].to_list()
     nets = rescored["net_pnl_after_fees_usd"].to_list()
     grosses = rescored["gross_pnl_usd"].to_list()
+    net_excls = rescored["net_pnl_excl_fees_usd"].to_list()
     notionals = rescored["entry_cost_usd"].to_list()
     regimes = rescored["regime"].to_list()
 
@@ -539,43 +686,74 @@ def aggregate_trades(
         key = _group_key(group_values, index)
         bucket = buckets.setdefault(
             key,
-            {"gross": [], "fees": [], "net": [], "notional": [], "net_priced": []},
+            {
+                "gross": [],
+                "slippage": [],
+                "net_excl": [],
+                "fees": [],
+                "net": [],
+                "notional": [],
+                "gross_all": [],
+                "net_excl_all": [],
+                "fees_void": [],
+            },
         )
-        counts.setdefault(key, [0, 0, 0])
+        counts.setdefault(key, [0, 0, 0, 0])
         badges.setdefault(key, set()).add(str(regimes[index]))
 
         counts[key][0] += 1
         gross = _optional_float(grosses[index])
+        net_excl = _optional_float(net_excls[index])
         if gross is not None:
-            bucket["gross"].append(gross)
+            bucket["gross_all"].append(gross)
+        if net_excl is not None:
+            bucket["net_excl_all"].append(net_excl)
         fee = _optional_float(fees[index])
         if fee is None:
             counts[key][2] += 1
         else:
             counts[key][1] += 1
-            bucket["fees"].append(fee)
-            notional = _optional_float(notionals[index])
-            if notional is not None:
-                bucket["notional"].append(abs(notional))
-            net = _optional_float(nets[index])
-            if net is not None:
-                bucket["net_priced"].append(net)
+        net = _optional_float(nets[index])
+        if fee is None or net is None or gross is None or net_excl is None:
+            if fee is not None:
+                bucket["fees_void"].append(fee)
+            continue
+        # The priced row set: every money column is present, so the published
+        # identity holds on this row of the aggregate.
+        counts[key][3] += 1
+        bucket["gross"].append(gross)
+        bucket["slippage"].append(gross - net_excl)
+        bucket["net_excl"].append(net_excl)
+        bucket["fees"].append(fee)
+        bucket["net"].append(net)
+        notional = _optional_float(notionals[index])
+        if notional is not None:
+            bucket["notional"].append(abs(notional))
 
     rows: list[dict[str, Any]] = []
     for key, bucket in buckets.items():
         fees_sum = math.fsum(bucket["fees"])
         notional_sum = math.fsum(bucket["notional"])
-        net_sum = math.fsum(bucket["net_priced"])
+        net_sum = math.fsum(bucket["net"])
         gross_sum = math.fsum(bucket["gross"])
+        slippage_sum = math.fsum(bucket["slippage"])
+        net_excl_sum = math.fsum(bucket["net_excl"])
         row: dict[str, Any] = dict(zip(group_cols, key))
         row.update(
             {
                 "n_trades": counts[key][0],
                 "n_fees_present": counts[key][1],
                 "n_fees_null": counts[key][2],
+                "n_money_priced": counts[key][3],
                 "gross_pnl_usd": gross_sum,
+                "slippage_cost_usd": slippage_sum,
+                "net_pnl_excl_fees_usd": net_excl_sum,
                 "fees_usd": fees_sum,
                 "net_pnl_after_fees_usd": net_sum,
+                "net_basis": NET_BASIS,
+                "gross_pnl_all_rows_usd": math.fsum(bucket["gross_all"]),
+                "net_pnl_excl_all_rows_usd": math.fsum(bucket["net_excl_all"]),
+                "fees_without_net_usd": math.fsum(bucket["fees_void"]),
                 "fee_bps_of_notional": (
                     None if notional_sum <= 0.0 else 10_000.0 * fees_sum / notional_sum
                 ),

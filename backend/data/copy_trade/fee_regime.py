@@ -22,6 +22,7 @@ with zero.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Final, Literal
@@ -29,16 +30,20 @@ from typing import Final, Literal
 __all__ = [
     "HISTORICAL_FEE_ALL_SPORTS_3PCT_UTC",
     "HISTORICAL_FEE_ALL_SPORTS_5PCT_UTC",
+    "HISTORICAL_FEE_EXCEPTION_UTC",
     "HISTORICAL_FEE_SERIE_A_UTC",
     "HISTORICAL_MAKER_REBATE_AFTER",
     "HISTORICAL_MAKER_REBATE_BEFORE",
     "HISTORICAL_MAKER_REBATE_BOUNDARY_UTC",
     "MAKER_REBATE_TIERS",
+    "NCAAB_LEAGUE_CODES",
     "REGIMES",
+    "SERIE_A_LEAGUE_CODES",
     "FeeRegime",
     "RegimeKind",
     "historical_regime",
     "historical_sports_rate",
+    "league_category",
     "maker_rebate_share",
     "maker_rebate_usd",
     "regime_by_id",
@@ -49,11 +54,13 @@ __all__ = [
 RegimeKind = Literal["gross", "constant", "historical", "maker_rebate"]
 
 #: Polymarket fee-schedule boundaries, all UTC.
-#: Serie A is charged from 2026-02-18, every sport from 2026-03-30, and every
-#: sport moves to the 5% rate from 2026-07-10.
-HISTORICAL_FEE_SERIE_A_UTC: Final[datetime] = datetime(
+#: Serie A and NCAAB are charged from 2026-02-18, every sport from 2026-03-30,
+#: and every sport moves to the 5% rate from 2026-07-10.
+HISTORICAL_FEE_EXCEPTION_UTC: Final[datetime] = datetime(
     2026, 2, 18, tzinfo=timezone.utc
 )
+#: Backwards-compatible alias: the 2026-02-18 boundary also opens NCAAB.
+HISTORICAL_FEE_SERIE_A_UTC: Final[datetime] = HISTORICAL_FEE_EXCEPTION_UTC
 HISTORICAL_FEE_ALL_SPORTS_3PCT_UTC: Final[datetime] = datetime(
     2026, 3, 30, tzinfo=timezone.utc
 )
@@ -71,6 +78,14 @@ HISTORICAL_MAKER_REBATE_AFTER: Final[float] = 0.15
 
 #: Current published maker rebate tiers, for forward-looking scenarios.
 MAKER_REBATE_TIERS: Final[tuple[float, ...]] = (0.03, 0.07, 0.10, 0.15)
+
+#: The attribution and panel artifacts store the tape's ``league`` code, not a
+#: display name.  These are the literal codes that name the two categories
+#: charged from 2026-02-18 (``docs/COPY_TRADE_FEE_REGIME_PREREGISTRATION_2026-
+#: 12-09.md`` §4).  Matching is on the normalised code -- case- and
+#: punctuation-insensitive -- so ``ita1``, ``seriea`` and ``Serie A`` all hit.
+SERIE_A_LEAGUE_CODES: Final[tuple[str, ...]] = ("ita1", "serie a", "seriea")
+NCAAB_LEAGUE_CODES: Final[tuple[str, ...]] = ("ncaab", "ncaa b", "ncaab mens")
 
 FEE_FORMULA: Final[str] = "fee = C * rate * p * (1 - p), taker only"
 _FEES_SOURCE: Final[str] = "polymarket:trading/fees"
@@ -246,25 +261,46 @@ def historical_sports_rate(
 ) -> float | None:
     """Polymarket taker rate in force for ``league`` at ``ts_utc``.
 
-    ``0.0`` before the fee era; ``0.03`` for Serie A from 2026-02-18 and for
-    every sport from 2026-03-30; ``0.05`` for every sport from 2026-07-10.
-    ``league`` is matched case-insensitively against ``serie a``; an unknown or
-    missing league follows the all-sports schedule.
+    ``0.0`` before the fee era; ``0.03`` for Serie A and NCAAB from 2026-02-18
+    and for every sport from 2026-03-30; ``0.05`` for every sport from
+    2026-07-10.  ``league`` is the artifact's tape code, resolved by
+    :func:`league_category` (``ita1`` / ``seriea`` for Serie A, ``ncaab`` for
+    NCAAB); an unknown or missing league follows the all-sports schedule.
     """
     ts = _coerce_ts(ts_utc)
     if ts is None:
         return None
     if ts >= HISTORICAL_FEE_ALL_SPORTS_5PCT_UTC:
         return 0.05
-    if _is_serie_a(league) and ts >= HISTORICAL_FEE_SERIE_A_UTC:
-        return 0.03
     if ts >= HISTORICAL_FEE_ALL_SPORTS_3PCT_UTC:
+        return 0.03
+    if league_category(league) is not None and ts >= HISTORICAL_FEE_EXCEPTION_UTC:
         return 0.03
     return 0.0
 
 
-def _is_serie_a(league: str | None) -> bool:
-    return isinstance(league, str) and "serie a" in league.lower()
+def _normalise_league(league: str) -> str:
+    """Lower-case and collapse every non-alphanumeric run to one space."""
+
+    return re.sub(r"[^a-z0-9]+", " ", league.strip().lower()).strip()
+
+
+def league_category(league: str | None) -> str | None:
+    """``"serie_a"``, ``"ncaab"`` or ``None`` for a stored league code.
+
+    The artifacts carry the tape code (``epl``, ``lal``, ``bun``, ``fl1``), so a
+    display name alone is not enough: the literal codes of the two 2026-02-18
+    exceptions are matched after normalisation.
+    """
+
+    if not isinstance(league, str) or not league.strip():
+        return None
+    normalised = _normalise_league(league)
+    if normalised in SERIE_A_LEAGUE_CODES:
+        return "serie_a"
+    if normalised in NCAAB_LEAGUE_CODES:
+        return "ncaab"
+    return None
 
 
 def historical_regime(ts_utc: datetime | int | None, league: str | None) -> FeeRegime:

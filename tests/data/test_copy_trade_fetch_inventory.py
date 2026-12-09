@@ -1436,3 +1436,18 @@ def test_request_penalises_on_429_and_returns_once_on_success():
     assert payload == {"data": [], "pagination": {"next_cursor": None}}
     assert calls["n"] == 2
     assert limiter._interval > widened
+
+
+def test_429_on_a_snapshot_date_is_not_a_skip(tmp_path):
+    """Throttling must never be recorded as a refused date; it is retried."""
+
+    activity, snapshots = _fixture()
+    slow = SCRIPT.TransportError(429, "slow down", retry_after=0.01)
+    # Every attempt for D1 is a 429: the wallet must be retried, not skipped.
+    api = FakeAPI(activity, snapshots, errors={("snapshot", W1, D1, None): [slow] * 12})
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}"), api) == 1
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["requests"].get("skipped_dates", []) == []
+    assert W1 in manifest["requests"]["failed"]

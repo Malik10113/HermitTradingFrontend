@@ -18,7 +18,7 @@ import math
 from dataclasses import dataclass
 from datetime import date as _calendar_date
 from datetime import datetime, time, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Collection, Mapping, Sequence
 
 import polars as pl
 
@@ -363,13 +363,17 @@ def _index_order(value: Any) -> int:
 
 def _token_reference(
     token_map: pl.DataFrame | Sequence[Mapping[str, Any]] | Mapping[Any, Any],
+    *,
+    assets: Collection[str] | None = None,
 ) -> dict[tuple[str, str], tuple[str, int | None]]:
     """``(condition_id, YES|NO)`` -> ``(token_id, outcome_index)``.
 
     A condition can appear under more than one token module on the endpoint, so
-    rows are ordered deterministically and the first token id wins.  The
-    ``(condition, outcome)`` and ``(condition, outcome_index)`` keys both resolve
-    to the same token, and ``YES``/``NO`` are compared case-insensitively.
+    rows are ordered deterministically.  ``assets`` (the token ids a snapshot
+    actually holds) breaks a tie in favour of the module the wallet holds;
+    otherwise the lowest token id wins.  The ``(condition, outcome)`` and
+    ``(condition, outcome_index)`` keys both resolve to the same token, and
+    ``YES``/``NO`` are compared case-insensitively.
     """
 
     rows: Sequence[Mapping[str, Any]]
@@ -411,7 +415,8 @@ def _token_reference(
             _text(row.get("token_id")),
         ),
     )
-    reference: dict[tuple[str, str], tuple[str, int | None]] = {}
+    preferred = {str(value) for value in (assets or ())}
+    candidates: dict[tuple[str, str], list[tuple[str, int | None]]] = {}
     for row in ordered:
         condition = _text(row.get("condition_id")).strip().lower()
         token_id = _text(row.get("token_id")).strip()
@@ -423,12 +428,19 @@ def _token_reference(
             index = None if outcome_index is None else int(outcome_index)
         except (TypeError, ValueError):
             index = None
+        keys = []
         outcome = _text(row.get("outcome")).strip().upper()
         if outcome:
-            reference.setdefault((condition, outcome), (token_id, index))
+            keys.append((condition, outcome))
         if index in (0, 1):
-            symbol = "YES" if index == 0 else "NO"
-            reference.setdefault((condition, symbol), (token_id, index))
+            keys.append((condition, "YES" if index == 0 else "NO"))
+        for key in keys:
+            candidates.setdefault(key, []).append((token_id, index))
+
+    reference: dict[tuple[str, str], tuple[str, int | None]] = {}
+    for key, options in candidates.items():
+        held = [option for option in options if option[0] in preferred]
+        reference[key] = held[0] if held else options[0]
     return reference
 
 
@@ -462,6 +474,7 @@ def tape_trades_frame(
     *,
     wallets: Sequence[str],
     token_map: pl.DataFrame | Sequence[Mapping[str, Any]],
+    assets: Collection[str] | None = None,
 ) -> tuple[pl.DataFrame, dict[str, Any]]:
     """Turn tape fills into canonical ``ACTIVITY_COLUMNS`` ``TRADE`` rows.
 
@@ -481,7 +494,7 @@ def tape_trades_frame(
     """
 
     wallet_list = tuple(dict.fromkeys(str(wallet) for wallet in wallets))
-    reference = _token_reference(token_map)
+    reference = _token_reference(token_map, assets=assets)
 
     records: list[dict[str, Any]] = []
     unmapped_rows = 0

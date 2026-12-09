@@ -14,6 +14,7 @@ import math
 import polars as pl
 import pytest
 
+from backend.data.copy_trade import onchain
 from backend.data.copy_trade.onchain import (
     ACTIVITY_COLUMNS,
     LEDGER_COLUMNS,
@@ -716,3 +717,22 @@ def test_tape_trades_missing_column_is_named() -> None:
 
     with pytest.raises(ValueError, match="signed_tokens"):
         tape_trades_frame(tape, wallets=[WALLET], token_map=token_map_frame())
+
+
+def test_token_reference_prefers_the_held_module():
+    """Two modules can list the same (condition, outcome); the held asset wins."""
+
+    token_map = pl.DataFrame(
+        {
+            "condition_id": ["0xabc", "0xabc", "0xabc", "0xabc"],
+            "token_id": ["111", "222", "111", "222"],
+            "outcome_index": [0, 0, 1, 1],
+            "outcome": ["Yes", "Yes", "No", "No"],
+            "neg_risk": [False, False, False, False],
+        }
+    )
+    plain = onchain._token_reference(token_map)
+    assert plain[("0xabc", "YES")][0] == "111"
+    preferred = onchain._token_reference(token_map, assets={"222"})
+    assert preferred[("0xabc", "YES")][0] == "222"
+    assert preferred[("0xabc", "NO")][0] == "222"

@@ -402,8 +402,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 f"token map {token_map_path} is missing column(s): "
                 + ", ".join(missing)
             )
+        # The token endpoint lists more than one module per condition. Prefer the
+        # token id the wallet actually holds, so a trade is attributed to the
+        # module the snapshot reconciles against.
+        held = set()
+        if snapshots.height and "asset" in snapshots.columns:
+            held = {str(value) for value in snapshots["asset"].drop_nulls().to_list()}
         tape_frame, tape_report = tape_trades_frame(
-            tape, wallets=wallets, token_map=token_map
+            tape, wallets=wallets, token_map=token_map, assets=held
         )
         activity = pl.concat(
             [activity.select(ACTIVITY_COLUMNS), tape_frame.select(ACTIVITY_COLUMNS)],

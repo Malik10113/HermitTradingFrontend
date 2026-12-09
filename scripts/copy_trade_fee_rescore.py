@@ -116,7 +116,10 @@ LIMITATIONS: tuple[str, ...] = (
     "Trade-table money columns are summed over the price-valid rows, the rows "
     "whose stored entry and exit prices and share counts can be priced under "
     "every regime, so gross and net-excl are identical across regimes and "
-    "gross - slippage - fees = net to the stored precision. The all-rows "
+    "gross - slippage - fees = net to the stored precision except on a row "
+    "whose stored slippage is authoritative (the stored value is kept, the "
+    "disagreement with gross - net-excl is counted, and no value is "
+    "overwritten). The all-rows "
     "gross and net-excl sums, the fee charged to a row with no stored net and "
     "the total fee charged are shown in their own columns so a null-fee row "
     "stays visible.",
@@ -206,6 +209,9 @@ def build_artifact(
     panel_statuses: dict[str, dict[str, int]] = {}
     slippage_sources: dict[str, dict[str, int]] = {}
     trades_identity_mismatch_count: dict[str, int] = {}
+    trades_identity_membership_mismatch_count: dict[str, int] = {}
+    trades_identity_arithmetic_mismatch_count: dict[str, int] = {}
+    trades_stored_slippage_mismatch_count: dict[str, int] = {}
     trades_identity_max_abs_delta_usd: dict[str, float] = {}
     for regime in regimes:
         rescored_trades = fee_rescore.rescore_trades(
@@ -213,8 +219,20 @@ def build_artifact(
         )
         trades_aggregated = fee_rescore.aggregate_trades(rescored_trades)
         trades_aggregates[regime] = trades_aggregated.to_dicts()
-        identity = fee_rescore.trade_identity_summary(trades_aggregated)
+        # Fail closed here, before any write: ``assert_trade_identity`` is the
+        # single gate and its summary is the same one published below, so the
+        # check and the artifact counts cannot drift.
+        identity = fee_rescore.assert_trade_identity(trades_aggregated, regime=regime)
         trades_identity_mismatch_count[regime] = int(identity["mismatch_count"])
+        trades_identity_membership_mismatch_count[regime] = int(
+            identity["membership_mismatch_count"]
+        )
+        trades_identity_arithmetic_mismatch_count[regime] = int(
+            identity["arithmetic_mismatch_count"]
+        )
+        trades_stored_slippage_mismatch_count[regime] = int(
+            identity["stored_slippage_mismatch_count"]
+        )
         trades_identity_max_abs_delta_usd[regime] = float(
             identity["max_abs_delta_usd"]
         )
@@ -244,24 +262,6 @@ def build_artifact(
 
     trades_digest = _sha256_file(trades_path)
     panel_digest = _sha256_file(panel_path)
-    mismatched = {
-        regime: count
-        for regime, count in trades_identity_mismatch_count.items()
-        if count > 0
-    }
-    if mismatched:
-        detail = ", ".join(f"{regime}={count}" for regime, count in mismatched.items())
-        raise ValueError(
-            "trade identity mismatch: "
-            f"{detail} group(s) where gross - slippage - fees != net "
-            f"(tolerance {fee_rescore.IDENTITY_TOLERANCE_USD:g} USD; "
-            "max abs delta per regime "
-            + ", ".join(
-                f"{regime}={trades_identity_max_abs_delta_usd[regime]:g}"
-                for regime in mismatched
-            )
-            + ")"
-        )
     output = output_path if output_path is not None else DEFAULT_OUTPUT
     note = note_path if note_path is not None else DEFAULT_NOTE
     return {
@@ -305,6 +305,13 @@ def build_artifact(
         },
         "trades": trades_aggregates,
         "trades_identity_mismatch_count": trades_identity_mismatch_count,
+        "trades_identity_membership_mismatch_count": (
+            trades_identity_membership_mismatch_count
+        ),
+        "trades_identity_arithmetic_mismatch_count": (
+            trades_identity_arithmetic_mismatch_count
+        ),
+        "trades_stored_slippage_mismatch_count": trades_stored_slippage_mismatch_count,
         "trades_identity_max_abs_delta_usd": trades_identity_max_abs_delta_usd,
         "trades_identity_tolerance_usd": float(fee_rescore.IDENTITY_TOLERANCE_USD),
         "panel": panel_aggregates,
@@ -377,7 +384,10 @@ def render_note(artifact: dict[str, Any]) -> str:
         "regime badge. The priced money columns (gross, slippage, net-excl, "
         "fees, net-after) use the price-valid rows, the common row set under "
         "every regime, so gross and net-excl are comparable across regimes and "
-        "gross - slippage - fees = net on every line. A fee charged to a row "
+        "gross - slippage - fees = net on every line unless that line's stored "
+        "slippage is authoritative, in which case the stored value is kept and "
+        "the disagreement is counted in its own section rather than "
+        "overwritten. A fee charged to a row "
         "with no stored net is shown in its own column; the all-rows gross and "
         "net-excl sums keep the excluded rows visible. A null fee is counted "
         "and excluded from net, never treated as zero.",
@@ -422,6 +432,11 @@ def render_note(artifact: dict[str, Any]) -> str:
             f"{status} {count:,}" for status, count in sorted(counts.items())
         )
         lines.append(f"- slippage source `{regime}`: {rendered if rendered else 'no rows'}")
+    for regime, count in artifact.get("trades_stored_slippage_mismatch_count", {}).items():
+        lines.append(
+            f"- stored slippage kept over gross - net-excl `{regime}`: {count:,} "
+            "row(s)"
+        )
     lines += [
         "",
         "## Limits",

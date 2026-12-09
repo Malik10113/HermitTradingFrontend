@@ -53,12 +53,17 @@ EVENT_INPUT_COLUMNS: tuple[str, ...] = (
     "cost_usd",
 )
 
-#: Signal columns this module consumes; ``signal_row`` is the row identity.
+#: Signal columns this module consumes; ``signal_row`` is the row identity and
+#: the economic tuple identifies the signal's own fill in the tape.
 SIGNAL_INPUT_COLUMNS: tuple[str, ...] = (
     "signal_row",
     "wallet",
     "condition_id",
     "timestamp",
+    "token_symbol",
+    "price",
+    "shares",
+    "cost_usd",
 )
 
 #: Frozen column order of :func:`roll_up`'s result.
@@ -335,6 +340,7 @@ def _zero_row(
     timestamp: int | None,
     match_key: str | None,
     leg: str | None,
+    tied_events: int = 0,
 ) -> tuple[object, ...]:
     """One output row that claims no hedge and applied no event."""
 
@@ -352,7 +358,107 @@ def _zero_row(
         0.0,
         0.0,
         0,
-        0,
+        int(tied_events),
+    )
+
+
+def _own_fill_matches(
+    signal: tuple[object, ...],
+    event: tuple[object, ...],
+) -> bool:
+    """True when ``event`` is the signal's own decision fill.
+
+    ``signal`` is ``(condition_id, token_symbol, price, shares, cost_usd)`` and
+    ``event`` is ``(condition_id, token_symbol, side, price, shares, cost_usd)``.
+    Floats are compared with a tolerance because the panel and the tape carry
+    the same economic fill through separate numeric columns; a null on either
+    side is never a match.
+    """
+
+    condition_id, token_symbol, price, shares, cost_usd = signal
+    e_condition, e_token, e_side, e_price, e_shares, e_cost = event
+    if e_side != "BUY" or e_condition != condition_id or e_token != token_symbol:
+        return False
+    pairs = ((price, e_price), (shares, e_shares), (cost_usd, e_cost))
+    if any(left is None or right is None for left, right in pairs):
+        return False
+    return all(
+        math.isclose(float(left), float(right), rel_tol=1e-9, abs_tol=1e-12)
+        for left, right in pairs
+    )
+
+
+def _tolerance_removals(
+    signals: pl.DataFrame,
+    ordered_events: pl.DataFrame,
+) -> pl.DataFrame:
+    """Find, per signal without an exact own-fill key, one tolerant match.
+
+    The exact-key pass is a polars join; only signals that miss it need a
+    Python comparison, so the tolerant scan stays bounded by the genuinely
+    ambiguous rows.  At most one event is removed per signal, and a signal with
+    no matching own fill removes nothing.
+    """
+
+    empty = pl.DataFrame(
+        schema={"signal_row": pl.Int64, "tolerance_removal": pl.Int64}
+    )
+    candidates_source = signals.filter(
+        pl.col("match_key").is_not_null()
+        & pl.col("wallet_key").is_not_null()
+        & pl.col("timestamp").is_not_null()
+        & (pl.col("tie_base").fill_null(0) > 0)
+    )
+    fallback = candidates_source.join(
+        signals.filter(pl.col("own_removal") == 1).select("signal_row"),
+        on="signal_row",
+        how="anti",
+    )
+    if fallback.height == 0:
+        return empty
+
+    groups = fallback.select(
+        pl.col("wallet_key").alias("wallet"), "match_key", "timestamp"
+    ).unique()
+    candidate_events = ordered_events.join(
+        groups, on=["wallet", "match_key", "timestamp"], how="semi"
+    )
+    candidates: dict[tuple[object, object, object], list[tuple[object, ...]]] = {}
+    for row in candidate_events.select(
+        "wallet",
+        "match_key",
+        "timestamp",
+        "condition_id",
+        "token_symbol",
+        "side",
+        "price",
+        "shares",
+        "cost_usd",
+    ).iter_rows():
+        candidates.setdefault((row[0], row[1], row[2]), []).append(row[3:])
+
+    removals: list[int] = []
+    for row in fallback.select(
+        "signal_row",
+        "wallet_key",
+        "match_key",
+        "timestamp",
+        "condition_id",
+        "token_symbol",
+        "price",
+        "shares",
+        "cost_usd",
+    ).iter_rows():
+        signal_row = row[0]
+        own = row[4:]
+        group = (row[1], row[2], row[3])
+        if any(_own_fill_matches(own, event) for event in candidates.get(group, ())):
+            removals.append(signal_row)
+    if not removals:
+        return empty
+    return pl.DataFrame(
+        {"signal_row": removals, "tolerance_removal": [1] * len(removals)},
+        schema={"signal_row": pl.Int64, "tolerance_removal": pl.Int64},
     )
 
 
@@ -371,8 +477,9 @@ def roll_up(
     Events are replayed per ``(wallet, match_key)`` through one
     :class:`InventoryBook` per condition in ``(timestamp, log_index,
     tx_fingerprint)`` order.  A signal sees exactly the events with
-    ``timestamp < signal.timestamp``: an event in the same second is counted in
-    ``tied_events`` and never applied.
+    ``timestamp < signal.timestamp``.  An event in the same second is a tie and
+    is never applied -- except the signal's own decision fill, which is
+    identified by its economic tuple and removed from ``tied_events`` once.
     """
 
     _require_columns(signals, SIGNAL_INPUT_COLUMNS, "signals")
@@ -388,29 +495,35 @@ def roll_up(
         pl.col("wallet").cast(pl.Utf8).alias("wallet"),
         pl.col("condition_id").cast(pl.Utf8).alias("condition_id"),
         pl.col("timestamp").cast(pl.Int64, strict=False).alias("timestamp"),
-    )
+        pl.col("token_symbol").cast(pl.Utf8).alias("token_symbol"),
+        pl.col("price").cast(pl.Float64, strict=False).alias("price"),
+        pl.col("shares").cast(pl.Float64, strict=False).alias("shares"),
+        pl.col("cost_usd").cast(pl.Float64, strict=False).alias("cost_usd"),
+    ).with_columns(pl.col("wallet").str.to_lowercase().alias("wallet_key"))
     if typed_signals["signal_row"].n_unique() != typed_signals.height:
         raise ValueError("signals frame signal_row must be unique")
 
     frame = _coerce_events(events)
     condition_leg = _condition_legs(frame)
 
-    # Every signal starts with a zero row; a computable one overwrites it.
-    results: dict[int, tuple[object, ...]] = {}
-    work: list[tuple[str, str, int, int]] = []
-    for wallet, condition_id, timestamp, signal_row in typed_signals.select(
-        "wallet", "condition_id", "timestamp", "signal_row"
-    ).iter_rows():
-        mapped = condition_leg.get(condition_id)
-        match_key = mapped[0] if mapped is not None else None
-        leg = mapped[1] if mapped is not None else None
-        results[signal_row] = _zero_row(
-            signal_row, wallet, condition_id, timestamp, match_key, leg
-        )
-        if mapped is not None and wallet is not None and timestamp is not None:
-            work.append((wallet.lower(), match_key, timestamp, signal_row))
+    mapping = pl.DataFrame(
+        {
+            "condition_id": list(condition_leg),
+            "match_key": [pair[0] for pair in condition_leg.values()],
+            "leg": [pair[1] for pair in condition_leg.values()],
+        },
+        schema={"condition_id": pl.Utf8, "match_key": pl.Utf8, "leg": pl.Utf8},
+    )
+    typed_signals = typed_signals.join(mapping, on="condition_id", how="left")
+
     # One sweep over events and signals in the same order, so no per-group frame
     # exists: memory stays proportional to the inputs, not to a book table.
+    work: list[tuple[str, str, int, int]] = []
+    for wallet, timestamp, signal_row, match_key in typed_signals.select(
+        "wallet_key", "timestamp", "signal_row", "match_key"
+    ).iter_rows():
+        if match_key is not None and wallet is not None and timestamp is not None:
+            work.append((wallet, match_key, timestamp, signal_row))
     work.sort()
 
     # Only a signal's own (wallet, match) can use that group's events, so the
@@ -432,14 +545,111 @@ def roll_up(
         frame = frame.join(wanted, on=["wallet", "match_key"], how="semi")
 
     ordered = frame.sort(list(_EVENT_ORDER), maintain_order=True, nulls_last=False)
-    tie_counts = {
-        (wallet, match_key, timestamp): count
-        for wallet, match_key, timestamp, count in (
-            ordered.group_by(["wallet", "match_key", "timestamp"])
-            .len()
-            .iter_rows()
+
+    # Tie count: events of this (wallet, match) in the signal's second.  The
+    # signal's own fill sits in that set, so it is subtracted once when it can
+    # be identified; any other same-second event stays a genuine tie.
+    tie_counts_frame = (
+        ordered.group_by(["wallet", "match_key", "timestamp"])
+        .len()
+        .rename({"len": "tie_base"})
+    )
+    typed_signals = typed_signals.join(
+        tie_counts_frame,
+        left_on=["wallet_key", "match_key", "timestamp"],
+        right_on=["wallet", "match_key", "timestamp"],
+        how="left",
+    )
+    own_events = frame.filter(pl.col("side") == "BUY").select(
+        "wallet",
+        "match_key",
+        "timestamp",
+        "condition_id",
+        "token_symbol",
+        "price",
+        "shares",
+        "cost_usd",
+    )
+    own_signals = typed_signals.filter(
+        pl.col("match_key").is_not_null()
+        & pl.col("wallet_key").is_not_null()
+        & pl.col("timestamp").is_not_null()
+        & pl.col("token_symbol").is_not_null()
+        & pl.col("price").is_not_null()
+        & pl.col("shares").is_not_null()
+        & pl.col("cost_usd").is_not_null()
+    ).select(
+        pl.col("wallet_key").alias("wallet"),
+        "match_key",
+        "timestamp",
+        "condition_id",
+        "token_symbol",
+        "price",
+        "shares",
+        "cost_usd",
+        "signal_row",
+    )
+    own_removal = (
+        own_signals.join(
+            own_events,
+            on=[
+                "wallet",
+                "match_key",
+                "timestamp",
+                "condition_id",
+                "token_symbol",
+                "price",
+                "shares",
+                "cost_usd",
+            ],
+            how="semi",
         )
-    }
+        .select("signal_row")
+        .with_columns(pl.lit(1, dtype=pl.Int64).alias("own_removal"))
+    )
+    typed_signals = typed_signals.join(own_removal, on="signal_row", how="left")
+    tolerance_removal = _tolerance_removals(typed_signals, ordered)
+    typed_signals = typed_signals.join(
+        tolerance_removal, on="signal_row", how="left"
+    )
+    typed_signals = typed_signals.with_columns(
+        (
+            pl.col("tie_base").fill_null(0)
+            - pl.col("own_removal").fill_null(0)
+            - pl.col("tolerance_removal").fill_null(0)
+        )
+        .clip(lower_bound=0)
+        .alias("tied_events")
+    )
+
+    # Every signal starts with a zero row; a computable one overwrites it.
+    results: dict[int, tuple[object, ...]] = {}
+    for (
+        wallet,
+        condition_id,
+        timestamp,
+        signal_row,
+        match_key,
+        leg,
+        tied_events,
+    ) in typed_signals.select(
+        "wallet",
+        "condition_id",
+        "timestamp",
+        "signal_row",
+        "match_key",
+        "leg",
+        "tied_events",
+    ).iter_rows():
+        results[signal_row] = _zero_row(
+            signal_row,
+            wallet,
+            condition_id,
+            timestamp,
+            match_key,
+            leg,
+            int(tied_events),
+        )
 
     feeder = ordered.select([*_ROW_FIELDS, "match_key"]).iter_rows(named=True)
     pending = next(feeder, None)
@@ -501,7 +711,7 @@ def roll_up(
             float(state.yes_share_total),
             float(state.no_share_total),
             int(applied),
-            int(tie_counts.get((wallet, match_key, timestamp), 0)),
+            int(base[13]),
         )
 
     rows = [results[signal_row] for signal_row in sorted(results)]

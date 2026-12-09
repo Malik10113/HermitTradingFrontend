@@ -49,6 +49,8 @@ PANEL_SCHEMA: dict[str, pl.DataType] = {
     "settlement_known": pl.Boolean,
     "shares": pl.Float64,
     "cost_usd": pl.Float64,
+    "token_symbol": pl.String,
+    "exec_price": pl.Float64,
     "league": pl.String,
     "role": pl.String,
 }
@@ -106,6 +108,8 @@ def panel_row(
     settlement_known: bool = True,
     shares: float = 10.0,
     cost_usd: float = 5.0,
+    token_symbol: str = "YES",
+    exec_price: float = 0.5,
 ) -> dict[str, object]:
     return {
         "wallet": wallet,
@@ -120,6 +124,8 @@ def panel_row(
         "settlement_known": settlement_known,
         "shares": shares,
         "cost_usd": cost_usd,
+        "token_symbol": token_symbol,
+        "exec_price": exec_price,
         "league": "epl",
         "role": "signal",
     }
@@ -357,6 +363,26 @@ def test_synthetic_end_to_end_and_deterministic(tmp_path, script):
     assert first == second
 
 
+def test_own_fill_in_the_signal_second_is_not_excluded(tmp_path, script):
+    panel, events = write_inputs(
+        tmp_path,
+        [panel_row(condition_id=HOME, timestamp=1000, markout_30=4.0)],
+        [tape_row(condition_id=HOME, leg="home", timestamp=1000)],
+    )
+
+    code, out, trades, note = run_cli(script, tmp_path, panel, events)
+    assert code == 0
+
+    missing = load_artifact(out)["missing_counts"]
+    assert missing["same_second_tie"] == 0
+    assert missing["event_rows_dropped"] == 0
+
+    row = pl.read_parquet(trades).row(0, named=True)
+    assert row["tied_events"] == 0
+    assert row["exclusion_reason"] is None
+    assert row["included_primary"] is True
+
+
 def exclusion_inputs(tmp_path: Path) -> tuple[Path, Path]:
     conditions = ["0x" + f"{index:02x}" * 20 for index in range(1, 5)]
     matches = [f"epl-2026-01-0{index}-aa-bb" for index in range(1, 5)]
@@ -378,6 +404,27 @@ def exclusion_inputs(tmp_path: Path) -> tuple[Path, Path]:
             match_key=matches[0],
             leg="home",
             timestamp=2000,
+        ),
+        # A second fill by the same wallet and match in the signal's second is
+        # a genuine ambiguity; the signal's own fill above is not.
+        tape_row(
+            condition_id=conditions[0],
+            match_key=matches[0],
+            leg="home",
+            timestamp=2000,
+            log_index=1,
+            signed_tokens=4.0,
+            exec_price=0.6,
+            cost_usd=2.4,
+        ),
+        # An unusable row: counted as a drop, never as an exclusion.
+        tape_row(
+            condition_id=conditions[0],
+            match_key=matches[0],
+            leg="home",
+            timestamp=2500,
+            log_index=2,
+            exec_price=1.0,
         ),
         tape_row(
             condition_id=conditions[1],
@@ -405,6 +452,14 @@ def test_exclusion_counts_increment_once(tmp_path, script):
     assert missing["same_second_tie"] == 1
     assert missing["unreachable_mark"] == 1
     assert missing["unresolved_settlement"] == 1
+    # The drop counter reports invalid tape rows, not the sum of exclusions.
+    assert missing["invalid_price"] == 1
+    assert missing["event_rows_dropped"] == 1
+    assert missing["event_rows_dropped"] != (
+        missing["unmapped_condition"]
+        + missing["same_second_tie"]
+        + missing["unreachable_mark"]
+    )
 
     artifact = load_artifact(out)
     settlement = {

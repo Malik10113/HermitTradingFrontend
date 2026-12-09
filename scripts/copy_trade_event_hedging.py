@@ -80,6 +80,8 @@ PANEL_COLUMNS: tuple[str, ...] = (
     "settlement_known",
     "shares",
     "cost_usd",
+    "token_symbol",
+    "exec_price",
     "league",
     "role",
 )
@@ -747,6 +749,10 @@ def build_frame(
         pl.col("wallet").cast(pl.String).alias("wallet"),
         pl.col("condition_id").cast(pl.String).alias("condition_id"),
         pl.col("timestamp").cast(pl.Int64, strict=False).alias("timestamp"),
+        pl.col("token_symbol").cast(pl.String).alias("token_symbol"),
+        pl.col("exec_price").cast(pl.Float64, strict=False).alias("price"),
+        pl.col("shares").cast(pl.Float64, strict=False).alias("shares"),
+        pl.col("cost_usd").cast(pl.Float64, strict=False).alias("cost_usd"),
     )
     rolled = roll_up(signals, normalised).rename(
         {
@@ -811,7 +817,6 @@ def build_frame(
         pl.col("pre_signal_events").fill_null(0),
     )
 
-    missing = _missing_counts(frame, drops)
     quality = {
         "panel_rows": int(panel.height),
         "tape_rows": int(events.height),
@@ -829,7 +834,7 @@ def build_frame(
             frame.filter(~pl.col("included_settlement")).height
         ),
     }
-    return frame, missing, quality
+    return frame, drops, quality
 
 
 def run(

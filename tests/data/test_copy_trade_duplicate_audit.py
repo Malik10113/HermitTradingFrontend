@@ -313,6 +313,7 @@ def test_attach_markouts_exact_ambiguous_and_null() -> None:
         "markout_bp_5s",
         "markout_bp_15s",
         "markout_bp_30s",
+        "markout_bp_60s",
         "markout_bp_300s",
         "panel_matches",
         "match_quality",
@@ -321,6 +322,7 @@ def test_attach_markouts_exact_ambiguous_and_null() -> None:
     exact, ambiguous, missing = rows
     assert exact["match_quality"] == "exact"
     assert exact["markout_bp_5s"] == pytest.approx(12.0)
+    assert exact["markout_bp_60s"] == pytest.approx(30.0)
     assert exact["markout_bp_30s"] is None  # null in the panel stays null
 
     assert ambiguous["match_quality"] == "ambiguous"
@@ -504,10 +506,13 @@ def test_engine_parity_on_a_tiny_print_set(script) -> None:
     )
     filled = audit.filter(pl.col("outcome") == "filled_first")
     assert filled["exec_price"].to_list() == pytest.approx(
+        [signals[0, "signal_price"]]
+    )
+    assert filled["fill_exec_price"].to_list() == pytest.approx(
         [trades[0]["raw_entry"]]
     )
-    assert filled["shares"].to_list() == pytest.approx([trades[0]["shares"]])
-    assert filled["cost_usd"].to_list() == pytest.approx(
+    assert filled["fill_shares"].to_list() == pytest.approx([trades[0]["shares"]])
+    assert filled["fill_cost_usd"].to_list() == pytest.approx(
         [trades[0]["entry_cost_usd"]]
     )
 
@@ -687,8 +692,11 @@ def test_runner_writes_artifact_and_note(script, tmp_path, capsys) -> None:
 
     artifact = json.loads(output.read_text(encoding="utf-8"))
     assert artifact["schema"] == duplicate_audit.SCHEMA
-    # The signal frame already carries engine fill marks.
-    assert artifact["counters"]["source"] == "engine_parity"
+    # The signal frame carries fill marks but no engine counters, so no parity
+    # assertion can have run: the source must not claim one did.
+    assert artifact["counters"]["source"] == "signals_filled_column"
+    assert artifact["counters"]["parity_checked"] is False
+    assert artifact["inputs"]["signals"]["hash_source"] == "input_file"
     assert artifact["counters"]["replay_filled_first"] == 2
     assert artifact["counters"]["replay_skipped"] == 3
     assert artifact["inputs"]["signals"]["rows"] == 5
@@ -735,3 +743,359 @@ def test_runner_missing_panel_exits_2(script, tmp_path, capsys) -> None:
     assert captured.out == ""
     assert len(captured.err.strip().splitlines()) == 1
     assert "panel not found" in captured.err
+
+
+# ---------------------------------------------------------------------------
+# Fill/signal separation, join order, tri-state and zero-row behaviour
+# ---------------------------------------------------------------------------
+
+
+def test_filled_row_joins_panel_on_signal_values() -> None:
+    """The engine's copy fill must never become the panel join key.
+
+    The panel row is the wallet's own print (0.40 / 1 000 USD); the engine's
+    delayed book walk buys at 0.55 for 1 818 shares.  Annotating with the fill
+    values used to overwrite the key and lose the markout; the signal values
+    now stay on ``exec_price``/``cost_usd`` and the fill lands beside them.
+    """
+
+    signals = _signals(
+        [_signal(timestamp=1_000, price=0.40, cost=1_000.0, filled=True)]
+    ).with_columns(
+        pl.lit(0.55, dtype=pl.Float64).alias("fill_exec_price"),
+        pl.lit(1_818.0, dtype=pl.Float64).alias("fill_shares"),
+        pl.lit(1_000.0, dtype=pl.Float64).alias("fill_cost_usd"),
+    )
+    audit = duplicate_audit.classify_signals(
+        signals, engine_counters={"filled": 1, "duplicate_position": 0}
+    )
+    row = audit.row(0, named=True)
+    assert row["exec_price"] == pytest.approx(0.40)
+    assert row["cost_usd"] == pytest.approx(1_000.0)
+    assert row["fill_exec_price"] == pytest.approx(0.55)
+    assert row["fill_shares"] == pytest.approx(1_818.0)
+    assert row["fill_cost_usd"] == pytest.approx(1_000.0)
+
+    panel = _panel(
+        [
+            {
+                "wallet": WALLET,
+                "token_id": 0,
+                "timestamp": 1_000,
+                "exec_price": 0.40,
+                "shares": 2_500.0,
+                "cost_usd": 1_000.0,
+                "markout_bp_5s": 12.0,
+                "markout_bp_15s": 20.0,
+                "markout_bp_30s": 25.0,
+                "markout_bp_60s": 30.0,
+                "markout_bp_300s": 40.0,
+            },
+            # A decoy at the engine's fill price must not capture the join.
+            {
+                "wallet": WALLET,
+                "token_id": 0,
+                "timestamp": 1_000,
+                "exec_price": 0.55,
+                "shares": 1_818.0,
+                "cost_usd": 1_000.0,
+                "markout_bp_5s": -99.0,
+                "markout_bp_15s": -99.0,
+                "markout_bp_30s": -99.0,
+                "markout_bp_60s": -99.0,
+                "markout_bp_300s": -99.0,
+            },
+        ]
+    )
+    joined = duplicate_audit.attach_markouts(audit, panel)
+    joined_row = joined.row(0, named=True)
+    assert joined_row["match_quality"] == "exact"
+    assert joined_row["panel_matches"] == 1
+    assert joined_row["markout_bp_5s"] == pytest.approx(12.0)
+    assert joined_row["markout_bp_300s"] == pytest.approx(40.0)
+
+
+def test_unresolved_exit_is_held_not_closed() -> None:
+    audit = duplicate_audit.classify_signals(
+        _five_signal_fixture(),
+        exit_by_key={(WALLET, 0): (2_000, "unresolved"), (WALLET, 1): (3_000, "sell")},
+    )
+    reentry = audit.filter(
+        (pl.col("outcome") == "skipped_duplicate") & (pl.col("timestamp") == 2_500)
+    ).row(0, named=True)
+    assert reentry["position_state_at_skip"] == "held_unresolved"
+    assert reentry["is_reentry"] is False
+    assert reentry["is_true_duplicate"] is True
+
+    summary = duplicate_audit.audit_summary(
+        duplicate_audit.attach_markouts(audit, _panel([]))
+    )
+    assert summary["by_position_state"]["held_unresolved"] == 1
+    assert summary["n_unresolved_state"] == 1
+    assert summary["n_reentry"] == 0
+
+
+def test_missing_exit_map_makes_opposite_token_unknown() -> None:
+    audit = duplicate_audit.classify_signals(_five_signal_fixture())
+    rows = {row["timestamp"]: row for row in audit.iter_rows(named=True)}
+    assert rows[1_000]["opposite_token_open"] is False  # nothing earlier
+    assert rows[1_500]["opposite_token_open"] is None  # YES open? unknown
+    assert rows[2_500]["opposite_token_open"] is None  # NO open? unknown
+
+    summary = duplicate_audit.audit_summary(
+        duplicate_audit.attach_markouts(audit, _panel([]))
+    )
+    assert summary["n_opposite_token_open"] == 0
+    assert summary["n_opposite_unknown"] == 2
+
+
+def test_horizon_order_is_numeric() -> None:
+    frame = pl.DataFrame(
+        {
+            "markout_bp_5s": [1.0],
+            "markout_bp_300s": [1.0],
+            "markout_bp_15s": [1.0],
+        }
+    ).select(["markout_bp_5s", "markout_bp_300s", "markout_bp_15s"])
+    base = pl.DataFrame(
+        {
+            "wallet": [WALLET],
+            "token_id": [0],
+            "condition_id": [CONDITION],
+            "timestamp": [1_000],
+            "exec_price": [0.40],
+            "shares": [None],
+            "cost_usd": [100.0],
+            "cohort": ["B"],
+            "delay_seconds": [None],
+            "outcome": ["filled_first"],
+            "position_state_at_skip": [None],
+            "opposite_token_open": [False],
+            "is_true_duplicate": [False],
+            "is_reentry": [False],
+            "skip_reason": ["first_fill"],
+            "panel_matches": [1],
+            "match_quality": ["exact"],
+        },
+        schema_overrides={
+            "wallet": pl.String,
+            "token_id": pl.Int32,
+            "timestamp": pl.Int64,
+            "exec_price": pl.Float64,
+            "shares": pl.Float64,
+            "cost_usd": pl.Float64,
+        },
+    ).hstack(frame)
+    summary = duplicate_audit.audit_summary(base)
+    assert list(summary["markouts"]["filled_first"]) == [
+        "markout_bp_5s",
+        "markout_bp_15s",
+        "markout_bp_300s",
+    ]
+
+
+def test_annotate_engine_fills_preserves_order_and_checks_map(script) -> None:
+    signals = _signals(
+        [
+            _signal(timestamp=3_000, filled=False),
+            _signal(timestamp=1_000, filled=False),
+            _signal(timestamp=2_000, filled=False),
+        ]
+    )
+    annotated = script.annotate_engine_fills(signals, [], fill_rows={})
+    assert annotated["timestamp"].to_list() == [3_000, 1_000, 2_000]
+    assert annotated["filled"].to_list() == [False, False, False]
+    assert {"fill_exec_price", "fill_shares", "fill_cost_usd"} <= set(
+        annotated.columns
+    )
+
+    trade = {
+        "wallet": WALLET,
+        "token_id": 0,
+        "signal_ts": 1_000,
+        "decision_month": "all",
+        "raw_entry": 0.4,
+        "shares": 250.0,
+        "entry_cost_usd": 100.0,
+    }
+    with pytest.raises(ValueError, match="fill_rows and trades disagree"):
+        script.annotate_engine_fills(signals, [trade], fill_rows={})
+
+
+def test_panel_token_mapping_must_match(script) -> None:
+    signals = pl.DataFrame(
+        {
+            "condition_id": ["c1", "c1", "c2", "c2"],
+            "token_symbol": ["YES", "NO", "YES", "NO"],
+            "token_id": [0, 1, 2, 3],
+        }
+    )
+    same = signals.clone()
+    script.assert_panel_token_mapping(signals, same)
+
+    shifted = pl.DataFrame(
+        {
+            "condition_id": ["c1", "c1", "c2", "c2"],
+            "token_symbol": ["YES", "NO", "YES", "NO"],
+            "token_id": [2, 3, 4, 5],
+        }
+    )
+    with pytest.raises(ValueError, match="token-id mapping disagrees"):
+        script.assert_panel_token_mapping(signals, shifted)
+
+    absent = pl.DataFrame(
+        {
+            "condition_id": ["c3"],
+            "token_symbol": ["YES"],
+            "token_id": [6],
+        }
+    )
+    with pytest.raises(ValueError, match="token-id mapping disagrees"):
+        script.assert_panel_token_mapping(signals, absent)
+
+
+def _empty_panel_with_mapping() -> pl.DataFrame:
+    """An empty panel that still carries the panel's mapping columns."""
+
+    return _panel([]).with_columns(
+        pl.lit(None, dtype=pl.String).alias("condition_id"),
+        pl.lit(None, dtype=pl.String).alias("token_symbol"),
+    )
+
+
+def _feasibility_args(tmp_path: Path, signals_path: Path) -> list[str]:
+    return [
+        "--from-feasibility",
+        "--membership",
+        str(tmp_path / "membership.json"),
+        "--signals",
+        str(signals_path),
+        "--panel",
+        str(tmp_path / "panel.parquet"),
+        "--output",
+        str(tmp_path / "audit.json"),
+        "--note",
+        str(tmp_path / "audit.md"),
+        "--skips",
+        str(tmp_path / "skips.parquet"),
+    ]
+
+
+def test_stale_signals_file_is_rewritten_and_hashed(
+    script, tmp_path, monkeypatch, capsys
+) -> None:
+    stale = _signals([_signal(timestamp=1_000, filled=True)])
+    signals_path = tmp_path / "signals.parquet"
+    stale.write_parquet(signals_path)
+    stale_hash = script._sha256(signals_path)
+
+    fresh = _five_signal_fixture()
+    events = tmp_path / "events.parquet"
+    events.write_bytes(b"events placeholder")
+    (tmp_path / "membership.json").write_text("{}", encoding="utf-8")
+    _empty_panel_with_mapping().write_parquet(tmp_path / "panel.parquet")
+
+    monkeypatch.setattr(
+        script.config, "TRADER_TAPE_EVENTS_PATH", str(events)
+    )
+    monkeypatch.setattr(script, "universe_wallets", lambda path: ["w1", "w2"])
+    monkeypatch.setattr(
+        script,
+        "replay_from_feasibility",
+        lambda delay, event_frame, membership: (
+            fresh,
+            fresh,
+            {"filled": 2, "duplicate_position": 3},
+            {},
+            0,
+        ),
+    )
+
+    code = script.main(_feasibility_args(tmp_path, signals_path))
+    assert code == 0
+    assert "match_quality" in capsys.readouterr().out
+
+    artifact = json.loads((tmp_path / "audit.json").read_text(encoding="utf-8"))
+    assert artifact["inputs"]["signals"]["rows"] == 5
+    assert artifact["inputs"]["signals"]["hash_source"] == "written_frame"
+    fresh_hash = script._frame_sha256(fresh)
+    assert artifact["inputs"]["signals"]["sha256"] == fresh_hash
+    assert script._sha256(signals_path) == fresh_hash
+    assert fresh_hash != stale_hash
+    assert artifact["counters"]["source"] == "engine_parity"
+    assert artifact["counters"]["parity_checked"] is True
+    assert artifact["counters"]["wallets_replayed"] == 2
+    assert artifact["counters"]["token_mapping_checked"] is True
+    assert pl.read_parquet(signals_path).equals(fresh)
+
+
+def test_signals_hash_changes_with_the_audited_frame(
+    script, tmp_path, monkeypatch
+) -> None:
+    events = tmp_path / "events.parquet"
+    events.write_bytes(b"events placeholder")
+    (tmp_path / "membership.json").write_text("{}", encoding="utf-8")
+    _empty_panel_with_mapping().write_parquet(tmp_path / "panel.parquet")
+    signals_path = tmp_path / "signals.parquet"
+    first_frame = _five_signal_fixture()
+    second_frame = _five_signal_fixture().with_columns(
+        pl.when(pl.col("timestamp") == 2_500)
+        .then(pl.col("signal_price") + 0.01)
+        .otherwise(pl.col("signal_price"))
+        .alias("signal_price")
+    )
+    frames = iter([first_frame, second_frame])
+    fresh_for_mapping = _five_signal_fixture()
+
+    monkeypatch.setattr(
+        script.config, "TRADER_TAPE_EVENTS_PATH", str(events)
+    )
+    monkeypatch.setattr(script, "universe_wallets", lambda path: ["w1"])
+    monkeypatch.setattr(
+        script,
+        "replay_from_feasibility",
+        lambda delay, event_frame, membership: (
+            next(frames),
+            fresh_for_mapping,
+            {"filled": 2, "duplicate_position": 3},
+            {},
+            0,
+        ),
+    )
+
+    assert script.main(_feasibility_args(tmp_path, signals_path)) == 0
+    first = json.loads((tmp_path / "audit.json").read_text(encoding="utf-8"))
+    assert script.main(_feasibility_args(tmp_path, signals_path)) == 0
+    second = json.loads((tmp_path / "audit.json").read_text(encoding="utf-8"))
+    assert first["inputs"]["signals"]["rows"] == 5
+    assert second["inputs"]["signals"]["rows"] == 5
+    assert first["inputs"]["signals"]["sha256"] != second["inputs"]["signals"]["sha256"]
+
+
+def test_zero_row_audit_is_a_valid_artifact(script, tmp_path, capsys) -> None:
+    signals_path = tmp_path / "signals.parquet"
+    _signals([_signal(timestamp=1_000, filled=False)]).write_parquet(signals_path)
+    _empty_panel_with_mapping().write_parquet(tmp_path / "panel.parquet")
+
+    code = script.main(
+        [
+            "--signals",
+            str(signals_path),
+            "--panel",
+            str(tmp_path / "panel.parquet"),
+            "--output",
+            str(tmp_path / "audit.json"),
+            "--note",
+            str(tmp_path / "audit.md"),
+            "--skips",
+            str(tmp_path / "skips.parquet"),
+        ]
+    )
+    assert code == 0
+    assert "filled_first=0" in capsys.readouterr().out
+    artifact = json.loads((tmp_path / "audit.json").read_text(encoding="utf-8"))
+    assert artifact["summary"]["n_rows"] == 0
+    assert artifact["match_quality"] == {}
+    assert pl.read_parquet(tmp_path / "skips.parquet").height == 0
+    note = (tmp_path / "audit.md").read_text(encoding="utf-8")
+    assert "No audit rows" in note

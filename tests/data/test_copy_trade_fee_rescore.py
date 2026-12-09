@@ -716,6 +716,16 @@ def test_aggregate_trades_splits_a_fee_that_has_no_net() -> None:
         - row["fees_usd"]
         == pytest.approx(row["net_pnl_after_fees_usd"], abs=1e-9)
     )
+    # A price-valid row with none of the money columns is outside both sum sets
+    # and is not a membership split: the documented unresolved class must not
+    # fail the gate.
+    assert row["n_price_valid"] == 2
+    assert row["n_membership_split"] == 0
+    summary = fee_rescore.trade_identity_summary(
+        fee_rescore.aggregate_trades(fee_rescore.rescore_trades(trades, "cost_5pct"))
+    )
+    assert summary["mismatch_count"] == 0
+    assert summary["membership_mismatch_count"] == 0
 
 
 def test_aggregate_trades_ratios_use_priced_rows_only() -> None:
@@ -748,10 +758,34 @@ def test_aggregate_trades_groups_by_requested_columns() -> None:
 # --- artifact and note ------------------------------------------------------
 
 
-def _identity_frame(deltas: list[float]) -> pl.DataFrame:
+def _identity_frame(
+    deltas: list[float],
+    *,
+    splits: list[int] | None = None,
+    expected: list[float] | None = None,
+) -> pl.DataFrame:
+    """A synthetic aggregate frame with only the identity columns published."""
+
+    height = len(deltas)
     return pl.DataFrame(
-        {"regime": ["r"] * len(deltas), "identity_delta_usd": deltas},
-        schema={"regime": pl.String, "identity_delta_usd": pl.Float64},
+        {
+            "regime": ["r"] * height,
+            "n_price_valid": [1] * height,
+            "n_money_priced": [1] * height,
+            "n_membership_split": splits if splits is not None else [0] * height,
+            "identity_delta_usd": deltas,
+            "expected_stored_slippage_delta_usd": (
+                expected if expected is not None else [0.0] * height
+            ),
+        },
+        schema={
+            "regime": pl.String,
+            "n_price_valid": pl.Int64,
+            "n_money_priced": pl.Int64,
+            "n_membership_split": pl.Int64,
+            "identity_delta_usd": pl.Float64,
+            "expected_stored_slippage_delta_usd": pl.Float64,
+        },
     )
 
 
@@ -760,10 +794,17 @@ def test_aggregate_trade_identity_holds_on_the_money_complete_set() -> None:
     aggregated = fee_rescore.aggregate_trades(scored)
     row = aggregated.row(0, named=True)
     assert row["identity_delta_usd"] == pytest.approx(0.0, abs=1e-12)
+    assert row["n_membership_split"] == 0
+    assert row["stored_slippage_mismatch_count"] == 0
+    assert row["expected_stored_slippage_delta_usd"] == pytest.approx(0.0)
     summary = fee_rescore.trade_identity_summary(aggregated)
     assert summary == {
         "mismatch_count": 0,
+        "membership_mismatch_count": 0,
+        "arithmetic_mismatch_count": 0,
+        "stored_slippage_mismatch_count": 0,
         "max_abs_delta_usd": 0.0,
+        "max_abs_residual_usd": 0.0,
         "tolerance_usd": fee_rescore.IDENTITY_TOLERANCE_USD,
         "mismatch_keys": [],
     }
@@ -794,16 +835,78 @@ def test_trade_identity_flags_a_price_valid_row_with_a_null_fee() -> None:
     row = aggregated.row(0, named=True)
     assert row["n_price_valid"] == 2
     assert row["n_money_priced"] == 1
+    assert row["n_membership_split"] == 1
     assert row["fees_usd"] == pytest.approx(0.75)
     assert row["identity_delta_usd"] == pytest.approx(7.5)
     summary = fee_rescore.trade_identity_summary(aggregated)
     assert summary["mismatch_count"] == 1
+    # A membership split is not arithmetic corruption: the residual cannot be
+    # attributed while the sums cover different rows, so it is reported as
+    # membership only.
+    assert summary["membership_mismatch_count"] == 1
+    assert summary["arithmetic_mismatch_count"] == 0
+    assert summary["stored_slippage_mismatch_count"] == 0
     assert summary["max_abs_delta_usd"] == pytest.approx(7.5)
     assert summary["mismatch_keys"] == [
         repr(("historical", "delay_30s", 30, "2026-05"))
     ]
+    with pytest.raises(ValueError, match="trade identity mismatch") as raised:
+        fee_rescore.assert_trade_identity(aggregated, regime="historical")
+    message = str(raised.value)
+    assert "membership divergence" in message
+    assert "arithmetic corruption" not in message
+    assert repr(("historical", "delay_30s", 30, "2026-05")) in message
+
+
+def test_trade_identity_accepts_a_stored_slippage_departure() -> None:
+    # The stored slippage is authoritative: gross - net_excl is 0.25 away from
+    # it, which is published as the expected departure and subtracted before the
+    # tolerance comparison.  It is counted, not fatal.
+    scored = fee_rescore.rescore_trades(
+        _frame(
+            [_trade(gross_pnl_usd=10.0, net_pnl_excl_fees_usd=10.0, slippage_cost_usd=0.25)],
+            TRADE_SCHEMA,
+        ),
+        "gross",
+    )
+    row = scored.row(0, named=True)
+    assert row["slippage_mismatch"] is True
+    aggregated = fee_rescore.aggregate_trades(scored)
+    published = aggregated.row(0, named=True)
+    assert published["stored_slippage_mismatch_count"] == 1
+    assert published["expected_stored_slippage_delta_usd"] == pytest.approx(-0.25)
+    summary = fee_rescore.trade_identity_summary(aggregated)
+    assert summary["mismatch_count"] == 0
+    assert summary["membership_mismatch_count"] == 0
+    assert summary["arithmetic_mismatch_count"] == 0
+    assert summary["stored_slippage_mismatch_count"] == 1
+    assert summary["mismatch_keys"] == []
+    assert summary["max_abs_residual_usd"] == pytest.approx(0.0, abs=1e-12)
+    assert summary["max_abs_delta_usd"] == pytest.approx(0.25)
+    fee_rescore.assert_trade_identity(aggregated)
+
+
+def test_trade_identity_flags_arithmetic_corruption_when_membership_is_clean() -> None:
+    frame = _identity_frame([-0.05])
+    summary = fee_rescore.trade_identity_summary(frame)
+    assert summary["mismatch_count"] == 1
+    assert summary["membership_mismatch_count"] == 0
+    assert summary["arithmetic_mismatch_count"] == 1
+    with pytest.raises(ValueError, match="trade identity mismatch") as raised:
+        fee_rescore.assert_trade_identity(frame, regime="gross")
+    assert "arithmetic corruption" in str(raised.value)
+    assert "membership divergence" not in str(raised.value)
+
+
+def test_trade_identity_takes_the_absolute_residual() -> None:
+    # A negative residual beyond tolerance is a mismatch, and the published
+    # magnitude is positive: dropping ``abs`` would hide the sign.
+    summary = fee_rescore.trade_identity_summary(_identity_frame([-1e-3]))
+    assert summary["mismatch_count"] == 1
+    assert summary["max_abs_residual_usd"] == pytest.approx(1e-3)
+    assert summary["max_abs_delta_usd"] == pytest.approx(1e-3)
     with pytest.raises(ValueError, match="trade identity mismatch"):
-        fee_rescore.assert_trade_identity(aggregated)
+        fee_rescore.assert_trade_identity(_identity_frame([-1e-3]))
 
 
 def test_trade_identity_uses_the_published_delta_and_tolerance() -> None:
@@ -829,7 +932,18 @@ def test_trade_identity_treats_a_non_finite_delta_as_a_mismatch() -> None:
     frame = _identity_frame([float("nan")])
     summary = fee_rescore.trade_identity_summary(frame)
     assert summary["mismatch_count"] == 1
+    assert summary["arithmetic_mismatch_count"] == 1
     assert math.isinf(summary["max_abs_delta_usd"])
+    assert math.isinf(summary["max_abs_residual_usd"])
+    with pytest.raises(ValueError, match="trade identity mismatch"):
+        fee_rescore.assert_trade_identity(frame)
+
+
+def test_trade_identity_treats_a_non_finite_departure_as_a_mismatch() -> None:
+    frame = _identity_frame([0.0], expected=[float("inf")])
+    summary = fee_rescore.trade_identity_summary(frame)
+    assert summary["mismatch_count"] == 1
+    assert summary["arithmetic_mismatch_count"] == 1
     with pytest.raises(ValueError, match="trade identity mismatch"):
         fee_rescore.assert_trade_identity(frame)
 
@@ -840,11 +954,16 @@ def test_trade_identity_empty_frame_is_clean() -> None:
     )
     assert fee_rescore.trade_identity_summary(empty) == {
         "mismatch_count": 0,
+        "membership_mismatch_count": 0,
+        "arithmetic_mismatch_count": 0,
+        "stored_slippage_mismatch_count": 0,
         "max_abs_delta_usd": 0.0,
+        "max_abs_residual_usd": 0.0,
         "tolerance_usd": fee_rescore.IDENTITY_TOLERANCE_USD,
         "mismatch_keys": [],
     }
     fee_rescore.assert_trade_identity(empty)
+
 
 
 def test_artifact_and_note_are_deterministic(script, tmp_path: Path) -> None:
@@ -1079,8 +1198,20 @@ def test_artifact_exports_the_trade_identity_summary(
         panel_path=panel_path,
         regimes=["gross", "cost_5pct"],
     )
-    assert artifact["schema_version"] == 3
+    assert artifact["schema_version"] == fee_rescore.RESCORE_SCHEMA_VERSION
     assert artifact["trades_identity_mismatch_count"] == {"gross": 0, "cost_5pct": 0}
+    assert artifact["trades_identity_membership_mismatch_count"] == {
+        "gross": 0,
+        "cost_5pct": 0,
+    }
+    assert artifact["trades_identity_arithmetic_mismatch_count"] == {
+        "gross": 0,
+        "cost_5pct": 0,
+    }
+    assert artifact["trades_stored_slippage_mismatch_count"] == {
+        "gross": 0,
+        "cost_5pct": 0,
+    }
     assert artifact["trades_identity_max_abs_delta_usd"] == {
         "gross": 0.0,
         "cost_5pct": 0.0,
@@ -1091,6 +1222,69 @@ def test_artifact_exports_the_trade_identity_summary(
     # Every published aggregate row carries the delta next to its net.
     for rows in artifact["trades"].values():
         assert all(row["identity_delta_usd"] == 0.0 for row in rows)
+
+
+def test_artifact_writes_when_only_the_stored_slippage_disagrees(
+    script, tmp_path: Path
+) -> None:
+    # gross - net_excl is 0.00 where the stored slippage says 0.25.  The stored
+    # value is authoritative, so the run publishes the artifact and counts the
+    # disagreement instead of aborting on it.
+    trades = _frame(
+        [
+            _trade(
+                gross_pnl_usd=10.0,
+                net_pnl_excl_fees_usd=10.0,
+                slippage_cost_usd=0.25,
+            )
+        ],
+        TRADE_SCHEMA,
+    )
+    panel = _frame([_panel_row()], PANEL_SCHEMA)
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    output_path = tmp_path / "out.json"
+    note_path = tmp_path / "note.md"
+    trades.write_parquet(trades_path)
+    panel.write_parquet(panel_path)
+    code = script.main(
+        [
+            "--trades",
+            str(trades_path),
+            "--panel",
+            str(panel_path),
+            "--output",
+            str(output_path),
+            "--note",
+            str(note_path),
+            "--regimes",
+            "gross,cost_5pct",
+        ]
+    )
+    assert code == 0
+    assert output_path.exists() and note_path.exists()
+    artifact = json.loads(output_path.read_text(encoding="utf-8"))
+    assert artifact["trades_identity_mismatch_count"] == {"gross": 0, "cost_5pct": 0}
+    assert artifact["trades_identity_membership_mismatch_count"] == {
+        "gross": 0,
+        "cost_5pct": 0,
+    }
+    assert artifact["trades_identity_arithmetic_mismatch_count"] == {
+        "gross": 0,
+        "cost_5pct": 0,
+    }
+    assert artifact["trades_stored_slippage_mismatch_count"] == {
+        "gross": 1,
+        "cost_5pct": 1,
+    }
+    row = artifact["trades"]["cost_5pct"][0]
+    assert row["stored_slippage_mismatch_count"] == 1
+    assert row["slippage_cost_usd"] == pytest.approx(0.25)
+    assert row["identity_delta_usd"] == pytest.approx(-0.25)
+    assert row["expected_stored_slippage_delta_usd"] == pytest.approx(-0.25)
+    note = note_path.read_text(encoding="utf-8")
+    assert "stored slippage kept over gross - net-excl `gross`: 1 row(s)" in note
+
 
 
 def test_script_fails_before_writing_when_the_trade_identity_breaks(
@@ -1132,3 +1326,9 @@ def test_script_fails_before_writing_when_the_trade_identity_breaks(
     assert not note_path.exists()
     stderr = capsys.readouterr().err
     assert "trade identity mismatch" in stderr
+    # The message is the only operator surface on failure: it names the regime,
+    # the cause and the first group key.
+    assert "historical" in stderr
+    assert "membership divergence" in stderr
+    assert repr(("historical", "delay_30s", 30, "2026-05")) in stderr
+

@@ -799,13 +799,27 @@ def aggregate_trades(
     is computed from the stored prices and shares and is therefore identical
     under every fee regime; that is what makes the gross and net-excl sums
     cross-regime comparable.  ``fees_usd`` and ``net_pnl_after_fees_usd`` are
-    summed over the rows of that set that also carry a fee and a stored net,
-    so one table row satisfies ``gross - slippage - fees = net``
+    summed over the rows of that set that also carry a fee and a stored net
     (``net_basis``).  ``n_price_valid`` counts the common priced set and
-    ``n_money_priced`` counts its fee-and-net subset.
+    ``n_money_priced`` counts its fee-and-net subset; when the two differ the
+    row's published sums are taken over different row sets.  Not every
+    difference is a defect: a price-valid row with *none* of the four money
+    columns (an unresolved trade) sits outside both sets, so
+    ``n_membership_split`` counts only the rows that enter one set and not the
+    other, and that count is the membership-divergence signal.
     ``identity_delta_usd`` publishes the residual
     ``(gross - slippage - fees) - net`` so a money-complete deletion that
     breaks the published identity is visible on its own row.
+
+    That residual is *not* zero by construction: a price-valid row with a null
+    fee or net moves the gross and net-excl sums without moving the fee and net
+    sums, and a row whose stored slippage is authoritative moves the gross sum
+    away from the published slippage sum by exactly
+    ``(gross - net_excl) - stored_slippage``.  The first case is a membership
+    divergence; the second is expected and is published per group as
+    ``stored_slippage_mismatch_count`` (the price-valid rows whose stored
+    slippage is authoritative) and ``expected_stored_slippage_delta_usd`` so
+    :func:`trade_identity_summary` can separate it from a real break.
 
     The full-population gross and net-excl sums are published separately as
     ``gross_pnl_all_rows_usd`` and ``net_pnl_excl_all_rows_usd`` so a null-fee
@@ -838,9 +852,15 @@ def aggregate_trades(
     price_valids = rescored["price_valid"].to_list()
     notionals = rescored["entry_cost_usd"].to_list()
     regimes = rescored["regime"].to_list()
+    stored_mismatches = (
+        rescored["slippage_mismatch"].to_list()
+        if "slippage_mismatch" in rescored.columns
+        else [False] * rescored.height
+    )
 
     buckets: dict[tuple[Any, ...], dict[str, list[float]]] = {}
     counts: dict[tuple[Any, ...], list[int]] = {}
+    expected_stored_deltas: dict[tuple[Any, ...], list[float]] = {}
     badges: dict[tuple[Any, ...], set[str]] = {}
 
     for index in range(rescored.height):
@@ -859,8 +879,10 @@ def aggregate_trades(
                 "fees_void": [],
             },
         )
-        # [n_trades, n_fees_present, n_fees_null, n_money_priced, n_price_valid]
-        counts.setdefault(key, [0, 0, 0, 0, 0])
+        # [n_trades, n_fees_present, n_fees_null, n_money_priced, n_price_valid,
+        #  n_stored_slippage_mismatch, n_membership_split]
+        counts.setdefault(key, [0, 0, 0, 0, 0, 0, 0])
+        expected_stored_deltas.setdefault(key, [])
         badges.setdefault(key, set()).add(str(regimes[index]))
 
         counts[key][0] += 1
@@ -888,10 +910,30 @@ def aggregate_trades(
             bucket["slippage"].append(slippage)
         if net_excl is not None:
             bucket["net_excl"].append(net_excl)
+        if stored_mismatches[index]:
+            # The stored slippage is authoritative on this row, so the published
+            # slippage sum deliberately departs from ``gross - net_excl`` by
+            # this exact amount.  Count it and carry the expected departure so
+            # the identity check can subtract it instead of failing the run.
+            counts[key][5] += 1
+            if gross is not None and net_excl is not None and slippage is not None:
+                expected_stored_deltas[key].append((gross - net_excl) - slippage)
+        # A membership split is a price-valid row that enters one published sum
+        # set and not the other: a half gross/net-excl pair, or a row carrying
+        # gross/net-excl but no fee-and-net (or the reverse).  A row with none
+        # of the four money columns (an unresolved trade) is outside both sets
+        # and is not a split.
+        in_gross_set = gross is not None or net_excl is not None
+        in_fee_net_set = fee is not None and net is not None
+        if (gross is not None) != (net_excl is not None) or (
+            in_gross_set != in_fee_net_set
+        ):
+            counts[key][6] += 1
         if fee is None or net is None or gross is None or net_excl is None:
             continue
         # The identity row set: every money column is present, so the published
-        # identity holds on this row of the aggregate.
+        # identity holds on this row of the aggregate except for the expected
+        # stored-slippage departure recorded above.
         counts[key][3] += 1
         bucket["fees"].append(fee)
         bucket["net"].append(net)
@@ -916,6 +958,8 @@ def aggregate_trades(
                 "n_fees_null": counts[key][2],
                 "n_money_priced": counts[key][3],
                 "n_price_valid": counts[key][4],
+                "stored_slippage_mismatch_count": counts[key][5],
+                "n_membership_split": counts[key][6],
                 "gross_pnl_usd": gross_sum,
                 "slippage_cost_usd": slippage_sum,
                 "net_pnl_excl_fees_usd": net_excl_sum,
@@ -923,6 +967,9 @@ def aggregate_trades(
                 "net_pnl_after_fees_usd": net_sum,
                 "identity_delta_usd": (
                     (gross_sum - slippage_sum - fees_sum) - net_sum
+                ),
+                "expected_stored_slippage_delta_usd": math.fsum(
+                    expected_stored_deltas[key]
                 ),
                 "net_basis": NET_BASIS,
                 "gross_pnl_all_rows_usd": math.fsum(bucket["gross_all"]),
@@ -959,12 +1006,15 @@ _TRADE_AGGREGATE_VALUE_COLUMNS: Final[frozenset[str]] = frozenset(
         "n_fees_null",
         "n_money_priced",
         "n_price_valid",
+        "stored_slippage_mismatch_count",
+        "n_membership_split",
         "gross_pnl_usd",
         "slippage_cost_usd",
         "net_pnl_excl_fees_usd",
         "fees_usd",
         "net_pnl_after_fees_usd",
         "identity_delta_usd",
+        "expected_stored_slippage_delta_usd",
         "net_basis",
         "gross_pnl_all_rows_usd",
         "net_pnl_excl_all_rows_usd",
@@ -1003,6 +1053,30 @@ def _identity_delta(row: dict[str, Any]) -> float | None:
     return (gross - slippage - fees) - net
 
 
+def _expected_stored_slippage_delta(row: dict[str, Any]) -> float | None:
+    """The row's published stored-slippage departure, ``0.0`` when absent.
+
+    ``None`` means the published value is non-finite, which is a mismatch just
+    like a non-finite identity delta.
+    """
+
+    return _optional_float(row.get("expected_stored_slippage_delta_usd", 0.0))
+
+
+def _membership_split(row: dict[str, Any]) -> bool:
+    """True when the row's gross/net-excl and fee/net sums cover different rows."""
+
+    split = _optional_float(row.get("n_membership_split"))
+    return split is not None and split > 0.0
+
+
+def _stored_slippage_mismatches(row: dict[str, Any]) -> int:
+    """The row's published count of stored-slippage disagreements."""
+
+    count = _optional_float(row.get("stored_slippage_mismatch_count"))
+    return 0 if count is None or count <= 0.0 else int(count)
+
+
 def trade_identity_summary(
     aggregated: pl.DataFrame,
     *,
@@ -1010,62 +1084,149 @@ def trade_identity_summary(
 ) -> dict[str, Any]:
     """Report the rows whose aggregate breaks ``gross - slippage - fees = net``.
 
-    A group whose gross and net-excl sums are taken over the price-valid set but
-    whose fee and net sums are taken over the smaller money-complete subset can
-    publish an identity delta that the per-row check never sees.  A row is a
-    mismatch when its ``identity_delta_usd`` is non-finite or exceeds
-    ``tolerance`` in absolute value.  The keys are the stable ``repr`` of the
-    group-column values, sorted.
+    Two causes are separated, because only one of them is a defect:
+
+    * a *membership* mismatch, where the gross and net-excl sums and the fee
+      and net sums cover different rows (``n_membership_split > 0``): a
+      price-valid row that carries some but not all of its four money columns,
+      such as a null fee or net beside a present gross and net-excl.  A
+      price-valid row with *none* of them (an unresolved trade with an entry
+      fee and no exit leg) is outside both sums and is not a divergence, which
+      is why the raw ``n_price_valid != n_money_priced`` count is not the test;
+    * an *arithmetic* mismatch, where the residual left after removing the
+      documented stored-slippage departure still exceeds ``tolerance``:
+      ``abs(identity_delta_usd - expected_stored_slippage_delta_usd) >
+      tolerance``.  A non-finite delta, or a non-finite departure, is an
+      arithmetic mismatch.
+
+    A row whose stored slippage disagrees with ``gross - net_excl`` is *not* a
+    mismatch: that departure is published per row as
+    ``expected_stored_slippage_delta_usd``, counted in
+    ``stored_slippage_mismatch_count`` and subtracted before the comparison.
+    A group is counted once in ``mismatch_count``.  A group whose membership is
+    split is classified as membership only: its residual cannot be attributed
+    to corruption while the two sum sets cover different rows, so
+    ``arithmetic_mismatch_count`` counts only groups whose membership is clean.
+    ``mismatch_keys`` are the stable ``repr`` of the group-column values,
+    sorted.
     """
 
     if aggregated.height == 0:
         return {
             "mismatch_count": 0,
+            "membership_mismatch_count": 0,
+            "arithmetic_mismatch_count": 0,
+            "stored_slippage_mismatch_count": 0,
             "max_abs_delta_usd": 0.0,
+            "max_abs_residual_usd": 0.0,
             "tolerance_usd": float(tolerance),
             "mismatch_keys": [],
         }
 
     mismatch_keys: list[str] = []
-    max_abs = 0.0
-    saw_non_finite = False
+    membership_count = 0
+    arithmetic_count = 0
+    stored_count = 0
+    max_abs_delta = 0.0
+    max_abs_residual = 0.0
+    saw_non_finite_delta = False
+    saw_non_finite_residual = False
     for row in aggregated.to_dicts():
+        key = _aggregate_key(row)
+        stored_count += _stored_slippage_mismatches(row)
+        membership = _membership_split(row)
         delta = _identity_delta(row)
+        expected = _expected_stored_slippage_delta(row)
+        arithmetic = False
+        if expected is None:
+            saw_non_finite_residual = True
+            arithmetic = True
         if delta is None:
-            saw_non_finite = True
-            mismatch_keys.append(_aggregate_key(row))
+            saw_non_finite_delta = True
+            saw_non_finite_residual = True
+            arithmetic = True
+        else:
+            max_abs_delta = max(max_abs_delta, abs(delta))
+            if expected is not None:
+                residual = delta - expected
+                max_abs_residual = max(max_abs_residual, abs(residual))
+                if abs(residual) > tolerance:
+                    arithmetic = True
+        if membership:
+            # A split group's residual cannot be attributed to corruption while
+            # its sums cover different rows, so it is classified as membership
+            # only: the operator is told to fix the membership first, and the
+            # residual stays published for diagnosis.
+            membership_count += 1
+            mismatch_keys.append(key)
             continue
-        magnitude = abs(delta)
-        max_abs = max(max_abs, magnitude)
-        if magnitude > tolerance:
-            mismatch_keys.append(_aggregate_key(row))
+        if arithmetic:
+            arithmetic_count += 1
+            mismatch_keys.append(key)
 
-    if saw_non_finite:
-        max_abs = math.inf
+    if saw_non_finite_delta:
+        max_abs_delta = math.inf
+    if saw_non_finite_residual:
+        max_abs_residual = math.inf
     return {
         "mismatch_count": len(mismatch_keys),
-        "max_abs_delta_usd": max_abs,
+        "membership_mismatch_count": membership_count,
+        "arithmetic_mismatch_count": arithmetic_count,
+        "stored_slippage_mismatch_count": stored_count,
+        "max_abs_delta_usd": max_abs_delta,
+        "max_abs_residual_usd": max_abs_residual,
         "tolerance_usd": float(tolerance),
         "mismatch_keys": sorted(mismatch_keys),
     }
+
+
+def _identity_failure_message(summary: dict[str, Any], regime: str | None) -> str:
+    """The operator-facing reason a run refused to publish its artifact."""
+
+    scope = "the aggregate" if regime is None else f"regime {regime!r}"
+    causes: list[str] = []
+    if summary["membership_mismatch_count"]:
+        causes.append(
+            f"membership divergence in {summary['membership_mismatch_count']} "
+            "group(s) (a price-valid row carries some but not all of its money "
+            "columns)"
+        )
+    if summary["arithmetic_mismatch_count"]:
+        causes.append(
+            f"arithmetic corruption in {summary['arithmetic_mismatch_count']} "
+            "group(s) (residual beyond tolerance)"
+        )
+    first = ", ".join(summary["mismatch_keys"][:3]) or "none"
+    return (
+        f"trade identity mismatch in {scope}: "
+        f"{summary['mismatch_count']} group(s) break gross - slippage - fees = net; "
+        f"cause: {'; '.join(causes)}; "
+        f"tolerance {summary['tolerance_usd']:g} USD; "
+        f"max abs delta {summary['max_abs_delta_usd']:g} USD; "
+        f"max abs residual {summary['max_abs_residual_usd']:g} USD; "
+        f"stored-slippage departures already excluded from "
+        f"{summary['stored_slippage_mismatch_count']} row(s); "
+        f"first keys: {first}"
+    )
 
 
 def assert_trade_identity(
     aggregated: pl.DataFrame,
     *,
     tolerance: float = IDENTITY_TOLERANCE_USD,
-) -> None:
-    """Raise :class:`ValueError` if any aggregate row breaks the trade identity."""
+    regime: str | None = None,
+) -> dict[str, Any]:
+    """Return the identity summary, raising if any aggregate row breaks it.
+
+    The single implementation of the fail-closed gate: the writer calls it and
+    reuses the returned summary, so the check and the published counts cannot
+    drift.  A stored-slippage mismatch alone does not raise.
+    """
 
     summary = trade_identity_summary(aggregated, tolerance=tolerance)
     if summary["mismatch_count"] == 0:
-        return
-    first = ", ".join(summary["mismatch_keys"][:3])
-    raise ValueError(
-        "trade identity mismatch: "
-        f"{summary['mismatch_count']} group(s) exceed {summary['tolerance_usd']:g} USD; "
-        f"max abs delta {summary['max_abs_delta_usd']:g} USD; first keys: {first}"
-    )
+        return summary
+    raise ValueError(_identity_failure_message(summary, regime))
 
 
 def aggregate_panel(rescored: pl.DataFrame) -> pl.DataFrame:

@@ -1,0 +1,408 @@
+"""Offline tests for the anticipation model.
+
+Hand-built frames and ``tmp_path`` parquet fixtures only: no real panel, no
+``var/`` writes, no network and no wall clock.  The synthetic panels are tiny
+and the model is numpy-only, so the whole file runs in a few seconds.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pytest
+
+from backend import config
+from backend.data.copy_trade import anticipate
+
+BASE_TS = 1_746_057_600  # 2025-05-01T00:00:00Z
+
+
+def _load_script():
+    path = Path(config.ROOT) / "scripts" / "copy_trade_anticipate.py"
+    spec = importlib.util.spec_from_file_location("htf_anticipate", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def script():
+    return _load_script()
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+def _fills(
+    rows: list[tuple[int, int, str, float, int | None]] | None = None,
+) -> pl.DataFrame:
+    rows = rows or [(1, BASE_TS + 1_000, "taker", 10.0, 5_000)]
+    return pl.DataFrame(
+        {
+            "token_id": [row[0] for row in rows],
+            "timestamp": [row[1] for row in rows],
+            "role": [row[2] for row in rows],
+            "cost_usd": [row[3] for row in rows],
+            "phase": ["pre_match"] * len(rows),
+            "time_to_kickoff_s": [row[4] for row in rows],
+        }
+    )
+
+
+def _prices(
+    *,
+    token_id: int = 1,
+    start: int = 0,
+    stop: int = 20_000,
+    step: int = 1_000,
+) -> pl.DataFrame:
+    stamps = list(range(start, stop + 1, step))
+    # A varying but deterministic print so the distinct-price features exist.
+    values = [0.40 + 0.05 * (index % 5) for index in range(len(stamps))]
+    return pl.DataFrame(
+        {
+            "token_id": [token_id] * len(stamps),
+            "timestamp": [BASE_TS + value for value in stamps],
+            "price": values,
+            "kickoff_ts": [BASE_TS + 100_000] * len(stamps),
+            "end_ts": [BASE_TS + 200_000] * len(stamps),
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Sampler
+# ---------------------------------------------------------------------------
+
+
+def test_sampler_is_deterministic_with_the_frozen_ratio() -> None:
+    fills = _fills(
+        [
+            (1, BASE_TS + 1_000, "taker", 10.0, 5_000),
+            (1, BASE_TS + 5_000, "taker", 20.0, 5_000),
+            (1, BASE_TS + 9_000, "taker", 30.0, 5_000),
+        ]
+    )
+    # A ten-million-second span makes a 60 s exclusion collision negligible.
+    prices = _prices(stop=10_000_000, step=1_000)
+
+    first = anticipate.sample_buckets(fills, prices, seed=20261209)
+    second = anticipate.sample_buckets(fills, prices, seed=20261209)
+
+    assert first.equals(second)
+    assert first["label"].sum() == 3
+    assert first.filter(pl.col("label") == 1).height == 3
+    assert first.filter(pl.col("label") == 0).height == 12
+    assert set(anticipate.FEATURES).issubset(first.columns)
+    assert {"label", "month"}.issubset(first.columns)
+
+
+def test_sampler_exclusion_and_prediction_window() -> None:
+    fills = _fills([(1, BASE_TS + 1_000, "taker", 10.0, 5_000)])
+    prices = _prices(start=0, stop=3_000, step=1)
+
+    dataset = anticipate.sample_buckets(
+        fills, prices, seed=11, negatives_per_positive=200, lead_s=5
+    )
+    negatives = dataset.filter(pl.col("label") == 0)
+    assert negatives.height > 0
+    distance = (negatives["timestamp"] - (BASE_TS + 1_000)).abs()
+    assert (distance >= 60).all()
+
+    # The negative's own 5 s window is (instant, bucket]; with lead_s = 120
+    # the window reaches further than the 60 s exclusion, so the window rule
+    # must drop buckets that the exclusion alone would keep.
+    wide = anticipate.sample_buckets(
+        fills, prices, seed=11, negatives_per_positive=200, lead_s=120
+    )
+    kept = wide.filter(pl.col("label") == 0)["timestamp"]
+    assert not ((kept > BASE_TS + 1_000) & (kept <= BASE_TS + 1_120)).any()
+
+
+def test_sampler_features_are_causal_and_do_not_use_their_own_fill() -> None:
+    early = _fills([(1, BASE_TS + 1_000, "taker", 10.0, 5_000)])
+    early_features = anticipate.sample_buckets(
+        early, _prices(stop=20_000, step=100), negatives_per_positive=0
+    ).filter(pl.col("label") == 1)
+
+    # A later fill (at 9,000 s instead of 2,000 s) must not change the earlier
+    # row's features: nothing at or after the instant may leak in.
+    later = _fills(
+        [
+            (1, BASE_TS + 1_000, "taker", 10.0, 5_000),
+            (1, BASE_TS + 9_000, "maker", 99.0, 5_000),
+        ]
+    )
+    moved = anticipate.sample_buckets(
+        later, _prices(stop=20_000, step=100), negatives_per_positive=0
+    ).filter(pl.col("label") == 1)
+
+    assert early_features.equals(moved)
+    row = early_features.row(0, named=True)
+    assert row["fills_60s"] == 0.0
+    assert row["trail_flow_60s"] == 0.0
+    assert row["trail_flow_300s"] == 0.0
+    assert row["secs_since_cohort_fill"] is None
+
+
+def test_sampler_rejects_a_non_positive_lead() -> None:
+    with pytest.raises(ValueError):
+        anticipate.sample_buckets(_fills(), _prices(), lead_s=0)
+
+
+# ---------------------------------------------------------------------------
+# Logistic
+# ---------------------------------------------------------------------------
+
+
+def test_logistic_converges_on_separable_data() -> None:
+    x = np.array([[0.0], [0.1], [0.2], [10.0], [10.1], [10.2]])
+    y = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    weights = anticipate.fit_logistic(x, y, c=1.0, iterations=200)
+    score = np.column_stack([np.ones(x.shape[0]), x]) @ weights
+    assert anticipate._auc(y, score) >= 0.9
+
+
+def test_logistic_l2_shrinks_as_c_falls_and_is_deterministic() -> None:
+    x = np.linspace(-3.0, 3.0, 40).reshape(-1, 1)
+    y = (x[:, 0] > 0).astype(float)
+    y[[5, 14, 25, 34]] = 1.0 - y[[5, 14, 25, 34]]  # overlapping classes
+
+    tight = anticipate.fit_logistic(x, y, c=0.01, iterations=200)
+    loose = anticipate.fit_logistic(x, y, c=100.0, iterations=200)
+    assert np.linalg.norm(tight[1:]) < np.linalg.norm(loose[1:])
+
+    again = anticipate.fit_logistic(x, y, c=0.01, iterations=200)
+    assert np.array_equal(tight, again)
+
+
+# ---------------------------------------------------------------------------
+# Walk-forward
+# ---------------------------------------------------------------------------
+
+
+def test_fold_specs_respect_ordering_and_skip_a_low_month() -> None:
+    dataset = pl.DataFrame(
+        {
+            "month": ["2026-01", "2026-01", "2026-02", "2026-03", "2026-03"],
+            "label": [1, 1, 1, 1, 1],
+        }
+    )
+    specs = anticipate._fold_specs(dataset, months=2, min_positives=1)
+    assert [month for month, _ in specs] == ["2026-02", "2026-03"]
+    for month, train_months in specs:
+        assert month not in train_months
+        assert all(value < month for value in train_months)
+
+    skipped = anticipate._fold_specs(dataset, months=3, min_positives=2)
+    assert [month for month, _ in skipped] == ["2026-01", "2026-03"]
+    assert "2026-02" not in [month for month, _ in skipped]
+
+
+def _separating_dataset() -> pl.DataFrame:
+    rows: list[dict[str, object]] = []
+    for month in ("2026-01", "2026-02", "2026-03"):
+        for feature, label in ((2.0, 1), (1.0, 1), (-1.0, 0), (-2.0, 0)):
+            row: dict[str, object] = {
+                "label": label,
+                "month": month,
+                "token_id": 1,
+                "timestamp": BASE_TS,
+            }
+            row.update({name: 0.0 for name in anticipate.FEATURES})
+            row["price"] = feature
+            rows.append(row)
+    return pl.DataFrame(rows)
+
+
+def test_walk_forward_pools_hand_computed_auc() -> None:
+    summary = anticipate.walk_forward(
+        _separating_dataset(), months=2, min_positives=1
+    )
+    # Perfect separation on the single informative feature: AUC is exactly 1
+    # by hand, and the two test months contribute four rows each.
+    assert summary["pooled_auc"] == 1.0
+    assert summary["pooled_n"] == 8
+    assert [cell["month"] for cell in summary["monthly"]] == [
+        "2026-02",
+        "2026-03",
+    ]
+    assert all(cell["n"] == 4 and cell["positives"] == 2 for cell in summary["monthly"])
+    assert summary["brier_skill"] is not None and summary["brier_skill"] > 0
+
+
+def test_walk_forward_handles_an_empty_dataset() -> None:
+    summary = anticipate.walk_forward(pl.DataFrame({"label": []}))
+    assert summary["pooled_auc"] is None
+    assert summary["monthly"] == []
+    assert summary["pooled_n"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Verdict
+# ---------------------------------------------------------------------------
+
+
+def _summary(auc: float, skill: float, good_months: int) -> dict[str, object]:
+    monthly = []
+    for index in range(6):
+        monthly.append(
+            {
+                "month": f"2026-{index + 1:02d}",
+                "auc": 0.60 if index < good_months else 0.50,
+                "n": 1_000,
+                "positives": 200,
+            }
+        )
+    return {
+        "pooled_auc": auc,
+        "monthly": monthly,
+        "brier_skill": skill,
+        "calibration_slope": 1.0,
+        "calibration_intercept": 0.0,
+        "top_decile_lift": 1.0,
+        "pooled_n": 6_000,
+    }
+
+
+@pytest.mark.parametrize(
+    ("auc", "skill", "good_months", "expected"),
+    [
+        (0.61, 0.10, 4, "predictable"),
+        (0.60, 0.001, 4, "predictable"),
+        (0.59, 0.10, 6, "not_predictable"),
+        (0.61, -0.01, 6, "not_predictable"),
+        (0.61, 0.10, 3, "not_predictable"),
+        (0.60, 0.0, 6, "not_predictable"),
+    ],
+)
+def test_verdict_acceptance_combinations(
+    auc: float, skill: float, good_months: int, expected: str
+) -> None:
+    assert anticipate.verdict(_summary(auc, skill, good_months)) == expected
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+
+def _write_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    panel = pl.DataFrame(
+        {
+            "wallet": ["0xabc"] * 6,
+            "token_id": [0] * 6,
+            "condition_id": ["c1"] * 6,
+            "token_symbol": ["YES"] * 6,
+            "timestamp": [
+                BASE_TS + 100,
+                BASE_TS + 400,
+                BASE_TS + 700,
+                BASE_TS + 1_000,
+                BASE_TS + 4_200,
+                BASE_TS + 4_600,
+            ],
+            "role": ["maker", "taker", "maker", "taker", "taker", "maker"],
+            "cost_usd": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "phase": ["pre_match"] * 6,
+            "time_to_kickoff_s": [5_000] * 6,
+        }
+    )
+    panel_path = tmp_path / "panel.parquet"
+    panel.write_parquet(panel_path)
+
+    membership_path = tmp_path / "membership.json"
+    membership_path.write_text(
+        json.dumps(
+            {"memberships": {"consistency_k10": {"2025-05": ["0xabc"]}}}
+        ),
+        encoding="utf-8",
+    )
+
+    events = pl.DataFrame(
+        {
+            "condition_id": ["c1"] * 10,
+            "token_symbol": ["YES"] * 10,
+            "timestamp": [
+                BASE_TS + 50,
+                BASE_TS + 90,
+                BASE_TS + 150,
+                BASE_TS + 390,
+                BASE_TS + 690,
+                BASE_TS + 990,
+                BASE_TS + 4_100,
+                BASE_TS + 4_500,
+                BASE_TS + 4_700,
+                BASE_TS + 4_900,
+            ],
+            "exec_price": [0.40, 0.42, 0.45, 0.50, 0.48, 0.52, 0.55, 0.60, 0.58, 0.62],
+            "actual_kickoff_utc": [BASE_TS + 100_000] * 10,
+            "actual_end_utc": [BASE_TS + 200_000] * 10,
+        }
+    ).with_columns(
+        pl.from_epoch("actual_kickoff_utc", time_unit="s")
+        .dt.replace_time_zone("UTC")
+        .alias("actual_kickoff_utc"),
+        pl.from_epoch("actual_end_utc", time_unit="s")
+        .dt.replace_time_zone("UTC")
+        .alias("actual_end_utc"),
+    )
+    events_path = tmp_path / "events.parquet"
+    events.write_parquet(events_path)
+    return panel_path, membership_path, events_path
+
+
+def test_runner_missing_panel_exits_two(tmp_path: Path, script, capsys) -> None:
+    code = script.main(["--panel", str(tmp_path / "absent.parquet")])
+    captured = capsys.readouterr()
+    assert code == 2
+    assert len(captured.err.strip().splitlines()) == 1
+    assert "missing panel input" in captured.err
+
+
+def test_runner_artifact_is_byte_deterministic(tmp_path: Path, script) -> None:
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    preregistration = Path(config.ROOT) / "docs" / (
+        "COPY_TRADE_ANTICIPATION_PREREGISTRATION_2026-12-09.md"
+    )
+    kwargs = {
+        "panel_path": panel_path,
+        "membership_path": membership_path,
+        "events_path": events_path,
+        "preregistration_path": preregistration,
+    }
+    first = json.dumps(script.build_artifact(**kwargs), sort_keys=True, indent=2)
+    second = json.dumps(script.build_artifact(**kwargs), sort_keys=True, indent=2)
+    assert first == second
+
+    out_a = tmp_path / "a.json"
+    out_b = tmp_path / "b.json"
+    note_a = tmp_path / "a.md"
+    note_b = tmp_path / "b.md"
+    argv = [
+        "--panel",
+        str(panel_path),
+        "--membership",
+        str(membership_path),
+        "--events",
+        str(events_path),
+    ]
+    assert script.main([*argv, "--out", str(out_a), "--note", str(note_a)]) == 0
+    assert script.main([*argv, "--out", str(out_b), "--note", str(note_b)]) == 0
+    assert out_a.read_bytes() == out_b.read_bytes()
+    assert note_a.read_bytes() == note_b.read_bytes()
+
+    artifact = json.loads(out_a.read_text(encoding="utf-8"))
+    assert artifact["schema"] == "copy_trade_anticipation_v1"
+    assert artifact["verdict"] in {"predictable", "not_predictable"}
+    assert artifact["dataset"]["features"] == list(anticipate.FEATURES)
+    assert artifact["preregistration"]["sha256"]

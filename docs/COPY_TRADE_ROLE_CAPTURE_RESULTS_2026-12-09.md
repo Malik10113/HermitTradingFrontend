@@ -178,3 +178,16 @@ while trying to make it run:
 Consequence for the ledger: **reconciliation checkpoints exist for 2026 only**, and any
 explained-vs-unexplained number is a 2026 measurement. The activity feed has full history, so the
 ledger can still be replayed from 2024; only the checkpoint dates are windowed.
+
+## 10. Acquisition throughput
+
+The fetcher was latency-bound, not rate-bound: ~845 retries against ~2,360 successful requests and
+~25 pages/min sequentially at a 12 req/s cap. Wallets are independent, so `--workers N` now runs
+them in a thread pool under the *same* shared token bucket (total request rate is unchanged;
+concurrency only fills the latency gaps). Per-wallet cursor semantics are preserved because a wallet
+is the unit of parallelism, and the artifacts are byte-identical to a `--workers 1` run.
+
+Measured: three wallets at 150 ms/call went from 2.28 s to 0.99 s at `--workers 3`, with identical
+parquet bytes, manifest and `data_version`. Live at `--workers 4` the acquisition moved from
+~25 to ~55 pages/min in its first minutes, which puts the remaining ~30 whale wallets at roughly
+**8–12 hours** rather than the 18–24 h projected for the sequential run.

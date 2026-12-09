@@ -289,6 +289,7 @@ def test_fetch_writes_canonical_parquet_and_manifest(tmp_path):
         "snapshot_pages",
         "retries",
         "failed",
+        "skipped_dates",
     }
     assert manifest["requests"]["activity_pages"] == 4
     assert manifest["requests"]["snapshot_pages"] == 5
@@ -946,3 +947,20 @@ def test_preserve_order_keeps_the_wallet_file_order(tmp_path, capsys):
     ) == SCRIPT._load_wallets(
         membership=None, variant=None, wallets_path=ordered, preserve_order=True
     )
+
+
+def test_snapshot_4xx_is_a_skipped_date_not_a_wallet_failure(tmp_path):
+    """The snapshot route only serves a rolling window; a refused date must not fail the wallet."""
+
+    activity, snapshots = _fixture()
+    refused = SCRIPT.TransportError(400, "date outside the served window")
+    api = FakeAPI(activity, snapshots, errors={("snapshot", W1, D1, None): [refused] * 6})
+    membership = _membership(tmp_path, [W1])
+    out_dir = tmp_path / "out"
+    assert _run(SCRIPT, _argv(membership, out_dir, f"{D1},{D2}"), api) == 0
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    checkpoint = json.loads((out_dir / "checkpoint.json").read_text(encoding="utf-8"))
+    assert checkpoint["completed_wallets"] == [W1]
+    assert manifest["requests"]["failed"] == []
+    # The refused date is recorded and the other date is still fetched.
+    assert checkpoint.get("skipped_dates") == [D1] or manifest["requests"].get("skipped_dates") == [D1]

@@ -531,7 +531,19 @@ def _fetch_snapshots(
             }
             if page_cursor is not None:
                 params["cursor"] = page_cursor
-            payload = _request(transport, limiter, counters, SNAPSHOT_PATH, params)
+            try:
+                payload = _request(transport, limiter, counters, SNAPSHOT_PATH, params)
+            except TransportError as exc:
+                if 400 <= exc.status < 500:
+                    # The snapshot route only serves a rolling window of closed
+                    # days (it answers 400 outside it). A date the API refuses is
+                    # not a wallet failure: record it and move on, so one bad
+                    # date cannot block every wallet in the run.
+                    skipped = counters.setdefault("skipped_dates", [])
+                    if day not in skipped:
+                        skipped.append(day)
+                    break
+                raise
             rows = _payload_rows(payload)
             counters["snapshot_pages"] = int(counters.get("snapshot_pages", 0)) + 1
             page_cursor = _next_cursor(payload)
@@ -690,6 +702,7 @@ def _checkpoint_payload(
             "snapshot_pages": int(counters.get("snapshot_pages", 0)),
             "retries": int(counters.get("retries", 0)),
             "failed": list(counters.get("failed", [])),
+            "skipped_dates": sorted(set(counters.get("skipped_dates", []))),
         },
     }
 
@@ -759,6 +772,7 @@ def _write_outputs(
             "snapshot_pages": int(counters.get("snapshot_pages", 0)),
             "retries": int(counters.get("retries", 0)),
             "failed": list(counters.get("failed", [])),
+            "skipped_dates": sorted(set(counters.get("skipped_dates", []))),
         },
         "files": {
             "activity.parquet": activity_file,

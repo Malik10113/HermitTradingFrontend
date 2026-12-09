@@ -272,8 +272,11 @@ class _RateLimiter:
             raise ValueError(f"rps must be between {MIN_RPS} and {MAX_RPS}")
         self._base_interval = 1.0 / float(rps)
         self._interval = self._base_interval
-        #: Ceiling when the server keeps answering 429: 1 request/second.
-        self._max_interval = max(self._base_interval, 1.0)
+        #: Ceiling when the server keeps answering 429. It must exceed one second:
+        #: the edge answers `retry-after: 5..30` on a penalised address, so a 1 s
+        #: ceiling kept the run re-triggering the penalty instead of settling
+        #: under it. This is the self-tuning range, not a target rate.
+        self._max_interval = max(self._base_interval, RETRY_AFTER_CAP_S)
         self._sleep = sleep
         self._clock = clock
         self._on_acquire = on_acquire

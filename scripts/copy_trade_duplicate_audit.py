@@ -84,9 +84,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_MEMBERSHIP,
         help=(
-            "membership artifact whose wallet union the --from-feasibility "
-            "replay must use (the same universe as the feasibility run and the "
-            "panel)"
+            "membership artifact the replay reads: it replays the panel "
+            "builder's wallet union (every membership variant + Cohort B), a "
+            "superset of the feasibility run's consistency_primary union"
         ),
     )
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
@@ -162,14 +162,59 @@ def _load_panel_builder() -> Any:
 
 
 def universe_wallets(membership_path: Path) -> list[str]:
-    """The panel/feasibility wallet union: every membership wallet + Cohort B.
+    """The panel builder's wallet union: every membership variant + Cohort B.
 
-    Replaying a narrower set changes ``load_events``' condition universe (all
-    BUY conditions plus those wallets' SELL conditions) and therefore every
-    integer ``token_id``.
+    This is deliberately **wider** than the feasibility run, which loads only
+    ``memberships["consistency_primary"]`` plus Cohort B
+    (``scripts/copy_trade_feasibility.py``).  It has to be: the panel is built
+    from this union and the audit joins the panel on ``token_id``, so replaying
+    a narrower set would drop sell-only conditions and shift every later
+    integer ``token_id``.  :func:`assert_primary_wallets_covered` proves the
+    feasibility universe is a subset of this one, and
+    :func:`assert_panel_token_mapping` proves every panel condition maps
+    identically, so the wider replay still covers the feasibility run's
+    conditions.
     """
 
     return list(_load_panel_builder().load_wallet_set(membership_path))
+
+
+def assert_primary_wallets_covered(
+    wallets: list[str], membership_path: Path
+) -> None:
+    """Require the feasibility loader's wallet union inside the replay's.
+
+    The feasibility run reads ``memberships["consistency_primary"]``; the
+    replay reads the panel builder's wider union.  Same event file and a wallet
+    superset means the replay's condition universe is a superset of the
+    feasibility run's, which is what lets the parity counters and the panel
+    join describe the same token ids.  No event scan: the membership JSON is
+    the whole check.
+    """
+
+    document = json.loads(membership_path.read_text(encoding="utf-8"))
+    memberships = document.get("memberships")
+    if not isinstance(memberships, dict) or "consistency_primary" not in memberships:
+        raise ValueError(
+            f"membership artifact has no 'consistency_primary' variant: "
+            f"{membership_path}"
+        )
+    primary = memberships["consistency_primary"]
+    groups = list(primary.values()) if isinstance(primary, dict) else [primary]
+    primary_wallets = {
+        str(wallet).strip().lower()
+        for group in groups
+        if isinstance(group, (list, tuple))
+        for wallet in group
+        if str(wallet).strip()
+    } | {str(wallet).strip().lower() for wallet in model.COHORT_B_WALLETS}
+    missing = primary_wallets - {str(wallet).strip().lower() for wallet in wallets}
+    if missing:
+        raise ValueError(
+            "the replay's wallet union does not cover the feasibility run's "
+            f"consistency_primary union: {len(missing)} wallets missing "
+            f"(e.g. {sorted(missing)[:3]})"
+        )
 
 
 def _signal_ticket(row: dict[str, Any]) -> tuple[str, int, int, str]:
@@ -208,6 +253,17 @@ def annotate_engine_fills(
     early.  Without ``fill_rows`` the function falls back to ticket matching in
     frame order and raises if a fill ticket is tied, rather than guess.
     """
+
+    if signals.height == 0:
+        # No signal can fill, so the annotation is a typed zero-row frame.  The
+        # generic path below would build ``_signal_row`` from an empty UInt32
+        # index and a Null annotation column, and Polars rejects that join.
+        return signals.with_columns(
+            pl.Series("filled", [], dtype=pl.Boolean),
+            pl.Series("fill_exec_price", [], dtype=pl.Float64),
+            pl.Series("fill_shares", [], dtype=pl.Float64),
+            pl.Series("fill_cost_usd", [], dtype=pl.Float64),
+        )
 
     frame = signals.with_row_index("_signal_row")
     row_keys = [int(row) for row in frame["_signal_row"].to_list()]
@@ -325,7 +381,11 @@ def simulate_with_fill_rows(
     """
 
     if signals.height == 0:
-        return [], {}, {}
+        # Zero signals: the engine produced no fills and skipped nothing, so the
+        # counters are zero by construction rather than by an engine pass.  The
+        # runner marks counters.source ``empty_signals_zero``, never
+        # ``engine_parity``.
+        return [], {"filled": 0, "duplicate_position": 0}, {}
     tags = [
         f"{index}{_ROW_TAG_SEPARATOR}{symbol}"
         for index, symbol in enumerate(signals["token_symbol"].to_list())
@@ -367,7 +427,7 @@ def count_fill_ticket_ties(
 
 
 def replay_from_feasibility(
-    delay: int, event_frame: Path, membership_path: Path
+    delay: int, event_frame: Path, wallets: list[str]
 ) -> tuple[
     pl.DataFrame,
     pl.DataFrame,
@@ -376,7 +436,6 @@ def replay_from_feasibility(
     int,
 ]:
     feasibility = _load_feasibility()
-    wallets = universe_wallets(membership_path)
     buys, sells, _conditions, _unusable_buys, _unusable_sells = feasibility.load_events(
         event_frame=event_frame, wallets=wallets
     )
@@ -530,6 +589,7 @@ def build_artifact(
     n_exit_keys: int,
     n_unresolved_exits: int,
     n_wallets: int | None,
+    wallets_source: str | None,
     token_mapping_checked: bool,
     fill_ticket_ties: int | None,
     delay: int | None,
@@ -556,11 +616,18 @@ def build_artifact(
             "signal for the same key is not a re-entry."
         )
     if not parity_checked:
-        limitations.append(
-            "No engine parity assertion ran for this artifact: the fill counters "
-            "are unavailable or were not compared, so counters.source is not "
-            "engine_parity."
-        )
+        if counters_source == "empty_signals_zero":
+            limitations.append(
+                "The signal frame is empty: no engine pass ran, so filled=0 and "
+                "duplicate_position=0 are the replay's own counts over zero rows, "
+                "not an engine parity result."
+            )
+        else:
+            limitations.append(
+                "No engine parity assertion ran for this artifact: the fill "
+                "counters are unavailable or were not compared, so "
+                "counters.source is not engine_parity."
+            )
     return {
         "schema": SCHEMA,
         "inputs": {
@@ -590,6 +657,7 @@ def build_artifact(
             "exit_keys": n_exit_keys,
             "unresolved_exits": n_unresolved_exits,
             "wallets_replayed": n_wallets,
+            "wallets_source": wallets_source,
             "token_mapping_checked": token_mapping_checked,
             "fill_ticket_ties": fill_ticket_ties,
         },
@@ -637,6 +705,12 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
         f"- Engine parity checked: `{a['counters']['parity_checked']}`"
     )
     lines.append(f"- Wallets replayed: {a['counters']['wallets_replayed']}")
+    if a["counters"].get("wallets_source"):
+        lines.append(
+            f"- Wallet universe: `{a['counters']['wallets_source']}` "
+            "(the panel builder's union, a superset of the feasibility run's "
+            "`consistency_primary` union)"
+        )
     lines.append(
         f"- Token-id mapping checked against the panel: "
         f"`{a['counters']['token_mapping_checked']}`"
@@ -745,6 +819,7 @@ def run(args: argparse.Namespace) -> int:
     signals_hash_source = "input_file"
     parity_checked = False
     n_wallets: int | None = None
+    wallets_source: str | None = None
     token_mapping_checked = False
     n_unresolved_exits = 0
     exit_by_key: dict[tuple[str, int], Any] | None = None
@@ -760,23 +835,30 @@ def run(args: argparse.Namespace) -> int:
             )
         if not args.membership.exists():
             raise ValueError(
-                f"membership file not found: {args.membership}; the replay must "
-                "use the same wallet/condition universe as the feasibility run "
-                "and the panel"
+                f"membership file not found: {args.membership}; the replay reads "
+                "its wallet union to keep the panel's token ids"
             )
-        n_wallets = len(universe_wallets(args.membership))
+        wallets = universe_wallets(args.membership)
+        assert_primary_wallets_covered(wallets, args.membership)
+        n_wallets = len(wallets)
+        wallets_source = "panel_builder_union"
         (
             signals,
             token_source,
             counters,
             exit_by_key,
             fill_ticket_ties,
-        ) = replay_from_feasibility(args.delay_seconds, event_frame, args.membership)
+        ) = replay_from_feasibility(args.delay_seconds, event_frame, wallets)
         assert_panel_token_mapping(token_source, panel)
         token_mapping_checked = True
-        parity_checked = bool(counters)
+        # An empty signal frame yields zero counters from the replay's own
+        # early return, not from an engine pass; only a real engine run can
+        # claim engine parity.
+        parity_checked = bool(counters) and signals.height > 0
         counters_source = (
-            "engine_parity" if parity_checked else "engine_replay_no_counters"
+            "empty_signals_zero"
+            if signals.height == 0
+            else ("engine_parity" if parity_checked else "engine_replay_no_counters")
         )
         exit_map_source = "engine_trade_exit_ts_kind"
         n_unresolved_exits = count_unresolved_exits(exit_by_key)
@@ -825,6 +907,7 @@ def run(args: argparse.Namespace) -> int:
         n_exit_keys=len(exit_by_key or {}),
         n_unresolved_exits=n_unresolved_exits,
         n_wallets=n_wallets,
+        wallets_source=wallets_source,
         token_mapping_checked=token_mapping_checked,
         fill_ticket_ties=fill_ticket_ties,
         delay=args.delay_seconds if args.from_feasibility else None,

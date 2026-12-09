@@ -191,3 +191,16 @@ Measured: three wallets at 150 ms/call went from 2.28 s to 0.99 s at `--workers 
 parquet bytes, manifest and `data_version`. Live at `--workers 4` the acquisition moved from
 ~25 to ~55 pages/min in its first minutes, which puts the remaining ~30 whale wallets at roughly
 **8–12 hours** rather than the 18–24 h projected for the sequential run.
+
+### Throughput, second pass
+
+The first four-worker run was *slower* than one worker (1 page/min). Cause: retry backoff went
+through the shared limiter, so a single connection reset advanced the global next-slot and stalled
+every worker. Backoff is now per worker (`backoff_sleep`), while a `429` with `Retry-After` still
+pauses all of them because that is what the server asked for. Pinned by a test that asserts the
+shared slot advances by at most the acquire intervals, never by the 15 s of backoff.
+
+Live state after the fix: four workers, zero failed wallets, ~50 requests/min across activity and
+snapshots (API latency, not the limiter, sets this), 75 of 304 wallets complete. Remaining work is
+concentrated in ~30 wallets; the projection is **≈10–12 hours** unattended, with per-wallet cursors
+so any interruption resumes rather than restarts.

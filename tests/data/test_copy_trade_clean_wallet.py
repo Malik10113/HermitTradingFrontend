@@ -455,13 +455,77 @@ def test_runner_marks_clean_set_empty(script, tmp_path: Path) -> None:
 
     assert artifact["clean_set_empty"] is True
     assert artifact["counts"]["strict_zero_wallets"] == 0
-    assert artifact["counts"]["covered_fill_count"] == 0
+    # b's early buy is covered at fill level even though b's wallet share is
+    # 0.5; the clean *bucket* is still empty, so the clean set is empty.
+    assert artifact["counts"]["covered_fill_count"] == 1
+    assert artifact["bootstrap"]["covered_30s_taker"]["n_fills"] == 1
     zero = [
         row for row in artifact["buckets"] if row["bucket"] == "zero"
     ]
     assert len(zero) == 1
     assert zero[0]["n_fills"] == 0
     assert "clean set empty: **yes**" in script.render_note(artifact)
+
+
+def test_runner_covers_fills_not_wallets(script, tmp_path: Path) -> None:
+    """A wallet with naked_share > 0 still has covered fills before its first
+    naked sell; only those fills count and feed the covered bootstrap."""
+
+    events = pl.DataFrame(
+        [
+            _event(wallet="d", timestamp=1, signed_tokens=10.0, price=0.5),
+            _event(
+                wallet="d",
+                timestamp=2,
+                signed_tokens=-10.0,
+                price=0.6,
+                log_index=1,
+            ),
+            _event(
+                wallet="d",
+                timestamp=3,
+                signed_tokens=-5.0,
+                price=0.55,
+                log_index=2,
+            ),
+        ]
+    )
+    panel = pl.DataFrame(
+        [
+            _panel_row(wallet="d", timestamp=2, cost=6.0, markout=120.0),
+            _panel_row(wallet="d", timestamp=3, cost=2.75, markout=-80.0),
+            # No tape fill at this key: unmatched must stay uncovered.
+            _panel_row(wallet="d", timestamp=99, cost=1.0, markout=-500.0),
+        ]
+    )
+
+    coverage = clean_wallet.inventory_coverage(events)
+    assert coverage["naked_share"].to_list()[0] > 0.2
+    wallet_level = clean_wallet.attach_buckets(panel, coverage)
+    # The wallet-level flag would call every row of d uncovered.
+    assert wallet_level["covered"].to_list() == [False, False, False]
+
+    fills = clean_wallet.fill_coverage(events)
+    flagged, unmatched = script.attach_fill_covered(wallet_level, fills)
+    assert flagged.height == panel.height
+    # Early sell at ts=2 has cumulative naked 0; ts=3 is after the naked sell.
+    assert flagged["covered"].to_list() == [True, False, False]
+    assert unmatched == 1
+
+    panel_path, events_path = _write_inputs(
+        tmp_path, panel=panel, events=events
+    )
+    artifact = script.build_artifact(
+        panel_path=panel_path, events_path=events_path, draws=10, seed=7
+    )
+
+    counts = artifact["counts"]
+    assert counts["covered_fill_count"] == 1
+    assert counts["unmatched_fill_coverage"] == 1
+    assert artifact["clean_set_empty"] is True
+    covered = artifact["bootstrap"]["covered_30s_taker"]
+    assert covered["n_fills"] == 1
+    assert covered["estimate_bp"] == pytest.approx(120.0)
 
 
 def test_runner_missing_column_exits_two_with_one_line(

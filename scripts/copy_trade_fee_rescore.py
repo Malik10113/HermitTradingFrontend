@@ -205,11 +205,19 @@ def build_artifact(
     statuses: dict[str, dict[str, int]] = {}
     panel_statuses: dict[str, dict[str, int]] = {}
     slippage_sources: dict[str, dict[str, int]] = {}
+    trades_identity_mismatch_count: dict[str, int] = {}
+    trades_identity_max_abs_delta_usd: dict[str, float] = {}
     for regime in regimes:
         rescored_trades = fee_rescore.rescore_trades(
             trades, regime, settlement_fee_rate=SETTLEMENT_FEE_RATE
         )
-        trades_aggregates[regime] = fee_rescore.aggregate_trades(rescored_trades).to_dicts()
+        trades_aggregated = fee_rescore.aggregate_trades(rescored_trades)
+        trades_aggregates[regime] = trades_aggregated.to_dicts()
+        identity = fee_rescore.trade_identity_summary(trades_aggregated)
+        trades_identity_mismatch_count[regime] = int(identity["mismatch_count"])
+        trades_identity_max_abs_delta_usd[regime] = float(
+            identity["max_abs_delta_usd"]
+        )
 
         rescored_panel = fee_rescore.rescore_panel(panel, regime)
         panel_aggregates[regime] = fee_rescore.aggregate_panel(rescored_panel).to_dicts()
@@ -236,6 +244,24 @@ def build_artifact(
 
     trades_digest = _sha256_file(trades_path)
     panel_digest = _sha256_file(panel_path)
+    mismatched = {
+        regime: count
+        for regime, count in trades_identity_mismatch_count.items()
+        if count > 0
+    }
+    if mismatched:
+        detail = ", ".join(f"{regime}={count}" for regime, count in mismatched.items())
+        raise ValueError(
+            "trade identity mismatch: "
+            f"{detail} group(s) where gross - slippage - fees != net "
+            f"(tolerance {fee_rescore.IDENTITY_TOLERANCE_USD:g} USD; "
+            "max abs delta per regime "
+            + ", ".join(
+                f"{regime}={trades_identity_max_abs_delta_usd[regime]:g}"
+                for regime in mismatched
+            )
+            + ")"
+        )
     output = output_path if output_path is not None else DEFAULT_OUTPUT
     note = note_path if note_path is not None else DEFAULT_NOTE
     return {
@@ -278,6 +304,9 @@ def build_artifact(
             },
         },
         "trades": trades_aggregates,
+        "trades_identity_mismatch_count": trades_identity_mismatch_count,
+        "trades_identity_max_abs_delta_usd": trades_identity_max_abs_delta_usd,
+        "trades_identity_tolerance_usd": float(fee_rescore.IDENTITY_TOLERANCE_USD),
         "panel": panel_aggregates,
         "limitations": list(LIMITATIONS),
     }

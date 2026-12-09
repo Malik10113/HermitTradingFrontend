@@ -77,16 +77,18 @@ __all__ = [
     "TRADE_STATUS_VOCABULARY",
     "aggregate_panel",
     "aggregate_trades",
+    "assert_trade_identity",
     "regime_badges",
     "rescore_panel",
     "rescore_trades",
+    "trade_identity_summary",
 ]
 
 #: Schema label of the re-score contract.
 RESCORE_SCHEMA: Final[str] = "copy_trade_fee_rescore_v1"
 
 #: Additive schema revision of :data:`RESCORE_SCHEMA`.
-RESCORE_SCHEMA_VERSION: Final[int] = 2
+RESCORE_SCHEMA_VERSION: Final[int] = 3
 
 #: The accounting basis of every published net column.
 NET_BASIS: Final[str] = "gross - slippage - fees"
@@ -566,10 +568,6 @@ def _validate_status_vocabulary(
         raise ValueError(f"{label} emitted unregistered fee_status label(s): {', '.join(unknown)}")
 
 
-#: Absolute tolerance for the published identities, in USD (1e-6 dollars).
-IDENTITY_TOLERANCE_USD: Final[float] = 1e-6
-
-
 def _check_net_identity(rescored: pl.DataFrame) -> None:
     """Refuse a frame whose rows break the published money identities.
 
@@ -805,6 +803,9 @@ def aggregate_trades(
     so one table row satisfies ``gross - slippage - fees = net``
     (``net_basis``).  ``n_price_valid`` counts the common priced set and
     ``n_money_priced`` counts its fee-and-net subset.
+    ``identity_delta_usd`` publishes the residual
+    ``(gross - slippage - fees) - net`` so a money-complete deletion that
+    breaks the published identity is visible on its own row.
 
     The full-population gross and net-excl sums are published separately as
     ``gross_pnl_all_rows_usd`` and ``net_pnl_excl_all_rows_usd`` so a null-fee
@@ -920,6 +921,9 @@ def aggregate_trades(
                 "net_pnl_excl_fees_usd": net_excl_sum,
                 "fees_usd": fees_sum,
                 "net_pnl_after_fees_usd": net_sum,
+                "identity_delta_usd": (
+                    (gross_sum - slippage_sum - fees_sum) - net_sum
+                ),
                 "net_basis": NET_BASIS,
                 "gross_pnl_all_rows_usd": math.fsum(bucket["gross_all"]),
                 "net_pnl_excl_all_rows_usd": math.fsum(bucket["net_excl_all"]),
@@ -944,6 +948,124 @@ def aggregate_trades(
 
 def _sortable(value: Any) -> tuple[int, str]:
     return (0, "") if value is None else (1, str(value))
+
+
+#: Aggregate value columns published by :func:`aggregate_trades`; every other
+#: column of an aggregate frame is part of the group key.
+_TRADE_AGGREGATE_VALUE_COLUMNS: Final[frozenset[str]] = frozenset(
+    {
+        "n_trades",
+        "n_fees_present",
+        "n_fees_null",
+        "n_money_priced",
+        "n_price_valid",
+        "gross_pnl_usd",
+        "slippage_cost_usd",
+        "net_pnl_excl_fees_usd",
+        "fees_usd",
+        "net_pnl_after_fees_usd",
+        "identity_delta_usd",
+        "net_basis",
+        "gross_pnl_all_rows_usd",
+        "net_pnl_excl_all_rows_usd",
+        "fees_without_net_usd",
+        "fees_charged_usd",
+        "fee_bps_of_notional",
+        "net_roi_on_notional",
+        "regime_badge",
+    }
+)
+
+
+def _aggregate_key(row: dict[str, Any]) -> str:
+    """Stable key of one aggregate row: the repr of its group-column values."""
+
+    return repr(
+        tuple(
+            value
+            for name, value in row.items()
+            if name not in _TRADE_AGGREGATE_VALUE_COLUMNS
+        )
+    )
+
+
+def _identity_delta(row: dict[str, Any]) -> float | None:
+    """The row's published identity delta, or ``None`` when it is non-finite."""
+
+    if "identity_delta_usd" in row:
+        return _optional_float(row["identity_delta_usd"])
+    gross = _optional_float(row["gross_pnl_usd"])
+    slippage = _optional_float(row["slippage_cost_usd"])
+    fees = _optional_float(row["fees_usd"])
+    net = _optional_float(row["net_pnl_after_fees_usd"])
+    if None in (gross, slippage, fees, net):
+        return None
+    return (gross - slippage - fees) - net
+
+
+def trade_identity_summary(
+    aggregated: pl.DataFrame,
+    *,
+    tolerance: float = IDENTITY_TOLERANCE_USD,
+) -> dict[str, Any]:
+    """Report the rows whose aggregate breaks ``gross - slippage - fees = net``.
+
+    A group whose gross and net-excl sums are taken over the price-valid set but
+    whose fee and net sums are taken over the smaller money-complete subset can
+    publish an identity delta that the per-row check never sees.  A row is a
+    mismatch when its ``identity_delta_usd`` is non-finite or exceeds
+    ``tolerance`` in absolute value.  The keys are the stable ``repr`` of the
+    group-column values, sorted.
+    """
+
+    if aggregated.height == 0:
+        return {
+            "mismatch_count": 0,
+            "max_abs_delta_usd": 0.0,
+            "tolerance_usd": float(tolerance),
+            "mismatch_keys": [],
+        }
+
+    mismatch_keys: list[str] = []
+    max_abs = 0.0
+    saw_non_finite = False
+    for row in aggregated.to_dicts():
+        delta = _identity_delta(row)
+        if delta is None:
+            saw_non_finite = True
+            mismatch_keys.append(_aggregate_key(row))
+            continue
+        magnitude = abs(delta)
+        max_abs = max(max_abs, magnitude)
+        if magnitude > tolerance:
+            mismatch_keys.append(_aggregate_key(row))
+
+    if saw_non_finite:
+        max_abs = math.inf
+    return {
+        "mismatch_count": len(mismatch_keys),
+        "max_abs_delta_usd": max_abs,
+        "tolerance_usd": float(tolerance),
+        "mismatch_keys": sorted(mismatch_keys),
+    }
+
+
+def assert_trade_identity(
+    aggregated: pl.DataFrame,
+    *,
+    tolerance: float = IDENTITY_TOLERANCE_USD,
+) -> None:
+    """Raise :class:`ValueError` if any aggregate row breaks the trade identity."""
+
+    summary = trade_identity_summary(aggregated, tolerance=tolerance)
+    if summary["mismatch_count"] == 0:
+        return
+    first = ", ".join(summary["mismatch_keys"][:3])
+    raise ValueError(
+        "trade identity mismatch: "
+        f"{summary['mismatch_count']} group(s) exceed {summary['tolerance_usd']:g} USD; "
+        f"max abs delta {summary['max_abs_delta_usd']:g} USD; first keys: {first}"
+    )
 
 
 def aggregate_panel(rescored: pl.DataFrame) -> pl.DataFrame:

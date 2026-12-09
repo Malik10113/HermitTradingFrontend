@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -747,6 +748,105 @@ def test_aggregate_trades_groups_by_requested_columns() -> None:
 # --- artifact and note ------------------------------------------------------
 
 
+def _identity_frame(deltas: list[float]) -> pl.DataFrame:
+    return pl.DataFrame(
+        {"regime": ["r"] * len(deltas), "identity_delta_usd": deltas},
+        schema={"regime": pl.String, "identity_delta_usd": pl.Float64},
+    )
+
+
+def test_aggregate_trade_identity_holds_on_the_money_complete_set() -> None:
+    scored = fee_rescore.rescore_trades(_frame([_trade()], TRADE_SCHEMA), "cost_5pct")
+    aggregated = fee_rescore.aggregate_trades(scored)
+    row = aggregated.row(0, named=True)
+    assert row["identity_delta_usd"] == pytest.approx(0.0, abs=1e-12)
+    summary = fee_rescore.trade_identity_summary(aggregated)
+    assert summary == {
+        "mismatch_count": 0,
+        "max_abs_delta_usd": 0.0,
+        "tolerance_usd": fee_rescore.IDENTITY_TOLERANCE_USD,
+        "mismatch_keys": [],
+    }
+    fee_rescore.assert_trade_identity(aggregated)
+
+
+def test_trade_identity_flags_a_price_valid_row_with_a_null_fee() -> None:
+    # A price-valid row whose fee the historical schedule cannot resolve enters
+    # the gross sum but not the fee/net sum, so the published aggregate breaks
+    # the identity while every row-level score is legitimate.
+    trades = _frame(
+        [
+            _trade(),
+            _trade(
+                gross_pnl_usd=7.5,
+                net_pnl_excl_fees_usd=7.5,
+                entry_ts=None,
+                signal_ts=None,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "historical")
+    assert scored["price_valid"].to_list() == [True, True]
+    assert scored["fees_usd"].to_list()[1] is None
+    assert scored["net_pnl_after_fees_usd"].to_list()[1] is None
+    aggregated = fee_rescore.aggregate_trades(scored)
+    row = aggregated.row(0, named=True)
+    assert row["n_price_valid"] == 2
+    assert row["n_money_priced"] == 1
+    assert row["fees_usd"] == pytest.approx(0.75)
+    assert row["identity_delta_usd"] == pytest.approx(7.5)
+    summary = fee_rescore.trade_identity_summary(aggregated)
+    assert summary["mismatch_count"] == 1
+    assert summary["max_abs_delta_usd"] == pytest.approx(7.5)
+    assert summary["mismatch_keys"] == [
+        repr(("historical", "delay_30s", 30, "2026-05"))
+    ]
+    with pytest.raises(ValueError, match="trade identity mismatch"):
+        fee_rescore.assert_trade_identity(aggregated)
+
+
+def test_trade_identity_uses_the_published_delta_and_tolerance() -> None:
+    # The published delta is authoritative: the check does not re-sum the
+    # money columns, so summation order cannot change the verdict.
+    assert fee_rescore.trade_identity_summary(_identity_frame([1e-9]))[
+        "mismatch_count"
+    ] == 0
+    assert fee_rescore.trade_identity_summary(_identity_frame([-1e-9]))[
+        "mismatch_count"
+    ] == 0
+    fee_rescore.assert_trade_identity(_identity_frame([1e-9]))
+    fee_rescore.assert_trade_identity(_identity_frame([1e-9]), tolerance=1e-9)
+    assert fee_rescore.trade_identity_summary(_identity_frame([1e-3]))[
+        "mismatch_count"
+    ] == 1
+    with pytest.raises(ValueError, match="trade identity mismatch"):
+        fee_rescore.assert_trade_identity(_identity_frame([1e-3]))
+
+
+def test_trade_identity_treats_a_non_finite_delta_as_a_mismatch() -> None:
+    # NaN > tolerance is false; a non-finite delta is still a mismatch.
+    frame = _identity_frame([float("nan")])
+    summary = fee_rescore.trade_identity_summary(frame)
+    assert summary["mismatch_count"] == 1
+    assert math.isinf(summary["max_abs_delta_usd"])
+    with pytest.raises(ValueError, match="trade identity mismatch"):
+        fee_rescore.assert_trade_identity(frame)
+
+
+def test_trade_identity_empty_frame_is_clean() -> None:
+    empty = pl.DataFrame(
+        schema={"regime": pl.String, "identity_delta_usd": pl.Float64}
+    )
+    assert fee_rescore.trade_identity_summary(empty) == {
+        "mismatch_count": 0,
+        "max_abs_delta_usd": 0.0,
+        "tolerance_usd": fee_rescore.IDENTITY_TOLERANCE_USD,
+        "mismatch_keys": [],
+    }
+    fee_rescore.assert_trade_identity(empty)
+
+
 def test_artifact_and_note_are_deterministic(script, tmp_path: Path) -> None:
     trades = _frame(
         [
@@ -963,3 +1063,72 @@ def test_script_writes_artifact_and_note(script, tmp_path: Path) -> None:
     assert note.startswith("# Copy-trade fee re-score")
     # The note's provenance line names the file it was actually rendered from.
     assert str(output_path) in note.split("## Question", 1)[0]
+
+
+def test_artifact_exports_the_trade_identity_summary(
+    script, tmp_path: Path
+) -> None:
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    _frame([_trade()], TRADE_SCHEMA).write_parquet(trades_path)
+    _frame([_panel_row()], PANEL_SCHEMA).write_parquet(panel_path)
+    artifact = script.build_artifact(
+        trades=_frame([_trade()], TRADE_SCHEMA),
+        panel=_frame([_panel_row()], PANEL_SCHEMA),
+        trades_path=trades_path,
+        panel_path=panel_path,
+        regimes=["gross", "cost_5pct"],
+    )
+    assert artifact["schema_version"] == 3
+    assert artifact["trades_identity_mismatch_count"] == {"gross": 0, "cost_5pct": 0}
+    assert artifact["trades_identity_max_abs_delta_usd"] == {
+        "gross": 0.0,
+        "cost_5pct": 0.0,
+    }
+    assert artifact["trades_identity_tolerance_usd"] == (
+        fee_rescore.IDENTITY_TOLERANCE_USD
+    )
+    # Every published aggregate row carries the delta next to its net.
+    for rows in artifact["trades"].values():
+        assert all(row["identity_delta_usd"] == 0.0 for row in rows)
+
+
+def test_script_fails_before_writing_when_the_trade_identity_breaks(
+    script, tmp_path: Path, capsys
+) -> None:
+    trades_path = tmp_path / "trades.parquet"
+    panel_path = tmp_path / "panel.parquet"
+    output_path = tmp_path / "out.json"
+    note_path = tmp_path / "note.md"
+    _frame(
+        [
+            _trade(),
+            _trade(
+                gross_pnl_usd=7.5,
+                net_pnl_excl_fees_usd=7.5,
+                entry_ts=None,
+                signal_ts=None,
+            ),
+        ],
+        TRADE_SCHEMA,
+    ).write_parquet(trades_path)
+    _frame([_panel_row()], PANEL_SCHEMA).write_parquet(panel_path)
+    code = script.main(
+        [
+            "--trades",
+            str(trades_path),
+            "--panel",
+            str(panel_path),
+            "--output",
+            str(output_path),
+            "--note",
+            str(note_path),
+            "--regimes",
+            "historical",
+        ]
+    )
+    assert code != 0
+    assert not output_path.exists()
+    assert not note_path.exists()
+    stderr = capsys.readouterr().err
+    assert "trade identity mismatch" in stderr

@@ -59,8 +59,9 @@ def trailing_score(fills: pl.DataFrame) -> pl.DataFrame:
     """Add ``trailing_score`` and ``prior_fills``; strictly causal.
 
     The frame is sorted by ``(wallet, timestamp)``.  For each row, the window is
-    that wallet's rows with ``timestamp`` in ``[ts - LOOKBACK_S, ts)``; rows at
-    the same timestamp never see each other.  The score is
+    that wallet's rows with ``timestamp`` in ``[ts - LOOKBACK_S, ts - HORIZON_S]``;
+    a prior fill counts only once its 300 s markout has realised.  Rows at the
+    same timestamp never see each other.  The score is
     ``sum(cost_usd * clip(markout_bp_300s, ±CLIP_BP)) / sum(cost_usd)`` over
     the window, where only rows with a non-null markout contribute;
     ``prior_fills`` counts exactly those contributing rows.  A row is
@@ -100,7 +101,8 @@ def trailing_score(fills: pl.DataFrame) -> pl.DataFrame:
         cum_n = np.concatenate(([0], np.cumsum(block_valid.astype(np.int64))))
 
         start = np.searchsorted(ts, ts - LOOKBACK_S, side="left")
-        stop = np.searchsorted(ts, ts, side="left")
+        stop = np.searchsorted(ts, ts - HORIZON_S, side="right")
+        stop = np.maximum(stop, start)
         total_w = cum_w[stop] - cum_w[start]
         total_wm = cum_wm[stop] - cum_wm[start]
         prior = cum_n[stop] - cum_n[start]

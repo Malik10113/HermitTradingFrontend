@@ -213,6 +213,8 @@ def build_artifact(
     trades_identity_arithmetic_mismatch_count: dict[str, int] = {}
     trades_stored_slippage_mismatch_count: dict[str, int] = {}
     trades_identity_max_abs_delta_usd: dict[str, float] = {}
+    trades_identity_max_abs_residual_usd: dict[str, float] = {}
+    trades_identity_max_abs_stored_slippage_departure_usd: dict[str, float] = {}
     for regime in regimes:
         rescored_trades = fee_rescore.rescore_trades(
             trades, regime, settlement_fee_rate=SETTLEMENT_FEE_RATE
@@ -235,6 +237,12 @@ def build_artifact(
         )
         trades_identity_max_abs_delta_usd[regime] = float(
             identity["max_abs_delta_usd"]
+        )
+        trades_identity_max_abs_residual_usd[regime] = float(
+            identity["max_abs_residual_usd"]
+        )
+        trades_identity_max_abs_stored_slippage_departure_usd[regime] = float(
+            identity["max_abs_stored_slippage_departure_usd"]
         )
 
         rescored_panel = fee_rescore.rescore_panel(panel, regime)
@@ -313,6 +321,12 @@ def build_artifact(
         ),
         "trades_stored_slippage_mismatch_count": trades_stored_slippage_mismatch_count,
         "trades_identity_max_abs_delta_usd": trades_identity_max_abs_delta_usd,
+        "trades_identity_max_abs_residual_usd": (
+            trades_identity_max_abs_residual_usd
+        ),
+        "trades_identity_max_abs_stored_slippage_departure_usd": (
+            trades_identity_max_abs_stored_slippage_departure_usd
+        ),
         "trades_identity_tolerance_usd": float(fee_rescore.IDENTITY_TOLERANCE_USD),
         "panel": panel_aggregates,
         "limitations": list(LIMITATIONS),
@@ -432,10 +446,15 @@ def render_note(artifact: dict[str, Any]) -> str:
             f"{status} {count:,}" for status, count in sorted(counts.items())
         )
         lines.append(f"- slippage source `{regime}`: {rendered if rendered else 'no rows'}")
+    departures = artifact.get(
+        "trades_identity_max_abs_stored_slippage_departure_usd", {}
+    )
+    residuals = artifact.get("trades_identity_max_abs_residual_usd", {})
     for regime, count in artifact.get("trades_stored_slippage_mismatch_count", {}).items():
         lines.append(
             f"- stored slippage kept over gross - net-excl `{regime}`: {count:,} "
-            "row(s)"
+            f"row(s), max |departure| {_fmt(departures.get(regime), 2)} USD, "
+            f"max |residual| {_fmt(residuals.get(regime), 2)} USD"
         )
     lines += [
         "",

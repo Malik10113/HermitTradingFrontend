@@ -32,7 +32,7 @@ contract-level ways. Each defect is corrected in the section named:
 2. §9 named `copy_trade_fee_regime.json` (schema `copy_trade_fee_regime_v1`)
    and a per-trade parquet. The runner writes
    `copy_trade_fee_rescore.json` (schema `copy_trade_fee_rescore_v1`,
-   `schema_version` 3) and `copy_trade_fee_rescore_note.md`, and it writes no
+   `schema_version` 4) and `copy_trade_fee_rescore_note.md`, and it writes no
    per-trade parquet. Corrected in §9.
 3. §2 and §5 said maker fills pay zero while the re-score charged every row,
    including makers. The panel runner now gates on `role`: taker rows are
@@ -267,9 +267,12 @@ net_pnl_after_fees_usd = net_pnl_excl_fees_usd − fees_usd
 
 The artifact labels this `net_basis = "gross - slippage - fees"`. Gross and
 slippage are read from the frozen artifact and are never recomputed. The
-trade-table money columns are summed over the **priced row set** (gross,
-slippage, net-excl, fee and net all present), so each aggregate row satisfies
-the identity. The full-population gross and net-excl sums are published
+gross, slippage and net-excl columns are summed over the **price-valid row
+set**, and the fee and net columns over the subset of those rows that also
+carry a fee and a stored net. An aggregate row therefore satisfies the identity
+except for a membership split (which fails closed) or a retained stored-slippage
+departure (which is counted and bounded, never overwritten). The full-population
+gross and net-excl sums are published
 separately as `gross_pnl_all_rows_usd` and `net_pnl_excl_all_rows_usd`, and a
 fee charged to a row with no stored net is published as
 `fees_without_net_usd`, never folded into the identity.
@@ -297,9 +300,19 @@ A fee result is accepted only if all of the following hold:
 
 1. `gross_pnl_usd − slippage_cost_usd = net_pnl_excl_fees_usd` and
    `net_pnl_excl_fees_usd − fees_usd = net_pnl_after_fees_usd` for every priced
-   row and every aggregate, including `gross`, within **1e-6 USD**. The
-   all-rows gross and net-excl sums are published separately and are not
-   expected to satisfy the identity when a null-fee row exists.
+   row, and within **1e-6 USD** on every aggregate, including `gross`, except
+   in the two documented cases. (a) A null-fee or null-net row moves the gross
+   and net-excl sums without moving the fee and net sums; that is a membership
+   split and it **fails closed**. (b) A row whose stored slippage is
+   authoritative moves the gross sum away from the published slippage sum by
+   exactly `(gross_pnl_usd − net_pnl_excl_fees_usd) − stored_slippage`; that
+   departure is counted per regime, bounded by
+   `trades_identity_max_abs_stored_slippage_departure_usd` and subtracted before
+   the tolerance test, so it **does not fail**. An arithmetic residual beyond
+   the tolerance on a group whose membership is clean **fails closed**, and the
+   artifact is not written. The all-rows gross and net-excl sums are published
+   separately and are not expected to satisfy the identity when a null-fee row
+   exists.
 2. Every table carries a **regime badge** naming one of `gross`, `cost_5pct`,
    `cost_3pct`, `historical`.
 3. **No mixed-regime table.** A table that shows gross and net together keeps
@@ -319,21 +332,43 @@ A fee result is accepted only if all of the following hold:
 9. The artifact path, schema id and `schema_version` named in §9 exist and
    match. No per-trade parquet is required and none is claimed. The artifact
    also exports `trades_identity_mismatch_count`,
-   `trades_identity_max_abs_delta_usd` and `trades_identity_tolerance_usd`;
-   a non-zero published-basis identity delta now fails the run closed (F1G-001).
+   `trades_identity_membership_mismatch_count`,
+   `trades_identity_arithmetic_mismatch_count`,
+   `trades_stored_slippage_mismatch_count`,
+   `trades_identity_max_abs_delta_usd`,
+   `trades_identity_max_abs_residual_usd`,
+   `trades_identity_max_abs_stored_slippage_departure_usd` and
+   `trades_identity_tolerance_usd`. A non-zero published-basis identity delta on
+   a group whose membership is clean fails the run closed (F1G-001). The
+   tolerated class is the stored-slippage departure: it is counted per regime,
+   bounded by `trades_identity_max_abs_stored_slippage_departure_usd` and never
+   fails, while a membership split or an arithmetic residual beyond the
+   tolerance always does.
 
 ## 9. Artifacts
 
 - `var/factors/copy_trade_fee_rescore.json` — schema
-  `copy_trade_fee_rescore_v1`, `schema_version` 3. It carries:
+  `copy_trade_fee_rescore_v1`, `schema_version` 4. It carries:
   - `regimes` (the four accepted labels) and `regime_badges`;
   - `trades`: per regime, per `(cohort, delay_seconds, decision_month)` rows
     with `n_trades`, `n_fees_present`, `n_fees_null`, `n_money_priced`,
+    `n_price_valid`, `stored_slippage_mismatch_count`, `n_membership_split`,
     `gross_pnl_usd`, `slippage_cost_usd`, `net_pnl_excl_fees_usd`,
-    `fees_usd`, `net_pnl_after_fees_usd`, `net_basis`,
+    `fees_usd`, `net_pnl_after_fees_usd`, `identity_delta_usd`,
+    `expected_stored_slippage_delta_usd`,
+    `max_abs_stored_slippage_departure_usd`, `net_basis`,
     `gross_pnl_all_rows_usd`, `net_pnl_excl_all_rows_usd`,
-    `fees_without_net_usd`, `fee_bps_of_notional`, `net_roi_on_notional` and
-    `regime_badge`;
+    `fees_without_net_usd`, `fees_charged_usd`, `fee_bps_of_notional`,
+    `net_roi_on_notional` and `regime_badge`;
+  - the trade identity summary per regime:
+    `trades_identity_mismatch_count`,
+    `trades_identity_membership_mismatch_count`,
+    `trades_identity_arithmetic_mismatch_count`,
+    `trades_stored_slippage_mismatch_count`,
+    `trades_identity_max_abs_delta_usd`,
+    `trades_identity_max_abs_residual_usd`,
+    `trades_identity_max_abs_stored_slippage_departure_usd` and
+    `trades_identity_tolerance_usd`;
   - `panel`: per regime and `role`, fill counts, notional, `fee_bps_entry`,
     `markout_bp_<h>`, `net_markout_bp_<h>` (entry fee subtracted once),
     `net_markout_roundtrip_bp_<h>` (fee subtracted twice, a labelled upper
@@ -345,8 +380,13 @@ A fee result is accepted only if all of the following hold:
   - `inputs` (path, `sha256_16`, rows), `settlement_fee_rate`,
     `settlement_fee_source`, `code_version` (`git_sha` and
     `script_sha256_16`), `artifact_paths` and `limitations`.
-- `var/factors/copy_trade_fee_rescore_note.md` — a short human note rendered
-  from the JSON alone, no new numbers.
+- `var/factors/copy_trade_fee_rescore_note.md` — a note rendered from the JSON
+  alone. It prints the per-regime trade table, the panel table, the fee-status
+  and slippage-source counts, the stored-slippage count with its departure and
+  residual bounds, the limitations verbatim, and the provenance block (input
+  paths and `sha256_16`, `git_sha`, schema id and version). Every number and
+  every label in it is read from the artifact; the note computes and types
+  none.
 - **No per-trade parquet is produced** by this artifact. The earlier
   registration's `copy_trade_fee_regime_trades.parquet` requirement is
   withdrawn: the runner writes JSON and the note only, and the audit is against

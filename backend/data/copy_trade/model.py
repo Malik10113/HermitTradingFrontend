@@ -435,6 +435,8 @@ class PrintIndex:
         signal_ts: int,
         price_band: float | None = None,
         reference_price: float | None = None,
+        window_end_ts: int | None = None,
+        resolved_ts: int | None = None,
     ) -> tuple[float, float, float, int, float, int, int] | None:
         """Consume prints until ``target_usd`` is filled.
 
@@ -442,6 +444,11 @@ class PrintIndex:
         first_ts, last_ts)`` or ``None`` when no eligible print exists inside
         the search window.  Prints are a shared pool: every consumed dollar is
         removed from ``remaining`` so a later signal cannot reuse it.
+
+        The walk stops at the earliest of ``start_ts + SEARCH_WINDOW_SECONDS``
+        and ``window_end_ts`` (inclusive, when given), and never uses a print at
+        or after ``resolved_ts`` (exclusive, when given): a market that has
+        resolved is not tradeable.  ``None`` leaves that bound unchanged.
         """
 
         span = self._slices.get(int(token_id))
@@ -451,6 +458,8 @@ class PrintIndex:
         times = self.times
         prices = self.prices
         window_end = start_ts + SEARCH_WINDOW_SECONDS
+        if window_end_ts is not None:
+            window_end = min(window_end, int(window_end_ts))
         index = int(np.searchsorted(times[start:end], start_ts, side="left")) + start
         consumed = 0.0
         shares = 0.0
@@ -461,6 +470,8 @@ class PrintIndex:
         while index < end and used < MAX_WALK_PRINTS and consumed < target_usd - 1e-9:
             stamp = int(times[index])
             if stamp > window_end:
+                break
+            if resolved_ts is not None and stamp >= int(resolved_ts):
                 break
             if stamp <= signal_ts:
                 index += 1
@@ -803,6 +814,12 @@ def simulate_fills(
             signal_ts=timestamp,
             price_band=price_band,
             reference_price=float(row["signal_price"]),
+            window_end_ts=(
+                None if row.get("window_end") is None else int(row["window_end"])
+            ),
+            resolved_ts=(
+                None if row.get("resolved_ts") is None else int(row["resolved_ts"])
+            ),
         )
         if walked is None:
             counters["missed"] += 1

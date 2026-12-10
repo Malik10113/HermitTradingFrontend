@@ -442,6 +442,8 @@ def simulate(
             signal_ts=signal_ts,
             price_band=None,
             reference_price=signal_price,
+            window_end_ts=int(window_ends[index]),
+            resolved_ts=resolved_ts[index],
         )
         if walked is None:
             counters["missed"] += 1

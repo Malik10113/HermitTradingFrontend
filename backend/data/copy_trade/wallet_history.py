@@ -240,7 +240,8 @@ def build_lots(*, buys: Any, sells: Any) -> tuple[list[WalletLot], list[WalletSe
     exec_price, cost_usd, token_settlement, settlement_known, resolved_ts``.
     ``sells`` must carry ``wallet, condition_id, timestamp, exec_price,
     cost_usd, token_settlement, settlement_known, resolved_ts``; a
-    ``token_id`` column, when present, narrows the holding match.
+    ``token_id`` column is required for a sell to define a holding: it must
+    equal the lot's token, and a token-less sell never times a lot.
 
     Rows without a known settlement, a usable price/cost or a binary outcome
     are dropped: no value is invented for them.
@@ -254,18 +255,15 @@ def build_lots(*, buys: Any, sells: Any) -> tuple[list[WalletLot], list[WalletSe
     buy_records.sort(key=lambda r: (r[1], r[6], r[8], r[0]))
     sell_records.sort(key=lambda r: (r[1], r[5], r[7], r[0]))
 
-    # Strictly-later sell timestamps per (wallet, token_id wins, else condition).
+    # Strictly-later sell timestamps per (wallet, token_id).  A sell without a
+    # token_id never defines a holding: a condition-level fallback could take
+    # the complement token's exit as this lot's exit.
     sell_ts_by_token: dict[tuple[str, int], list[int]] = {}
-    sell_ts_by_condition: dict[tuple[str, str], list[int]] = {}
-    token_known_conditions: set[tuple[str, str]] = set()
     for record in sell_records:
-        wallet, _resolved, _shares, _price, _outcome, condition_id, token_id, ts = record
-        key = (wallet, condition_id)
-        sell_ts_by_condition.setdefault(key, []).append(ts)
+        wallet, _resolved, _shares, _price, _outcome, _condition_id, token_id, ts = record
         if token_id is not None:
-            token_known_conditions.add(key)
             sell_ts_by_token.setdefault((wallet, token_id), []).append(ts)
-    for timestamps in (*sell_ts_by_token.values(), *sell_ts_by_condition.values()):
+    for timestamps in sell_ts_by_token.values():
         timestamps.sort()
 
     lots: list[WalletLot] = []
@@ -282,8 +280,6 @@ def build_lots(*, buys: Any, sells: Any) -> tuple[list[WalletLot], list[WalletSe
             buy_ts,
         ) = record
         candidate = sell_ts_by_token.get((wallet, token_id))
-        if candidate is None and (wallet, condition_id) not in token_known_conditions:
-            candidate = sell_ts_by_condition.get((wallet, condition_id))
         sell_ts = None
         if candidate:
             position = bisect_right(candidate, buy_ts)

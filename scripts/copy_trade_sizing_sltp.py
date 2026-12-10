@@ -470,12 +470,12 @@ def _summarise_months(rows: Sequence[dict[str, Any]], *, profile: str) -> dict[s
     for row in rows:
         for kind, count in row["exit_kinds"].items():
             exit_kinds[kind] = exit_kinds.get(kind, 0) + int(count)
-    position = [float(row["position_usd_avg"]) for row in rows if row["position_usd_avg"] is not None]
-    holding = [
-        float(row["holding_seconds_avg"])
-        for row in rows
-        if row["holding_seconds_avg"] is not None
-    ]
+    position = _trade_weighted_mean(
+        (row["trades_closed"], row["position_usd_avg"]) for row in rows
+    )
+    holding = _trade_weighted_mean(
+        (row["trades_closed"], row["holding_seconds_avg"]) for row in rows
+    )
     drawdown = _monthly_drawdown([float(row["net_pnl_excl_fees_usd"]) for row in rows])
     return {
         "profile": profile,
@@ -488,16 +488,29 @@ def _summarise_months(rows: Sequence[dict[str, Any]], *, profile: str) -> dict[s
         "entry_cost_usd": _round(entry),
         "cost_bps": None if entry <= 0 else _round(10_000.0 * slip / entry),
         "turnover_x": _round(entry / sltp.BASE_BANKROLL_USD),
-        "position_usd_avg": None
-        if not position
-        else _round(math.fsum(position) / len(position)),
-        "holding_seconds_avg": None
-        if not holding
-        else _round(math.fsum(holding) / len(holding)),
+        "position_usd_avg": _round(position),
+        "holding_seconds_avg": _round(holding),
         "exit_kinds": exit_kinds,
         "max_drawdown_usd": drawdown,
         "max_drawdown_pct_bankroll": _round(drawdown / sltp.BASE_BANKROLL_USD),
     }
+
+
+def _trade_weighted_mean(pairs: Iterable[tuple[Any, Any]]) -> float | None:
+    """Mean of monthly per-trade averages, weighted by each month's trades_closed.
+
+    Months with no closed trades or a missing average are excluded; if none
+    remain the result is None (never 0).
+    """
+    eligible = [
+        (int(count), float(avg))
+        for count, avg in pairs
+        if avg is not None and int(count) > 0
+    ]
+    total = sum(count for count, _ in eligible)
+    if total == 0:
+        return None
+    return math.fsum(count * avg for count, avg in eligible) / total
 
 
 def _monthly_drawdown(values: Sequence[float]) -> float:

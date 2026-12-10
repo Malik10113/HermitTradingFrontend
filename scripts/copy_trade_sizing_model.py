@@ -79,6 +79,7 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "signal_price",
     "entry_cost_usd",
     "net_pnl_excl_fees_usd",
+    "exit_ts",
     "token_volume_60m_usd",
     "signal_size_to_volume",
     "time_to_scheduled_end_s",

@@ -159,6 +159,50 @@ def test_sampler_rejects_a_non_positive_lead() -> None:
         anticipate.sample_buckets(_fills(), _prices(), lead_s=0)
 
 
+def _flow_row(rows: list[tuple[int, int, str, float | None, int | None]]) -> dict:
+    """Features of the positive that is the last fill, at ``BASE_TS + 5_000``.
+
+    The prediction instant is 60 s before that fill, so the trailing 60 s
+    window holds the fills placed in the 100 s and 90 s before the fill.
+    """
+
+    frame = anticipate.sample_buckets(
+        _fills(rows), _prices(stop=20_000, step=100), lead_s=60, negatives_per_positive=0
+    ).filter((pl.col("label") == 1) & (pl.col("timestamp") == BASE_TS + 5_000))
+    assert frame.height == 1
+    return frame.row(0, named=True)
+
+
+def test_missing_role_column_raises_naming_the_column() -> None:
+    fills = _fills().drop("role")
+    with pytest.raises(ValueError, match="role"):
+        anticipate.sample_buckets(fills, _prices(), negatives_per_positive=0)
+
+
+def test_null_cost_is_excluded_from_the_flow_sum_not_summed_as_zero() -> None:
+    row = _flow_row(
+        [
+            (1, BASE_TS + 4_900, "taker", 10.0, 5_000),
+            (1, BASE_TS + 4_910, "taker", None, 5_000),
+            (1, BASE_TS + 5_000, "taker", 4.0, 5_000),
+        ]
+    )
+    # The unpriced fill still counts as a fill but adds nothing to the flow.
+    assert row["fills_60s"] == 2.0
+    assert row["trail_flow_60s"] == pytest.approx(10.0)
+
+
+def test_window_with_only_unpriced_fills_has_null_flow_not_zero() -> None:
+    row = _flow_row(
+        [
+            (1, BASE_TS + 4_900, "taker", None, 5_000),
+            (1, BASE_TS + 5_000, "taker", 4.0, 5_000),
+        ]
+    )
+    assert row["fills_60s"] == 1.0
+    assert row["trail_flow_60s"] is None
+
+
 def test_positive_after_a_cohort_fill_within_60s_is_dropped() -> None:
     fills = _fills(
         [

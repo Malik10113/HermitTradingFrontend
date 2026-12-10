@@ -15,7 +15,8 @@ Feature contract (all computable at the prediction instant):
 
 ``trail_flow_60s`` / ``trail_flow_300s``
     Cohort signed notional on the token, USD.  The panel holds BUY fills only,
-    so every cohort fill contributes ``+cost_usd``.
+    so every priced cohort fill contributes ``+cost_usd``.  A null ``cost_usd``
+    is excluded from the sum; a window with no priced fill is ``null``.
 ``secs_since_cohort_fill``
     Seconds since the last cohort fill on the token, ``null`` before the first.
 ``fills_60s``
@@ -163,22 +164,24 @@ def _month_expr(column: str = "timestamp") -> pl.Expr:
 
 
 def _normalise_fills(fills: pl.DataFrame) -> pl.DataFrame:
-    missing = [name for name in ("token_id", "timestamp") if name not in fills.columns]
+    missing = [
+        name
+        for name in ("token_id", "timestamp", "role")
+        if name not in fills.columns
+    ]
     if missing:
         raise ValueError(f"fills is missing required column(s): {', '.join(missing)}")
 
+    # A null ``cost_usd`` stays null: it is excluded from the flow sums and is
+    # never summed as zero.  A missing column is likewise null, not zero.
     frame = fills.select(
         pl.col("token_id").cast(pl.Int64),
         pl.col("timestamp").cast(pl.Int64),
+        pl.col("role").cast(pl.String).alias("role"),
         (
-            pl.col("role").cast(pl.String)
-            if "role" in fills.columns
-            else pl.lit("taker")
-        ).alias("role"),
-        (
-            pl.col("cost_usd").cast(pl.Float64).fill_null(0.0)
+            pl.col("cost_usd").cast(pl.Float64)
             if "cost_usd" in fills.columns
-            else pl.lit(0.0)
+            else pl.lit(None, dtype=pl.Float64)
         ).alias("cost_usd"),
         (
             pl.col("phase").cast(pl.String)
@@ -352,14 +355,27 @@ def _cumulative(cohort: pl.DataFrame) -> pl.DataFrame:
         .otherwise(0.0)
         .alias("maker_cost")
     )
+    # Null costs add nothing to the running sum and are counted separately, so
+    # a window holding only unpriced fills has no flow rather than a flow of 0.
+    priced = pl.col("cost_usd").is_not_null().cast(pl.Int64)
     return (
         cohort.with_columns(maker_cost)
         .with_columns(
-            pl.col("cost_usd").cum_sum().over("token_id").alias("cum_cost"),
+            pl.col("cost_usd").fill_null(0.0).cum_sum().over("token_id").alias("cum_cost"),
             pl.col("maker_cost").cum_sum().over("token_id").alias("cum_maker"),
             pl.col("timestamp").cum_count().over("token_id").alias("cum_fills"),
+            priced.cum_sum().over("token_id").alias("cum_priced"),
         )
-        .select(["token_id", "timestamp", "cum_cost", "cum_maker", "cum_fills"])
+        .select(
+            [
+                "token_id",
+                "timestamp",
+                "cum_cost",
+                "cum_maker",
+                "cum_fills",
+                "cum_priced",
+            ]
+        )
     )
 
 
@@ -387,6 +403,7 @@ def _attach_features(
             pl.col("cum_cost").alias("cum_cost_last"),
             pl.col("cum_maker").alias("cum_maker_last"),
             pl.col("cum_fills").alias("cum_fills_last"),
+            pl.col("cum_priced").alias("cum_priced_last"),
         ],
     )
     for horizon in HORIZON_COLUMNS:
@@ -398,6 +415,7 @@ def _attach_features(
                 pl.col("cum_cost").alias(f"cum_cost_{horizon}"),
                 pl.col("cum_maker").alias(f"cum_maker_{horizon}"),
                 pl.col("cum_fills").alias(f"cum_fills_{horizon}"),
+                pl.col("cum_priced").alias(f"cum_priced_{horizon}"),
             ],
         )
 
@@ -405,17 +423,30 @@ def _attach_features(
         "cum_cost_last",
         "cum_maker_last",
         "cum_fills_last",
+        "cum_priced_last",
         *[f"cum_cost_{horizon}" for horizon in HORIZON_COLUMNS],
         *[f"cum_maker_{horizon}" for horizon in HORIZON_COLUMNS],
         *[f"cum_fills_{horizon}" for horizon in HORIZON_COLUMNS],
+        *[f"cum_priced_{horizon}" for horizon in HORIZON_COLUMNS],
     ]
     last = last.with_columns(
         [pl.col(name).fill_null(0.0) for name in cumulative_columns]
     )
 
+    # A flow is 0 when the window holds no cohort fill, and null when it holds
+    # fills but none has a price: an unpriced fill is unknown, not zero.
+    def _flow(horizon: int) -> pl.Expr:
+        fills_in_window = pl.col("cum_fills_last") - pl.col(f"cum_fills_{horizon}")
+        priced_in_window = pl.col("cum_priced_last") - pl.col(f"cum_priced_{horizon}")
+        return (
+            pl.when((fills_in_window == 0) | (priced_in_window > 0))
+            .then(pl.col("cum_cost_last") - pl.col(f"cum_cost_{horizon}"))
+            .otherwise(None)
+        )
+
     last = last.with_columns(
-        (pl.col("cum_cost_last") - pl.col("cum_cost_60")).alias("trail_flow_60s"),
-        (pl.col("cum_cost_last") - pl.col("cum_cost_300")).alias("trail_flow_300s"),
+        _flow(60).alias("trail_flow_60s"),
+        _flow(300).alias("trail_flow_300s"),
         (pl.col("cum_fills_last") - pl.col("cum_fills_60"))
         .cast(pl.Float64)
         .alias("fills_60s"),

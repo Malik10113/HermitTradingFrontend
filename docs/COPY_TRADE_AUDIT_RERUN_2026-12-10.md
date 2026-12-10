@@ -7,7 +7,7 @@
 ## Method
 
 Each affected runner was run twice on the same `var/` inputs (read-only), with outputs under
-`var/rerun_1210/`: **before** = code at `f6b93f1` (the audit base), **after** = code with this
+`var/rerun_1210/` (the "after" side is kept at `var/rerun_1210/fixed/`): **before** = code at `f6b93f1` (the audit base), **after** = code with this
 session's fixes (`9ea61b8`…`ffc01d4`). The only code differences between the two are the audit fixes,
 so every difference below comes from them. The published artifacts under `var/factors/` were not
 overwritten.
@@ -191,8 +191,9 @@ Conservative net beats the wallet-only baseline at the same sizing and delay:
 
 The published sizing SL/TP reading (selection rarely beats wallet-only for cohort A under
 `rolling_1m`) does not survive the fix. Wallet-only baselines also move, e.g. cohort A fixed stake
-0 s: −5,971.65 → −4,877.57. The full per-cell before/after table is in
-`var/rerun_1210/` (both artifacts), not reproduced here.
+0 s: −5,971.65 → −4,877.57. The "after" artifact is kept at
+`var/rerun_1210/fixed/sizing_sltp.json`. The "before" artifacts were deleted with their scratch
+worktree; rerun the same command at `f6b93f1` to regenerate them (SHA-256 prefixes above).
 
 ## Status of the published results
 

@@ -18,37 +18,41 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ## 2026-12-09  Event-level hedging measurement
 
-- **Changed:** added the frozen event-level hedging pre-registration, the pure match-level
-  hedge-state roll-up (`backend/data/copy_trade/event_hedging.py`), and
+- **Changed:** added the frozen event-level hedging pre-registration (v1, then v2 after review),
+  the pure match-level hedge-state roll-up (`backend/data/copy_trade/event_hedging.py`), and
   `scripts/copy_trade_event_hedging.py` with tests and `--changed` routing; results:
   `docs/COPY_TRADE_EVENT_HEDGING_RESULTS_2026-12-09.md`.
 - **Why:** the run order after the fee/ledger diagnostics names event-level hedging before the
   chain-ledger phases, and the wallet chain fetch is still unfinished, so the measurement uses
   only the existing tape and panel.
-- **Measured:** 708,500 of 1,361,013 signals had a pre-signal match book with YES in at least two
-  outcome legs. In the 36.1% of signals with an unambiguous book and a reachable 30 s mark, the
-  copied fills of event-hedged wallets averaged +132.88 bp [+107.06, +162.70] against +71.39 bp
-  [+53.77, +96.49] for single-leg wallets. Descriptive only: no fee, slippage, delay, sizing or
-  causal claim; settlement and exclusion tables are in the results doc.
+- **Measured:** after excluding Cohort B, same-second ties, zero-evidence signals and unreachable
+  marks, 793,523 signals had an eligible pre-signal match book; 447,549 had a reachable 30 s mark.
+  The event-hedged arm averaged +133.34 bp [+106.22, +162.93] against +66.71 bp [+45.07, +93.59]
+  for the not-event-hedged arm; the match-clustered difference is +66.62 bp [+28.68, +103.54].
+  Descriptive only: no fee, slippage, delay, sizing, causal or profitability claim.
 - **Notes:** the first run's tie rule counted the signal's own fill as an ambiguous same-second
-  event, leaving an empty primary table; fixed in `0c932cd` before any result was quoted, with no
-  edit to the frozen registration. `scripts/test_domains.sh --domain data --fast` is green.
+  event, leaving an empty primary table; fixed in `0c932cd`. A clean-context review then found the
+  v1 text under-specified (own-fill carve-out, estimand, Cohort B, zero evidence, per-table
+  exclusions, cluster unit), so v2 was frozen in `afa5c7d` before any corrected number was quoted;
+  v1 is kept unchanged and its artifact under `var/` is superseded. `--domain data --fast` green.
 
 ## 2026-12-09  Fee re-score identity guard (F1G-001)
 
-- **Changed:** `aggregate_trades` now publishes `identity_delta_usd` per group, and the runner
-  exports `trades_identity_mismatch_count`, `trades_identity_max_abs_delta_usd` and
-  `trades_identity_tolerance_usd` and fails closed before writing an artifact on a non-zero
-  published-basis delta; artifact `schema_version` 2 → 3.
+- **Changed:** `aggregate_trades` now publishes `identity_delta_usd` per group and the runner
+  exports `trades_identity_mismatch_count`, `trades_identity_max_abs_delta_usd`,
+  `trades_identity_tolerance_usd` and `trades_stored_slippage_mismatch_count`, failing closed on a
+  membership split or arithmetic mismatch while tolerating the documented stored-slippage class;
+  artifact `schema_version` 2 → 3.
 - **Why:** the recovered F1G-001 latent major: `gross`/`slippage`/`net_excl` are summed on the
   `price_valid` set while `fees`/`net` are summed on the money-complete subset, so the documented
   identity was a property of the frozen tape, not of the code.
-- **Measured:** the frozen 98 trade groups keep a zero delta and the artifact exports zero
-  mismatches; a synthetic price-valid row with a null fee now raises before any artifact write.
+- **Measured:** the fee re-score was rerun on the real inputs; it writes schema 3 with zero
+  identity mismatches and zero stored-slippage mismatches in all four regimes, max delta
+  9.1e-13. A synthetic membership split now raises before any artifact write.
 - **Notes:** the guard intentionally refuses a run that would publish a broken net; the fee
   pre-registration text is corrected to the shipped schema 3 and field list.
 
-
+## 2026-12-09  Fee regimes, clean-wallet and duplicate audit
 
 - **Changed:** added the fee/rebate regime math and a gross/constant/historical re-score, a
   fill-level clean-wallet coverage audit, a full-set NegRisk conversion attribution module, and a

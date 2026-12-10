@@ -465,6 +465,14 @@ def select_specs(
         # Month m is decided on rows that were decided in an earlier month AND
         # had settled (exit_ts) before m starts.  A trade decided in m-1 that
         # is still open when m starts is not yet known, so it cannot count.
+        # A row without the exit_ts key cannot be placed in time; refuse it
+        # rather than silently treating every such row as unsettled.
+        for row in rows:
+            if EXIT_TS_COLUMN not in row:
+                raise ValueError(
+                    f"expanding selection requires the {EXIT_TS_COLUMN!r} column "
+                    "on every row; a row is missing it"
+                )
         for entry in monthly:
             prior_n, prior_net = _settled_prior(rows, entry["month"])
             if prior_n >= min_selection_trades and prior_net > 0.0:

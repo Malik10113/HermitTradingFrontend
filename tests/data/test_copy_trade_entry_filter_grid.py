@@ -13,6 +13,7 @@ import importlib.util
 import json
 import shutil
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -180,6 +181,12 @@ def _rows() -> list[dict]:
                         "exit_kind": "wallet_sell",
                         "holding_seconds": 60,
                         "net_pnl_excl_fees_usd": 1.0 if price < 0.1 else -0.5,
+                        # Settles inside the decision month, so it never counts as prior.
+                        "exit_ts": int(
+                            datetime(
+                                int(month[:4]), int(month[5:]), 2, tzinfo=timezone.utc
+                            ).timestamp()
+                        ),
                     }
                 )
     return rows

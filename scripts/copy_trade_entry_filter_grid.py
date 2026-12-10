@@ -79,6 +79,7 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "exit_kind",
     "holding_seconds",
     "net_pnl_excl_fees_usd",
+    "exit_ts",
 )
 
 _P_VALUE_KEYS = frozenset({"p_raw", "p_adj", "p_adjusted", "p_two_sided", "p_holm", "p_bh"})

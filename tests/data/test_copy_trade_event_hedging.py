@@ -39,13 +39,13 @@ UNKNOWN_CONDITION = "0x" + "ff" * 20
 
 def event_row(
     *,
-    wallet: str = WALLET,
+    wallet: str | None = WALLET,
     condition_id: str = HOME,
     match_key: str | None = MATCH,
     leg: str | None = "home",
-    timestamp: int = 0,
+    timestamp: int | None = 0,
     log_index: int = 0,
-    tx_fingerprint: str = "0xdead",
+    tx_fingerprint: int = 0,
     token_symbol: str = "YES",
     side: str = "BUY",
     shares: float = 1.0,
@@ -78,7 +78,7 @@ def event_frame(rows: list[dict[str, object]]) -> pl.DataFrame:
                 "leg": pl.Utf8,
                 "timestamp": pl.Int64,
                 "log_index": pl.Int64,
-                "tx_fingerprint": pl.Utf8,
+                "tx_fingerprint": pl.UInt64,
                 "token_symbol": pl.Utf8,
                 "side": pl.Utf8,
                 "shares": pl.Float64,
@@ -182,6 +182,7 @@ def test_hedge_state_event_hedged_needs_yes_in_two_legs() -> None:
 def test_normalize_events_counts_drops_without_mutating_input() -> None:
     rows = [
         event_row(timestamp=1),
+        event_row(wallet=None),
         event_row(match_key=None),
         event_row(leg=None),
         event_row(price=0.0),
@@ -191,6 +192,7 @@ def test_normalize_events_counts_drops_without_mutating_input() -> None:
         event_row(shares=math.inf),
         event_row(side="HOLD"),
         event_row(token_symbol="MAYBE"),
+        event_row(timestamp=None),
     ]
     raw = event_frame(rows)
     before = raw.clone()
@@ -199,17 +201,20 @@ def test_normalize_events_counts_drops_without_mutating_input() -> None:
 
     assert raw.equals(before)
     assert counts == {
+        "null_wallet": 1,
         "null_match_key": 2,
         "invalid_price": 3,
         "invalid_shares": 2,
         "invalid_side": 2,
+        "invalid_timestamp": 1,
     }
-    assert sum(counts.values()) == raw.height - normalized.height == 9
+    assert sum(counts.values()) == raw.height - normalized.height == 11
     assert normalized.height == 1
     assert normalized["timestamp"].to_list() == [1]
     assert normalized.columns == list(EVENT_INPUT_COLUMNS)
     assert normalized.schema["timestamp"] == pl.Int64
     assert normalized.schema["log_index"] == pl.Int64
+    assert normalized.schema["tx_fingerprint"] == pl.UInt64
     for name in ("shares", "price", "cost_usd"):
         assert normalized.schema[name] == pl.Float64
 
@@ -222,10 +227,12 @@ def test_normalize_events_lowercases_wallet_and_casts() -> None:
     raw = event_frame([event_row(wallet=WALLET.upper(), timestamp=5, shares=2.5)])
     normalized, counts = normalize_events(raw)
     assert counts == {
+        "null_wallet": 0,
         "null_match_key": 0,
         "invalid_price": 0,
         "invalid_shares": 0,
         "invalid_side": 0,
+        "invalid_timestamp": 0,
     }
     assert normalized["wallet"].to_list() == [WALLET.lower()]
 
@@ -233,6 +240,127 @@ def test_normalize_events_lowercases_wallet_and_casts() -> None:
 def test_normalize_events_requires_contract_columns() -> None:
     with pytest.raises(ValueError, match="missing column"):
         normalize_events(event_frame([event_row()]).drop("match_key"))
+
+
+def test_numeric_fingerprint_order_beats_text_order() -> None:
+    # Fingerprints 9 and 10 share a timestamp and log index.  Numerically 9
+    # comes first, so the BUY builds ten shares and the SELL flattens them; a
+    # text sort would put "10" before "9" and leave ten shares standing.
+    events = event_frame(
+        [
+            event_row(
+                condition_id=HOME,
+                leg="home",
+                timestamp=100,
+                log_index=0,
+                tx_fingerprint=9,
+                shares=10.0,
+            ),
+            event_row(
+                condition_id=HOME,
+                leg="home",
+                timestamp=100,
+                log_index=0,
+                tx_fingerprint=10,
+                side="SELL",
+                shares=10.0,
+            ),
+        ]
+    )
+    row = output_map(
+        roll_up(signal_frame([signal_row(1, timestamp=200)]), events)
+    )[1]
+
+    assert row["pre_signal_events"] == 2
+    assert row["yes_share_total"] == 0.0
+    assert row["legs_held"] == 0
+
+
+def test_null_timestamp_event_is_dropped_and_replay_continues() -> None:
+    raw = event_frame(
+        [
+            event_row(timestamp=None),
+            event_row(condition_id=HOME, leg="home", timestamp=10, shares=5.0),
+        ]
+    )
+    normalized, counts = normalize_events(raw)
+    assert counts["invalid_timestamp"] == 1
+    assert normalized.height == 1
+
+    row = output_map(
+        roll_up(signal_frame([signal_row(1, timestamp=20)]), normalized)
+    )[1]
+    assert row["pre_signal_events"] == 1
+    assert row["yes_share_total"] == pytest.approx(5.0)
+
+
+def test_null_wallet_event_is_dropped_and_counted() -> None:
+    raw = event_frame([event_row(wallet=None), event_row(timestamp=10)])
+    normalized, counts = normalize_events(raw)
+    assert counts["null_wallet"] == 1
+    assert normalized.height == 1
+    assert normalized["wallet"].to_list() == [WALLET]
+
+
+def test_duplicate_condition_per_leg_raises() -> None:
+    # Two distinct conditions claim (MATCH, home): the registered policy is
+    # reject_run, so shares are never summed across the duplicate pair.
+    events = event_frame(
+        [
+            event_row(condition_id=HOME, match_key=MATCH, leg="home"),
+            event_row(condition_id=AWAY, match_key=MATCH, leg="home"),
+        ]
+    )
+    with pytest.raises(ValueError, match="duplicate_condition_per_leg"):
+        roll_up(signal_frame([signal_row(1)]), events)
+
+
+def _own_fill_tie(price: float, shares: float, cost_usd: float) -> int:
+    events = event_frame(
+        [
+            event_row(
+                condition_id=HOME,
+                leg="home",
+                timestamp=100,
+                log_index=0,
+                price=0.5,
+                shares=1.0,
+                cost_usd=0.5,
+            )
+        ]
+    )
+    row = output_map(
+        roll_up(
+            signal_frame(
+                [
+                    signal_row(
+                        1,
+                        condition_id=HOME,
+                        timestamp=100,
+                        price=price,
+                        shares=shares,
+                        cost_usd=cost_usd,
+                    )
+                ]
+            ),
+            events,
+        )
+    )[1]
+    return int(row["tied_events"])
+
+
+def test_own_fill_price_tolerance_is_one_e_nine() -> None:
+    # 5e-9 relative sits inside 1e-6 but outside the registered 1e-9 price
+    # tolerance, so it must stay a tie.
+    assert _own_fill_tie(0.5 * (1.0 + 5e-9), 1.0, 0.5) == 1
+    assert _own_fill_tie(0.5 * (1.0 + 5e-10), 1.0, 0.5) == 0
+
+
+def test_own_fill_size_tolerance_is_one_e_six() -> None:
+    assert _own_fill_tie(0.5, 1.0 * (1.0 + 5e-7), 0.5) == 0
+    assert _own_fill_tie(0.5, 1.0 * (1.0 + 2e-6), 0.5) == 1
+    assert _own_fill_tie(0.5, 1.0, 0.5 * (1.0 + 5e-7)) == 0
+    assert _own_fill_tie(0.5, 1.0, 0.5 * (1.0 + 2e-6)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -543,15 +671,18 @@ def test_output_sorted_by_signal_row_when_timestamps_interleave() -> None:
         signal_row(2, condition_id=AWAY, timestamp=15),
         signal_row(5, condition_id=HOME, timestamp=5),
     ]
-    frame = roll_up(signal_frame(rows), events)
+    signals = signal_frame(rows)
+    before = signals.clone()
+    frame = roll_up(signals, events)
 
     assert frame["signal_row"].to_list() == [2, 5, 7]
     by_row = output_map(frame)
     assert by_row[5]["pre_signal_events"] == 0
     assert by_row[2]["pre_signal_events"] == 1
     assert by_row[7]["pre_signal_events"] == 2
-    # The input frame is untouched.
-    assert signal_frame(rows)["timestamp"].to_list() == [30, 15, 5]
+    # The input frame is untouched: same rows, same order.
+    assert signals.equals(before)
+    assert signals["timestamp"].to_list() == [30, 15, 5]
 
 
 def test_output_columns_and_dtypes() -> None:

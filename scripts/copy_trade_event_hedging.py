@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Event-level hedge state for the frozen copy-trade study.
+"""Event-level hedge state for the frozen copy-trade study (v2).
 
 Measures, per panel signal, whether the followed wallet already held YES in at
 least two mutually exclusive legs of the same match when the signal fired, then
@@ -8,12 +8,16 @@ descriptive settlement PnL.  The computation is causal and pure in
 ``backend.data.copy_trade.event_hedging``; this script only loads, filters,
 aggregates, bootstraps and writes.
 
+Every knob that shapes the estimate -- ``n_boot``, ``seed``, ``alpha``, the
+cluster key, ``min_n`` and ``min_clusters`` -- is read from the frozen
+registration.  There is no CLI override: changing one is a new registration,
+not a flag.
+
 Research only: no orders, no venue credentials, no profitability claim.
 
 Usage:
     uv run python scripts/copy_trade_event_hedging.py
     uv run python scripts/copy_trade_event_hedging.py --dry-run
-    uv run python scripts/copy_trade_event_hedging.py --bootstrap 2000 --seed 1
 """
 
 from __future__ import annotations
@@ -33,39 +37,49 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
 from backend.data.copy_trade.event_hedging import (
-    EVENT_INPUT_COLUMNS,
     normalize_events,
     roll_up,
 )
+from backend.data.copy_trade.model import COHORT_B_WALLETS
 from backend.data.factors.preregistration import preregistration_hash
 from backend.data.versions import cached_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRATION = (
-    ROOT / "docs" / "copy_trade_event_hedging_preregistration_2026-12-09.json"
+    ROOT / "docs" / "copy_trade_event_hedging_preregistration_v2_2026-12-10.json"
 )
 DEFAULT_PANEL = ROOT / "var" / "research" / "copy_trade_panel.parquet"
 DEFAULT_EVENTS = ROOT / "var" / "factors" / "trader_tape_events.parquet"
-DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_event_hedging.json"
+DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_event_hedging_v2.json"
 DEFAULT_TRADES = (
-    ROOT / "var" / "factors" / "copy_trade_event_hedging_trades.parquet"
+    ROOT / "var" / "factors" / "copy_trade_event_hedging_v2_trades.parquet"
 )
-DEFAULT_NOTE = ROOT / "var" / "factors" / "copy_trade_event_hedging_note.md"
+DEFAULT_NOTE = ROOT / "var" / "factors" / "copy_trade_event_hedging_v2_note.md"
 
-REGISTRATION_SCHEMA = "copy_trade_event_hedging_preregistration_v1"
-ARTIFACT_SCHEMA = "copy_trade_event_hedging_v1"
-DATA_VERSION_KEY = "event_hedging"
-DATA_VERSION_BUILDER = "event_hedging.v1"
-#: Pinned canonical hash of the checked-in registration document.
+REGISTRATION_SCHEMA = "copy_trade_event_hedging_preregistration_v2"
+ARTIFACT_SCHEMA = "copy_trade_event_hedging_v2"
+DATA_VERSION_KEY = "event_hedging_v2"
+DATA_VERSION_BUILDER = "event_hedging.v2"
+#: Pinned canonical hash of the checked-in v2 registration document.
 FROZEN_REGISTRATION_SHA256 = (
-    "sha256:323c5964cd9f05ab35c7e926a0487b1231943c5bcb208502ae4a27edc0cdcdcf"
+    "sha256:1c72f1a9df534e16c9728de809a8336ccaa58faa740bb352800b2b3c53d9cdb1"
 )
 PRIMARY_COLUMN = "markout_bp_30s"
+SETTLEMENT_COLUMN = "settlement_pnl_usd"
 HEDGE_YES_LEGS_THRESHOLD = 2
 HEDGE_EPSILON = 1e-9
-MIN_N = 30
-MIN_CLUSTERS = 2
+CLUSTER_KEY = "match_key"
+INTERVAL = "percentile"
+INTERVAL_ROLE = "descriptive"
 LEGS_BUCKETS = (0, 1, 2, 3)
+EXPECTED_TABLES = (
+    "event_hedge_mix",
+    "markout_by_event_hedge",
+    "markout_difference",
+    "settlement_by_event_hedge",
+    "missing_counts",
+    "data_quality",
+)
 
 PANEL_COLUMNS: tuple[str, ...] = (
     "wallet",
@@ -128,15 +142,18 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "cost_usd",
     "settlement_pnl_usd",
     "exclusion_reason",
+    "book_eligible",
     "included_primary",
     "included_settlement",
     "league",
     "role",
 )
+#: Book-level exclusions, applied in this order and counted once per row.
 EXCLUSION_REASONS: tuple[str, ...] = (
     "unmapped_condition",
+    "invalid_signal_row",
     "same_second_tie",
-    "unreachable_mark",
+    "no_pre_signal_events",
 )
 
 
@@ -144,39 +161,124 @@ def _fail(message: str) -> None:
     raise ValueError(message)
 
 
+def _number(spec: Mapping[str, Any], path: str) -> int | float:
+    value: Any = spec
+    for part in path.split("."):
+        if not isinstance(value, Mapping) or part not in value:
+            _fail(f"registration is missing {path}")
+        value = value[part]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _fail(f"registration {path} must be a number, got {value!r}")
+    return value
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
 
 
+def _expect(spec: Mapping[str, Any], path: str, expected: Any) -> None:
+    value: Any = spec
+    for part in path.split("."):
+        if not isinstance(value, Mapping) or part not in value:
+            _fail(f"registration is missing {path}")
+        value = value[part]
+    if value != expected:
+        _fail(f"registration {path} changed: {value!r} != {expected!r}")
+
+
 def validate_registration(spec: Mapping[str, Any]) -> None:
-    """Reject any registration that is not the frozen event-hedging study."""
+    """Reject any registration that is not the frozen v2 event-hedging study."""
 
-    if spec.get("schema") != REGISTRATION_SCHEMA:
-        _fail(
-            f"registration schema must be {REGISTRATION_SCHEMA!r}, "
-            f"got {spec.get('schema')!r}"
-        )
-    if spec.get("status") != "frozen":
-        _fail(f"registration status must be 'frozen', got {spec.get('status')!r}")
+    _expect(spec, "schema", REGISTRATION_SCHEMA)
+    _expect(spec, "status", "frozen")
+    _expect(spec, "hedge_definition.epsilon", HEDGE_EPSILON)
+    _expect(
+        spec, "hedge_definition.yes_legs_threshold", HEDGE_YES_LEGS_THRESHOLD
+    )
+    _expect(spec, "hedge_definition.comparator_label", "not event-hedged")
+    _expect(spec, "hedge_definition.zero_evidence.reason_key", "no_pre_signal_events")
+    _expect(spec, "event_definition.one_condition_per_leg", True)
+    _expect(spec, "event_definition.violation_policy", "reject_run")
+    _expect(
+        spec,
+        "event_definition.legs",
+        ["home", "away", "draw"],
+    )
+    _expect(
+        spec,
+        "book.ordering",
+        ["timestamp", "log_index", "tx_fingerprint"],
+    )
+    _expect(spec, "book.tx_fingerprint_order", "numeric_uint64")
+    _expect(spec, "book.strict_before_signal", True)
+    _expect(spec, "book.own_fill.side", "BUY")
+    _expect(spec, "book.own_fill.tolerance.price", 1e-9)
+    _expect(spec, "book.own_fill.tolerance.shares", 1e-6)
+    _expect(spec, "book.own_fill.tolerance.cost_usd", 1e-6)
+    _expect(spec, "outcomes.primary.column", PRIMARY_COLUMN)
+    _expect(spec, "outcomes.primary.cluster", CLUSTER_KEY)
+    _expect(spec, "outcomes.primary.interval", INTERVAL)
+    _expect(spec, "outcomes.secondary.column", SETTLEMENT_COLUMN)
 
-    hedge = spec.get("hedge_definition", {})
-    if hedge.get("epsilon") != HEDGE_EPSILON:
+    for key in ("book_eligible", "primary", "settlement", "mix"):
+        if key not in spec.get("eligibility", {}):
+            _fail(f"registration is missing eligibility.{key}")
+
+    cohort_b = spec.get("universe", {}).get("cohort_b_exclusion", {})
+    if not isinstance(cohort_b, Mapping):
+        _fail("registration universe.cohort_b_exclusion must be an object")
+    registered_wallets = cohort_b.get("wallets")
+    if list(registered_wallets or []) != list(COHORT_B_WALLETS):
         _fail(
-            f"registration hedge_definition.epsilon changed: {hedge.get('epsilon')!r}"
-        )
-    if hedge.get("yes_legs_threshold") != HEDGE_YES_LEGS_THRESHOLD:
-        _fail(
-            "registration hedge_definition.yes_legs_threshold changed: "
-            f"{hedge.get('yes_legs_threshold')!r}"
+            "registration universe.cohort_b_exclusion.wallets disagrees with "
+            f"backend/data/copy_trade/model.py COHORT_B_WALLETS: "
+            f"{registered_wallets!r}"
         )
 
-    primary = spec.get("outcomes", {}).get("primary", {})
-    if primary.get("column") != PRIMARY_COLUMN:
+    _expect(spec, "estimation.cluster", CLUSTER_KEY)
+    _expect(spec, "estimation.interval", INTERVAL)
+    _expect(spec, "estimation.interval_role", INTERVAL_ROLE)
+    _expect(spec, "estimation.min_clusters", 2)
+    _expect(spec, "estimation.multiplicity", "none_single_primary_contrast")
+    if _number(spec, "estimation.n_boot") < 1:
+        _fail("registration estimation.n_boot must be positive")
+    if int(_number(spec, "estimation.n_boot")) != _number(spec, "estimation.n_boot"):
+        _fail("registration estimation.n_boot must be an integer")
+    if int(_number(spec, "estimation.seed")) != _number(spec, "estimation.seed"):
+        _fail("registration estimation.seed must be an integer")
+    if int(_number(spec, "estimation.min_n")) != _number(spec, "estimation.min_n"):
+        _fail("registration estimation.min_n must be an integer")
+    if _number(spec, "estimation.min_n") < 1:
+        _fail("registration estimation.min_n must be positive")
+    alpha = float(_number(spec, "estimation.alpha"))
+    if not 0.0 < alpha < 1.0:
+        _fail(f"registration estimation.alpha must be inside (0, 1), got {alpha!r}")
+
+    registered_tables = spec.get("tables")
+    if sorted(registered_tables or []) != sorted(EXPECTED_TABLES):
         _fail(
-            "registration outcomes.primary.column changed: "
-            f"{primary.get('column')!r}"
+            "registration tables changed: "
+            f"{registered_tables!r} != {list(EXPECTED_TABLES)!r}"
         )
+
+    _expect(spec, "artifact.schema", ARTIFACT_SCHEMA)
+
+
+def estimation_settings(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """The registered estimation knobs, echoed into the artifact as used."""
+
+    estimation = spec["estimation"]
+    return {
+        "n_boot": int(estimation["n_boot"]),
+        "seed": int(estimation["seed"]),
+        "alpha": float(estimation["alpha"]),
+        "cluster": CLUSTER_KEY,
+        "interval": INTERVAL,
+        "interval_role": INTERVAL_ROLE,
+        "min_n": int(estimation["min_n"]),
+        "min_clusters": int(estimation["min_clusters"]),
+    }
 
 
 def load_registration(path: Path) -> tuple[dict[str, Any], str]:
@@ -221,6 +323,20 @@ def _panel_wallets(panel: pl.DataFrame) -> list[str]:
     return sorted(values)
 
 
+def split_cohort_b(panel: pl.DataFrame) -> tuple[pl.DataFrame, int]:
+    """Remove the registered Cohort B wallets before any roll-up or filter.
+
+    The panel builder unions those wallets; the registration removes them from
+    every table and arm and counts them as ``cohort_b``.
+    """
+
+    banned = {wallet.lower() for wallet in COHORT_B_WALLETS}
+    wallet_key = pl.col("wallet").cast(pl.String).str.to_lowercase()
+    is_banned = wallet_key.is_in(list(banned)).fill_null(False)
+    excluded = panel.filter(is_banned)
+    return panel.filter(~is_banned), int(excluded.height)
+
+
 def load_events(path: Path, wallets: Sequence[str]) -> pl.DataFrame:
     """Read the tape projection once, bound to the panel's wallets.
 
@@ -255,7 +371,7 @@ def load_events(path: Path, wallets: Sequence[str]) -> pl.DataFrame:
         pl.col("leg").cast(pl.String).alias("leg"),
         pl.col("timestamp").cast(pl.Int64, strict=False).alias("timestamp"),
         pl.col("log_index").cast(pl.Int64, strict=False).alias("log_index"),
-        pl.col("tx_fingerprint").cast(pl.String).alias("tx_fingerprint"),
+        pl.col("tx_fingerprint").alias("tx_fingerprint"),
         pl.col("token_symbol").cast(pl.String).alias("token_symbol"),
         pl.col("side").cast(pl.String).alias("side"),
         shares.alias("shares"),
@@ -265,7 +381,11 @@ def load_events(path: Path, wallets: Sequence[str]) -> pl.DataFrame:
 
 
 def tape_leg_map(events: pl.DataFrame) -> pl.DataFrame:
-    """Distinct ``condition_id -> (match_key, leg)``; conflicts raise."""
+    """Distinct ``condition_id -> (match_key, leg)`` from the normalised frame.
+
+    The map is built after normalisation, so an invalid tape row that cannot be
+    placed can never abort it.  A condition claiming two different pairs raises.
+    """
 
     pairs = (
         events.select("condition_id", "match_key", "leg")
@@ -287,6 +407,19 @@ def tape_leg_map(events: pl.DataFrame) -> pl.DataFrame:
         raise ValueError(
             "condition maps to more than one (match_key, leg) pair: "
             f"{example!r} ({conflicting.height} condition(s))"
+        )
+    duplicate_leg = (
+        pairs.group_by("match_key", "leg")
+        .agg(pl.col("condition_id").n_unique().alias("conditions"))
+        .filter(pl.col("conditions") > 1)
+        .sort("match_key", "leg")
+    )
+    if duplicate_leg.height:
+        row = duplicate_leg.row(0)
+        raise ValueError(
+            "duplicate_condition_per_leg: (match_key, leg) "
+            f"{(row[0], row[1])!r} is claimed by {int(row[2])} distinct "
+            "condition(s); the registered policy is reject_run"
         )
     return pairs
 
@@ -328,6 +461,32 @@ def _percentile(ordered: Sequence[float], quantile: float) -> float:
     return float(ordered[low]) * (1.0 - fraction) + float(ordered[high]) * fraction
 
 
+def cluster_totals(
+    values: Sequence[float], clusters: Sequence[str]
+) -> dict[str, tuple[float, int]]:
+    """Per-cluster ``(sum, count)``; the pair is checked, never zipped short."""
+
+    if len(values) != len(clusters):
+        raise ValueError(
+            "clustered bootstrap needs one cluster per value: "
+            f"{len(values)} values, {len(clusters)} clusters"
+        )
+    totals: dict[str, tuple[float, int]] = {}
+    for value, cluster in zip(values, clusters):
+        total, count = totals.get(str(cluster), (0.0, 0))
+        totals[str(cluster)] = (total + float(value), count + 1)
+    return totals
+
+
+def _arm_mean(
+    totals: Mapping[str, tuple[float, int]]
+) -> tuple[int, float | None]:
+    n = sum(count for _total, count in totals.values())
+    if n == 0:
+        return 0, None
+    return n, math.fsum(total for total, _count in totals.values()) / n
+
+
 def clustered_bootstrap(
     values: Sequence[float],
     clusters: Sequence[str],
@@ -335,52 +494,43 @@ def clustered_bootstrap(
     n_boot: int,
     seed: int,
     alpha: float,
-    min_n: int = MIN_N,
-    min_clusters: int = MIN_CLUSTERS,
+    min_n: int,
+    min_clusters: int,
 ) -> dict[str, Any]:
-    """Percentile CI resampling whole ``condition_id`` clusters.
+    """Percentile CI resampling whole clusters from precomputed totals."""
 
-    Returns the interval and the reason it is null.  A cluster resample keeps
-    every row of a sampled condition together, because marks inside one
-    condition are not independent.
-    """
-
-    grouping: dict[str, list[float]] = {}
-    for value, cluster in zip(values, clusters):
-        grouping.setdefault(str(cluster), []).append(float(value))
-    cluster_ids = sorted(grouping)
-    n = len(values)
+    totals = cluster_totals(values, clusters)
+    cluster_ids = sorted(totals)
+    n, _mean = _arm_mean(totals)
     result: dict[str, Any] = {
         "n_boot": int(n_boot),
         "seed": int(seed),
         "alpha": float(alpha),
+        "cluster": CLUSTER_KEY,
+        "interval": INTERVAL,
         "min_n": int(min_n),
+        "min_clusters": int(min_clusters),
+        "n": n,
         "clusters": len(cluster_ids),
         "ci_low_bp": None,
         "ci_high_bp": None,
-        "insufficient_n": False,
         "insufficient_reason": None,
     }
-    if n < min_n:
-        result["insufficient_n"] = True
-        result["insufficient_reason"] = "n_below_min_n"
-        return result
-    if len(cluster_ids) < min_clusters:
-        result["insufficient_n"] = True
-        result["insufficient_reason"] = "fewer_than_two_clusters"
+    if n < min_n or len(cluster_ids) < min_clusters:
+        result["insufficient_reason"] = "below_min_n_or_min_clusters"
         return result
 
-    rng = random.Random(seed)
-    means: list[float] = []
+    rng = random.Random(int(seed))
     width = len(cluster_ids)
+    means: list[float] = []
     for _ in range(int(n_boot)):
         total = 0.0
         count = 0
         for _ in range(width):
             chosen = cluster_ids[rng.randrange(width)]
-            members = grouping[chosen]
-            total += math.fsum(members)
-            count += len(members)
+            member_total, member_count = totals[chosen]
+            total += member_total
+            count += member_count
         means.append(total / count)
     means.sort()
     result["ci_low_bp"] = _percentile(means, alpha / 2.0)
@@ -388,17 +538,112 @@ def clustered_bootstrap(
     return result
 
 
+def clustered_difference(
+    hedged_values: Sequence[float],
+    hedged_clusters: Sequence[str],
+    control_values: Sequence[float],
+    control_clusters: Sequence[str],
+    *,
+    n_boot: int,
+    seed: int,
+    alpha: float,
+    min_n: int,
+    min_clusters: int,
+) -> dict[str, Any]:
+    """Event-hedged minus not, in bp, resampling each arm's clusters.
+
+    Both arms are resampled with one seeded generator, so the same inputs and
+    the same registration produce the same interval.  The interval is null
+    unless each arm clears ``min_n`` rows and ``min_clusters`` clusters.
+    """
+
+    hedged = cluster_totals(hedged_values, hedged_clusters)
+    control = cluster_totals(control_values, control_clusters)
+    hedged_n, hedged_mean = _arm_mean(hedged)
+    control_n, control_mean = _arm_mean(control)
+    difference = (
+        None
+        if hedged_mean is None or control_mean is None
+        else hedged_mean - control_mean
+    )
+    result: dict[str, Any] = {
+        "event_hedged": True,
+        "comparator": "not event-hedged",
+        "estimand": "difference in means, event_hedged minus not event-hedged",
+        "column": PRIMARY_COLUMN,
+        "unit": "bp",
+        "cluster": CLUSTER_KEY,
+        "interval": INTERVAL,
+        "sign_order_note": (
+            "positive means the event-hedged arm has the higher mean markout"
+        ),
+        "n_boot": int(n_boot),
+        "seed": int(seed),
+        "alpha": float(alpha),
+        "min_n": int(min_n),
+        "min_clusters": int(min_clusters),
+        "hedged_n": hedged_n,
+        "not_hedged_n": control_n,
+        "hedged_mean_bp": hedged_mean,
+        "not_hedged_mean_bp": control_mean,
+        "difference_bp": difference,
+        "clusters_hedged": len(hedged),
+        "clusters_not_hedged": len(control),
+        "ci_low_bp": None,
+        "ci_high_bp": None,
+        "insufficient_reason": None,
+    }
+    if (
+        hedged_n < min_n
+        or control_n < min_n
+        or len(hedged) < min_clusters
+        or len(control) < min_clusters
+    ):
+        result["insufficient_reason"] = "below_min_n_or_min_clusters"
+        return result
+
+    hedged_ids = sorted(hedged)
+    control_ids = sorted(control)
+    rng = random.Random(int(seed))
+    differences: list[float] = []
+    for _ in range(int(n_boot)):
+        hedged_total = 0.0
+        hedged_count = 0
+        for _ in range(len(hedged_ids)):
+            member_total, member_count = hedged[
+                hedged_ids[rng.randrange(len(hedged_ids))]
+            ]
+            hedged_total += member_total
+            hedged_count += member_count
+        control_total = 0.0
+        control_count = 0
+        for _ in range(len(control_ids)):
+            member_total, member_count = control[
+                control_ids[rng.randrange(len(control_ids))]
+            ]
+            control_total += member_total
+            control_count += member_count
+        differences.append(
+            hedged_total / hedged_count - control_total / control_count
+        )
+    differences.sort()
+    result["ci_low_bp"] = _percentile(differences, alpha / 2.0)
+    result["ci_high_bp"] = _percentile(differences, 1.0 - alpha / 2.0)
+    return result
+
+
 def markout_table(
     frame: pl.DataFrame,
     *,
     column: str,
-    n_boot: int,
-    seed: int,
-    alpha: float,
+    settings: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Mean markout with a clustered CI, split by ``event_hedged``."""
+    """Mean markout with a clustered CI, split by ``event_hedged``.
 
-    included = frame.filter(pl.col("exclusion_reason").is_null())
+    Only the primary rows (book-eligible with a reachable mark) enter.
+    """
+
+    included = frame.filter(pl.col("included_primary"))
     rows: list[dict[str, Any]] = []
     for flag in (False, True):
         subset = included.filter(pl.col("event_hedged") == flag)
@@ -407,34 +652,81 @@ def markout_table(
             for number in (_finite(value) for value in subset[column].to_list())
             if number is not None
         ]
-        clusters = [str(value) for value in subset["condition_id"].to_list()]
+        clusters = [str(value) for value in subset[CLUSTER_KEY].to_list()]
         stats = clustered_bootstrap(
-            values, clusters, n_boot=n_boot, seed=seed, alpha=alpha
+            values,
+            clusters,
+            n_boot=settings["n_boot"],
+            seed=settings["seed"],
+            alpha=settings["alpha"],
+            min_n=settings["min_n"],
+            min_clusters=settings["min_clusters"],
         )
         rows.append(
             {
                 "event_hedged": bool(flag),
                 "n": len(values),
                 "mean_bp": (math.fsum(values) / len(values)) if values else None,
-                "cluster": "condition_id",
-                "interval": "percentile",
                 **stats,
             }
         )
     return rows
 
 
-def settlement_table(frame: pl.DataFrame) -> list[dict[str, Any]]:
-    """Descriptive settlement PnL by ``event_hedged``; unresolved counted."""
+def markout_difference_table(
+    frame: pl.DataFrame,
+    *,
+    column: str,
+    settings: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """The single registered contrast, on the primary rows only."""
 
+    included = frame.filter(pl.col("included_primary"))
+
+    def arm(flag: bool) -> tuple[list[float], list[str]]:
+        subset = included.filter(pl.col("event_hedged") == flag)
+        values = [
+            number
+            for number in (_finite(value) for value in subset[column].to_list())
+            if number is not None
+        ]
+        clusters = [str(value) for value in subset[CLUSTER_KEY].to_list()]
+        return values, clusters
+
+    hedged_values, hedged_clusters = arm(True)
+    control_values, control_clusters = arm(False)
+    return [
+        clustered_difference(
+            hedged_values,
+            hedged_clusters,
+            control_values,
+            control_clusters,
+            n_boot=settings["n_boot"],
+            seed=settings["seed"],
+            alpha=settings["alpha"],
+            min_n=settings["min_n"],
+            min_clusters=settings["min_clusters"],
+        )
+    ]
+
+
+def settlement_table(frame: pl.DataFrame) -> list[dict[str, Any]]:
+    """Descriptive settlement PnL by ``event_hedged``; unresolved counted.
+
+    The population is every book-eligible signal.  A row with an unreachable
+    markout still settles, and an unresolved settlement is counted, never
+    zeroed.
+    """
+
+    eligible = frame.filter(pl.col("book_eligible"))
     rows: list[dict[str, Any]] = []
     for flag in (False, True):
-        subset = frame.filter(pl.col("event_hedged") == flag)
+        subset = eligible.filter(pl.col("event_hedged") == flag)
         resolved = subset.filter(pl.col("included_settlement"))
         values = [
             number
             for number in (
-                _finite(value) for value in resolved["settlement_pnl_usd"].to_list()
+                _finite(value) for value in resolved[SETTLEMENT_COLUMN].to_list()
             )
             if number is not None
         ]
@@ -454,39 +746,56 @@ def settlement_table(frame: pl.DataFrame) -> list[dict[str, Any]]:
 
 
 def hedge_mix(frame: pl.DataFrame) -> dict[str, Any]:
-    """Signal counts by ``event_hedged`` and by ``legs_held`` (0..3)."""
+    """Book-eligible signal counts by ``event_hedged`` and by ``legs_held``."""
 
+    eligible = frame.filter(pl.col("book_eligible"))
     by_flag = [
         {
             "event_hedged": bool(flag),
-            "n": int(frame.filter(pl.col("event_hedged") == flag).height),
+            "n": int(eligible.filter(pl.col("event_hedged") == flag).height),
         }
         for flag in (False, True)
     ]
     by_legs = [
         {
             "legs_held": bucket,
-            "n": int(frame.filter(pl.col("legs_held") == bucket).height),
+            "n": int(eligible.filter(pl.col("legs_held") == bucket).height),
         }
         for bucket in LEGS_BUCKETS
     ]
     return {
-        "n_signals": int(frame.height),
+        "n_signals": int(eligible.height),
+        "population": "book_eligible",
         "by_event_hedged": by_flag,
         "by_legs_held": by_legs,
     }
 
 
-def _missing_counts(frame: pl.DataFrame, drops: Mapping[str, int]) -> dict[str, int]:
+def _missing_counts(
+    frame: pl.DataFrame,
+    drops: Mapping[str, int],
+    cohort_b: int,
+) -> dict[str, int]:
     counts: dict[str, int] = {reason: 0 for reason in EXCLUSION_REASONS}
-    for reason, count in (
-        frame.group_by("exclusion_reason").len().iter_rows()
-    ):
+    for reason, count in frame.group_by("exclusion_reason").len().iter_rows():
         if reason in counts:
             counts[reason] = int(count)
-    counts["unresolved_settlement"] = int(
-        frame.filter(~pl.col("included_settlement")).height
+    markout = pl.col(PRIMARY_COLUMN)
+    counts["unreachable_mark"] = int(
+        frame.filter(
+            pl.col("book_eligible")
+            & (
+                markout.is_null()
+                | ~markout.is_finite().fill_null(False)
+            )
+        ).height
     )
+    counts["unresolved_settlement"] = int(
+        frame.filter(
+            pl.col("book_eligible") & ~pl.col("included_settlement")
+        ).height
+    )
+    counts["cohort_b"] = int(cohort_b)
     for key, value in drops.items():
         counts[str(key)] = int(value)
     counts["event_rows_dropped"] = int(sum(int(v) for v in drops.values()))
@@ -590,8 +899,10 @@ def render_note(artifact: Mapping[str, Any]) -> str:
     inputs = artifact["inputs"]
     tables = artifact["tables"]
     missing = artifact["missing_counts"]
+    difference = tables["markout_difference"][0]
+    estimation = artifact["estimation"]
     lines: list[str] = [
-        "# Copy-trade event-level hedge state (2026-12-09)",
+        "# Copy-trade event-level hedge state (v2, 2026-12-10)",
         "",
         "> Historical descriptive measurement only. This is **not evidence of",
         "> profitability** and not a trading recommendation. No order was placed,",
@@ -611,18 +922,26 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "  YES and NO are tracked separately; a complement purchase is a hedge",
         "  and never an exit.",
         "- Only the wallet's own fills strictly before the signal timestamp",
-        "  count. A fill in the same second is excluded and counted, never",
-        "  applied.",
-        "- The primary outcome is the mean `markout_bp_30s` by hedge state, with",
-        "  a percentile bootstrap confidence interval resampling whole",
-        "  `condition_id` clusters.",
+        "  count. The signal's own decision fill is carved out; signals with",
+        "  another same-second fill are excluded and counted, never applied.",
+        "- Signals with no pre-signal fill are excluded and counted; they carry",
+        "  no evidence about the book and are never scored as unhedged.",
+        "- Cohort B wallets are excluded from every table and counted.",
+        "- The primary contrast is the difference in mean `markout_bp_30s`",
+        "  (event-hedged minus not event-hedged) with a percentile bootstrap",
+        "  interval resampling whole `match_key` clusters. The comparator cell",
+        "  is 'not event-hedged'.",
+        f"- Registered knobs: `n_boot={estimation['n_boot']}`, "
+        f"`seed={estimation['seed']}`, `alpha={estimation['alpha']}`, "
+        f"`min_n={estimation['min_n']}` per arm, "
+        f"`min_clusters={estimation['min_clusters']}` per arm.",
         "- Settlement PnL is `shares * token_settlement - cost_usd` where the",
         "  settlement is known. Unresolved positions are counted and excluded,",
         "  never zeroed.",
         "- A signal whose condition the tape cannot place has `match_key = null`",
         "  and is excluded and counted.",
         "",
-        "## Event-hedge mix",
+        "## Event-hedge mix (book-eligible)",
         "",
         *_table(
             ["event_hedged", "signals"],
@@ -665,6 +984,16 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                 for row in tables["markout_by_event_hedge"]
             ],
         ),
+        "",
+        "## Markout difference (event-hedged minus not event-hedged)",
+        "",
+        f"- Estimate: `{_fmt(difference['difference_bp'])}` bp",
+        f"- Interval: `[{_fmt(difference['ci_low_bp'])}, "
+        f"{_fmt(difference['ci_high_bp'])}]` bp "
+        f"(`{difference['interval']}`, `{difference['cluster']}` clusters)",
+        f"- Rows: hedged `{difference['hedged_n']}`, not hedged "
+        f"`{difference['not_hedged_n']}`",
+        f"- Insufficient: `{_fmt(difference['insufficient_reason'])}`",
         "",
         "## Settlement by hedge state",
         "",
@@ -709,25 +1038,40 @@ def render_note(artifact: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _planned_counts(frame: pl.DataFrame, drops: Mapping[str, int]) -> dict[str, Any]:
-    included = frame.filter(pl.col("exclusion_reason").is_null())
+def _planned_counts(
+    frame: pl.DataFrame,
+    drops: Mapping[str, int],
+    *,
+    panel_rows: int,
+    cohort_b: int,
+) -> dict[str, Any]:
+    eligible = frame.filter(pl.col("book_eligible"))
     return {
-        "panel_rows": int(frame.height),
+        "panel_rows": int(panel_rows),
+        "cohort_b_excluded": int(cohort_b),
+        "invalid_signals": int(
+            frame.filter(pl.col("exclusion_reason") == "invalid_signal_row").height
+        ),
         "mapped_signals": int(
             frame.filter(pl.col("match_key").is_not_null()).height
         ),
-        "included_primary": int(included.height),
-        "event_hedged": int(
-            frame.filter(pl.col("event_hedged")).height
+        "book_eligible": int(eligible.height),
+        "included_primary": int(frame.filter(pl.col("included_primary")).height),
+        "included_settlement": int(
+            frame.filter(pl.col("included_settlement")).height
         ),
+        "event_hedged": int(eligible.filter(pl.col("event_hedged")).height),
         "exclusion": {
             reason: int(
                 frame.filter(pl.col("exclusion_reason") == reason).height
             )
             for reason in EXCLUSION_REASONS
         },
+        "unreachable_mark": int(
+            eligible.filter(~pl.col("included_primary")).height
+        ),
         "unresolved_settlement": int(
-            frame.filter(~pl.col("included_settlement")).height
+            eligible.filter(~pl.col("included_settlement")).height
         ),
         "event_rows_dropped": int(sum(int(v) for v in drops.values())),
     }
@@ -738,11 +1082,19 @@ def build_frame(
     events: pl.DataFrame,
     *,
     match_keys: Sequence[str],
-) -> tuple[pl.DataFrame, dict[str, int], dict[str, int]]:
-    """Normalise, roll up and join the hedge state onto every panel row."""
+) -> pl.DataFrame:
+    """Roll the hedge state onto every panel row and classify eligibility.
 
-    relevant = events.filter(pl.col("match_key").cast(pl.String).is_in(list(match_keys)))
-    normalised, drops = normalize_events(relevant)
+    ``events`` is the normalised frame; ``match_keys`` are the matches reachable
+    from the panel's conditions.  Eligibility follows the registration exactly:
+    ``book_eligible = mapped & no tie & pre_signal_events > 0``; primary adds a
+    finite markout; settlement adds a known settlement and ignores markout
+    reachability.
+    """
+
+    relevant = events.filter(
+        pl.col("match_key").cast(pl.String).is_in(list(match_keys))
+    ).sort(["wallet", "match_key", "timestamp", "log_index", "tx_fingerprint"])
 
     signals = panel.select(
         pl.col("signal_row").cast(pl.Int64).alias("signal_row"),
@@ -754,7 +1106,7 @@ def build_frame(
         pl.col("shares").cast(pl.Float64, strict=False).alias("shares"),
         pl.col("cost_usd").cast(pl.Float64, strict=False).alias("cost_usd"),
     )
-    rolled = roll_up(signals, normalised).rename(
+    rolled = roll_up(signals, relevant).rename(
         {
             "match_key": "hedge_match_key",
             "leg": "hedge_leg",
@@ -769,46 +1121,56 @@ def build_frame(
 
     markout = pl.col(PRIMARY_COLUMN)
     unmapped = pl.col("hedge_match_key").is_null()
+    wallet_key = pl.col("wallet").cast(pl.String).str.to_lowercase()
+    invalid_signal = (
+        pl.col("wallet").is_null()
+        | (wallet_key.fill_null("") == "")
+        | pl.col("timestamp").is_null()
+    )
     tie = ~unmapped & (pl.col("tied_events").fill_null(0) > 0)
-    unreachable = (
+    no_pre = (
         ~unmapped
         & ~tie
-        & (
-            markout.is_null()
-            | ~markout.is_finite().fill_null(False)
-        )
+        & (pl.col("pre_signal_events").fill_null(0) == 0)
+    )
+    exclusion = (
+        pl.when(unmapped)
+        .then(pl.lit("unmapped_condition"))
+        .when(invalid_signal)
+        .then(pl.lit("invalid_signal_row"))
+        .when(tie)
+        .then(pl.lit("same_second_tie"))
+        .when(no_pre)
+        .then(pl.lit("no_pre_signal_events"))
+        .otherwise(pl.lit(None, dtype=pl.String))
     )
     known = pl.col("settlement_known").fill_null(False) & pl.col(
         "token_settlement"
     ).is_not_null()
-    exclusion = (
-        pl.when(unmapped)
-        .then(pl.lit("unmapped_condition"))
-        .when(tie)
-        .then(pl.lit("same_second_tie"))
-        .when(unreachable)
-        .then(pl.lit("unreachable_mark"))
-        .otherwise(pl.lit(None, dtype=pl.String))
-    )
+    markout_finite = markout.is_finite().fill_null(False)
     frame = joined.with_columns(
         exclusion.alias("exclusion_reason"),
+        (pl.col("shares") * pl.col("token_settlement") - pl.col("cost_usd"))
+        .alias(SETTLEMENT_COLUMN),
+        pl.col("hedge_match_key").alias("match_key"),
+        pl.col("hedge_leg").alias("leg"),
+    ).with_columns(
+        pl.col("exclusion_reason").is_null().alias("book_eligible"),
+    ).with_columns(
+        (pl.col("book_eligible") & markout_finite).alias("included_primary"),
         (
-            known
+            pl.col("book_eligible")
+            & known
             & pl.col("shares").is_not_null()
             & pl.col("shares").is_finite()
             & pl.col("cost_usd").is_not_null()
             & pl.col("cost_usd").is_finite()
         ).alias("included_settlement"),
-        (pl.col("shares") * pl.col("token_settlement") - pl.col("cost_usd"))
-        .alias("settlement_pnl_usd"),
-        pl.col("hedge_match_key").alias("match_key"),
-        pl.col("hedge_leg").alias("leg"),
     ).with_columns(
-        pl.col("exclusion_reason").is_null().alias("included_primary"),
         pl.when(pl.col("included_settlement"))
-        .then(pl.col("settlement_pnl_usd"))
+        .then(pl.col(SETTLEMENT_COLUMN))
         .otherwise(pl.lit(None, dtype=pl.Float64))
-        .alias("settlement_pnl_usd"),
+        .alias(SETTLEMENT_COLUMN),
     )
     frame = frame.with_columns(
         pl.col("event_hedged").fill_null(False),
@@ -816,25 +1178,39 @@ def build_frame(
         pl.col("tied_events").fill_null(0),
         pl.col("pre_signal_events").fill_null(0),
     )
+    return frame
 
-    quality = {
-        "panel_rows": int(panel.height),
-        "tape_rows": int(events.height),
-        "tape_rows_in_matches": int(relevant.height),
-        "event_rows_kept": int(normalised.height),
-        "mapped_signals": int(frame.filter(pl.col("match_key").is_not_null()).height),
+
+def data_quality(
+    frame: pl.DataFrame,
+    *,
+    panel_rows: int,
+    cohort_b: int,
+    tape_rows: int,
+    event_rows_kept: int,
+) -> dict[str, int]:
+    eligible = frame.filter(pl.col("book_eligible"))
+    return {
+        "panel_rows": int(panel_rows),
+        "cohort_b_excluded": int(cohort_b),
+        "invalid_signals": int(
+            frame.filter(pl.col("exclusion_reason") == "invalid_signal_row").height
+        ),
+        "mapped_signals": int(
+            frame.filter(pl.col("match_key").is_not_null()).height
+        ),
         "match_groups": int(
             frame.filter(pl.col("match_key").is_not_null())
             .select("wallet", "match_key")
             .unique()
             .height
         ),
-        "resolved_settlement": int(frame.filter(pl.col("included_settlement")).height),
-        "unresolved_settlement": int(
-            frame.filter(~pl.col("included_settlement")).height
-        ),
+        "tape_rows": int(tape_rows),
+        "event_rows_kept": int(event_rows_kept),
+        "book_eligible": int(eligible.height),
+        "primary_n": int(frame.filter(pl.col("included_primary")).height),
+        "settlement_n": int(frame.filter(pl.col("included_settlement")).height),
     }
-    return frame, drops, quality
 
 
 def run(
@@ -842,28 +1218,43 @@ def run(
     spec: Mapping[str, Any],
     digest: str,
 ) -> int:
-    panel = load_panel(args.panel)
+    settings = estimation_settings(spec)
+    raw_panel = load_panel(args.panel)
+    panel_rows = int(raw_panel.height)
+    panel, cohort_b = split_cohort_b(raw_panel)
+    del raw_panel
+
     events = load_events(args.events, _panel_wallets(panel))
-    leg_map = tape_leg_map(events)
-    match_keys = signal_match_keys(panel, leg_map)
-    frame, drops, quality = build_frame(panel, events, match_keys=match_keys)
+    tape_rows = int(events.height)
+    normalised, drops = normalize_events(events)
     del events
 
+    leg_map = tape_leg_map(normalised)
+    match_keys = signal_match_keys(panel, leg_map)
+    frame = build_frame(panel, normalised, match_keys=match_keys)
     frame = frame.sort("signal_row")
+    quality = data_quality(
+        frame,
+        panel_rows=panel_rows,
+        cohort_b=cohort_b,
+        tape_rows=tape_rows,
+        event_rows_kept=int(normalised.height),
+    )
     tables = {
         "event_hedge_mix": hedge_mix(frame),
         "markout_by_event_hedge": markout_table(
-            frame,
-            column=PRIMARY_COLUMN,
-            n_boot=args.bootstrap,
-            seed=args.seed,
-            alpha=args.alpha,
+            frame, column=PRIMARY_COLUMN, settings=settings
+        ),
+        "markout_difference": markout_difference_table(
+            frame, column=PRIMARY_COLUMN, settings=settings
         ),
         "settlement_by_event_hedge": settlement_table(frame),
     }
 
     if args.dry_run:
-        planned = _planned_counts(frame, drops)
+        planned = _planned_counts(
+            frame, drops, panel_rows=panel_rows, cohort_b=cohort_b
+        )
         print("copy_trade_event_hedging dry-run: nothing written")
         print(json.dumps(_clean(planned), sort_keys=True, separators=(",", ":")))
         return 0
@@ -883,8 +1274,9 @@ def run(
             "panel": _display_path(args.panel),
             "events": _display_path(args.events),
         },
+        "estimation": dict(settings),
         "tables": tables,
-        "missing_counts": _missing_counts(frame, drops),
+        "missing_counts": _missing_counts(frame, drops, cohort_b),
         "data_quality": quality,
         "claims": dict(spec.get("claims", {})),
     }
@@ -900,20 +1292,6 @@ def run(
     return 0
 
 
-def _positive_int(value: str) -> int:
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return number
-
-
-def _alpha(value: str) -> float:
-    number = float(value)
-    if not (0.0 < number < 1.0):
-        raise argparse.ArgumentTypeError("alpha must be inside (0, 1)")
-    return number
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registration", type=Path, default=DEFAULT_REGISTRATION)
@@ -923,9 +1301,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trades", type=Path, default=DEFAULT_TRADES)
     parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--bootstrap", type=_positive_int, default=1000)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--alpha", type=_alpha, default=0.05)
     return parser
 
 

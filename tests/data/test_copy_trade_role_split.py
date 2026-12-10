@@ -342,8 +342,10 @@ def inputs(tmp_path: Path):
         json.dumps(
             {
                 "memberships": {
-                    "consistency_k10": {
-                        "1970-01": ["0x" + "11" * 20],
+                    "consistency_primary": {
+                        # Window [1969-12-08, 1970-02-01) covers the fixture's
+                        # fills at 1000-1110 s after the epoch.
+                        "1969-11": ["0x" + "11" * 20],
                     }
                 }
             }

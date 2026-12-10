@@ -38,7 +38,7 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
-from backend.data.copy_trade import direction
+from backend.data.copy_trade import cohort_windows, direction
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PANEL = Path(config.VAR_DIR) / "research" / "copy_trade_panel.parquet"
@@ -83,24 +83,6 @@ def _relative(path: Path) -> str:
     return str(path)
 
 
-def load_cohort_wallets(path: Path) -> set[str]:
-    """Every wallet that appears in any variant and month of the memberships."""
-
-    document = json.loads(path.read_text(encoding="utf-8"))
-    memberships = document.get("memberships")
-    if not isinstance(memberships, dict) or not memberships:
-        raise ValueError("membership artifact has no 'memberships' block")
-    wallets: set[str] = set()
-    for variant in memberships.values():
-        if not isinstance(variant, dict):
-            raise ValueError("membership variants must map month -> wallets")
-        for month_wallets in variant.values():
-            wallets.update(str(wallet).lower() for wallet in month_wallets)
-    if not wallets:
-        raise ValueError("membership artifact lists no wallets")
-    return wallets
-
-
 def load_panel(path: Path) -> pl.DataFrame:
     return pl.read_parquet(path, columns=list(PANEL_COLUMNS))
 
@@ -117,20 +99,19 @@ def build_artifact(
     preregistration_path: Path,
 ) -> dict[str, Any]:
     panel = load_panel(panel_path)
-    cohort_a = load_cohort_wallets(membership_path)
-    dataset = direction.build_dataset(panel, cohort_wallets=cohort_a)
+    memberships = cohort_windows.load_cohort_a_memberships(membership_path)
+    cohort_a = cohort_windows.cohort_a_mask(panel, memberships)
+    cohort_panel = panel.filter(cohort_a)
+    dataset = direction.build_dataset(
+        cohort_panel,
+        cohort_wallets=set(cohort_windows.cohort_a_wallets(memberships)),
+    )
     if dataset.height == 0:
         raise ValueError("no cohort A taker fill has a determinate 30 s markout")
 
     cohort_taker = (
-        panel.select(
-            pl.col("wallet").cast(pl.String).str.to_lowercase().alias("wallet"),
-            pl.col("role").cast(pl.String),
-        )
-        .filter(
-            pl.col("wallet").is_in(sorted(cohort_a))
-            & (pl.col("role") == "taker")
-        )
+        cohort_panel.select(pl.col("role").cast(pl.String))
+        .filter(pl.col("role") == "taker")
         .height
     )
     scored = dataset.filter(pl.col("markout_bp_30s").is_not_null()).height

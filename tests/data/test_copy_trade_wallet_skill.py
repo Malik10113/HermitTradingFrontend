@@ -513,7 +513,12 @@ def _write_fixture(tmp_path: Path, *, months: int = 2) -> tuple[Path, Path]:
         json.dumps(
             {
                 "memberships": {
-                    "consistency_primary": {"2025-01": [wallet]},
+                    # Windows [2023-10-08, 2023-12-01) and [2023-11-08,
+                    # 2024-01-01) cover the fixture's fills in both months.
+                    "consistency_primary": {
+                        "2023-09": [wallet],
+                        "2023-10": [wallet],
+                    },
                 }
             }
         ),
@@ -585,7 +590,7 @@ def test_runner_zero_inflated_is_metric_unusable(script, tmp_path):
     _panel(rows).write_parquet(panel_path)
     membership_path = tmp_path / "membership.json"
     membership_path.write_text(
-        json.dumps({"memberships": {"v": {"2025-01": [wallet]}}}),
+        json.dumps({"memberships": {"consistency_primary": {"2023-09": [wallet]}}}),
         encoding="utf-8",
     )
     out = tmp_path / "out.json"

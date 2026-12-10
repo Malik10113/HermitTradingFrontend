@@ -411,3 +411,61 @@ def test_choose_delay_labels_its_interval_as_in_sample_selected():
     assert choice["ci_selection"] == capture.CI_SELECTION
     empty = capture.choose_delay(table.head(0), cohort="A")
     assert empty["ci_selection"] == capture.CI_SELECTION
+
+
+DECISION_WALLET = "0x" + "aa" * 20
+OTHER_VARIANT_WALLET = "0x" + "bb" * 20
+# Decision month 2025-05 -> window [2025-06-08, 2025-10-01) UTC.
+MAY_20 = 1_747_699_200  # 2025-05-20T00:00:00Z, before the window
+JUN_20 = 1_750_377_600  # 2025-06-20T00:00:00Z, inside the window
+OCT_02 = 1_759_363_200  # 2025-10-02T00:00:00Z, after the window
+
+
+def test_runner_tags_cohort_a_only_inside_the_decision_window(
+    tmp_path, script, monkeypatch
+):
+    rows = [_row(wallet=DECISION_WALLET, timestamp=JUN_20) for _ in range(210)]
+    rows += [
+        _row(wallet=DECISION_WALLET, timestamp=MAY_20),
+        _row(wallet=DECISION_WALLET, timestamp=OCT_02),
+        _row(wallet=OTHER_VARIANT_WALLET, timestamp=JUN_20),
+    ]
+    rows += [
+        _row(wallet=DECISION_WALLET, role="maker", timestamp=JUN_20)
+        for _ in range(210)
+    ]
+    panel_path = tmp_path / "panel.parquet"
+    _frame(rows).write_parquet(panel_path)
+    membership_path = tmp_path / "membership.json"
+    membership_path.write_text(
+        json.dumps(
+            {
+                "memberships": {
+                    "consistency_primary": {"2025-05": [DECISION_WALLET]},
+                    "consistency_secondary": {"2025-05": [OTHER_VARIANT_WALLET]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    tagged_rows: list[pl.DataFrame] = []
+    real_tag_cohorts = script.tag_cohorts
+
+    def record(panel, cohort_a, cohort_b):
+        tagged = real_tag_cohorts(panel, cohort_a, cohort_b)
+        tagged_rows.append(tagged)
+        return tagged
+
+    monkeypatch.setattr(script, "tag_cohorts", record)
+    script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        preregistration_path=script.PREREGISTRATION,
+    )
+
+    cohort_a = tagged_rows[0].filter(pl.col("cohort") == "A")
+    timestamps = cohort_a.get_column("timestamp").to_list()
+    assert set(timestamps) == {JUN_20}
+    assert MAY_20 not in timestamps and OCT_02 not in timestamps
+    assert OTHER_VARIANT_WALLET not in cohort_a.get_column("wallet").to_list()

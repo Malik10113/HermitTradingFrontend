@@ -356,6 +356,54 @@ def test_sltp_unresolved_stake_returns_to_cash_for_a_later_fill(monkeypatch) -> 
     assert result["profiles"]["frictionless"]["_trade_rows"][0]["net"] == 0.0
 
 
+def test_sltp_unresolved_remainder_returns_its_stake_after_partial_exit(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(sltp, "BASE_BANKROLL_USD", 1_000.0)
+    resolved = BASE + 1_000
+    sell = _print(ts=BASE + 100, price=0.5, cost=500.0, cond="cond-1")
+    sell.update({"wallet": WALLET, "side": "SELL"})
+    events = [
+        # Entry: $1,000 at 0.5 buys 2,000 shares.
+        _print(ts=BASE + 1, price=0.5, cost=1_000.0, cond="cond-1"),
+        # The position's wallet sells; only $600 of bids at 0.6 (1,000 shares)
+        # exist, so half the position is sold and the remainder is unresolved.
+        sell,
+        _print(ts=BASE + 200, price=0.6, cost=600.0, cond="cond-1"),
+        # A later fill in another market, at the release second.  Cash after
+        # release is 1,100, so the full $1,000 stake fits; a remainder that
+        # lost its stake would leave only 600 of cash and cap this fill.
+        _print(ts=resolved + 1, price=0.5, cost=5_000.0, cond="cond-2"),
+    ]
+    signals = [
+        _signal(
+            ts=BASE,
+            cond="cond-1",
+            window_end=BASE + 2_500,
+            resolved_ts=resolved,
+            settlement=None,
+            known=False,
+        ),
+        _signal(ts=resolved, cond="cond-2", wallet=OTHER, window_end=resolved + 2_500),
+    ]
+    result = _sltp_run(events, signals)
+    assert len(result["trades"]) == 2
+    trade, later = result["trades"]
+    assert later["entry_cost_usd"] == pytest.approx(1_000.0, abs=1e-6)
+    assert trade["exit_kind"] == "wallet_sell"
+    assert trade["exit_kind"] == "wallet_sell"
+    assert trade["remainder_kind"] == "unresolved"
+    assert trade["shares"] == pytest.approx(2_000.0, abs=1e-6)
+    assert trade["shares_sold"] == pytest.approx(1_000.0, abs=1e-6)
+    assert trade["shares_unresolved"] == pytest.approx(1_000.0, abs=1e-6)
+    assert trade["entry_cost_usd"] == pytest.approx(1_000.0, abs=1e-6)
+    # Net = sold proceeds (600) minus half the stake (500); the unresolved
+    # half of the stake (500) is returned to cash when the slot is released,
+    # so it books no loss.  Cash after release = 1,000 - 1,000 + 1,100 = 1,100.
+    rows = result["profiles"]["frictionless"]["_trade_rows"]
+    assert rows[0]["net"] == pytest.approx(100.0, abs=1e-6)
+
+
 def test_sltp_entry_print_at_resolution_is_not_used() -> None:
     resolved = BASE + 1_000
     events = [_print(ts=resolved, cost=5_000.0)]

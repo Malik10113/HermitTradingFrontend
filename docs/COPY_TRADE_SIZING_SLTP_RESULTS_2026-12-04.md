@@ -1,5 +1,10 @@
 # Copy-trade sizing + stop/take study (2026-12-04)
 
+> **Superseded numbers (2026-12-10).** The figures below were produced before audit fix A7
+> (partial-exit remainders held a position slot until the evaluation-window end). A before/after
+> re-run moves them materially; see `docs/COPY_TRADE_AUDIT_RERUN_2026-12-10.md`. The text below is
+> kept unedited as the record of the original run.
+
 > **Research comparison, not a verdict.** Not a profitability, significance, effectiveness or tradeability claim. Fees are **not available** in the tape and are never assumed zero; every net figure is `net_pnl_excl_fees_usd`. Cohort B is a **hindsight set, not a tradeable selector**. `full_sample` is labelled `in_sample_upper_bound_only` and is never the headline.
 
 - Canonical preregistration: `docs/copy_trade_sizing_sltp_preregistration_2026-12-04.json` (sha256:b71a78bfe9764dab94225df7a7b209ffd9cb085df92071e08629ede6e41e23bb)

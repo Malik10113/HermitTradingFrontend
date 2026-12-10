@@ -71,6 +71,7 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "delay_seconds",
     "condition_id",
     "decision_month",
+    "exit_ts",
     "signal_price",
     "wallet_settlement_roi",
     "wallet_insufficient_history",

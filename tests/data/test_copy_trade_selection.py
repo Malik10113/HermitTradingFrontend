@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
+from backend.data.copy_trade.entry_filters import FilterSpec, select_specs
 from backend.data.copy_trade.selection import (
     MIN_SELECTION_TRADES,
     SELECTION_METHODS,
@@ -392,3 +395,77 @@ def test_long_float_sum_is_exact_across_duplicate_rows() -> None:
     results.append(row(3000, 3000, "2025-01", 1.0, 20))
     chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
     assert chosen["2025-02"] == Pair(3000, 3000)
+
+
+# ---------------------------------------------------------------------------
+# entry-filter expanding selection: settlement gate (copy_trade.entry_filters)
+# ---------------------------------------------------------------------------
+
+
+def _utc(day: str) -> int:
+    year, month, date = (int(part) for part in day.split("-"))
+    return int(datetime(year, month, date, tzinfo=timezone.utc).timestamp())
+
+
+def _trade(decided: str, exit_ts: int | None, net: float) -> dict:
+    return {
+        "decision_month": decided,
+        "exit_ts": exit_ts,
+        "condition_id": f"{decided}-{exit_ts}-{net}",
+        "net_pnl_excl_fees_usd": net,
+    }
+
+
+def _entry_selection(rows: list[dict]) -> dict[str, dict]:
+    # Months come from the rows, so each month under test gets an unsettled
+    # placeholder: no exit_ts, no net, so it can never feed a later prior.
+    months = {row["decision_month"] for row in rows}
+    rows = [
+        *rows,
+        *(_trade(month, None, None) for month in ("2026-02", "2026-03") if month not in months),
+    ]
+    spec = FilterSpec(family="price_band", label="test", low=None, high=None)
+    path = select_specs(rows, mode="expanding", spec=spec, min_selection_trades=1)
+    return {entry["month"]: entry for entry in path["months"]}
+
+
+def test_trade_still_open_at_month_start_does_not_count_for_that_month() -> None:
+    # Jan trade A is decided in January and exits in February (-10).  Jan trade
+    # B settles in January (+1).  February may only see B.
+    rows = [
+        _trade("2026-01", _utc("2026-02-15"), -10.0),
+        _trade("2026-01", _utc("2026-01-20"), 1.0),
+    ]
+    feb = _entry_selection(rows)["2026-02"]
+    assert feb["selected"] is True
+    assert feb["reason"] is None
+
+
+def test_trade_that_exits_in_the_month_counts_from_the_next_month() -> None:
+    # A is -10 and exits in February, so March sees A.  February's own trade
+    # exits on 2026-02-10 (+5), so March's prior is -10 + 1 + 5 = -4.
+    rows = [
+        _trade("2026-01", _utc("2026-02-15"), -10.0),
+        _trade("2026-01", _utc("2026-01-20"), 1.0),
+        _trade("2026-02", _utc("2026-02-10"), 5.0),
+    ]
+    march = _entry_selection(rows)["2026-03"]
+    assert march["selected"] is False
+    assert march["reason"] == "prior_net_nonpositive"
+    # Without A the same prior is +6 and March would be selected.
+    without_a = [row for row in rows if row["exit_ts"] != _utc("2026-02-15")]
+    assert _entry_selection(without_a)["2026-03"]["selected"] is True
+
+
+def test_row_without_exit_ts_is_not_settled_and_does_not_count() -> None:
+    rows = [
+        _trade("2026-01", _utc("2026-01-20"), 1.0),
+        _trade("2026-01", None, 1_000.0),
+    ]
+    feb = _entry_selection(rows)["2026-02"]
+    assert feb["selected"] is True
+    march_rows = [*rows, _trade("2026-02", _utc("2026-02-10"), -5.0)]
+    march = _entry_selection(march_rows)["2026-03"]
+    assert march["selected"] is False
+    assert march["reason"] == "prior_net_nonpositive"
+

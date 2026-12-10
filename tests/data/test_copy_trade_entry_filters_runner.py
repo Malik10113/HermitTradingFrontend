@@ -13,6 +13,7 @@ import importlib.util
 import json
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import polars as pl
@@ -28,6 +29,7 @@ ROW_SCHEMA = {
     "delay_seconds": pl.Int64,
     "condition_id": pl.Utf8,
     "decision_month": pl.Utf8,
+    "exit_ts": pl.Int64,
     "signal_price": pl.Float64,
     "wallet_settlement_roi": pl.Float64,
     "wallet_insufficient_history": pl.Boolean,
@@ -35,6 +37,19 @@ ROW_SCHEMA = {
     "holding_seconds": pl.Int64,
     "net_pnl_excl_fees_usd": pl.Float64,
 }
+
+
+def _settled_ts(month: str) -> int | None:
+    """An exit inside ``month``: one hour after its first instant (UTC).
+
+    ``None`` for a label that is not ``YYYY-MM``; such a row is never settled.
+    """
+
+    year, sep, mon = month.partition("-")
+    if not sep:
+        return None
+    start = datetime(int(year), int(mon), 1, tzinfo=timezone.utc)
+    return int(start.timestamp()) + 3600
 
 
 def _load_script():
@@ -76,6 +91,7 @@ def _rows() -> list[dict]:
                         "delay_seconds": 30,
                         "condition_id": f"{cohort}-{stamp}-c{index % 3}",
                         "decision_month": stamp,
+                        "exit_ts": _settled_ts(stamp),
                         "signal_price": 0.05 + 0.15 * index,
                         "wallet_settlement_roi": -0.3 + 0.2 * index,
                         "wallet_insufficient_history": index == 5,
@@ -91,6 +107,7 @@ def _rows() -> list[dict]:
                     "delay_seconds": 30,
                     "condition_id": f"{cohort}-{stamp}-c9",
                     "decision_month": stamp,
+                    "exit_ts": _settled_ts(stamp),
                     "signal_price": 0.45,
                     "wallet_settlement_roi": 0.1,
                     "wallet_insufficient_history": False,

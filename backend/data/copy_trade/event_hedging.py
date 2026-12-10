@@ -37,6 +37,11 @@ __all__ = [
     "roll_up",
 ]
 
+#: Own-fill matching tolerances, registered in the v2 ``book.own_fill`` block.
+OWN_FILL_PRICE_REL_TOL: float = 1e-9
+OWN_FILL_SIZE_REL_TOL: float = 1e-6
+OWN_FILL_ABS_TOL: float = 1e-12
+
 #: Tape columns this module consumes, in the order the normalised frame carries.
 EVENT_INPUT_COLUMNS: tuple[str, ...] = (
     "wallet",
@@ -86,10 +91,12 @@ OUTPUT_COLUMNS: tuple[str, ...] = (
 
 #: Drop counters :func:`normalize_events` reports, in the order it applies them.
 DROP_KEYS: tuple[str, ...] = (
+    "null_wallet",
     "null_match_key",
     "invalid_price",
     "invalid_shares",
     "invalid_side",
+    "invalid_timestamp",
 )
 
 _ROW_FIELDS: tuple[str, ...] = (
@@ -193,8 +200,25 @@ def hedge_state(
 
 
 def _coerce_events(events: pl.DataFrame) -> pl.DataFrame:
-    """Cast the contract columns to their canonical dtypes, dropping nothing."""
+    """Cast the contract columns to their canonical dtypes, dropping nothing.
 
+    ``tx_fingerprint`` is an unsigned 64-bit integer because it is the third
+    ordering key: the tape's fingerprint is a truncated transaction hash, so a
+    lexicographic comparison of its decimal or hex text would place ``10``
+    before ``9``.  A text column is parsed (an optional ``0x`` prefix stripped);
+    a value that cannot be parsed becomes null rather than aborting the cast.
+    """
+
+    dtype = events.schema["tx_fingerprint"]
+    fingerprint = pl.col("tx_fingerprint")
+    if dtype.is_integer():
+        fingerprint = fingerprint.cast(pl.UInt64, strict=False)
+    else:
+        fingerprint = (
+            fingerprint.cast(pl.String)
+            .str.replace(r"^0[xX]", "")
+            .cast(pl.UInt64, strict=False)
+        )
     return events.select(
         pl.col("wallet").cast(pl.Utf8).str.to_lowercase().alias("wallet"),
         pl.col("condition_id").cast(pl.Utf8).alias("condition_id"),
@@ -202,7 +226,7 @@ def _coerce_events(events: pl.DataFrame) -> pl.DataFrame:
         pl.col("leg").cast(pl.Utf8).alias("leg"),
         pl.col("timestamp").cast(pl.Int64, strict=False).alias("timestamp"),
         pl.col("log_index").cast(pl.Int64, strict=False).alias("log_index"),
-        pl.col("tx_fingerprint").cast(pl.Utf8).alias("tx_fingerprint"),
+        fingerprint.alias("tx_fingerprint"),
         pl.col("token_symbol").cast(pl.Utf8).alias("token_symbol"),
         pl.col("side").cast(pl.Utf8).alias("side"),
         pl.col("shares").cast(pl.Float64, strict=False).alias("shares"),
@@ -266,6 +290,7 @@ def normalize_events(
     counts = {key: 0 for key in DROP_KEYS}
 
     checks = (
+        ("null_wallet", pl.col("wallet").is_not_null()),
         (
             "null_match_key",
             pl.col("match_key").is_not_null() & pl.col("leg").is_not_null(),
@@ -273,6 +298,7 @@ def normalize_events(
         ("invalid_price", _valid_price()),
         ("invalid_shares", _valid_shares()),
         ("invalid_side", _valid_side()),
+        ("invalid_timestamp", pl.col("timestamp").is_not_null()),
     )
     for key, keep in checks:
         mask = keep.fill_null(False)
@@ -285,8 +311,11 @@ def _condition_legs(events: pl.DataFrame) -> dict[str, tuple[str, str]]:
     """Map ``condition_id -> (match_key, leg)`` from the normalised events.
 
     One condition is one outcome leg of one match.  A condition that records
-    two different pairs is a contract violation; it raises rather than picking
-    a winner.
+    two different pairs is a contract violation, and so is two distinct
+    conditions claiming the same ``(match_key, leg)``: the registered rule is
+    ``one_condition_per_leg`` with ``violation_policy = reject_run``, so shares
+    are never summed across a duplicate pair.  Either shape raises instead of
+    picking a winner.
     """
 
     pairs = (
@@ -309,6 +338,20 @@ def _condition_legs(events: pl.DataFrame) -> dict[str, tuple[str, str]]:
         raise ValueError(
             "condition maps to more than one (match_key, leg) pair: "
             f"{example!r} ({conflicting.height} condition(s))"
+        )
+    duplicate_leg = (
+        pairs.group_by("match_key", "leg")
+        .agg(pl.col("condition_id").n_unique().alias("conditions"))
+        .filter(pl.col("conditions") > 1)
+        .sort("match_key", "leg")
+    )
+    if duplicate_leg.height:
+        row = duplicate_leg.row(0)
+        raise ValueError(
+            "duplicate_condition_per_leg: (match_key, leg) "
+            f"{(row[0], row[1])!r} is claimed by {int(row[2])} distinct "
+            "condition(s); one condition per leg is required and shares are "
+            "never summed across a duplicate pair"
         )
     return {
         condition_id: (match_key, leg)
@@ -370,21 +413,28 @@ def _own_fill_matches(
 
     ``signal`` is ``(condition_id, token_symbol, price, shares, cost_usd)`` and
     ``event`` is ``(condition_id, token_symbol, side, price, shares, cost_usd)``.
-    Floats are compared with a tolerance because the panel and the tape carry
-    the same economic fill through separate numeric columns; a null on either
-    side is never a match.
+    Floats are compared with the registered per-field tolerance -- 1e-9
+    relative on ``price``, 1e-6 on ``shares`` and ``cost_usd`` -- because the
+    panel and the tape carry the same economic fill through separate numeric
+    columns.  A null on either side is never a match.
     """
 
     condition_id, token_symbol, price, shares, cost_usd = signal
     e_condition, e_token, e_side, e_price, e_shares, e_cost = event
     if e_side != "BUY" or e_condition != condition_id or e_token != token_symbol:
         return False
-    pairs = ((price, e_price), (shares, e_shares), (cost_usd, e_cost))
-    if any(left is None or right is None for left, right in pairs):
+    pairs = (
+        (price, e_price, OWN_FILL_PRICE_REL_TOL),
+        (shares, e_shares, OWN_FILL_SIZE_REL_TOL),
+        (cost_usd, e_cost, OWN_FILL_SIZE_REL_TOL),
+    )
+    if any(left is None or right is None for left, right, _tol in pairs):
         return False
     return all(
-        math.isclose(float(left), float(right), rel_tol=1e-9, abs_tol=1e-12)
-        for left, right in pairs
+        math.isclose(
+            float(left), float(right), rel_tol=tol, abs_tol=OWN_FILL_ABS_TOL
+        )
+        for left, right, tol in pairs
     )
 
 

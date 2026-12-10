@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import datetime, timezone
 
 import pytest
 
@@ -25,6 +26,19 @@ from backend.data.copy_trade.entry_filters import (
     select_specs,
     specs_for_family,
 )
+
+
+def _settled_ts(month: str) -> int | None:
+    """An exit inside ``month``: one hour after its first instant (UTC).
+
+    ``None`` for a label that is not ``YYYY-MM``; such a row is never settled.
+    """
+
+    year, sep, mon = month.partition("-")
+    if not sep:
+        return None
+    start = datetime(int(year), int(mon), 1, tzinfo=timezone.utc)
+    return int(start.timestamp()) + 3600
 
 
 def _row(
@@ -45,6 +59,7 @@ def _row(
         "wallet": "w1",
         "condition_id": condition,
         "decision_month": month,
+        "exit_ts": _settled_ts(month),
         "signal_price": price,
         "wallet_settlement_roi": roi,
         "wallet_insufficient_history": insufficient,

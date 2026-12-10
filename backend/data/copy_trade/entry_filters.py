@@ -30,6 +30,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import polars as pl
@@ -374,6 +375,43 @@ _REASON_INSUFFICIENT_PRIOR = "insufficient_prior"
 _REASON_PRIOR_NET_NONPOSITIVE = "prior_net_nonpositive"
 _REASON_IN_SAMPLE = "in_sample"
 
+#: Epoch-seconds column that marks when a trade settled (UTC).
+EXIT_TS_COLUMN = "exit_ts"
+
+
+def _month_start_s(month: str) -> int:
+    """UTC epoch seconds of the first instant of ``YYYY-MM``."""
+
+    year_text, _, month_text = str(month).partition("-")
+    return int(
+        datetime(int(year_text), int(month_text), 1, tzinfo=timezone.utc).timestamp()
+    )
+
+
+def _settled_prior(rows: Sequence[Mapping[str, Any]], month: str) -> tuple[int, float]:
+    """Settled trade count and net from months strictly before ``month``.
+
+    A row counts only when its ``exit_ts`` is strictly before the start of
+    ``month``.  A row with a missing ``exit_ts`` is not settled and does not
+    count, so its count and net are never invented.
+    """
+
+    start = _month_start_s(month)
+    count = 0
+    nets: list[float] = []
+    for row in rows:
+        decided = row.get("decision_month")
+        if decided is None or str(decided) >= month:
+            continue
+        exit_ts = row.get(EXIT_TS_COLUMN)
+        if exit_ts is None or int(exit_ts) >= start:
+            continue
+        count += 1
+        net = _finite_number(row.get(VALUE_COLUMN))
+        if net is not None:
+            nets.append(net)
+    return count, (math.fsum(nets) if nets else 0.0)
+
 
 def select_specs(
     rows: Sequence[Mapping[str, Any]],
@@ -424,11 +462,11 @@ def select_specs(
             )
             selected.append(entry["month"])
     else:
-        # Accumulate only months already decided: a month's verdict can never
-        # read the month it decides on.
-        prior_n = 0
-        prior_net = 0.0
+        # Month m is decided on rows that were decided in an earlier month AND
+        # had settled (exit_ts) before m starts.  A trade decided in m-1 that
+        # is still open when m starts is not yet known, so it cannot count.
         for entry in monthly:
+            prior_n, prior_net = _settled_prior(rows, entry["month"])
             if prior_n >= min_selection_trades and prior_net > 0.0:
                 is_selected = True
                 reason = None
@@ -450,11 +488,6 @@ def select_specs(
             )
             if is_selected:
                 selected.append(entry["month"])
-            prior_n += entry["n"]
-            if entry["net_pnl_usd"] is not None:
-                prior_net += entry["net_pnl_usd"]
-            # A month with no resolved row contributes nothing positive, so
-            # the cumulative net simply does not move for it.
 
     by_month = {entry["month"]: entry for entry in months}
     selected_n = sum(by_month[month]["n"] for month in selected)

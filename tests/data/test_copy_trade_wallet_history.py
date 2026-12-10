@@ -35,6 +35,7 @@ BUY_COLUMNS = [
 SELL_COLUMNS = [
     "wallet",
     "condition_id",
+    "token_id",
     "timestamp",
     "exec_price",
     "cost_usd",
@@ -60,6 +61,7 @@ BUY_SCHEMA = {
 SELL_SCHEMA = {
     "wallet": pl.String,
     "condition_id": pl.String,
+    "token_id": pl.Int64,
     "timestamp": pl.Int64,
     "exec_price": pl.Float64,
     "cost_usd": pl.Float64,
@@ -100,6 +102,7 @@ def sell_row(
     *,
     wallet: str = "w",
     condition_id: str = "c1",
+    token_id: int | None = 1,
     timestamp: int = 150,
     exec_price: float = 0.6,
     cost_usd: float = 6.0,
@@ -110,6 +113,7 @@ def sell_row(
     return {
         "wallet": wallet,
         "condition_id": condition_id,
+        "token_id": token_id,
         "timestamp": timestamp,
         "exec_price": exec_price,
         "cost_usd": cost_usd,
@@ -203,25 +207,44 @@ def test_holding_uses_first_strictly_later_sell_only() -> None:
     ]
     sells = [
         # Same-second sell is not an exit (strict >).
-        sell_row(wallet="w", condition_id="c1", timestamp=100),
-        # First strictly later sell for the market wins.
-        sell_row(wallet="w", condition_id="c1", timestamp=150, exec_price=0.5),
-        sell_row(wallet="w", condition_id="c1", timestamp=180, exec_price=0.7),
+        sell_row(wallet="w", condition_id="c1", token_id=1, timestamp=100),
+        # First strictly later sell of the same token wins.
+        sell_row(wallet="w", condition_id="c1", token_id=1, timestamp=150, exec_price=0.5),
+        sell_row(wallet="w", condition_id="c1", token_id=1, timestamp=180, exec_price=0.7),
         # A sell before the buy is never used.
-        sell_row(wallet="w", condition_id="c1", timestamp=50),
+        sell_row(wallet="w", condition_id="c1", token_id=1, timestamp=50),
+        sell_row(wallet="w", condition_id="c1", token_id=2, timestamp=130),
     ]
 
     lots, _ = build_lots(
         buys=frame(buys, BUY_COLUMNS), sells=frame(sells, SELL_COLUMNS)
     )
 
-    # Sells carry no token_id, so the market's first later sell (150) is used.
     holding = {lot.token_id: lot.holding_seconds for lot in lots}
     assert holding[1] == 50
-    assert holding[2] == 50
-    # No strictly later sell exists for token 3: unsold lots stay None, never a
-    # resolution-derived proxy.
+    assert holding[2] == 30
+    # Token 3 has no same-token sell.  Token 1's sell in the same condition
+    # does not time it, so the lot stays None, never a resolution-derived proxy.
     assert holding[3] is None
+
+
+def test_token_less_sell_in_condition_never_defines_holding() -> None:
+    # A sell with no token_id, and a sell of the complement token, both come
+    # from the same condition.  Neither may time the lot bought on token 1.
+    buys = [buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000)]
+    sells = [
+        sell_row(wallet="w", condition_id="c1", token_id=None, timestamp=120),
+        sell_row(wallet="w", condition_id="c1", token_id=2, timestamp=140),
+    ]
+
+    lots, _ = build_lots(
+        buys=frame(buys, BUY_COLUMNS), sells=frame(sells, SELL_COLUMNS)
+    )
+
+    assert lots[0].holding_seconds is None
+    assert ExpandingWalletLedger(lots=lots, sells=[]).history(
+        "w", 1_000
+    ).avg_holding_seconds is None
 
 
 def test_unsold_lot_holding_is_none_not_resolution_derived() -> None:

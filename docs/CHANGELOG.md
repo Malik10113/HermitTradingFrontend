@@ -16,6 +16,17 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-10  Copy-trade audit
+
+- **Changed:** added `docs/COPY_TRADE_AUDIT_2026-12-10.md`, a read-only audit of the copy-trade
+  code for incorrect results, development drag and runtime cost. No code changed.
+- **Why:** user-requested review before further copy-trade work.
+- **Measured:** copy-trade tests 240.6 s wall of 318.4 s for `--domain data --fast` (both green);
+  no script run on real data; impact of the defects on published numbers not measured.
+- **Notes:** five high-severity defects confirmed in code (wallet-skill lookahead, direction
+  bootstrap, anticipation label leakage, unfilled stop-limit ignoring wallet sells, conversion
+  burns not deducted); three affect studies not yet run.
+
 ## 2026-12-09  Event-level hedging measurement
 
 - **Changed:** added the frozen event-level hedging pre-registration (v1, then v2 after review),

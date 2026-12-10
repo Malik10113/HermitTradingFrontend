@@ -528,11 +528,14 @@ class PrintIndex:
         signal_ts: int,
         price_band: float | None = None,
         reference_price: float | None = None,
+        consumed: list[tuple[int, float]] | None = None,
     ) -> tuple[float, float, int, int, int] | None:
         """Sell ``shares`` by consuming prints.
 
         Returns ``(vwap, shares_sold, prints_used, first_ts, last_ts)``.
-        Consumption reduces the shared pool exactly like an entry.
+        Consumption reduces the shared pool exactly like an entry.  When
+        ``consumed`` is a list, each consumption appends ``(index, notional)``
+        so a caller that rejects the fill can hand it back via :meth:`restore`.
         """
 
         span = self._slices.get(int(token_id))
@@ -567,6 +570,8 @@ class PrintIndex:
                 continue
             take = min(available_shares, remaining)
             self.remaining[index] -= take * price
+            if consumed is not None:
+                consumed.append((index, take * price))
             if used == 0:
                 first_ts = stamp
             last_ts = stamp
@@ -578,6 +583,11 @@ class PrintIndex:
         if used == 0 or sold <= 0:
             return None
         return proceeds / sold, sold, used, first_ts, last_ts
+
+    def restore(self, consumed: Sequence[tuple[int, float]]) -> None:
+        """Give back liquidity taken by a walk whose fill was rejected."""
+        for index, notional in consumed:
+            self.remaining[index] += notional
 
 
 class SellIndex:
@@ -927,6 +937,7 @@ def _resolve_exit(
     if sell is not None:
         sell_ts, sell_price = sell
         deadline = delay_deadline(sell_ts, delay)
+        consumed: list[tuple[int, float]] = []
         walked = prints.walk_shares(
             token_id,
             start_ts=deadline,
@@ -934,6 +945,7 @@ def _resolve_exit(
             signal_ts=sell_ts,
             price_band=price_band,
             reference_price=float(sell_price),
+            consumed=consumed,
         )
         if walked is not None:
             raw_exit, sold_shares, _used, _first_ts, last_ts = walked
@@ -962,6 +974,9 @@ def _resolve_exit(
                     float(sold_shares),
                     False,
                 )
+            if outside:
+                # The rejected fill is not a trade: its prints stay available.
+                prints.restore(consumed)
         # A sell that cannot be filled inside the evaluation window is recorded
         # as a missed exit and the position is held to settlement, never priced
         # at a fabricated print.

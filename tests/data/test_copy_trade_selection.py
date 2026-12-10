@@ -469,3 +469,23 @@ def test_row_without_exit_ts_is_not_settled_and_does_not_count() -> None:
     assert march["selected"] is False
     assert march["reason"] == "prior_net_nonpositive"
 
+
+
+def test_expanding_selection_refuses_rows_without_exit_ts_key() -> None:
+    # A row with no exit_ts key at all is a schema error, not an unsettled trade.
+    rows = [
+        {"decision_month": "2026-01", "net_pnl_excl_fees_usd": 1.0},
+        _trade("2026-01", _utc("2026-01-20"), 1.0),
+    ]
+    spec = FilterSpec(family="price_band", label="test", low=None, high=None)
+    with pytest.raises(ValueError, match="exit_ts"):
+        select_specs(rows, mode="expanding", spec=spec, min_selection_trades=1)
+
+
+def test_expanding_selection_accepts_exit_ts_none_as_unsettled() -> None:
+    rows = [
+        _trade("2026-01", _utc("2026-01-20"), 1.0),
+        _trade("2026-01", None, 1_000.0),
+    ]
+    feb = _entry_selection(rows)["2026-02"]
+    assert feb["selected"] is True

@@ -240,7 +240,8 @@ def _negative_buckets(
     Candidates are uniform over each token's print span, shifted so the
     prediction instant still has a price available.  A candidate is dropped,
     never replaced, when any cohort fill is within 60 s of the bucket or inside
-    the bucket's own ``lead_s``-second prediction window.
+    the bucket's own ``lead_s``-second prediction window.  ``positives`` are the
+    matched positives from :func:`_matched_positives` (pre-registration v2).
     """
 
     if positives.height == 0 or negatives_per_positive <= 0:
@@ -508,6 +509,45 @@ def _attach_features(
     return last
 
 
+def _matched_positives(cohort: pl.DataFrame) -> pl.DataFrame:
+    """Taker fills with no other cohort fill on the token in [t - EXCLUSION_SECONDS, t).
+
+    ``cohort`` is the output of :func:`_normalise_fills`.  Other fills in the
+    same whole second never disqualify a taker fill, because they are not
+    visible before the prediction instant.  Returns the taker rows with the
+    same columns and row order as ``cohort.filter(role == "taker")``.
+    """
+
+    takers = cohort.filter(pl.col("role") == "taker")
+    distinct = (
+        cohort.select(["token_id", "timestamp"])
+        .unique()
+        .sort(["token_id", "timestamp"])
+        .with_columns(pl.col("timestamp").shift(1).over("token_id").alias("prev_ts"))
+    )
+    joined = takers.join(
+        distinct, on=["token_id", "timestamp"], how="left", maintain_order="left"
+    )
+    kept = joined.filter(
+        pl.col("prev_ts").is_null()
+        | (pl.col("timestamp") - pl.col("prev_ts") >= EXCLUSION_SECONDS)
+    )
+    return kept.select(takers.columns)
+
+
+def positive_counts(fills: pl.DataFrame) -> dict[str, int]:
+    """Taker fills before matching, kept, and dropped by the v2 matching rule."""
+
+    cohort = _normalise_fills(fills)
+    taker_fills = int(cohort.filter(pl.col("role") == "taker").height)
+    matched = int(_matched_positives(cohort).height)
+    return {
+        "taker_fills": taker_fills,
+        "matched_positives": matched,
+        "dropped_by_matching": taker_fills - matched,
+    }
+
+
 def sample_buckets(
     fills: pl.DataFrame,
     prices: pl.DataFrame,
@@ -516,11 +556,12 @@ def sample_buckets(
     negatives_per_positive: int = NEGATIVES_DEFAULT,
     lead_s: int = LEAD_SECONDS_DEFAULT,
 ) -> pl.DataFrame:
-    """Emit one row per cohort taker fill plus its same-token negatives.
+    """Emit one row per matched positive plus its same-token negatives.
 
-    ``fills`` is the cohort A panel subset (any role; only ``role == "taker"``
-    rows become positives).  Every positive gets ``negatives_per_positive``
-    uniform buckets on the same token; a bucket within 60 s of any cohort fill,
+    ``fills`` is the cohort A panel subset (any role).  A positive is a taker
+    fill with no other cohort fill on its token in the preceding 60 s
+    (pre-registration v2; see :func:`_matched_positives`).  Every positive gets
+    ``negatives_per_positive`` uniform buckets on the same token; a bucket within 60 s of any cohort fill,
     or inside its own ``lead_s``-second prediction window, is dropped rather
     than replaced.  The sampler is seeded and deterministic: the same inputs
     and seed produce the same rows in the same order.
@@ -540,7 +581,7 @@ def sample_buckets(
     if prints.height == 0:
         return _empty_dataset()
 
-    positives = cohort.filter(pl.col("role") == "taker")
+    positives = _matched_positives(cohort)
     if positives.height == 0:
         return _empty_dataset()
 

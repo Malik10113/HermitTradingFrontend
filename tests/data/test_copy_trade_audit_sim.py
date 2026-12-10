@@ -4,7 +4,7 @@ A8: an unresolved position books no net, but its stake is returned to cash when
 its slot is released, so a later signal is not refused for lack of cash.
 
 A15: the entry walk never uses a print at or after the market's resolution, and
-never a print after the signal's window end (the window end itself is kept).
+never a print at or after the signal's window end (the window is half-open).
 
 Synthetic in-memory fixtures only: no ``var/``, no network.
 """
@@ -194,15 +194,15 @@ def test_model_entry_print_after_window_end_is_not_used() -> None:
     assert counters["missed"] == 1
 
 
-def test_model_entry_print_at_window_end_is_kept() -> None:
+def test_model_entry_print_at_window_end_is_not_used() -> None:
     window_end = BASE + 500
     rows = [
         _event(wallet=model.COHORT_B_WALLETS[0], timestamp=BASE, cost=100_000.0),
         _event(wallet=OTHER, timestamp=window_end, cost=5_000.0),
     ]
-    trades, _counters = _model_run(rows, window_end=window_end)
-    assert len(trades) == 1
-    assert trades[0]["entry_ts"] == window_end
+    trades, counters = _model_run(rows, window_end=window_end)
+    assert trades == []
+    assert counters["missed"] == 1
 
 
 # ---------------------------------------------------------------------------

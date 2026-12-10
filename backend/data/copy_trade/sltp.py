@@ -538,7 +538,11 @@ def simulate(
             position_proceeds = entry_cost
             position_realized_net = 0.0
         else:
-            position_proceeds = float(resolved["raw_proceeds"])
+            # An unresolved remainder of a partial exit books zero net too, so
+            # its pro-rata share of the stake returns to cash with the proceeds.
+            position_proceeds = float(resolved["raw_proceeds"]) + (
+                entry_cost * float(resolved["shares_unresolved"]) / held_shares
+            )
             position_realized_net = position_proceeds - entry_cost
 
         meta = {

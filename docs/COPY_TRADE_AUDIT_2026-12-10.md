@@ -1,0 +1,109 @@
+# Copy-trade audit — correctness, development drag and runtime (2026-12-10)
+
+> Read-only audit of the copy-trade research code at base `93066e1`. Nothing was changed and no
+> script was run against real data; the only command executed was the test suite (timing). Not a
+> profitability, significance or tradeability statement.
+
+## Method
+
+`/parallel` run `1210-1420` (Claude Code edition): seven read-only Haiku recon agents on disjoint
+scopes — R1 panel/simulator/entry studies, R2 exits/SLTP/volatility, R3 portfolio/sizing/entry
+filters, R4 inventory/on-chain/conversions/duplicates, R5 wallet-signal studies, R6
+clean-wallet/event hedging/fee re-score, R7 test-suite timing. Each finding was checked against
+`docs/COPY_TRADE_CODE_REVIEW_2026-12-08.md`; only new or still-open items are listed.
+
+Every high-severity claim was re-read by the orchestrator at the cited lines: **✔ = confirmed in
+code**. Unmarked items are a recon agent's static reading at exact lines, not yet re-checked.
+Impact on published numbers has **not** been measured for any item.
+
+Full notes with every `path:line`: `/tmp/claude-parallel/1210-1420/reports/R1..R7-notes.md`
+(scratch; not durable).
+
+## Status split
+
+- **Not yet run:** direction, wallet skill, anticipation (pre-registered, no results doc) and
+  conversion attribution on real data (blocked on the wallet fetch). Their defects are pre-run
+  fixes.
+- **Already reported:** SLTP/stop-policy, capture curve, sizing model and entry-filter studies.
+  Their defects may move published numbers; most look like edge-of-window effects, magnitude
+  unknown.
+
+## A — incorrect or misleading results
+
+### High
+
+| # | Location | Defect | Fix |
+|---|---|---|---|
+| A1 ✔ | `backend/data/copy_trade/wallet_skill.py:102-103` | Trailing score at `t` uses prior fills in `(t-300 s, t)` whose 300 s markout realises after `t` (`stop = searchsorted(ts, ts, "left")`). Causality test (`tests/data/test_copy_trade_wallet_skill.py:131`) only perturbs later fills. | `stop = searchsorted(ts, ts - HORIZON_S, side="right")`; test that a fill 1–299 s earlier cannot change the score. |
+| A2 ✔ | `backend/data/copy_trade/direction.py:445-447` | Stationary bootstrap takes `np.maximum.accumulate` of the random start values, so block starts drift to the series end; intervals are mis-sized. Tests only check determinism. | `starts[np.maximum.accumulate(np.where(starts_block, positions, 0))]`; add a width test against an iid reference. |
+| A3 ✔ | `backend/data/copy_trade/anticipate.py:300-304` (feature at `:425`) | Only negatives must have no cohort fill in the prior 60 s, so `secs_since_cohort_fill` ≥ 55 for every negative but can be 1 for positives — label leakage through a feature. | Apply the same exclusion to positives, or drop/bin the feature; re-measure the AUC gate. |
+| A4 ✔ | `backend/data/copy_trade/exits.py:147-161`, `sltp.py:942-945` | After a `limit_unfilled` stop, a later copied-wallet sell is ignored and the position settles at terminal; wallet sells are only checked before the trigger (`:117`). Affects stop-policy results using the limit fill model. | Confirm intent against the handoff §4.4; if unintended, return `_wallet_decision` for a sell in `(trigger, end]`. |
+| A5 ✔ | `backend/data/copy_trade/conversions.py:422-424, 503-504` | With `holdings=None` (the production call, `scripts/copy_trade_conversion_attribution.py:328`) attributed burns are never subtracted from `balances`; a second conversion of the same NO token is attributed and the replay goes negative (`onchain.py:641-653` does not clip). | Append each attributed burn as a negative delta, or refuse repeated burns. Fix before the real-data run. |
+
+### Medium
+
+| # | Location | Defect |
+|---|---|---|
+| A6 ✔ | `backend/data/copy_trade/model.py:930-956` (walk mutates at `:569`) | A rejected exit walk (outside window / at-or-after resolution) leaves its prints consumed in the shared pool; later copies see less liquidity. The SLTP path may share the pattern (unchecked). |
+| A7 ✔ | `backend/data/copy_trade/sltp.py:1036-1038` | Partial-exit settlement stamps `window_end`, not `resolved_ts` (contrast `_settlement_ts`, `:1047`); skews holding time and cash release. |
+| A8 | `model.py:756, 861-862, 879`; `sltp.py:646, 361, 535-537` | Unresolved positions debit cash at entry and never credit it back, shrinking later sizing and the cash gate. |
+| A9 ✔ | `backend/data/copy_trade/capture.py:403-412`, `scripts/copy_trade_capture.py:147-166` | Delay chosen by argmax of `ci_lo` and its CI reported on the same sample (winner's curse). Applies to `docs/COPY_TRADE_ROLE_CAPTURE_RESULTS_2026-12-09.md`. |
+| A10 ✔ | `backend/data/copy_trade/sizing_model.py:271-274` | `oos_r2` denominator demeans each test month by its own realised mean — not the standard OOS R² baseline; recheck the "negative OOS R²" statement. Training (`:257`) has no `exit_ts <` test-start gate (risk sizer has one, `risk_sizer.py:94-95`). |
+| A11 ✔ | `backend/data/copy_trade/entry_filters.py:228-267, 409-455` | Expanding selection sums prior-month net by `decision_month` with no settlement gate; trades still open when month *m* starts feed its selection. |
+| A12 ✔ | `scripts/copy_trade_onchain_reconcile.py:414-416` | Tape TRADE rows concatenated onto activity with no dedupe; a default (trades-included) fetch plus `--tape` double-counts. The current scoped fetch uses `--exclude-trades`, so it is not affected. |
+| A13 | `backend/data/copy_trade/panel.py:318, 342` | Delay-0 capture walk uses `side="left"` and includes prints at the signal second (incl. its own print); the simulator skips `ts <= signal_ts` (`model.py:465`). |
+| A14 | `backend/data/copy_trade/panel.py:553, 579, 584` | Wallet state computed on un-deduplicated buys while the cohort dedups on `FILL_IDENTITY` (unconfirmed). |
+| A15 | `model.py:789-796`; `sltp.py:437-457` | Entry walk not bounded by `resolved_ts`/`window_end` (unconfirmed whether the tape has post-resolution prints). |
+| A16 | `model.py:1226-1228` | Book execution fallback is hard-coded (`Conservative`, `no_book_coverage`, rate 1.0) rather than measured (AGENTS §7.1). |
+| A17 | `roles.py:319-325`, `anticipate.py:176-179`, `scripts/copy_trade_volatility_trend.py:560-562` | Silent fill-ins: missing role → `"taker"`, null cost → 0.0, missing price → signal price (chase_z = 0). Conflicts with "no invented numbers". |
+| A18 | `backend/data/copy_trade/fee_rescore.py:1348, 1356, 1384` | Net markout = markout mean over one row set minus fee mean over another; fills with a markout but no fee pay nothing. |
+| A19 | `scripts/copy_trade_{capture:102,direction:86,anticipate:92,wallet_skill:114}.py` vs `scripts/copy_trade_role_split.py:130-144` | "Cohort A" is the all-months union in four scripts and point-in-time monthly membership in role split. |
+| A20 | `scripts/copy_trade_sizing_sltp.py:491-496` | `position_usd_avg` / `holding_seconds_avg` are unweighted means of monthly means. |
+| A21 | `backend/data/copy_trade/clean_wallet.py:251-284` | Wallet bucket uses whole-tape coverage (ex-post); hindsight if ever used as an ex-ante filter. |
+| A22 | `backend/data/copy_trade/onchain.py:322-323`; `conversions.py:357` | Any TRADE side not `"BUY"` (incl. null) is booked as SELL. |
+| A23 | `backend/data/copy_trade/wallet_history.py:285-286` | Condition-level sell fallback lets the other token's sell define a lot's holding time. |
+| A24 | `backend/data/copy_trade/fee_rescore.py:364, 371, 679-682` | Missing league under `regime=historical` silently drops the Serie A/NCAAB fee exception. |
+
+Low items (NaN z-scores never skip, `adaptive.py:108`; `selection.py:192` None conflation;
+`risk_sizer.py:259` default overlay 1.0; sigma ≤ 0 filter mismatch `risk_sizer.py:285` vs `:215`;
+`first_after` exclusive vs inclusive end, `sltp.py:723`; `zero_share` denominator,
+`scripts/copy_trade_wallet_skill.py:222`; `int(token_id) ^ 1` complement,
+`duplicate_audit.py:271`; timestamp rounding in `fetch_wallet_inventory.py:903`) are in the notes.
+
+## B — development drag
+
+| # | Location | Issue |
+|---|---|---|
+| B1 ✔ | `pyproject.toml:34`; `scripts/test_domains.sh:262,314,355,364` | No `slow` marker is registered or used, so `--fast` (`-m "not slow"`) excludes nothing. |
+| B2 ✔ | `scripts/fetch_wallet_inventory.py:810, 845` (`_request` default `backoff_sleep=time.sleep`, `:323`) | Callers do not forward the injected sleep, so 9 tests in `tests/data/test_copy_trade_fetch_inventory.py` sleep for real (15–31 s each, ~212 s). Copy-trade tests take ~240 s of the 318 s `--domain data --fast` run (32 s CPU). |
+| B3 | across scripts | Duplicated helpers: atomic writers / `_sha256_file` / `_relative` / `_fmt` / `_usd` / `_pct` in 15+ runners; `_require_columns` ×4; `load_panel` ×3; `load_cohort_wallets` ×4; four stationary-bootstrap implementations (`roles.py:132`, `capture.py:138`, `direction.py:412`, `wallet_skill.py:241`); coercers and sign rules duplicated between `inventory.py`, `onchain.py`, `conversions.py`, `wallet_history.py`; `best()` in `bands.py:70` and `selection.py:178`. |
+| B4 | five scripts | Scripts load sibling scripts via `spec_from_file_location` (KNOWN-OPEN, 2026-12-08 review). |
+| B5 | `tests/data/` | `_load_script` copied into 36 test modules; near-copy fixtures (`_event`, `_panel_row`, SLTP fixtures). |
+| B6 | `backend/data/copy_trade/exits.py:252-352`; `fee_rescore.py:297-300`; `event_hedging.py:287`; `scripts/copy_trade_clean_wallet.py:438` | Dead code: net-exposure reduction functions only called from tests (KNOWN-OPEN); unreachable branch; unused parameters. |
+| B7 | `tests/data/test_copy_trade_portfolio.py:331-368` | Test pins private-helper call counts; any refactor breaks it. |
+| B8 | `sltp.py:1207-1251`; `portfolio.py:151-187, 287-311` | Two profile-fold implementations; repeated open/closed walks. |
+
+## C — runtime inefficiency
+
+| # | Location | Issue |
+|---|---|---|
+| C1 | `backend/data/copy_trade/fee_rescore.py:219-223, 410-415, 699-748, 1325-1357` | Per-row `historical_regime` construction; Python tuple per fill per horizon in `aggregate_panel`. |
+| C2 | `backend/data/copy_trade/event_hedging.py:704-731` | Dict per tape event via `iter_rows(named=True)` over matched (wallet, match) groups (tape ~15M rows before binding). |
+| C3 | `backend/data/copy_trade/onchain.py:736-741`; `conversions.py:412, 782-787` | Full balance replay once per date; dict-per-row loops over all activity. |
+| C4 | `backend/data/copy_trade/duplicate_audit.py:441-451, 547-565` | Python loops per outcome × horizon over the 1.36M-signal panel. |
+| C5 | `backend/data/copy_trade/panel.py:245, 324, 584` | Print tape sorted twice per build; wallet state computed for every wallet, not just the cohort. |
+| C6 | `backend/data/copy_trade/capture.py:225-248, 333-344` | Panel re-filtered and re-sorted for each of 14 (delay, horizon) pairs. |
+| C7 | `backend/data/copy_trade/wallet_skill.py:89-90, 252, 290-293` | Per-wallet `filter` (W × N); 2,000-resample bootstrap with a Python block loop per side. |
+| C8 | `scripts/copy_trade_sizing_model.py:167-205` | Volatility recomputed per signal with no cache (risk sizer has one) — KNOWN-OPEN. |
+| C9 | `model.py:593-613, 1072-1099`; `sltp.py:1087-1100, 1172-1201` | Python key lists and per-row/per-config dicts — KNOWN-OPEN (review 2.2/2.4). |
+| C10 | `scripts/copy_trade_exit_policy.py:396-405`; `scripts/copy_trade_volatility_trend.py:446-451, 555-559`; `entry_filters.py:213, 409, 556, 576` | Second event scan (KNOWN-OPEN); per-day percentile on rebuilt lists; `monthly_net` recomputed per spec. |
+
+## Recommended order
+
+1. Pre-run fixes: A1, A2, A3 (each one atom with its own test).
+2. A5 (and A12 guard) before conversion attribution runs on the fetched data.
+3. A4, A6, A7, A9 — then re-run the affected reports and record whether any published number moves.
+4. Quick wins: B2 (forward the sleep) and B1 (register `slow` or drop the filter) — about two-thirds
+   of the copy-trade test wall time.
+5. Then B3/B4 consolidation into `backend/data/copy_trade/research/` and the C items, profiling
+   first.

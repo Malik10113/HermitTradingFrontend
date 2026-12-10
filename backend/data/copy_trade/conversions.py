@@ -568,6 +568,10 @@ def _resolve(
                     if outcome.condition_id != burned_outcome.condition_id
                 ),
             )
+            if scoped_holdings is None:
+                # Replay mode: the burn consumes the NO shares, so a later
+                # conversion cannot be attributed against them again.
+                balances.setdefault(burned_outcome.no_token_id, []).append(-float(size))
             resolutions.append(
                 _Resolution(
                     row_index=int(row["__position"]),

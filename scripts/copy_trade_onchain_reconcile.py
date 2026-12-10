@@ -392,6 +392,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     trade_source = "activity"
     tape_report: dict[str, Any] | None = None
     if tape_path is not None and token_map_path is not None:
+        if activity.height and (activity["type"] == "TRADE").any():
+            raise ReconcileError(
+                "--tape folds tape trades into the activity feed, but the activity "
+                "file already contains TRADE rows; refetch with --exclude-trades or "
+                "omit --tape"
+            )
         tape = _read_parquet(Path(tape_path), label="tape")
         token_map = _read_parquet(Path(token_map_path), label="token map")
         missing = [

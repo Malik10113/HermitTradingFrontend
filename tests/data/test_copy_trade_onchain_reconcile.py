@@ -614,3 +614,38 @@ def test_tape_without_token_map_exits_two(script, paths, capsys):
     assert len(lines) == 1
     assert "--tape and --token-map must be given together" in lines[0]
     assert not paths["output"].exists()
+
+
+def test_tape_refuses_activity_with_trade_rows(script, tmp_path):
+    paths = _write_tape_inputs(tmp_path)
+
+    # The activity file already carries a TRADE row (a fetch without
+    # --exclude-trades); folding the tape in would count every trade twice.
+    split_frame = pl.read_parquet(paths["activity"])
+    trade_frame = normalise_activity(
+        [
+            activity_row(
+                type="TRADE",
+                condition_id=TAPE_CONDITION,
+                token_id=TAPE_YES,
+                side="BUY",
+                size=6.0,
+                usdc_size=3.0,
+                price=0.5,
+                timestamp=100,
+                transaction_hash="0xt1",
+            )
+        ]
+    )
+    pl.concat([split_frame, trade_frame], how="diagonal_relaxed").write_parquet(
+        paths["activity"]
+    )
+
+    args = script.build_parser().parse_args(
+        _argv(paths, tape=paths["tape"], token_map=paths["token_map"])
+    )
+    with pytest.raises(script.ReconcileError) as error:
+        script.run(args)
+
+    assert "--exclude-trades" in str(error.value)
+    assert not paths["output"].exists()

@@ -530,9 +530,10 @@ def simulate(
             mfe_price, mae_price = None, None
 
         if resolved["exit_kind"] == "unresolved":
-            # The v2 rule: an unresolved position books zero proceeds and zero
-            # net, so it can never shrink the bankroll by its stake.
-            position_proceeds = 0.0
+            # The v2 rule: an unresolved position books zero net, so it can
+            # never shrink the bankroll by its stake.  Its stake is returned to
+            # cash when the slot is released; ``_raw_proceeds`` is that cash.
+            position_proceeds = entry_cost
             position_realized_net = 0.0
         else:
             position_proceeds = float(resolved["raw_proceeds"])

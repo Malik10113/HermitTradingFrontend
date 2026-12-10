@@ -868,7 +868,9 @@ def simulate_fills(
             "delay_move_bps": delay_bps,
         }
         if _exit_kind == "unresolved":
-            trade["_proceeds"] = 0.0
+            # No proceeds and no net, but the stake is returned to cash when the
+            # slot is released: ``_proceeds`` carries the cash returned.
+            trade["_proceeds"] = float(entry_cost)
             trade["_net"] = 0.0
         elif _exit_kind == "settlement":
             trade["_proceeds"] = float(shares) * float(raw_exit)

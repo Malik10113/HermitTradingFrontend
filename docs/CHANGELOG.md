@@ -16,6 +16,20 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-10  Copy-trade audit fixes, batch 2 (remaining A items)
+
+- **Changed:** closed A8, A10, A11, A14–A23 (`4761cbc`…`21608f5`); A13 and A24 confirmed as
+  pre-registered behaviour. New `backend/data/copy_trade/cohort_windows.py` applies the
+  pre-registered Cohort A decision windows in five runners. Details: audit doc, "Batch 2".
+- **Why:** `docs/COPY_TRADE_AUDIT_2026-12-10.md` open items; user decisions on A10 (training-mean
+  OOS R² baseline), A15, A16, A17 (skip and count), A19 (decision windows), A23.
+- **Measured:** `scripts/test_domains.sh --all` green except e2e (no built app). No report was
+  re-run: 16 results docs carry a "not re-run" banner. The sizing-model "negative OOS R²" statement
+  (entry below) used the old per-month baseline and is unverified until re-run.
+- **Notes:** sharded review found three follow-ups, all fixed: the entry-filter grid runner dropped
+  `exit_ts`, so the A11 gate would have silently selected nothing; wallet skill lost prior history
+  when windowing; an unresolved remainder of a partial exit kept its stake as a loss.
+
 ## 2026-12-10  Copy-trade audit fixes and before/after re-run
 
 - **Changed:** fixed audit items A1 (wallet-skill lookahead), A2 (bootstrap block start), A3

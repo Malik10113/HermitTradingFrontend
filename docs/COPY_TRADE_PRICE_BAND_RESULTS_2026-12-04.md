@@ -1,5 +1,9 @@
 # Copy-trade price-band / 0–30 second study (2026-12-04)
 
+> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
+> changed: A8 (unresolved stakes never returned to cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
+> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+
 > **Research variant, not a verdict.** Not a profitability, significance, effectiveness or tradeability claim. Fees are **not available** in the tape and are never assumed zero; every net figure is `net_excl_fees`. Cohort B is a hindsight set, not a selector.
 
 - Canonical preregistration hash: `sha256:e071f0cfed9fb12de345f958fc6b01d29c025947632b39433e7c14aeea656bc4`

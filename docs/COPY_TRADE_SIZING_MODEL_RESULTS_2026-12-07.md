@@ -1,5 +1,9 @@
 # Expanding-window ridge sizing model — results (2026-12-07)
 
+> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
+> changed: A10 (training used trades not yet settled; OOS R² now scored against the training mean, so the "negative OOS R²" statement needs re-checking). The figures below may move and have not been re-measured; see
+> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+
 > Historical simulation output. **Not evidence of profitability** and not a
 > trading recommendation. No order was placed, no venue credential was used and
 > no fund moved. Fees are unavailable and every figure is before fees.

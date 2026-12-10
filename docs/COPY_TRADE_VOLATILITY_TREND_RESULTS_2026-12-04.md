@@ -1,5 +1,9 @@
 # Volatility- and trend-aware copy-trade exits — results (2026-12-04)
 
+> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
+> changed: A17 (an unmeasurable chase passed the gate as 0; now skipped and counted), A8/A15. The figures below may move and have not been re-measured; see
+> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+
 > **Research comparison, not a verdict.** Not a profitability, significance, effectiveness or tradeability claim. Fees are **not available** in the tape and are never assumed zero; every net figure is `net_pnl_excl_fees_usd`. Cohort B is a **hindsight set, not a tradeable selector** and is never pooled with Cohort A. No monthly best-pair selection is used, and the fixed-grid ablation is a single representative cell, not a headline.
 
 ## 1. Status and scope

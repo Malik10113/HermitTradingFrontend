@@ -1,5 +1,9 @@
 # Copy-trade entry attribution — results (2026-12-04)
 
+> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
+> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
+> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+
 > Historical simulation output. This is **not evidence of profitability** and not a trading
 > recommendation. No order was placed, no venue credential was used and no fund moved. Fees are
 > unavailable in the tape and stay `null`; every money figure is **excluding fees**.

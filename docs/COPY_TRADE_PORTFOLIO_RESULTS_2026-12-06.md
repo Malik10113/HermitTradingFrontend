@@ -1,5 +1,9 @@
 # Copy-trade portfolio results (2026-12-06)
 
+> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
+> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
+> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+
 Portfolio reporting for the frozen copy-trade matrix. Historical simulation
 output only: this document reports what the registered metrics measured, makes
 no claim of gain and is not a recommendation. No order was placed, no venue

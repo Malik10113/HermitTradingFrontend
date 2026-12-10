@@ -1,5 +1,9 @@
 # Copy-trade feasibility — consistency cohort and hindsight top five (2026-12-03)
 
+> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
+> changed: A8 (unresolved stakes never returned to cash), A15 (entry walk bound), A16 (Book fallback now counted). The figures below may move and have not been re-measured; see
+> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+
 > **Feasibility scoping result, not a verdict.** Nothing here is a profitability, significance, effectiveness or tradeability claim. Fees are **not available** in the tape and are never assumed zero; every net figure is `net_excl_fees`.
 
 - Canonical preregistration hash: `sha256:f748187a3d97d6d6f50ea26caf667b4e0adc92e0803268be4da151c3235a4808`

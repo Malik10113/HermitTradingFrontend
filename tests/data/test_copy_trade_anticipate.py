@@ -456,7 +456,8 @@ def _write_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
     membership_path = tmp_path / "membership.json"
     membership_path.write_text(
         json.dumps(
-            {"memberships": {"consistency_k10": {"2025-05": ["0xabc"]}}}
+            # Window [2025-04-08, 2025-06-01) covers the fixture's 2025-05 fills.
+            {"memberships": {"consistency_primary": {"2025-03": ["0xabc"]}}}
         ),
         encoding="utf-8",
     )

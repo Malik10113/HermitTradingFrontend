@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
@@ -67,6 +68,25 @@ def target_of(row: Mapping[str, Any]) -> float | None:
     return net / cost
 
 
+def _month_start_s(month: str) -> int:
+    """UTC epoch seconds of the first instant of a ``YYYY-MM`` month."""
+
+    year, number = (int(part) for part in month.split("-"))
+    return int(datetime(year, number, 1, tzinfo=timezone.utc).timestamp())
+
+
+def _settled_before(row: Mapping[str, Any], start_s: int) -> bool:
+    """True only when the trade exited strictly before ``start_s``.
+
+    The target is known only at exit, so a row with no exit time, or one that
+    exits on or after the test month starts, is not yet knowable and must not
+    train that month's fit.
+    """
+
+    exit_ts = row.get("exit_ts")
+    return exit_ts is not None and int(exit_ts) < int(start_s)
+
+
 def build_rows(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -77,7 +97,8 @@ def build_rows(
 
     A row without a target is excluded. Missing features are left as ``None``
     and imputed from the training median later; only sigma and time-to-end
-    carry a missing flag.
+    carry a missing flag. ``exit_ts`` (UTC epoch seconds, or ``None`` when the
+    trade has no exit) is carried so the monthly fit can gate on settlement.
     """
 
     built: list[dict[str, Any]] = []
@@ -89,6 +110,12 @@ def build_rows(
         target = target_of(row)
         if target is None:
             continue
+        if "exit_ts" not in row:
+            raise ValueError(
+                "trade row has no exit_ts; the settlement gate cannot be applied"
+            )
+        exit_value = _number(row.get("exit_ts"))
+        exit_ts = None if exit_value is None else int(exit_value)
         key = (
             str(row["wallet"]),
             int(row["token_id"]),
@@ -123,6 +150,7 @@ def build_rows(
                 "month": str(row["decision_month"]),
                 "key": key,
                 "target": target,
+                "exit_ts": exit_ts,
                 "features": features,
             }
         )
@@ -254,8 +282,14 @@ def monthly_fractions(
         prior_months = [name for name in months if name < month]
         if len(prior_months) < int(min_training_months):
             continue
-        train = [row for name in prior_months for row in by_month[name]]
-        if len(train) < int(min_training_rows):
+        test_start = _month_start_s(month)
+        train = [
+            row
+            for name in prior_months
+            for row in by_month[name]
+            if _settled_before(row, test_start)
+        ]
+        if len(train) < max(int(min_training_rows), 1):
             continue
         test = by_month[month]
         if not test:

@@ -150,6 +150,8 @@ def scan_exit(
         stop=level,
     )
     if fill_index is None:
+        # Pre-registered: an unfilled stop limit holds to settlement, and a
+        # copied-wallet sell after the trigger does not close it (audit A4).
         return ExitDecision(
             kind="limit_unfilled",
             trigger_ts=trigger_ts,

@@ -1,9 +1,9 @@
-"""Synthetic tests for the event-level hedging runner (v2 registration).
+"""Synthetic tests for the event-level hedging runner (v3 registration).
 
 Every panel and tape frame is built here under ``tmp_path``; nothing reads the
 real tape, the real panel or ``var/``.  The version cache is redirected so an
 offline test can never touch the repository's state.  The cases pin the frozen
-v2 registration, the Cohort B removal, the eligibility scopes, the
+v3 registration, the Cohort B removal, the eligibility scopes, the
 match-key-clustered contrast, the artifact shape, determinism and the note's
 claim language.
 """
@@ -26,10 +26,10 @@ SCRIPT_PATH = Path(config.ROOT) / "scripts" / "copy_trade_event_hedging.py"
 REGISTRATION_PATH = (
     Path(config.ROOT)
     / "docs"
-    / "copy_trade_event_hedging_preregistration_v2_2026-12-10.json"
+    / "copy_trade_event_hedging_preregistration_v3_2026-12-10.json"
 )
 FROZEN_DIGEST = (
-    "sha256:1c72f1a9df534e16c9728de809a8336ccaa58faa740bb352800b2b3c53d9cdb1"
+    "sha256:2ba12c8febc957504d083f5bb7d6479d4acf271b769853a82c092de79f8c3822"
 )
 BANNED_NOTE_WORDS = re.compile(
     r"\b(profitable|edge|should trade|single-leg)\b", re.IGNORECASE
@@ -347,7 +347,7 @@ def test_synthetic_end_to_end_and_deterministic(tmp_path, script):
     assert out.exists() and trades.exists() and note.exists()
 
     artifact = load_artifact(out)
-    assert artifact["schema"] == "copy_trade_event_hedging_v2"
+    assert artifact["schema"] == "copy_trade_event_hedging_v3"
     assert artifact["registration_digest"] == script.FROZEN_REGISTRATION_SHA256
     assert artifact["registration_digest"] == FROZEN_DIGEST
     assert artifact["data_version"].startswith("sha256:")
@@ -681,6 +681,39 @@ def test_invalid_signals_are_counted_not_scored(tmp_path, script):
     frame = pl.read_parquet(trades)
     assert frame["exclusion_reason"].to_list() == ["invalid_signal_row"] * 2
     assert frame["book_eligible"].to_list() == [False, False]
+
+
+def test_unresolvable_own_shares_are_invalid_signal_rows(tmp_path, script):
+    """A signal with null or non-finite own shares is counted, never settled."""
+
+    panel, events = write_inputs(
+        tmp_path,
+        [
+            panel_row(condition_id=HOME, timestamp=1000, shares=None),
+            panel_row(condition_id=HOME, timestamp=1001, shares=float("inf")),
+            panel_row(condition_id=HOME, timestamp=1002),
+        ],
+        [tape_row(condition_id=HOME, timestamp=900)],
+    )
+
+    code, out, trades, note = run_cli(script, tmp_path, panel, events)
+    assert code == 0
+
+    artifact = load_artifact(out)
+    missing = artifact["missing_counts"]
+    assert missing["invalid_signal_row"] == 2
+    assert missing["unresolved_settlement"] == 0
+    assert artifact["data_quality"]["invalid_signals"] == 2
+    assert artifact["data_quality"]["book_eligible"] == 1
+    assert artifact["data_quality"]["settlement_n"] == 1
+
+    frame = pl.read_parquet(trades).sort("signal_row")
+    assert frame["exclusion_reason"].to_list() == [
+        "invalid_signal_row",
+        "invalid_signal_row",
+        None,
+    ]
+    assert frame["book_eligible"].to_list() == [False, False, True]
 
 
 # ---------------------------------------------------------------------------

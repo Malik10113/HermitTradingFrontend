@@ -231,6 +231,46 @@ def test_replay_buy_and_sell_net_with_per_type_attribution() -> None:
     assert row["shares"] == 8.0
 
 
+@pytest.mark.parametrize("side", [None, "", "HOLD"])
+def test_replay_trade_with_unknown_side_moves_no_balance(side: str | None) -> None:
+    activity = activity_frame(
+        activity_row(timestamp=100, side="BUY", size=10.0, transaction_hash="0x1"),
+        activity_row(timestamp=200, side=side, size=4.0, transaction_hash="0x2"),
+    )
+
+    ledger = replay_balances(activity)
+
+    row = ledger.row(0, named=True)
+    assert row["trade_shares"] == 10.0
+    assert row["shares"] == 10.0
+
+
+def test_replay_trade_side_is_case_insensitive() -> None:
+    activity = activity_frame(
+        activity_row(timestamp=100, side="buy", size=10.0, transaction_hash="0x1"),
+        activity_row(timestamp=200, side="Sell", size=3.0, transaction_hash="0x2"),
+    )
+
+    ledger = replay_balances(activity)
+
+    assert ledger.row(0, named=True)["trade_shares"] == 7.0
+
+
+def test_reconcile_counts_unclassified_trade_rows_without_signing_them() -> None:
+    activity = activity_frame(
+        activity_row(timestamp=100, side="BUY", size=4.0, transaction_hash="0x1"),
+        activity_row(timestamp=200, side=None, size=2.0, transaction_hash="0x2"),
+        activity_row(timestamp=300, side="HOLD", size=1.0, transaction_hash="0x3"),
+    )
+    snapshots = normalise_snapshots([], date=DAY)
+
+    report = reconcile(activity, snapshots, wallets=[WALLET], dates=[DAY])
+
+    summary = report["summary"]
+    assert summary["by_type"]["TRADE"] == {"rows": 3, "shares": 4.0}
+    assert summary["unclassified_trade_rows"] == 2
+
+
 def test_replay_ignores_conversion_rows_for_balances() -> None:
     activity = activity_frame(
         activity_row(timestamp=100, side="BUY", size=5.0, transaction_hash="0x1"),

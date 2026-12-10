@@ -261,6 +261,40 @@ def test_monthly_fit_never_reads_the_evaluation_month():
             assert second["fractions"][key] == pytest.approx(value)
 
 
+def test_oos_r2_uses_the_training_target_mean_as_baseline():
+    # January and February are settled before March starts. February has no
+    # prior settled training rows, so it is warm-up; March trains on January
+    # and February only (min_training_months=2 with January alone is not enough).
+    def month(name: str, targets: list[float]) -> list[dict]:
+        return [
+            {
+                "month": name,
+                "key": ("w", index, index),
+                "target": target,
+                "exit_ts": _month_start(name) + 86_400,
+                "features": _features(0.1 * (index + 1)),
+            }
+            for index, target in enumerate(targets)
+        ]
+
+    rows = (
+        month("2025-01", [0.0, 0.0, 0.0, 0.0])
+        + month("2025-02", [0.2, 0.2, 0.2, 0.2])
+        + month("2025-03", [0.0, 0.4, 0.0, 0.4])
+    )
+    # Training mean = 0.1. Test mean = 0.2 (differs), SST_test = 0.16.
+    # With a huge alpha the ridge collapses to its intercept (the training
+    # mean), so SSE = 2*(0.1)^2 + 2*(0.3)^2 = 0.2.
+    # Hand-computed R^2 on the training-mean baseline: 1 - 0.2/0.2 = 0.
+    # The old per-month baseline would give 1 - 0.2/0.16 = -0.25.
+    result = monthly_fractions(
+        rows,
+        **_fit_kwargs(alpha=1e12, min_training_rows=4, lower_quantile=0.0, upper_quantile=1.0),
+    )
+    assert result["oos_months"] == ["2025-03"]
+    assert result["oos_r2"] == pytest.approx(0.0, abs=1e-6)
+
+
 def test_vol_only_uses_the_prior_median_sigma():
     rows = _monthly_rows()
     fractions = vol_only_fractions(

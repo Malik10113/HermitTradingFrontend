@@ -259,11 +259,20 @@ def monthly_fractions(
     lower_quantile: float = 0.01,
     upper_quantile: float = 0.99,
 ) -> dict[str, Any]:
-    """Refit each month on strictly prior months and predict that month.
+    """Refit each month on trades settled before it and predict that month.
 
-    Returns the fraction per signal key for out-of-sample months, the monthly
-    diagnostics and the coefficient path. Months without the minimum training
-    history are warm-up and produce no fractions.
+    Training rows are the prior-month rows whose ``exit_ts`` is strictly before
+    the test month starts; the target is unknown until exit. Returns the
+    fraction per signal key for out-of-sample months, the monthly diagnostics
+    and the coefficient path. Months without the minimum training history are
+    warm-up and produce no fractions.
+
+    ``oos_r2`` is ``1 - SSE / SST`` pooled over all out-of-sample months, where
+    SSE is the squared error of the model prediction and SST is the squared
+    deviation of the realised target from the mean of that month's *training*
+    target (the same settled rows used for the fit). That is the standard
+    out-of-sample baseline: it is known at test start and does not peek at the
+    test month's realised mean. ``None`` when no test variance exists.
     """
 
     months = sorted({str(row["month"]) for row in rows})
@@ -304,7 +313,10 @@ def monthly_fractions(
         targets = np.asarray([row["target"] for row in test], dtype=float)
         residual = targets - predictions
         squared_error += float((residual**2).sum())
-        squared_total += float(((targets - targets.mean()) ** 2).sum())
+        train_target_mean = float(
+            np.mean([row["target"] for row in train], dtype=float)
+        )
+        squared_total += float(((targets - train_target_mean) ** 2).sum())
         absolute_error += float(np.abs(residual).sum())
         n_test += len(test)
         for row, prediction in zip(test, predictions):

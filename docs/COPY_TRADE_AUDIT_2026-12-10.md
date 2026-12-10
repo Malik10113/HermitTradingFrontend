@@ -98,6 +98,29 @@ Low items (NaN z-scores never skip, `adaptive.py:108`; `selection.py:192` None c
 | C9 | `model.py:593-613, 1072-1099`; `sltp.py:1087-1100, 1172-1201` | Python key lists and per-row/per-config dicts — KNOWN-OPEN (review 2.2/2.4). |
 | C10 | `scripts/copy_trade_exit_policy.py:396-405`; `scripts/copy_trade_volatility_trend.py:446-451, 555-559`; `entry_filters.py:213, 409, 556, 576` | Second event scan (KNOWN-OPEN); per-day percentile on rebuilt lists; `monthly_net` recomputed per spec. |
 
+## Fix status (2026-12-10, same day)
+
+Recommended-order items 1–4 are closed in code, each with a regression test:
+
+| Item | Commit | Resolution |
+|---|---|---|
+| A1 | `9ea61b8` | Window is now `[t − 30 d, t − 300 s]`: a prior fill counts only once its markout has realised. |
+| A2 | `0df6853` | Each block starts at the random start drawn at its own boundary; iid (`block = 1`) width test added. |
+| A3 | `0fd10bc`, `7474d2f` | Pre-registration v2 (`COPY_TRADE_ANTICIPATION_PREREGISTRATION_V2_2026-12-10.md`): positives must also have no other cohort fill in the prior 60 s. Schema `copy_trade_anticipation_v2`. |
+| A4 | `270fc14` | Not a defect: the sizing/SL-TP and stop-policy pre-registrations say an unfilled stop limit holds to settlement. Pinned by a test. |
+| A5 | `3f86663` | Replay mode debits each attributed burn; a second conversion of the same NO shares is no longer attributed. |
+| A6 | `52ce2de` | A rejected exit walk returns its consumed prints (`PrintIndex.restore`) in `model.py` and both SLTP sites. |
+| A7 | `52ce2de` | Partial-exit remainders stamp the resolution second when present. |
+| A9 | `dfd44f5` | Labelled only: the chosen delay's interval carries `ci_selection = in_sample_selected_max_ci_lo`. The published per-delay table has no selection, so no published number moves. |
+| A12 | `3f86663` | `--tape` refuses an activity file that already holds TRADE rows. |
+| B1, B2 | `588f061` | Injected sleep forwarded to every `_request`; fetch tests 190.6 s → 5.5 s. `slow` marker registered; no data/tooling/indicator test reaches 5 s, so none is marked. |
+
+A8, A10, A11, A13–A24, B3–B8 and C1–C10 remain open.
+
+Measured impact: `docs/COPY_TRADE_AUDIT_RERUN_2026-12-10.md`. A7 moves stop policy v1/v2, exit
+policy and sizing SL/TP materially. A6 alone moves nothing in those reports. Feasibility and price
+band do not move.
+
 ## Recommended order
 
 1. Pre-run fixes: A1, A2, A3 (each one atom with its own test).

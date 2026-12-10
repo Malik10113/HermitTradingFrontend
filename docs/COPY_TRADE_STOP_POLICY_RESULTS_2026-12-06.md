@@ -1,5 +1,10 @@
 # Copy-trade stop-only policies with portfolio reporting (2026-12-06)
 
+> **Superseded numbers (2026-12-10).** The figures below were produced before audit fix A7
+> (partial-exit remainders held a position slot until the evaluation-window end). A before/after
+> re-run moves them materially; see `docs/COPY_TRADE_AUDIT_RERUN_2026-12-10.md`. The text below is
+> kept unedited as the record of the original run.
+
 > Historical simulation output. **Not evidence of profitability** and not a
 > trading recommendation. No order was placed, no venue credential was used and
 > no fund moved. Cohort B is a hindsight set and is never pooled with Cohort A.

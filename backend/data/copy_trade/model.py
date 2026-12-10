@@ -446,9 +446,11 @@ class PrintIndex:
         removed from ``remaining`` so a later signal cannot reuse it.
 
         The walk stops at the earliest of ``start_ts + SEARCH_WINDOW_SECONDS``
-        and ``window_end_ts`` (inclusive, when given), and never uses a print at
-        or after ``resolved_ts`` (exclusive, when given): a market that has
-        resolved is not tradeable.  ``None`` leaves that bound unchanged.
+        (inclusive) and ``window_end_ts`` (exclusive, when given), so an entry
+        uses only prints inside the half-open evaluation window ``[start, end)``.
+        It never uses a print at or after ``resolved_ts`` (exclusive, when
+        given): a market that has resolved is not tradeable.  ``None`` leaves
+        that bound unchanged.
         """
 
         span = self._slices.get(int(token_id))
@@ -457,9 +459,7 @@ class PrintIndex:
         start, end = span
         times = self.times
         prices = self.prices
-        window_end = start_ts + SEARCH_WINDOW_SECONDS
-        if window_end_ts is not None:
-            window_end = min(window_end, int(window_end_ts))
+        search_end = start_ts + SEARCH_WINDOW_SECONDS
         index = int(np.searchsorted(times[start:end], start_ts, side="left")) + start
         consumed = 0.0
         shares = 0.0
@@ -469,7 +469,9 @@ class PrintIndex:
         last_ts = 0
         while index < end and used < MAX_WALK_PRINTS and consumed < target_usd - 1e-9:
             stamp = int(times[index])
-            if stamp > window_end:
+            if stamp > search_end:
+                break
+            if window_end_ts is not None and stamp >= int(window_end_ts):
                 break
             if resolved_ts is not None and stamp >= int(resolved_ts):
                 break

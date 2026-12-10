@@ -203,5 +203,28 @@ The published sizing SL/TP reading (selection rarely beats wallet-only for cohor
   risk sizer and sizing model built on its trades), portfolio, entry filters, volatility trend,
   wallet inventory, wallet-behaviour diagnostic and profile.
 - Feasibility and price band are unaffected.
-- Anticipation (v2), direction and wallet skill have no published run; their first runs on fixed
-  code are still to do.
+- Anticipation (v2), direction and wallet skill had no published run. Their first runs on the
+  fixed code are below.
+
+## First runs on the fixed code
+
+These are first runs of pre-registered studies, not before/after comparisons. Artifacts and notes
+are at the runners' default paths under `var/factors/`. Each verdict is the runner's own
+pre-registered verdict.
+
+| Study | Registration | Verdict | Key figures |
+|---|---|---|---|
+| Anticipation | v2 (matched positives) | `predictable` | pooled AUC 0.9033, Brier skill 0.3257, top-decile lift 4.05, 6 test months, pooled n 171,716; calibration slope 2.22 (case-control: not a calibrated probability) |
+| Direction | v3 | `not_directional` | AUC 0.5847; top-decile winsorised markout 161.93 bp vs 367.46 bp overall; n 27,976 over 6 months |
+| Wallet skill | v2 | `not_persistent` | Spearman 0.1515; top-minus-bottom 259.32 bp, CI [−134.79, 576.93]; zero share 0.411; 111,869 scoreable |
+
+Anticipation v2 matching kept 64,787 of 139,768 cohort taker fills (74,981 dropped as preceded by
+another cohort fill within 60 s); 256,151 negatives. Two reading notes:
+
+- The v2 fix removes the leakage the audit found, but the frozen negative rule also drops buckets
+  that a cohort fill **follows** within 60 s. The hardest negatives (quiet moments just before
+  activity) therefore never enter, which can still inflate AUC. That is part of the registered
+  design, recorded here as a limitation rather than changed after seeing the number.
+- `predictable` means the timing of an isolated cohort fill ranks well against random same-token
+  moments. It is not a statement that acting on it is profitable; direction is still not
+  forecastable (row above).

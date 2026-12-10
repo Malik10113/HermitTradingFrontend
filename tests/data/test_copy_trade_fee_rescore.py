@@ -591,6 +591,38 @@ def test_panel_aggregate_is_notional_weighted() -> None:
     assert summary["net_markout_bp_30s"] == pytest.approx(expected - 250.0)
 
 
+def test_panel_net_uses_only_rows_that_carry_a_markout_and_a_fee() -> None:
+    # Row A has a markout but no fee (entry price unpriced); row B has both.
+    panel = _frame(
+        [
+            _panel_row(exec_price=None, cost_usd=50.0, markout_bp_30s=300.0),
+            _panel_row(exec_price=0.40, cost_usd=50.0, markout_bp_30s=100.0),
+        ],
+        PANEL_SCHEMA,
+    )
+    scored = fee_rescore.rescore_panel(panel, "cost_5pct")
+    assert scored["fee_bps_entry"][0] is None
+    assert scored["fee_bps_entry"][1] == pytest.approx(300.0)
+
+    summary = fee_rescore.aggregate_panel(scored).row(0, named=True)
+    # Raw markout keeps both rows.
+    assert summary["markout_bp_30s"] == pytest.approx(200.0)
+    assert summary["n_null_markout_bp_30s"] == 0
+    # Net is the paired row only: its markout minus its own fee.
+    assert summary["n_paired_net_markout_bp_30s"] == 1
+    assert summary["net_markout_bp_30s"] == pytest.approx(100.0 - 300.0)
+
+
+def test_panel_net_is_null_when_no_row_carries_a_fee() -> None:
+    panel = _frame([_panel_row(exec_price=None, markout_bp_30s=300.0)], PANEL_SCHEMA)
+    summary = fee_rescore.aggregate_panel(fee_rescore.rescore_panel(panel, "cost_5pct")).row(
+        0, named=True
+    )
+    assert summary["markout_bp_30s"] == pytest.approx(300.0)
+    assert summary["n_paired_net_markout_bp_30s"] == 0
+    assert summary["net_markout_bp_30s"] is None
+
+
 # --- aggregates -------------------------------------------------------------
 
 

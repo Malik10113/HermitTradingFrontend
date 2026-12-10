@@ -1334,6 +1334,7 @@ def aggregate_panel(rescored: pl.DataFrame) -> pl.DataFrame:
                 "null_fee": 0,
                 "markout": {horizon: [] for horizon in horizons},
                 "null_markout": {horizon: 0 for horizon in horizons},
+                "paired": {horizon: [] for horizon in horizons},
                 "roundtrip": {horizon: [] for horizon in horizons},
             },
         )
@@ -1354,6 +1355,11 @@ def aggregate_panel(rescored: pl.DataFrame) -> pl.DataFrame:
                 bucket["null_markout"][horizon] += 1
                 continue
             bucket["markout"][horizon].append((weight, markout))
+            if bps is None:
+                # A markout without a fee has no net: it must not enter the
+                # net figures, or the markout and the fee cover different rows.
+                continue
+            bucket["paired"][horizon].append((weight, markout, bps))
             roundtrip = _optional_float(roundtrip_columns[horizon][index])
             if roundtrip is not None:
                 bucket["roundtrip"][horizon].append((weight, roundtrip))
@@ -1381,8 +1387,26 @@ def aggregate_panel(rescored: pl.DataFrame) -> pl.DataFrame:
             )
             row[f"markout_bp_{horizon}"] = markout_bp
             row[f"n_null_markout_bp_{horizon}"] = bucket["null_markout"][horizon]
+            # Net uses only rows that carry both a markout and a fee, so the
+            # markout mean and the fee mean are taken over the same fills.
+            paired = bucket["paired"][horizon]
+            row[f"n_paired_net_markout_bp_{horizon}"] = len(paired)
+            weight_paired = math.fsum(weight for weight, _, _ in paired)
+            if weight_paired <= 0.0:
+                paired_markout_bp = None
+                paired_fee_bps = None
+            else:
+                paired_markout_bp = (
+                    math.fsum(weight * markout for weight, markout, _ in paired)
+                    / weight_paired
+                )
+                paired_fee_bps = (
+                    math.fsum(weight * bps for weight, _, bps in paired) / weight_paired
+                )
             row[f"net_markout_bp_{horizon}"] = (
-                None if markout_bp is None or fee_bps is None else markout_bp - fee_bps
+                None
+                if paired_markout_bp is None or paired_fee_bps is None
+                else paired_markout_bp - paired_fee_bps
             )
             pairs_roundtrip = bucket["roundtrip"][horizon]
             weight_rt = math.fsum(weight for weight, _ in pairs_roundtrip)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Event-level hedge state for the frozen copy-trade study (v2).
+"""Event-level hedge state for the frozen copy-trade study (v3).
 
 Measures, per panel signal, whether the followed wallet already held YES in at
 least two mutually exclusive legs of the same match when the signal fired, then
@@ -46,23 +46,23 @@ from backend.data.versions import cached_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRATION = (
-    ROOT / "docs" / "copy_trade_event_hedging_preregistration_v2_2026-12-10.json"
+    ROOT / "docs" / "copy_trade_event_hedging_preregistration_v3_2026-12-10.json"
 )
 DEFAULT_PANEL = ROOT / "var" / "research" / "copy_trade_panel.parquet"
 DEFAULT_EVENTS = ROOT / "var" / "factors" / "trader_tape_events.parquet"
-DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_event_hedging_v2.json"
+DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_event_hedging_v3.json"
 DEFAULT_TRADES = (
-    ROOT / "var" / "factors" / "copy_trade_event_hedging_v2_trades.parquet"
+    ROOT / "var" / "factors" / "copy_trade_event_hedging_v3_trades.parquet"
 )
-DEFAULT_NOTE = ROOT / "var" / "factors" / "copy_trade_event_hedging_v2_note.md"
+DEFAULT_NOTE = ROOT / "var" / "factors" / "copy_trade_event_hedging_v3_note.md"
 
-REGISTRATION_SCHEMA = "copy_trade_event_hedging_preregistration_v2"
-ARTIFACT_SCHEMA = "copy_trade_event_hedging_v2"
-DATA_VERSION_KEY = "event_hedging_v2"
-DATA_VERSION_BUILDER = "event_hedging.v2"
-#: Pinned canonical hash of the checked-in v2 registration document.
+REGISTRATION_SCHEMA = "copy_trade_event_hedging_preregistration_v3"
+ARTIFACT_SCHEMA = "copy_trade_event_hedging_v3"
+DATA_VERSION_KEY = "event_hedging_v3"
+DATA_VERSION_BUILDER = "event_hedging.v3"
+#: Pinned canonical hash of the checked-in v3 registration document.
 FROZEN_REGISTRATION_SHA256 = (
-    "sha256:1c72f1a9df534e16c9728de809a8336ccaa58faa740bb352800b2b3c53d9cdb1"
+    "sha256:2ba12c8febc957504d083f5bb7d6479d4acf271b769853a82c092de79f8c3822"
 )
 PRIMARY_COLUMN = "markout_bp_30s"
 SETTLEMENT_COLUMN = "settlement_pnl_usd"
@@ -188,7 +188,7 @@ def _expect(spec: Mapping[str, Any], path: str, expected: Any) -> None:
 
 
 def validate_registration(spec: Mapping[str, Any]) -> None:
-    """Reject any registration that is not the frozen v2 event-hedging study."""
+    """Reject any registration that is not the frozen v3 event-hedging study."""
 
     _expect(spec, "schema", REGISTRATION_SCHEMA)
     _expect(spec, "status", "frozen")
@@ -213,9 +213,13 @@ def validate_registration(spec: Mapping[str, Any]) -> None:
     _expect(spec, "book.tx_fingerprint_order", "numeric_uint64")
     _expect(spec, "book.strict_before_signal", True)
     _expect(spec, "book.own_fill.side", "BUY")
-    _expect(spec, "book.own_fill.tolerance.price", 1e-9)
-    _expect(spec, "book.own_fill.tolerance.shares", 1e-6)
-    _expect(spec, "book.own_fill.tolerance.cost_usd", 1e-6)
+    for field, rel_tol in (
+        ("price", 1e-9),
+        ("shares", 1e-6),
+        ("cost_usd", 1e-6),
+    ):
+        _expect(spec, f"book.own_fill.tolerance.{field}.rel_tol", rel_tol)
+        _expect(spec, f"book.own_fill.tolerance.{field}.abs_tol", 1e-12)
     _expect(spec, "outcomes.primary.column", PRIMARY_COLUMN)
     _expect(spec, "outcomes.primary.cluster", CLUSTER_KEY)
     _expect(spec, "outcomes.primary.interval", INTERVAL)
@@ -902,7 +906,7 @@ def render_note(artifact: Mapping[str, Any]) -> str:
     difference = tables["markout_difference"][0]
     estimation = artifact["estimation"]
     lines: list[str] = [
-        "# Copy-trade event-level hedge state (v2, 2026-12-10)",
+        "# Copy-trade event-level hedge state (v3, 2026-12-10)",
         "",
         "> Historical descriptive measurement only. This is **not evidence of",
         "> profitability** and not a trading recommendation. No order was placed,",
@@ -1089,7 +1093,8 @@ def build_frame(
     from the panel's conditions.  Eligibility follows the registration exactly:
     ``book_eligible = mapped & no tie & pre_signal_events > 0``; primary adds a
     finite markout; settlement adds a known settlement and ignores markout
-    reachability.
+    reachability.  A signal whose own share amount is null or non-finite cannot
+    be scored or settled and is excluded as ``invalid_signal_row``.
     """
 
     relevant = events.filter(
@@ -1122,10 +1127,14 @@ def build_frame(
     markout = pl.col(PRIMARY_COLUMN)
     unmapped = pl.col("hedge_match_key").is_null()
     wallet_key = pl.col("wallet").cast(pl.String).str.to_lowercase()
+    own_shares_usable = (
+        pl.col("shares").is_not_null() & pl.col("shares").is_finite()
+    ).fill_null(False)
     invalid_signal = (
         pl.col("wallet").is_null()
         | (wallet_key.fill_null("") == "")
         | pl.col("timestamp").is_null()
+        | ~own_shares_usable
     )
     tie = ~unmapped & (pl.col("tied_events").fill_null(0) > 0)
     no_pre = (

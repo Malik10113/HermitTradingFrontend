@@ -7,6 +7,7 @@ import json
 import math
 import shutil
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -48,7 +49,21 @@ def _clean_pytest_outputs():
     shutil.rmtree(PYTEST_OUTPUT, ignore_errors=True)
 
 
-def _row(month: str, *, wallet="w1", token=1, signal_ts=100, cost=100.0, net=10.0) -> dict:
+def _month_start(month: str) -> int:
+    year, number = (int(part) for part in month.split("-"))
+    return int(datetime(year, number, 1, tzinfo=timezone.utc).timestamp())
+
+
+def _row(
+    month: str,
+    *,
+    wallet="w1",
+    token=1,
+    signal_ts=100,
+    cost=100.0,
+    net=10.0,
+    exit_ts=None,
+) -> dict:
     return {
         "cohort": "A",
         "delay_seconds": 10,
@@ -56,6 +71,7 @@ def _row(month: str, *, wallet="w1", token=1, signal_ts=100, cost=100.0, net=10.
         "token_id": token,
         "signal_ts": signal_ts,
         "decision_month": month,
+        "exit_ts": _month_start(month) + 86_400 if exit_ts is None else exit_ts,
         "signal_price": 0.5,
         "entry_cost_usd": cost,
         "net_pnl_excl_fees_usd": net,
@@ -145,10 +161,69 @@ def _monthly_rows() -> list[dict]:
                     "month": month,
                     "key": ("w", month_index * 10 + index, month_index * 100 + index),
                     "target": 0.01 * (index + 1) + 0.001 * month_index,
+                    "exit_ts": _month_start(month) + 86_400,
                     "features": _features(0.1 * (index + 1)),
                 }
             )
     return rows
+
+
+def _fit_kwargs(**overrides) -> dict:
+    kwargs = dict(
+        alpha=1.0,
+        base_fraction=0.02,
+        k=0.5,
+        min_fraction=0.005,
+        max_fraction=0.05,
+        min_training_months=2,
+        min_training_rows=4,
+    )
+    kwargs.update(overrides)
+    return kwargs
+
+
+def test_training_excludes_trades_that_exit_after_the_test_month_starts():
+    rows = _monthly_rows()
+    # A February trade that exits after March starts: unknown when March is fitted,
+    # but known before April starts, so it may train April.
+    def with_late_exit(target: float) -> list[dict]:
+        return [
+            {**row, "target": target, "exit_ts": _month_start("2025-03") + 100}
+            if row["month"] == "2025-02" and row["key"][1] == 10
+            else row
+            for row in rows
+        ]
+
+    # Same late-exiting row, two different outcomes: March's fit must not move.
+    low = monthly_fractions(with_late_exit(0.0), **_fit_kwargs())
+    high = monthly_fractions(with_late_exit(0.9), **_fit_kwargs())
+    march_low = [e for e in low["coefficients"] if e["month"] == "2025-03"][0]
+    march_high = [e for e in high["coefficients"] if e["month"] == "2025-03"][0]
+    assert march_low == march_high
+    # April may train on it, since it exited before April started.
+    april_low = [e for e in low["coefficients"] if e["month"] == "2025-04"][0]
+    april_high = [e for e in high["coefficients"] if e["month"] == "2025-04"][0]
+    assert april_low != april_high
+
+
+def test_trades_without_an_exit_are_never_training_rows():
+    rows = _monthly_rows()
+    unexited = [
+        {**row, "exit_ts": None} if row["month"] == "2025-01" else row for row in rows
+    ]
+    result = monthly_fractions(unexited, **_fit_kwargs())
+    train_rows = {d["month"]: d["train_rows"] for d in result["diagnostics"]}
+    # January has no exit time, so March trains on February alone and April on
+    # February and March (4 + 4 rows), never on the unexited January rows.
+    assert result["oos_months"] == ["2025-03", "2025-04"]
+    assert train_rows == {"2025-03": 4, "2025-04": 8}
+
+
+def test_build_rows_rejects_a_row_without_an_exit_column():
+    row = _row("2025-01")
+    del row["exit_ts"]
+    with pytest.raises(ValueError, match="exit_ts"):
+        build_rows([row], sigma_by_key={}, delay_s=10)
 
 
 def test_monthly_fit_never_reads_the_evaluation_month():

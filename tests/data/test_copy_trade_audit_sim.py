@@ -1,4 +1,4 @@
-"""Copy-trade audit fix A8: unresolved stake returns to cash (model and sltp).
+"""Copy-trade audit fixes in the fill simulators (A8, A15).
 
 A8: an unresolved position books no net, but its stake is returned to cash when
 its slot is released, so a later signal is not refused for lack of cash.
@@ -141,6 +141,68 @@ def test_model_unresolved_stake_returns_to_cash_for_a_later_fill(monkeypatch) ->
     # pretending to be a fill): the profile reports it as not available.
     rows_net, _slip, _entry = model.apply_profile(trades, "Frictionless")
     assert rows_net[0]["net_pnl_excl_fees_usd"] is None
+
+
+# ---------------------------------------------------------------------------
+# A15 — entry walk stops at resolution and window end (model.py)
+# ---------------------------------------------------------------------------
+
+
+def test_model_entry_print_at_resolution_is_not_used() -> None:
+    resolved = BASE + 1_000
+    rows = [
+        _event(
+            wallet=model.COHORT_B_WALLETS[0],
+            timestamp=BASE,
+            cost=100_000.0,
+            resolved=resolved,
+        ),
+        _event(wallet=OTHER, timestamp=resolved, cost=5_000.0),
+    ]
+    trades, counters = _model_run(rows)
+    assert trades == []
+    assert counters["missed"] == 1
+    assert counters["filled"] == 0
+
+
+def test_model_entry_print_before_resolution_is_used() -> None:
+    resolved = BASE + 1_000
+    rows = [
+        _event(
+            wallet=model.COHORT_B_WALLETS[0],
+            timestamp=BASE,
+            cost=100_000.0,
+            resolved=resolved,
+        ),
+        _event(wallet=OTHER, timestamp=resolved - 1, cost=5_000.0),
+        _event(wallet=OTHER, timestamp=resolved + 5, cost=5_000.0),
+    ]
+    trades, counters = _model_run(rows)
+    assert len(trades) == 1
+    assert trades[0]["entry_ts"] == resolved - 1
+    assert counters["filled"] == 1
+
+
+def test_model_entry_print_after_window_end_is_not_used() -> None:
+    window_end = BASE + 500
+    rows = [
+        _event(wallet=model.COHORT_B_WALLETS[0], timestamp=BASE, cost=100_000.0),
+        _event(wallet=OTHER, timestamp=window_end + 1, cost=5_000.0),
+    ]
+    trades, counters = _model_run(rows, window_end=window_end)
+    assert trades == []
+    assert counters["missed"] == 1
+
+
+def test_model_entry_print_at_window_end_is_kept() -> None:
+    window_end = BASE + 500
+    rows = [
+        _event(wallet=model.COHORT_B_WALLETS[0], timestamp=BASE, cost=100_000.0),
+        _event(wallet=OTHER, timestamp=window_end, cost=5_000.0),
+    ]
+    trades, _counters = _model_run(rows, window_end=window_end)
+    assert len(trades) == 1
+    assert trades[0]["entry_ts"] == window_end
 
 
 # ---------------------------------------------------------------------------
@@ -292,3 +354,25 @@ def test_sltp_unresolved_stake_returns_to_cash_for_a_later_fill(monkeypatch) -> 
     assert second["entry_cost_usd"] == pytest.approx(1_000.0, abs=1e-6)
     # The unresolved position books zero net; the bankroll is unchanged by it.
     assert result["profiles"]["frictionless"]["_trade_rows"][0]["net"] == 0.0
+
+
+def test_sltp_entry_print_at_resolution_is_not_used() -> None:
+    resolved = BASE + 1_000
+    events = [_print(ts=resolved, cost=5_000.0)]
+    signals = [
+        _signal(ts=BASE, window_end=BASE + 2_500, resolved_ts=resolved),
+    ]
+    result = _sltp_run(events, signals)
+    assert result["trades"] == []
+    assert result["counters"]["missed"] == 1
+
+
+def test_sltp_entry_print_before_resolution_is_used() -> None:
+    resolved = BASE + 1_000
+    events = [_print(ts=resolved - 1, cost=5_000.0)]
+    signals = [
+        _signal(ts=BASE, window_end=BASE + 2_500, resolved_ts=resolved),
+    ]
+    result = _sltp_run(events, signals)
+    assert len(result["trades"]) == 1
+    assert result["trades"][0]["entry_ts"] == resolved - 1

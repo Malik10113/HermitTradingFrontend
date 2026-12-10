@@ -367,6 +367,28 @@ def test_stationary_bootstrap_is_seeded_and_deterministic() -> None:
     assert direction._stationary_bootstrap_ci([]) == [None, None]
 
 
+def test_stationary_bootstrap_block_starts_are_uniform() -> None:
+    # block=1 makes every position a block start, so resampling is iid and
+    # the CI must stay centred on the series mean instead of drifting toward
+    # the end of the series (the old running-max start bug).
+    values = np.arange(1000, dtype=float)
+    lower, upper = direction._stationary_bootstrap_ci(
+        values, block=1, resamples=2000
+    )
+    assert lower is not None and upper is not None
+    assert abs((lower + upper) / 2.0 - 499.5) < 5.0
+    assert 30.0 <= upper - lower <= 45.0
+
+
+def test_stationary_bootstrap_width_matches_iid_reference() -> None:
+    rng = np.random.default_rng(7)
+    values = rng.normal(size=500)
+    lower, upper = direction._stationary_bootstrap_ci(values, block=1)
+    assert lower is not None and upper is not None
+    reference = 2 * 1.96 * float(values.std(ddof=1)) / np.sqrt(500)
+    assert abs((upper - lower) - reference) <= 0.2 * reference
+
+
 # ---------------------------------------------------------------------------
 # Deciles
 # ---------------------------------------------------------------------------

@@ -779,6 +779,7 @@ def _fetch_activity(
     page_size: int = ACTIVITY_LIMIT,
     activity_types: Sequence[str] = (),
     include_deposits: bool = False,
+    backoff_sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Full history (``start=1``), oldest first, following ``next_cursor``.
 
@@ -807,7 +808,14 @@ def _fetch_activity(
             params["exclude_deposits_withdrawals"] = "false"
         if cursor is not None:
             params["cursor"] = cursor
-        payload = _request(transport, limiter, counters, ACTIVITY_PATH, params)
+        payload = _request(
+            transport,
+            limiter,
+            counters,
+            ACTIVITY_PATH,
+            params,
+            backoff_sleep=backoff_sleep,
+        )
         rows = _payload_rows(payload)
         counters.bump("activity_pages")
         cursor = _next_cursor(payload)
@@ -827,6 +835,7 @@ def _fetch_snapshots(
     cursor: str | None = None,
     on_page: Callable[[str, list[Mapping[str, Any]], str | None], None],
     page_size: int = SNAPSHOT_LIMIT,
+    backoff_sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """One request per ``(wallet, date)`` plus cursor pages."""
 
@@ -842,7 +851,14 @@ def _fetch_snapshots(
             if page_cursor is not None:
                 params["cursor"] = page_cursor
             try:
-                payload = _request(transport, limiter, counters, SNAPSHOT_PATH, params)
+                payload = _request(
+                    transport,
+                    limiter,
+                    counters,
+                    SNAPSHOT_PATH,
+                    params,
+                    backoff_sleep=backoff_sleep,
+                )
             except TransportError as exc:
                 # ONLY a 400 skips a date: the snapshot route serves a rolling
                 # window of closed days and answers 400 outside it. A 429 is
@@ -1203,6 +1219,7 @@ def _process_wallet(
     page_size: int,
     activity_types: Sequence[str] = (),
     include_deposits: bool = False,
+    backoff_sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Fetch one wallet end to end: its activity walk then its snapshot dates.
 
@@ -1284,6 +1301,7 @@ def _process_wallet(
                 page_size=page_size,
                 activity_types=activity_types,
                 include_deposits=include_deposits,
+                backoff_sleep=backoff_sleep,
             )
             # Activity is finished: advance the entry before the first
             # snapshot request, so a failure on that boundary resumes at the
@@ -1302,6 +1320,7 @@ def _process_wallet(
             cursor=snapshot_cursor,
             on_page=snapshot_sink,
             page_size=page_size,
+            backoff_sleep=backoff_sleep,
         )
     except TransportError:
         # Keep the staged pages and the cursor: a page is only appended after
@@ -1430,7 +1449,9 @@ def run(
     counters_view = state.counters_view()
 
     # The status block is advisory metadata; fetch it once before the wallet loop.
-    status_payload = _request(transport, limiter, counters_view, STATUS_PATH, {})
+    status_payload = _request(
+        transport, limiter, counters_view, STATUS_PATH, {}, backoff_sleep=sleep
+    )
     status = status_payload.get("data")
     if not isinstance(status, Mapping):
         status = {}
@@ -1451,6 +1472,7 @@ def run(
             page_size=page_size,
             activity_types=type_filter,
             include_deposits=include_deposits,
+            backoff_sleep=sleep,
         )
 
     # The pool is the only difference between a sequential and a parallel run:

@@ -46,6 +46,10 @@ HORIZONS: Final[tuple[int, ...]] = (5, 15, 30, 60, 300)
 #: A cell below this signal count is ``null``, never estimated.
 MIN_CELL_SIGNALS: Final[int] = 200
 
+#: Label for the chosen delay's interval: computed on the sample that chose it
+#: (max lower bound), so it is selection-biased upwards (audit A9).
+CI_SELECTION: Final[str] = "in_sample_selected_max_ci_lo"
+
 #: Bootstrap parameters fixed by the pre-registration.
 BOOTSTRAP_BLOCK: Final[int] = 20
 BOOTSTRAP_RESAMPLES: Final[int] = 2_000
@@ -369,6 +373,10 @@ def choose_delay(
     primary line is taker, the maker table is secondary.  The chosen delay is
     the one with the highest lower bootstrap bound; ties resolve to the smaller
     delay.  ``usable`` is true only when that bound is strictly above 0.5.
+
+    The chosen row's interval is computed on the same sample that chose it, so
+    it is selection-biased upwards (winner's curse); ``ci_selection`` labels it
+    :data:`CI_SELECTION`.  The per-delay table carries no selection.
     """
 
     required = ["cohort", "delay", "horizon", "ratio", "ci_lo", "ci_hi"]
@@ -389,6 +397,7 @@ def choose_delay(
         "ci_lo": None,
         "ci_hi": None,
         "usable": False,
+        "ci_selection": CI_SELECTION,
     }
     candidates = subset.filter(
         pl.col("ci_lo").is_not_null() & pl.col("ratio").is_not_null()
@@ -410,4 +419,5 @@ def choose_delay(
         "ci_lo": _round(best["ci_lo"]),
         "ci_hi": _round(best["ci_hi"]),
         "usable": bool(float(best["ci_lo"]) > 0.5),
+        "ci_selection": CI_SELECTION,
     }

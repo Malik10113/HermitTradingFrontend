@@ -402,3 +402,11 @@ def test_artifact_marks_cohort_b_wallets_separately(tmp_path, script):
     artifact = json.loads(out.read_bytes())
     assert artifact["primary"]["cohort"] == "A"
     assert {cell["cohort"] for cell in artifact["cells"]} == {"A", "B"}
+
+
+def test_choose_delay_labels_its_interval_as_in_sample_selected():
+    table = _choice_table([(0, 0.4), (5, 0.45), (15, 0.6)])
+    choice = capture.choose_delay(table, cohort="A")
+    assert choice["ci_selection"] == capture.CI_SELECTION
+    empty = capture.choose_delay(table.head(0), cohort="A")
+    assert empty["ci_selection"] == capture.CI_SELECTION

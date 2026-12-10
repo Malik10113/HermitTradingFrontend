@@ -164,6 +164,7 @@ def pick_delay(
         "ratio": choice["ratio"],
         "ci_lo": choice["ci_lo"],
         "ci_hi": choice["ci_hi"],
+        "ci_selection": choice["ci_selection"],
     }
 
 

@@ -321,7 +321,8 @@ def _write_inputs(tmp_path: Path, rows: int = 210) -> tuple[Path, Path]:
     _frame(template + makers).write_parquet(panel_path)
     membership_path = tmp_path / "membership.json"
     membership_path.write_text(
-        json.dumps({"memberships": {"consistency_k10": {"2025-05": [WALLET_A]}}}),
+        # Window [2025-04-08, 2025-06-01) covers the fixture's 2025-05-01 fills.
+        json.dumps({"memberships": {"consistency_primary": {"2025-03": [WALLET_A]}}}),
         encoding="utf-8",
     )
     return panel_path, membership_path

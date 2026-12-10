@@ -26,6 +26,7 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 import polars as pl
@@ -33,7 +34,7 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
-from backend.data.copy_trade import model, roles
+from backend.data.copy_trade import cohort_windows, model, roles
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EVENTS = Path(config.TRADER_TAPE_EVENTS_PATH)
@@ -82,24 +83,6 @@ def _epoch(text: str) -> int:
     return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
 
 
-def load_memberships(path: Path) -> dict[str, list[str]]:
-    """``month -> sorted wallets`` over every variant in the artifact."""
-
-    document = json.loads(path.read_text(encoding="utf-8"))
-    memberships = document.get("memberships")
-    if not isinstance(memberships, dict) or not memberships:
-        raise ValueError("membership artifact has no 'memberships' block")
-    by_month: dict[str, set[str]] = {}
-    for variant in memberships.values():
-        if not isinstance(variant, dict):
-            raise ValueError("membership variants must map month -> wallets")
-        for month, wallets in variant.items():
-            by_month.setdefault(str(month), set()).update(
-                str(wallet).lower() for wallet in wallets
-            )
-    return {month: sorted(wallets) for month, wallets in sorted(by_month.items())}
-
-
 def load_fills(path: Path) -> pl.DataFrame:
     """The tape's BUY legs, one row per market fill, with the buyer's role."""
 
@@ -127,21 +110,13 @@ def load_fills(path: Path) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-def cohort_a_fills(fills: pl.DataFrame, memberships: dict[str, list[str]]) -> pl.DataFrame:
-    """Point-in-time cohort A: a fill counts only in its own month's membership."""
+def cohort_a_fills(
+    fills: pl.DataFrame, memberships: Mapping[str, frozenset[str]]
+) -> pl.DataFrame:
+    """Cohort A fills: a fill counts iff its wallet is in the consistency_primary
+    list of a decision month whose window contains the fill's timestamp."""
 
-    pairs = [
-        {"month": month, "wallet": wallet}
-        for month, wallets in memberships.items()
-        for wallet in wallets
-    ]
-    membership = pl.DataFrame(
-        pairs, schema={"month": pl.String, "wallet": pl.String}
-    ).with_columns(pl.all().str.to_lowercase())
-    tagged = fills.with_columns(
-        pl.from_epoch("timestamp", time_unit="s").dt.strftime("%Y-%m").alias("month")
-    ).with_columns(pl.col("wallet").str.to_lowercase())
-    return tagged.join(membership, on=["month", "wallet"], how="inner").drop("month")
+    return fills.filter(cohort_windows.cohort_a_mask(fills, memberships))
 
 
 def cohort_b_fills(fills: pl.DataFrame) -> pl.DataFrame:
@@ -345,7 +320,7 @@ def build_artifact(
     preregistration_path: Path,
 ) -> dict[str, Any]:
     fills = load_fills(events_path)
-    memberships = load_memberships(membership_path)
+    memberships = cohort_windows.load_cohort_a_memberships(membership_path)
     marked = roles.markout_table(fills)
 
     cohort_frames = {

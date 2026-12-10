@@ -40,7 +40,7 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
-from backend.data.copy_trade import wallet_skill
+from backend.data.copy_trade import cohort_windows, wallet_skill
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PANEL = Path(config.VAR_DIR) / "research" / "copy_trade_panel.parquet"
@@ -109,24 +109,6 @@ def _relative(path: Path) -> str:
         except ValueError:
             continue
     return str(path)
-
-
-def load_cohort_wallets(path: Path) -> set[str]:
-    """Every wallet in any variant and month of the memberships block."""
-
-    document = json.loads(path.read_text(encoding="utf-8"))
-    memberships = document.get("memberships")
-    if not isinstance(memberships, dict) or not memberships:
-        raise ValueError("membership artifact has no 'memberships' block")
-    wallets: set[str] = set()
-    for variant in memberships.values():
-        if not isinstance(variant, dict):
-            raise ValueError("membership variants must map month -> wallets")
-        for month_wallets in variant.values():
-            wallets.update(str(wallet).lower() for wallet in month_wallets)
-    if not wallets:
-        raise ValueError("membership artifact lists no wallets")
-    return wallets
 
 
 def load_panel(path: Path) -> pl.DataFrame:
@@ -214,9 +196,12 @@ def _top_minus_bottom(
 def build_artifact(
     *, panel_path: Path, membership_path: Path, preregistration_path: Path
 ) -> dict[str, Any]:
-    wallets = load_cohort_wallets(membership_path)
+    memberships = cohort_windows.load_cohort_a_memberships(membership_path)
     panel = load_panel(panel_path)
-    universe = build_universe(panel, wallets)
+    panel = panel.filter(cohort_windows.cohort_a_mask(panel, memberships))
+    universe = build_universe(
+        panel, set(cohort_windows.cohort_a_wallets(memberships))
+    )
     scored = wallet_skill.trailing_score(universe)
     deciles = wallet_skill.decile_table(scored)
     scoreable = scored.filter(pl.col("trailing_score").is_not_null())

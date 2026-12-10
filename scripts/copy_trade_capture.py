@@ -33,7 +33,7 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
-from backend.data.copy_trade import capture, model
+from backend.data.copy_trade import capture, cohort_windows, model
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PANEL = Path(config.VAR_DIR) / "research" / "copy_trade_panel.parquet"
@@ -99,38 +99,22 @@ def load_panel(path: Path) -> pl.DataFrame:
     return pl.read_parquet(path, columns=list(PANEL_COLUMNS))
 
 
-def load_cohort_wallets(path: Path) -> set[str]:
-    """Every wallet that appears in any variant and month of the memberships."""
-
-    document = json.loads(path.read_text(encoding="utf-8"))
-    memberships = document.get("memberships")
-    if not isinstance(memberships, dict) or not memberships:
-        raise ValueError("membership artifact has no 'memberships' block")
-    wallets: set[str] = set()
-    for variant in memberships.values():
-        if not isinstance(variant, dict):
-            raise ValueError("membership variants must map month -> wallets")
-        for month_wallets in variant.values():
-            wallets.update(str(wallet).lower() for wallet in month_wallets)
-    if not wallets:
-        raise ValueError("membership artifact lists no wallets")
-    return wallets
-
-
 def tag_cohorts(
     panel: pl.DataFrame,
-    cohort_a: set[str],
+    cohort_a: pl.Series,
     cohort_b: set[str],
 ) -> pl.DataFrame:
     """Tag rows with the cohort of their wallet.
 
-    A wallet can belong to both the consistency memberships and the hindsight
-    set (three do in the current data); such rows are kept in both cohorts so
-    each cohort is measured on its own definition, never merged.
+    ``cohort_a`` is the boolean mask from ``cohort_windows.cohort_a_mask``: a
+    row is Cohort A only inside a decision window for its wallet.  A wallet can
+    belong to both the consistency memberships and the hindsight set (three do
+    in the current data); such rows are kept in both cohorts so each cohort is
+    measured on its own definition, never merged.
     """
 
     wallet = pl.col("wallet").str.to_lowercase()
-    a = panel.filter(wallet.is_in(sorted(cohort_a))).with_columns(
+    a = panel.filter(cohort_a).with_columns(
         pl.lit("A").alias("cohort")
     )
     b = panel.filter(wallet.is_in(sorted(cohort_b))).with_columns(
@@ -307,7 +291,8 @@ def build_artifact(
     preregistration_path: Path,
 ) -> dict[str, Any]:
     panel = load_panel(panel_path)
-    cohort_a = load_cohort_wallets(membership_path)
+    memberships = cohort_windows.load_cohort_a_memberships(membership_path)
+    cohort_a = cohort_windows.cohort_a_mask(panel, memberships)
     cohort_b = {wallet.lower() for wallet in model.COHORT_B_WALLETS}
 
     tagged = tag_cohorts(panel, cohort_a, cohort_b)

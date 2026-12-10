@@ -72,7 +72,7 @@ def test_hand_computed_two_fill(monkeypatch):
     frame = _panel(
         [
             _fill(0, 100.0, cost=10.0),
-            _fill(100, 300.0, cost=30.0),
+            _fill(wallet_skill.HORIZON_S, 300.0, cost=30.0),
         ]
     )
     scored = wallet_skill.trailing_score(frame)
@@ -89,7 +89,7 @@ def test_notional_weighting(monkeypatch):
         [
             _fill(0, 1_000.0, cost=10.0),
             _fill(10, -1_000.0, cost=30.0),
-            _fill(20, 0.0, cost=1.0),
+            _fill(10 + wallet_skill.HORIZON_S, 0.0, cost=1.0),
         ]
     )
     scored = wallet_skill.trailing_score(frame).sort("timestamp")
@@ -104,7 +104,7 @@ def test_clip_is_plus_minus_5000(monkeypatch):
         [
             _fill(0, 9_000.0, cost=1.0),
             _fill(10, -9_000.0, cost=3.0),
-            _fill(20, 0.0),
+            _fill(10 + wallet_skill.HORIZON_S, 0.0),
         ]
     )
     scored = wallet_skill.trailing_score(frame).sort("timestamp")
@@ -130,19 +130,27 @@ def test_window_boundary_is_inclusive_at_30_days(monkeypatch):
 
 def test_causality_later_fill_does_not_change_earlier_row(monkeypatch):
     _with_min(monkeypatch, 1)
-    early = [_fill(0, 100.0), _fill(10, 200.0)]
+    early = [
+        _fill(0, 100.0),
+        _fill(10, 200.0),
+        _fill(wallet_skill.HORIZON_S + 10, 50.0),
+    ]
     before = wallet_skill.trailing_score(_panel(early)).sort("timestamp")
     after = wallet_skill.trailing_score(
-        _panel(early + [_fill(20, -5_000.0)])
+        _panel(early + [_fill(wallet_skill.HORIZON_S + 20, -5_000.0)])
     ).sort("timestamp")
-    assert before["trailing_score"].to_list()[:2] == after[
+    # The third row sees the two realised priors (mean 150) and must keep it.
+    assert before["trailing_score"].to_list()[2] == pytest.approx(150.0)
+    assert before["trailing_score"].to_list()[:3] == after[
         "trailing_score"
-    ].to_list()[:2]
+    ].to_list()[:3]
 
 
 def test_same_timestamp_rows_do_not_see_each_other(monkeypatch):
     _with_min(monkeypatch, 1)
-    frame = _panel([_fill(5, 100.0), _fill(5, 200.0), _fill(6, 0.0)])
+    frame = _panel(
+        [_fill(5, 100.0), _fill(5, 200.0), _fill(5 + wallet_skill.HORIZON_S, 0.0)]
+    )
     scored = wallet_skill.trailing_score(frame).sort(
         ["timestamp", "markout_bp_300s"]
     )
@@ -159,8 +167,8 @@ def test_min_prior_fills_and_null_markout_are_unscoreable(monkeypatch):
         [
             _fill(0, 100.0),
             _fill(1, 100.0),
-            _fill(2, None),
-            _fill(3, 100.0),
+            _fill(wallet_skill.HORIZON_S + 2, None),
+            _fill(wallet_skill.HORIZON_S + 3, 100.0),
         ]
     )
     scored = wallet_skill.trailing_score(frame).sort("timestamp").to_dicts()
@@ -178,14 +186,57 @@ def test_wallets_are_scored_independently(monkeypatch):
         [
             _fill(0, 100.0, wallet="0xa"),
             _fill(0, -100.0, wallet="0xb"),
-            _fill(10, 0.0, wallet="0xa"),
-            _fill(10, 0.0, wallet="0xb"),
+            _fill(wallet_skill.HORIZON_S, 0.0, wallet="0xa"),
+            _fill(wallet_skill.HORIZON_S, 0.0, wallet="0xb"),
         ]
     )
     scored = wallet_skill.trailing_score(frame)
-    later = scored.filter(pl.col("timestamp") == 10).sort("wallet").to_dicts()
+    later = (
+        scored.filter(pl.col("timestamp") == wallet_skill.HORIZON_S)
+        .sort("wallet")
+        .to_dicts()
+    )
     assert later[0]["trailing_score"] == pytest.approx(100.0)
     assert later[1]["trailing_score"] == pytest.approx(-100.0)
+
+
+def test_unrealised_markout_is_excluded(monkeypatch):
+    _with_min(monkeypatch, 1)
+    now = 90 * DAY
+    frame = _panel(
+        [
+            # Realises at now + 1: must not be visible at now.
+            _fill(now - wallet_skill.HORIZON_S + 1, 900.0),
+            # Realises exactly at now: counts.
+            _fill(now - wallet_skill.HORIZON_S, 200.0),
+            _fill(now, 0.0),
+        ]
+    )
+    scored = wallet_skill.trailing_score(frame).filter(pl.col("timestamp") == now)
+    row = scored.to_dicts()[0]
+    assert row["prior_fills"] == 1
+    assert row["trailing_score"] == 200.0
+
+
+def test_fill_inside_horizon_cannot_change_score(monkeypatch):
+    _with_min(monkeypatch, 1)
+    now = 90 * DAY
+
+    def row_at_now(rows: list[dict[str, object]]) -> dict:
+        scored = wallet_skill.trailing_score(_panel(rows))
+        return scored.filter(pl.col("timestamp") == now).to_dicts()[0]
+
+    realised = [_fill(now - wallet_skill.HORIZON_S, 200.0), _fill(now, 0.0)]
+    before = row_at_now(realised)
+    after = row_at_now(
+        realised
+        + [
+            _fill(now - 1, -5_000.0),
+            _fill(now - wallet_skill.HORIZON_S + 1, -5_000.0),
+        ]
+    )
+    assert before["prior_fills"] == after["prior_fills"] == 1
+    assert before["trailing_score"] == after["trailing_score"] == 200.0
 
 
 def test_empty_frame_keeps_columns():

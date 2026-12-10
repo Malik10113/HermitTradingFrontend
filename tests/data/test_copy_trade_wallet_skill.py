@@ -663,3 +663,59 @@ def test_build_universe_filters_role_and_missing_markout():
     universe = _load_script().build_universe(frame, {"0xaa"})
     assert universe.height == 1
     assert universe["wallet"].to_list() == ["0xaa"]
+
+
+def test_build_artifact_scores_full_history_and_evaluates_cohort_only(
+    monkeypatch, script, tmp_path
+):
+    from backend.data.copy_trade import model
+
+    _with_min(monkeypatch, 2)
+    wallet = "0x" + "22" * 20
+    start, _end = model.decision_windows(["2023-09"])["2023-09"]
+    pre_window = [
+        _fill(start - 2 * DAY, 100.0, wallet=wallet),
+        _fill(start - DAY, 100.0, wallet=wallet),
+    ]
+    in_window = _fill(start + 60, 200.0, wallet=wallet)
+    panel_path = tmp_path / "panel.parquet"
+    _panel(pre_window + [in_window]).write_parquet(panel_path)
+    membership_path = tmp_path / "membership.json"
+    membership_path.write_text(
+        json.dumps(
+            {"memberships": {"consistency_primary": {"2023-09": [wallet]}}}
+        ),
+        encoding="utf-8",
+    )
+    preregistration_path = tmp_path / "prereg.md"
+    preregistration_path.write_text("frozen\n", encoding="utf-8")
+
+    captured: list[pl.DataFrame] = []
+    original = wallet_skill.trailing_score
+
+    def spy(fills):
+        result = original(fills)
+        captured.append(result)
+        return result
+
+    monkeypatch.setattr(wallet_skill, "trailing_score", spy)
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        preregistration_path=preregistration_path,
+    )
+
+    # Every candidate fill, pre-window included, is in the history frame.
+    scored = captured[0].sort("timestamp").to_dicts()
+    assert [row["timestamp"] for row in scored] == [
+        start - 2 * DAY,
+        start - DAY,
+        start + 60,
+    ]
+    # In-window fill uses both earlier fills: (10*100 + 10*100) / 20 = 100.
+    assert scored[2]["trailing_score"] == 100.0
+    assert scored[2]["prior_fills"] == 2
+    # Only the Cohort A (in-window) fill is evaluated.
+    assert artifact["universe"]["fills"] == 1
+    assert artifact["universe"]["scoreable_fills"] == 1
+    assert artifact["universe"]["wallets"] == 1

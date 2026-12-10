@@ -198,11 +198,16 @@ def build_artifact(
 ) -> dict[str, Any]:
     memberships = cohort_windows.load_cohort_a_memberships(membership_path)
     panel = load_panel(panel_path)
-    panel = panel.filter(cohort_windows.cohort_a_mask(panel, memberships))
-    universe = build_universe(
+    # History is a feature of the wallet, not of membership: score every fill
+    # of each candidate wallet, then evaluate only the Cohort A fills.
+    candidates = build_universe(
         panel, set(cohort_windows.cohort_a_wallets(memberships))
     )
-    scored = wallet_skill.trailing_score(universe)
+    scored_all = wallet_skill.trailing_score(candidates)
+    scored = scored_all.filter(
+        cohort_windows.cohort_a_mask(scored_all, memberships)
+    )
+    universe = scored
     deciles = wallet_skill.decile_table(scored)
     scoreable = scored.filter(pl.col("trailing_score").is_not_null())
 

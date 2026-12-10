@@ -16,6 +16,23 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-10  Copy-trade audit fixes and before/after re-run
+
+- **Changed:** fixed audit items A1 (wallet-skill lookahead), A2 (bootstrap block start), A3
+  (anticipation leakage, pre-registration v2), A5/A12 (conversion burn replay, tape double count),
+  A6/A7 (rejected exit walks, partial-exit settlement stamp), B1/B2 (slow marker, real-clock sleeps);
+  pinned A4 as intended and labelled A9's in-sample interval. `9ea61b8`…`ffc01d4`.
+- **Why:** `docs/COPY_TRADE_AUDIT_2026-12-10.md` recommended order items 1–4.
+- **Measured:** `scripts/test_domains.sh --all` green except e2e (no built app); wallet-fetch tests
+  190.6 s → 5.5 s. Before/after re-run in `docs/COPY_TRADE_AUDIT_RERUN_2026-12-10.md`: A7 moves stop
+  policy v1/v2, exit policy and sizing SL/TP materially (e.g. cohort A 10 s `max_positions`
+  rejections 18,786 → 9,742); A6 alone moves nothing; feasibility and price band unchanged. First
+  runs: anticipation v2 `predictable` (AUC 0.9033), direction `not_directional`, wallet skill
+  `not_persistent`.
+- **Notes:** four results docs carry a superseded banner. Other `sltp`-path runners (entry
+  attribution, risk sizer, sizing model, portfolio, entry filters, volatility trend, wallet
+  inventory, diagnostics, profile) were not re-run. Not a profitability claim.
+
 ## 2026-12-10  Copy-trade audit
 
 - **Changed:** added `docs/COPY_TRADE_AUDIT_2026-12-10.md`, a read-only audit of the copy-trade

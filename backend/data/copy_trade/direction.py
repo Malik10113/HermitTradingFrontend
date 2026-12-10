@@ -442,12 +442,10 @@ def _stationary_bootstrap_ci(
         starts_block = rng.random(count) < probability
         starts_block[0] = True
         starts = rng.integers(0, count, size=count)
-        block_start = np.maximum.accumulate(
-            np.where(starts_block, starts, 0)
-        )
         block_position = np.maximum.accumulate(
             np.where(starts_block, positions, 0)
         )
+        block_start = starts[block_position]
         sample = (block_start + (positions - block_position)) % count
         means[draw] = float(values[sample].mean())
     lower, upper = np.percentile(

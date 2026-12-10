@@ -335,12 +335,30 @@ def _holdings_at(
 # ---------------------------------------------------------------------------
 
 
+def _trade_side_sign(side: Any) -> float | None:
+    """``+1.0`` for ``BUY``, ``-1.0`` for ``SELL`` (case-insensitive), else ``None``.
+
+    Mirrors ``onchain._trade_side``: a missing, empty or unknown side moves no
+    balance and is never read as a sell.
+    """
+
+    if not isinstance(side, str):
+        return None
+    upper = side.upper()
+    if upper == "BUY":
+        return 1.0
+    if upper == "SELL":
+        return -1.0
+    return None
+
+
 def _applied_delta(row: Mapping[str, Any]) -> tuple[str, float] | None:
     """``(token_id, signed shares)`` for a balance-moving row, else ``None``.
 
-    Mirrors ``onchain._signed_contribution``: ``TRADE`` signs by ``side``,
-    ``SPLIT`` adds, ``MERGE``/``REDEEM`` subtract.  A ``CONVERSION`` row is not
-    applied here — expanding it first is what makes it countable.
+    Mirrors ``onchain._signed_contribution``: ``TRADE`` signs by ``side`` (and
+    contributes nothing for any side other than BUY/SELL), ``SPLIT`` adds,
+    ``MERGE``/``REDEEM`` subtract.  A ``CONVERSION`` row is not applied here —
+    expanding it first is what makes it countable.
     """
 
     type_ = str(row["type"])
@@ -354,7 +372,10 @@ def _applied_delta(row: Mapping[str, Any]) -> tuple[str, float] | None:
     if not math.isfinite(number):
         return None
     if type_ == "TRADE":
-        number = number if str(row["side"] or "").upper() == "BUY" else -number
+        sign = _trade_side_sign(row["side"])
+        if sign is None:
+            return None
+        number = sign * number
     elif type_ in {"MERGE", "REDEEM"}:
         number = -number
     return token, number

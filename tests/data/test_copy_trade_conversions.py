@@ -231,6 +231,25 @@ def test_expansion_preserves_columns_types_and_row_order() -> None:
     assert expanded["price"].to_list() == [0.5, None, None, None]
 
 
+@pytest.mark.parametrize("side", [None, "", "HOLD"])
+def test_applied_delta_trade_with_unknown_side_is_not_applied(side: str | None) -> None:
+    from backend.data.copy_trade.conversions import _applied_delta
+
+    activity = normalise_activity([activity_row(side=side, size=5.0)])
+
+    assert _applied_delta(activity.row(0, named=True)) is None
+
+
+def test_applied_delta_trade_sides_sign_buy_and_sell_unchanged() -> None:
+    from backend.data.copy_trade.conversions import _applied_delta
+
+    buy = normalise_activity([activity_row(side="BUY", size=5.0)])
+    sell = normalise_activity([activity_row(side="sell", size=5.0, transaction_hash="0x2")])
+
+    assert _applied_delta(buy.row(0, named=True)) == (NO_A, 5.0)
+    assert _applied_delta(sell.row(0, named=True)) == (NO_A, -5.0)
+
+
 def test_same_timestamp_trade_is_prior_to_the_conversion() -> None:
     activity = normalise_activity(
         [

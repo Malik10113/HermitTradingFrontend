@@ -309,6 +309,19 @@ def _finite_or_none(value: Any) -> float | None:
     return number
 
 
+def _trade_side(value: Any) -> str | None:
+    """``"BUY"`` or ``"SELL"`` (case-insensitive); ``None`` for any other side.
+
+    A missing, empty or unrecognised side is not a direction, so the row moves
+    no balance rather than being guessed into a sell.
+    """
+
+    if not isinstance(value, str):
+        return None
+    upper = value.upper()
+    return upper if upper in {"BUY", "SELL"} else None
+
+
 def _signed_contribution(row: Mapping[str, Any]) -> tuple[str, float] | None:
     """``(component, signed shares)`` for a balance-moving row, else ``None``."""
 
@@ -320,7 +333,10 @@ def _signed_contribution(row: Mapping[str, Any]) -> tuple[str, float] | None:
     if size is None:
         return None
     if type_ == "TRADE":
-        size = size if str(row["side"]).upper() == "BUY" else -size
+        side = _trade_side(row["side"])
+        if side is None:
+            return None
+        size = size if side == "BUY" else -size
     elif type_ in {"MERGE", "REDEEM"}:
         size = -size
     return component, size
@@ -600,10 +616,13 @@ def normalise_snapshots(rows: Sequence[Mapping[str, Any]], *, date: str) -> pl.D
 def replay_balances(activity: pl.DataFrame, *, until_ts: int | None = None) -> pl.DataFrame:
     """Replay events into per-``(wallet, token_id)`` balances.
 
-    ``TRADE`` adds ``size`` when ``side == "BUY"`` and subtracts it otherwise;
-    ``SPLIT`` adds, ``MERGE`` and ``REDEEM`` subtract.  Every other type is
-    ignored for the balance (it stays in the activity frame and is counted by
-    :func:`reconcile`).  Rows without a ``token_id`` are ignored here.
+    ``TRADE`` adds ``size`` when ``side`` is ``BUY`` and subtracts it when
+    ``side`` is ``SELL`` (case-insensitive).  A ``TRADE`` with any other side,
+    including missing, empty or unknown, moves no balance; it is counted as
+    unclassified by :func:`reconcile`.  ``SPLIT`` adds, ``MERGE`` and
+    ``REDEEM`` subtract.  Every other type is ignored for the balance (it stays
+    in the activity frame and is counted by :func:`reconcile`).  Rows without a
+    ``token_id`` are ignored here.
 
     Returns ``LEDGER_COLUMNS`` rows with one row per wallet/token that ever had a
     non-zero balance under ``SHARE_EPSILON``.  ``shares`` is the signed total and
@@ -692,6 +711,7 @@ def reconcile(
             "matched_tokens": <int>, "ledger_only_tokens": <int>,
             "snapshot_only_tokens": <int>, "unexplained_fraction": <float|null>,
             "by_type": {<type>: {"rows": <int>, "shares": <float>}},
+            "unclassified_trade_rows": <int>,
           },
           "per_checkpoint": [
             {"wallet": …, "date": …,
@@ -840,10 +860,13 @@ def reconcile(
         )
     type_counts: dict[str, int] = {}
     type_shares: dict[str, list[float]] = {}
+    unclassified_trade_rows = 0
     for row in by_type_rows.select(["type", "side", "size"]).iter_rows(named=True):
         type_ = str(row["type"])
         type_counts[type_] = type_counts.get(type_, 0) + 1
         type_shares.setdefault(type_, [])
+        if type_ == "TRADE" and _trade_side(row["side"]) is None:
+            unclassified_trade_rows += 1
         contribution = _signed_contribution(row)
         if contribution is not None:
             type_shares[type_].append(contribution[1])
@@ -887,6 +910,7 @@ def reconcile(
             "snapshot_only_tokens": snapshot_only_tokens,
             "unexplained_fraction": unexplained_fraction,
             "by_type": by_type,
+            "unclassified_trade_rows": unclassified_trade_rows,
         },
         "per_checkpoint": per_checkpoint,
         "worst_tokens": worst[:50],

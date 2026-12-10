@@ -4,14 +4,15 @@
 > significance claim and not a trading recommendation. No order was placed, no venue credential
 > was used and no fund moved.
 
-- Registration (v2, frozen before the corrected run):
-  `docs/copy_trade_event_hedging_preregistration_v2_2026-12-10.json`
-  (`sha256:1c72f1a9df534e16c9728de809a8336ccaa58faa740bb352800b2b3c53d9cdb1`);
-  v1 is kept unchanged at `docs/copy_trade_event_hedging_preregistration_2026-12-09.json`.
-- Artifact: `var/factors/copy_trade_event_hedging_v2.json` (generated, not committed),
-  `_v2_trades.parquet`, `_v2_note.md`; the v1 artifact remains under `var/` and is superseded.
-- Data version: `sha256:e8890173aee1b36d883486b12224295a9518a648d8501bc49f17a694a1c364e8`
-- Run at code `ae17444`; runner wall clock 42 s, peak RSS 3.5 GiB.
+- Registration (v3, frozen before the corrected run):
+  `docs/copy_trade_event_hedging_preregistration_v3_2026-12-10.json`
+  (`sha256:2ba12c8febc957504d083f5bb7d6479d4acf271b769853a82c092de79f8c3822`);
+  v1 and v2 are kept unchanged at their dated paths.
+- Artifact: `var/factors/copy_trade_event_hedging_v3.json` (generated, not committed),
+  `_v3_trades.parquet`, `_v3_note.md`; the v1 and v2 artifacts remain under `var/` and are
+  superseded.
+- Data version: `sha256:42193e003686cb115dffe9cd1e07b35ae2ba1ec3fe835ed40b56902618db1213`
+- Run at code `9c65afd`; runner wall clock 42 s, peak RSS 3.5 GiB.
 
 ## Question and definition
 
@@ -30,7 +31,7 @@ clusters (1,000 draws, seed 0). Arm means are reported alongside. The secondary 
 settlement PnL `shares * token_settlement - cost_usd` over the same eligible book, where settlement
 is known; unresolved rows are counted, never zeroed.
 
-Eligibility (v2): the signal must map to a `match_key`, have no same-second other fill, and have at
+Eligibility (v3): the signal must map to a `match_key`, have no same-second other fill, and have at
 least one pre-signal fill. The primary table additionally needs a reachable 30 s markout; the
 settlement table needs a known settlement but not a reachable mark. Cohort B wallets are excluded
 from every table.
@@ -48,8 +49,8 @@ from every table.
 | Eligible book (`book_eligible`) | 793,523 |
 | Excluded from primary: unreachable 30 s markout | 345,974 |
 | Primary table n | 447,549 |
-| Settlement table n | 793,481 |
-| Unresolved settlement | 42 |
+| Settlement table n (includes unresolved) | 793,523 |
+| Settlement resolved / unresolved | 793,481 / 42 |
 | Invalid event rows dropped | 6 |
 
 The primary table covers 32.9% of panel signals. The exclusions are structural: a wallet that
@@ -127,14 +128,17 @@ registration declares them, not as an edge claim.
    been described as "single-leg", which it is not. v2 was written in `afa5c7d` **before any
    corrected number was quoted**, keeps v1 unchanged, and changes the specification (difference
    estimand, match clustering, Cohort B exclusion, zero-evidence exclusion, per-table scopes).
-   The v1 artifact remains under `var/` and is not used in this document.
-3. The fee re-score guard (F1G-001) was rerun on real inputs in the same session; its artifact is
-   schema 3 with zero identity and stored-slippage mismatches.
+3. A second review found three prose inconsistencies in v2 (share-source counter, settlement
+   population, naked-sell reference). v3 in `9c65afd` corrects only those words and the
+   null-share signal exclusion; the measurement semantics and every number below are unchanged
+   from the v2 run. The v1 and v2 artifacts remain under `var/` and are not used here.
+4. The fee re-score guard (F1G-001) was rerun on real inputs in the same session; its artifact is
+   schema 4 with zero identity and stored-slippage mismatches and a 9.1e-13 maximum residual.
 
 ## Reproduction
 
 ```bash
-uv run python scripts/copy_trade_event_hedging.py \
-  --registration docs/copy_trade_event_hedging_preregistration_v2_2026-12-10.json
-# writes var/factors/copy_trade_event_hedging_v2{,.json,_trades.parquet,_note.md}
+uv run python scripts/copy_trade_event_hedging.py
+# pins docs/copy_trade_event_hedging_preregistration_v3_2026-12-10.json
+# writes var/factors/copy_trade_event_hedging_v3{,.json,_trades.parquet,_note.md}
 ```

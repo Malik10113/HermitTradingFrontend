@@ -240,6 +240,11 @@ def inventory_coverage(
 ) -> pl.DataFrame:
     """One row per wallet with its on-tape inventory coverage.
 
+    This is an **ex-post diagnostic**: each share is clamped over the whole
+    tape, so a wallet's figure depends on fills that occur after any decision
+    time.  It must not be used as an entry filter or any other causal input.
+    For a causal, as-of measure use :func:`fill_coverage`.
+
     ``wallets`` restricts the clamp to a subset *before* any arithmetic; the
     full tape is never clamped when only a panel's wallets are needed.
     ``naked_share`` is null when the wallet has no priced sell, and no other

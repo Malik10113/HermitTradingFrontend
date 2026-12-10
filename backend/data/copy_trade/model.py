@@ -1064,6 +1064,16 @@ def profile_values(
     )
 
 
+def _execution_source(profile: str) -> str:
+    """Per-fill execution source.
+
+    The tape carries no L2 book data, so a Book fill is always priced by its
+    Conservative fallback and is counted as one.
+    """
+
+    return "conservative_fallback" if profile == "Book" else profile
+
+
 def apply_profile(
     trades: Sequence[Mapping[str, Any]], profile: str
 ) -> tuple[list[dict[str, Any]], float, float]:
@@ -1075,6 +1085,7 @@ def apply_profile(
 
     if profile not in PROFILE_TABLE:
         raise ValueError(f"unknown profile: {profile!r}")
+    execution_source = _execution_source(profile)
     rows: list[dict[str, Any]] = []
     total_slip = 0.0
     total_entry = 0.0
@@ -1087,6 +1098,7 @@ def apply_profile(
                 {
                     **{k: v for k, v in trade.items() if not k.startswith("_")},
                     "profile": profile,
+                    "execution_source": execution_source,
                     "fill_entry": values.fill_entry,
                     "entry_cost_usd_profiled": values.entry_cost_usd,
                     "gross_pnl_usd": None,
@@ -1102,6 +1114,7 @@ def apply_profile(
             {
                 **{k: v for k, v in trade.items() if not k.startswith("_")},
                 "profile": profile,
+                "execution_source": execution_source,
                 "fill_entry": values.fill_entry,
                 "entry_cost_usd_profiled": values.entry_cost_usd,
                 "exit_fill": values.fill_exit,
@@ -1234,13 +1247,28 @@ def summarise_run(
     monthly = monthly_table(rows)
     conc = concentration(rows)
     dd = drawdown(rows)
+    # Counted from the priced fills, never asserted: a fill with no
+    # execution_source was not priced here and is not counted.
+    priced_sources = [row["execution_source"] for row in rows if row.get("execution_source") is not None]
+    fallback_fills = sum(1 for source in priced_sources if source == "conservative_fallback")
+    fallback_rate = None if not priced_sources else _round(fallback_fills / len(priced_sources))
+    if profile == "Book":
+        # Run-level: the tape has no book coverage, so with no priced fills the
+        # run still reports the Conservative fallback (no fill-level rate exists).
+        all_fallback = fallback_rate is None or fallback_rate == 1.0
+        effective = "Conservative" if all_fallback else "Book"
+        reason = "no_book_coverage" if all_fallback else None
+    else:
+        effective = profile
+        reason = None
     return {
         "delay": DELAY_LABELS.get(delay, str(delay)),
         "delay_seconds": delay,
         "profile": profile,
-        "effective_profile": "Conservative" if profile == "Book" else profile,
-        "fallback_reason": "no_book_coverage" if profile == "Book" else None,
-        "fallback_rate": 1.0 if profile == "Book" else 0.0,
+        "effective_profile": effective,
+        "fallback_reason": reason,
+        "fallback_rate": fallback_rate,
+        "book_coverage_window": None,
         "fee_status": "not available",
         "signals": int(counters.get("signals", 0)),
         "filled_signals": filled,

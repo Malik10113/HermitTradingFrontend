@@ -434,3 +434,43 @@ def test_missing_events_file_exits_two_with_one_line(script, tmp_path, inputs, c
     assert lines[0].startswith("copy_trade_role_split:")
     assert captured.out == ""
     assert not (tmp_path / "out.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# Cohort A tagging by decision window (runner entry point)
+# ---------------------------------------------------------------------------
+
+DECISION_WALLET = "0x" + "aa" * 20
+OTHER_VARIANT_WALLET = "0x" + "bb" * 20
+# Decision month 2025-05 -> window [2025-06-08, 2025-10-01) UTC.
+MAY_20 = 1_747_699_200  # 2025-05-20T00:00:00Z, before the window
+JUN_20 = 1_750_377_600  # 2025-06-20T00:00:00Z, inside the window
+OCT_02 = 1_759_363_200  # 2025-10-02T00:00:00Z, after the window
+
+
+def test_cohort_a_fills_tag_only_fills_inside_the_decision_window(script, tmp_path):
+    membership_path = tmp_path / "membership.json"
+    membership_path.write_text(
+        json.dumps(
+            {
+                "memberships": {
+                    "consistency_primary": {"2025-05": [DECISION_WALLET]},
+                    "consistency_secondary": {"2025-05": [OTHER_VARIANT_WALLET]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    memberships = script.cohort_windows.load_cohort_a_memberships(membership_path)
+    fills = _frame(
+        [
+            _row(MAY_20, 0.5, wallet=DECISION_WALLET),
+            _row(JUN_20, 0.5, wallet=DECISION_WALLET),
+            _row(OCT_02, 0.5, wallet=DECISION_WALLET),
+            _row(JUN_20, 0.5, wallet=OTHER_VARIANT_WALLET),
+        ]
+    )
+    tagged = script.cohort_a_fills(fills, memberships)
+    assert tagged.select(["wallet", "timestamp"]).rows() == [
+        (DECISION_WALLET, JUN_20)
+    ]

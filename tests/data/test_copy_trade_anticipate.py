@@ -542,3 +542,89 @@ def test_runner_artifact_is_byte_deterministic(tmp_path: Path, script) -> None:
     assert artifact["verdict"] in {"predictable", "not_predictable"}
     assert artifact["dataset"]["features"] == list(anticipate.FEATURES)
     assert artifact["preregistration"]["sha256"]
+
+
+DECISION_WALLET = "0x" + "aa" * 20
+OTHER_VARIANT_WALLET = "0x" + "bb" * 20
+# Decision month 2025-05 -> window [2025-06-08, 2025-10-01) UTC.
+MAY_20 = 1_747_699_200  # 2025-05-20T00:00:00Z, before the window
+JUN_20 = 1_750_377_600  # 2025-06-20T00:00:00Z, inside the window
+OCT_02 = 1_759_363_200  # 2025-10-02T00:00:00Z, after the window
+KICKOFF = OCT_02 + 10 * 86_400
+
+
+def test_runner_feeds_only_decision_window_fills_to_the_sampler(
+    tmp_path: Path, script, monkeypatch
+) -> None:
+    stamps = [MAY_20, JUN_20, JUN_20 + 60, JUN_20 + 120, OCT_02, JUN_20 + 180]
+    wallets = [DECISION_WALLET] * 5 + [OTHER_VARIANT_WALLET]
+    panel = pl.DataFrame(
+        {
+            "wallet": wallets,
+            "token_id": [0] * len(wallets),
+            "condition_id": ["c1"] * len(wallets),
+            "token_symbol": ["YES"] * len(wallets),
+            "timestamp": stamps,
+            "role": ["taker"] * len(wallets),
+            "cost_usd": [1.0] * len(wallets),
+            "phase": ["pre_match"] * len(wallets),
+            "time_to_kickoff_s": [KICKOFF - ts for ts in stamps],
+        }
+    )
+    panel_path = tmp_path / "panel.parquet"
+    panel.write_parquet(panel_path)
+    membership_path = tmp_path / "membership.json"
+    membership_path.write_text(
+        json.dumps(
+            {
+                "memberships": {
+                    "consistency_primary": {"2025-05": [DECISION_WALLET]},
+                    "consistency_secondary": {"2025-05": [OTHER_VARIANT_WALLET]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    grid = range(MAY_20 - 86_400, OCT_02 + 86_400, 3_600)
+    events = pl.DataFrame(
+        {
+            "condition_id": ["c1"] * len(grid),
+            "token_symbol": ["YES"] * len(grid),
+            "timestamp": list(grid),
+            "exec_price": [0.40 + 0.05 * (index % 5) for index in range(len(grid))],
+            "actual_kickoff_utc": [KICKOFF] * len(grid),
+            "actual_end_utc": [KICKOFF + 3_600] * len(grid),
+        }
+    ).with_columns(
+        pl.from_epoch("actual_kickoff_utc", time_unit="s")
+        .dt.replace_time_zone("UTC")
+        .alias("actual_kickoff_utc"),
+        pl.from_epoch("actual_end_utc", time_unit="s")
+        .dt.replace_time_zone("UTC")
+        .alias("actual_end_utc"),
+    )
+    events_path = tmp_path / "events.parquet"
+    events.write_parquet(events_path)
+
+    received: list[pl.DataFrame] = []
+    real_sample_buckets = script.anticipate.sample_buckets
+
+    def record(cohort, prices):
+        received.append(cohort)
+        return real_sample_buckets(cohort, prices)
+
+    monkeypatch.setattr(script.anticipate, "sample_buckets", record)
+    script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        events_path=events_path,
+        preregistration_path=script.PREREGISTRATION,
+    )
+
+    cohort = received[0]
+    assert set(cohort.get_column("timestamp").to_list()) == {
+        JUN_20,
+        JUN_20 + 60,
+        JUN_20 + 120,
+    }
+    assert OTHER_VARIANT_WALLET not in cohort.get_column("wallet").to_list()

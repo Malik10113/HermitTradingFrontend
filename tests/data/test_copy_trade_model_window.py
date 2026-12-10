@@ -303,3 +303,47 @@ def test_tape_fill_after_window_end_with_a_resolution_stamp_is_rejected() -> Non
     assert result[0] == 5_000
     assert result[4] == 1.0
     assert result[5] is True
+
+
+def test_rejected_exit_walk_restores_liquidity() -> None:
+    # Dyadic notionals and prices keep every subtraction and addition exact.
+    index = _prints((250, 0.5, 0.25), (350, 0.5, 8.0))
+    before = index.remaining.copy()
+    consumed: list[tuple[int, float]] = []
+
+    walked = index.walk_shares(
+        TOKEN_A,
+        start_ts=100,
+        shares=1.0,
+        signal_ts=200,
+        consumed=consumed,
+    )
+
+    assert walked is not None
+    assert not np.array_equal(index.remaining, before)
+    assert consumed == [(0, 0.25), (1, 0.25)]
+
+    index.restore(consumed)
+
+    assert np.array_equal(index.remaining, before)
+
+
+def test_rejected_exit_walk_through_resolver_restores_liquidity() -> None:
+    # The sell walk completes at 350, after resolution at 300, so the fill is
+    # rejected: the prints it consumed must be handed back to the pool.
+    row = _row(window_end=1_000, resolved_ts=300)
+    prints = _prints((250, 0.5, 0.25), (350, 0.5, 8.0))
+    before = prints.remaining.copy()
+
+    result = _resolve_exit(
+        row,
+        shares=1.0,
+        entry_fill_ts=100,
+        sells=_sells((200, 0.5, 10.0)),
+        prints=prints,
+        delay=0,
+    )
+
+    assert result[1] == "settlement"
+    assert result[5] is True
+    assert np.array_equal(prints.remaining, before)

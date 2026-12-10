@@ -2235,3 +2235,62 @@ def test_grid_and_collected_aggregates_stay_equal(collect_wallet: bool) -> None:
                 == partial["profiles"][profile][key]
             )
 
+
+def test_partial_exit_remainder_stamps_resolution() -> None:
+    # Same partial take as ``test_partial_exit_sells_what_fills_and_settles_the_rest``,
+    # but the market resolves at 3,000, before the 11,000 window end.  The unsold
+    # remainder settles at resolution, not at the end of the window.
+    events = [
+        _print(ts=1_001, price=0.50, cost=1_000.0),
+        _print(ts=1_010, price=0.61, cost=1.0),
+    ]
+    signals = [_signal(ts=1_000, price=0.50, settlement=0.0, resolved_ts=3_000)]
+    result = _run(
+        events,
+        signals,
+        exit_spec=ExitSpec(stop_bps=None, take_bps=2_000, fill_model="first_fill_past"),
+    )
+    trade = result["trades"][0]
+    assert trade["exit_kind"] == "take_profit"
+    assert trade["partial_exit"] is True
+    assert trade["shares_settled"] == pytest.approx(
+        trade["shares"] - trade["shares_sold"]
+    )
+    assert trade["exit_ts"] == max(1_010, 3_000)
+    assert trade["exit_ts"] != 11_000
+
+
+def test_rejected_wallet_sell_walk_leaves_the_print_pool_unchanged() -> None:
+    # The wallet sell at 5,998 fills part of the order at 5,999, then the rest
+    # only at 6,000, the resolution second.  The walk is rejected, so the notional
+    # it consumed must be handed back to the shared print pool.
+    events = _wallet_exit_with_prints(
+        5_998, [(5_999, 0.45, 90.0), (6_000, 0.45, 90_000.0)]
+    )
+    signal_frame, prints, sells, paths = _build(
+        events, [_signal(ts=1_000, price=0.50, settlement=1.0, resolved_ts=6_000)]
+    )
+    result = sltp.simulate(
+        signals=signal_frame,
+        prints=prints,
+        sells=sells,
+        price_paths=paths,
+        sizing=SizingSpec(mode="fixed_stake"),
+        exit_spec=ExitSpec(stop_bps=None, take_bps=None, fill_model="wallet_only"),
+        delay_s=0,
+        collect_trades=True,
+    )
+    trade = result["trades"][0]
+    assert trade["sell_missed"] is True
+    assert trade["shares_sold"] == 0.0
+    # The entry only draws on the 1,001 print, so every print from 5,999 onward
+    # must still hold its full notional after the rejected exit walk.
+    exit_window = [
+        (remaining, notional)
+        for remaining, notional, ts in zip(
+            prints.remaining.tolist(), prints.notionals.tolist(), prints.times.tolist()
+        )
+        if ts >= 5_999
+    ]
+    assert exit_window
+    assert all(remaining == notional for remaining, notional in exit_window)

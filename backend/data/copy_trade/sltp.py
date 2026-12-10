@@ -803,6 +803,7 @@ def _resolve_exit(
         start_ts = decision.fill_ts if decision.fill_ts is not None else decision.trigger_ts
         target_shares = float(shares)
         result["shares_target"] = target_shares
+        consumed: list[tuple[int, float]] = []
         walked = prints.walk_shares(
             token_id,
             start_ts=int(start_ts),
@@ -810,6 +811,7 @@ def _resolve_exit(
             signal_ts=entry_fill_ts,
             price_band=None,
             reference_price=None,
+            consumed=consumed,
         )
         if walked is None:
             result["no_liquidity"] = True
@@ -826,6 +828,7 @@ def _resolve_exit(
         if int(last_ts) > int(inclusive_end):
             # The walk reached beyond the evaluation window: the exit is not
             # available and no print after the window may price it.
+            prints.restore(consumed)
             _record_exit_target(
                 result,
                 shares=shares,
@@ -882,6 +885,7 @@ def _resolve_exit(
             result["wallet_reduction_fraction"] = (
                 None if reduction_fraction is None else float(reduction_fraction)
             )
+        consumed = []
         walked = prints.walk_shares(
             token_id,
             start_ts=int(deadline),
@@ -889,6 +893,7 @@ def _resolve_exit(
             signal_ts=sell_ts,
             price_band=None,
             reference_price=None,
+            consumed=consumed,
         )
         if walked is None:
             result["sell_missed"] = True
@@ -904,6 +909,7 @@ def _resolve_exit(
         vwap, sold, used, _first_ts, last_ts = walked
         if int(last_ts) > int(inclusive_end):
             # A fill that only completes after the window is not an exit.
+            prints.restore(consumed)
             result["sell_missed"] = True
             _record_exit_target(
                 result,
@@ -1034,13 +1040,15 @@ def _settle_remainder(
         result["shares_settled"] = remaining
         result["raw_proceeds"] += remaining * float(settlement_price)
         result["exit_ts"] = max(
-            int(result["exit_ts"]), int(window_end), int(entry_fill_ts)
+            int(result["exit_ts"]),
+            _settlement_ts(resolved_ts, window_end, entry_fill_ts),
         )
     else:
         result["remainder_kind"] = "unresolved"
         result["shares_unresolved"] = remaining
         result["exit_ts"] = max(
-            int(result["exit_ts"]), int(window_end), int(entry_fill_ts)
+            int(result["exit_ts"]),
+            _settlement_ts(resolved_ts, window_end, entry_fill_ts),
         )
 
 

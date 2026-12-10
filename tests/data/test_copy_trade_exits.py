@@ -231,6 +231,24 @@ def test_trigger_limit_stop_gap_never_recovering_is_limit_unfilled() -> None:
     assert decision.shares_sold == 0.0
 
 
+def test_limit_unfilled_holds_through_a_later_wallet_sell() -> None:
+    # Pre-registered (sizing/SL-TP and stop-policy registrations): a
+    # trigger_limit stop that gaps through is limit_unfilled and holds to
+    # settlement. A copied-wallet sell after the trigger does not close it;
+    # audit item A4 confirmed this is intended, not a defect.
+    path = _path([110, 120, 130], [0.48, 0.45, 0.49])
+    decision = _scan(
+        path,
+        entry=100,
+        stop=0.50,
+        wallet=(120, 0.45),
+        settlement=0.0,
+        known=True,
+    )
+    assert decision.kind == "limit_unfilled"
+    assert decision.trigger_ts == 110
+
+
 def test_trigger_limit_stop_fills_when_the_price_recovers_to_the_stop() -> None:
     path = _path([110, 120, 130, 140], [0.48, 0.45, 0.49, 0.52])
     decision = _scan(path, entry=100, stop=0.50)

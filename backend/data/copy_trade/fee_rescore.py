@@ -87,8 +87,14 @@ __all__ = [
 #: Schema label of the re-score contract.
 RESCORE_SCHEMA: Final[str] = "copy_trade_fee_rescore_v1"
 
-#: Additive schema revision of :data:`RESCORE_SCHEMA`.
-RESCORE_SCHEMA_VERSION: Final[int] = 3
+#: Additive schema revision of :data:`RESCORE_SCHEMA`.  Revision 4 adds the
+#: bounded form of the tolerated stored-slippage departure: the per-group
+#: ``max_abs_stored_slippage_departure_usd`` column and the artifact's
+#: ``trades_identity_max_abs_residual_usd`` and
+#: ``trades_identity_max_abs_stored_slippage_departure_usd`` exports.  A later
+#: additive field bumps this number by one; an existing field's meaning is
+#: never edited.
+RESCORE_SCHEMA_VERSION: Final[int] = 4
 
 #: The accounting basis of every published net column.
 NET_BASIS: Final[str] = "gross - slippage - fees"
@@ -819,7 +825,10 @@ def aggregate_trades(
     divergence; the second is expected and is published per group as
     ``stored_slippage_mismatch_count`` (the price-valid rows whose stored
     slippage is authoritative) and ``expected_stored_slippage_delta_usd`` so
-    :func:`trade_identity_summary` can separate it from a real break.
+    :func:`trade_identity_summary` can separate it from a real break.  Two
+    departures of opposite sign cancel in that signed sum, so the group also
+    publishes ``max_abs_stored_slippage_departure_usd``, the largest absolute
+    departure on any of its rows, which is what bounds the tolerated class.
 
     The full-population gross and net-excl sums are published separately as
     ``gross_pnl_all_rows_usd`` and ``net_pnl_excl_all_rows_usd`` so a null-fee
@@ -971,6 +980,10 @@ def aggregate_trades(
                 "expected_stored_slippage_delta_usd": math.fsum(
                     expected_stored_deltas[key]
                 ),
+                "max_abs_stored_slippage_departure_usd": max(
+                    (abs(value) for value in expected_stored_deltas[key]),
+                    default=0.0,
+                ),
                 "net_basis": NET_BASIS,
                 "gross_pnl_all_rows_usd": math.fsum(bucket["gross_all"]),
                 "net_pnl_excl_all_rows_usd": math.fsum(bucket["net_excl_all"]),
@@ -1015,6 +1028,7 @@ _TRADE_AGGREGATE_VALUE_COLUMNS: Final[frozenset[str]] = frozenset(
         "net_pnl_after_fees_usd",
         "identity_delta_usd",
         "expected_stored_slippage_delta_usd",
+        "max_abs_stored_slippage_departure_usd",
         "net_basis",
         "gross_pnl_all_rows_usd",
         "net_pnl_excl_all_rows_usd",
@@ -1063,6 +1077,21 @@ def _expected_stored_slippage_delta(row: dict[str, Any]) -> float | None:
     return _optional_float(row.get("expected_stored_slippage_delta_usd", 0.0))
 
 
+def _max_abs_stored_departure(row: dict[str, Any]) -> float | None:
+    """The row's largest absolute stored-slippage departure, or ``None``.
+
+    The per-group column is preferred because the signed group departure can
+    cancel two opposite-sign rows; a frame published before that column existed
+    falls back to the magnitude of its signed departure.  ``None`` means the
+    published value is non-finite, which is a mismatch.
+    """
+
+    if "max_abs_stored_slippage_departure_usd" in row:
+        return _optional_float(row["max_abs_stored_slippage_departure_usd"])
+    expected = _expected_stored_slippage_delta(row)
+    return None if expected is None else abs(expected)
+
+
 def _membership_split(row: dict[str, Any]) -> bool:
     """True when the row's gross/net-excl and fee/net sums cover different rows."""
 
@@ -1103,9 +1132,12 @@ def trade_identity_summary(
     mismatch: that departure is published per row as
     ``expected_stored_slippage_delta_usd``, counted in
     ``stored_slippage_mismatch_count`` and subtracted before the comparison.
-    A group is counted once in ``mismatch_count``.  A group whose membership is
-    split is classified as membership only: its residual cannot be attributed
-    to corruption while the two sum sets cover different rows, so
+    The tolerated class is bounded too: ``max_abs_stored_slippage_departure_usd``
+    is the largest absolute published departure over the group rows, so the
+    artifact states how far the retained stored slippage lets the identity
+    move.  A group is counted once in ``mismatch_count``.  A group whose
+    membership is split is classified as membership only: its residual cannot
+    be attributed to corruption while the two sum sets cover different rows, so
     ``arithmetic_mismatch_count`` counts only groups whose membership is clean.
     ``mismatch_keys`` are the stable ``repr`` of the group-column values,
     sorted.
@@ -1119,6 +1151,7 @@ def trade_identity_summary(
             "stored_slippage_mismatch_count": 0,
             "max_abs_delta_usd": 0.0,
             "max_abs_residual_usd": 0.0,
+            "max_abs_stored_slippage_departure_usd": 0.0,
             "tolerance_usd": float(tolerance),
             "mismatch_keys": [],
         }
@@ -1129,14 +1162,21 @@ def trade_identity_summary(
     stored_count = 0
     max_abs_delta = 0.0
     max_abs_residual = 0.0
+    max_abs_departure = 0.0
     saw_non_finite_delta = False
     saw_non_finite_residual = False
+    saw_non_finite_departure = False
     for row in aggregated.to_dicts():
         key = _aggregate_key(row)
         stored_count += _stored_slippage_mismatches(row)
         membership = _membership_split(row)
         delta = _identity_delta(row)
         expected = _expected_stored_slippage_delta(row)
+        departure = _max_abs_stored_departure(row)
+        if departure is None:
+            saw_non_finite_departure = True
+        else:
+            max_abs_departure = max(max_abs_departure, departure)
         arithmetic = False
         if expected is None:
             saw_non_finite_residual = True
@@ -1168,6 +1208,8 @@ def trade_identity_summary(
         max_abs_delta = math.inf
     if saw_non_finite_residual:
         max_abs_residual = math.inf
+    if saw_non_finite_departure:
+        max_abs_departure = math.inf
     return {
         "mismatch_count": len(mismatch_keys),
         "membership_mismatch_count": membership_count,
@@ -1175,6 +1217,7 @@ def trade_identity_summary(
         "stored_slippage_mismatch_count": stored_count,
         "max_abs_delta_usd": max_abs_delta,
         "max_abs_residual_usd": max_abs_residual,
+        "max_abs_stored_slippage_departure_usd": max_abs_departure,
         "tolerance_usd": float(tolerance),
         "mismatch_keys": sorted(mismatch_keys),
     }
@@ -1204,6 +1247,8 @@ def _identity_failure_message(summary: dict[str, Any], regime: str | None) -> st
         f"tolerance {summary['tolerance_usd']:g} USD; "
         f"max abs delta {summary['max_abs_delta_usd']:g} USD; "
         f"max abs residual {summary['max_abs_residual_usd']:g} USD; "
+        f"max abs stored-slippage departure "
+        f"{summary['max_abs_stored_slippage_departure_usd']:g} USD; "
         f"stored-slippage departures already excluded from "
         f"{summary['stored_slippage_mismatch_count']} row(s); "
         f"first keys: {first}"

@@ -805,6 +805,7 @@ def test_aggregate_trade_identity_holds_on_the_money_complete_set() -> None:
         "stored_slippage_mismatch_count": 0,
         "max_abs_delta_usd": 0.0,
         "max_abs_residual_usd": 0.0,
+        "max_abs_stored_slippage_departure_usd": 0.0,
         "tolerance_usd": fee_rescore.IDENTITY_TOLERANCE_USD,
         "mismatch_keys": [],
     }
@@ -883,7 +884,82 @@ def test_trade_identity_accepts_a_stored_slippage_departure() -> None:
     assert summary["mismatch_keys"] == []
     assert summary["max_abs_residual_usd"] == pytest.approx(0.0, abs=1e-12)
     assert summary["max_abs_delta_usd"] == pytest.approx(0.25)
+    assert summary["max_abs_stored_slippage_departure_usd"] == pytest.approx(0.25)
     fee_rescore.assert_trade_identity(aggregated)
+
+
+def test_trade_identity_accumulates_opposite_slippage_departures_in_one_group() -> None:
+    # Two stored-slippage rows in one group, with departures -0.25 and +0.25.
+    # The signed group departure is 0.0, so the identity holds only if both are
+    # accumulated: replacing the list instead of appending would leave a
+    # residual of 0.25 and fail the run.  The published maximum keeps the
+    # tolerated class bounded even though the signed sum cancels.
+    trades = _frame(
+        [
+            _trade(
+                gross_pnl_usd=10.0,
+                net_pnl_excl_fees_usd=10.0,
+                slippage_cost_usd=0.25,
+            ),
+            _trade(
+                gross_pnl_usd=10.5,
+                net_pnl_excl_fees_usd=10.0,
+                slippage_cost_usd=0.25,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "cost_5pct")
+    assert scored["slippage_mismatch"].to_list() == [True, True]
+    aggregated = fee_rescore.aggregate_trades(scored)
+    row = aggregated.row(0, named=True)
+    assert row["stored_slippage_mismatch_count"] == 2
+    assert row["expected_stored_slippage_delta_usd"] == pytest.approx(0.0)
+    assert row["max_abs_stored_slippage_departure_usd"] == pytest.approx(0.25)
+    summary = fee_rescore.trade_identity_summary(aggregated)
+    assert summary["mismatch_count"] == 0
+    assert summary["arithmetic_mismatch_count"] == 0
+    assert summary["stored_slippage_mismatch_count"] == 2
+    assert summary["max_abs_residual_usd"] == pytest.approx(0.0, abs=1e-12)
+    assert summary["max_abs_stored_slippage_departure_usd"] == pytest.approx(0.25)
+    fee_rescore.assert_trade_identity(aggregated)
+
+
+def test_trade_identity_classifies_membership_before_a_slippage_departure() -> None:
+    # One row keeps a stored slippage (a -0.25 departure) and one null-fee row
+    # splits the sums.  The group must fail as membership, never as an
+    # arithmetic break caused by the tolerated departure.
+    trades = _frame(
+        [
+            _trade(
+                gross_pnl_usd=10.0,
+                net_pnl_excl_fees_usd=10.0,
+                slippage_cost_usd=0.25,
+            ),
+            _trade(
+                gross_pnl_usd=7.5,
+                net_pnl_excl_fees_usd=7.5,
+                entry_ts=None,
+                signal_ts=None,
+            ),
+        ],
+        TRADE_SCHEMA,
+    )
+    scored = fee_rescore.rescore_trades(trades, "historical")
+    aggregated = fee_rescore.aggregate_trades(scored)
+    row = aggregated.row(0, named=True)
+    assert row["n_membership_split"] == 1
+    assert row["stored_slippage_mismatch_count"] == 1
+    summary = fee_rescore.trade_identity_summary(aggregated)
+    assert summary["membership_mismatch_count"] == 1
+    assert summary["arithmetic_mismatch_count"] == 0
+    assert summary["max_abs_stored_slippage_departure_usd"] == pytest.approx(0.25)
+    assert math.isfinite(summary["max_abs_residual_usd"])
+    with pytest.raises(ValueError, match="trade identity mismatch") as raised:
+        fee_rescore.assert_trade_identity(aggregated, regime="historical")
+    message = str(raised.value)
+    assert "membership divergence" in message
+    assert "arithmetic corruption" not in message
 
 
 def test_trade_identity_flags_arithmetic_corruption_when_membership_is_clean() -> None:
@@ -959,6 +1035,7 @@ def test_trade_identity_empty_frame_is_clean() -> None:
         "stored_slippage_mismatch_count": 0,
         "max_abs_delta_usd": 0.0,
         "max_abs_residual_usd": 0.0,
+        "max_abs_stored_slippage_departure_usd": 0.0,
         "tolerance_usd": fee_rescore.IDENTITY_TOLERANCE_USD,
         "mismatch_keys": [],
     }
@@ -1198,7 +1275,9 @@ def test_artifact_exports_the_trade_identity_summary(
         panel_path=panel_path,
         regimes=["gross", "cost_5pct"],
     )
-    assert artifact["schema_version"] == fee_rescore.RESCORE_SCHEMA_VERSION
+    assert fee_rescore.RESCORE_SCHEMA_VERSION == 4
+    assert artifact["schema_version"] == 4
+    assert artifact["schema"] == "copy_trade_fee_rescore_v1"
     assert artifact["trades_identity_mismatch_count"] == {"gross": 0, "cost_5pct": 0}
     assert artifact["trades_identity_membership_mismatch_count"] == {
         "gross": 0,
@@ -1213,6 +1292,14 @@ def test_artifact_exports_the_trade_identity_summary(
         "cost_5pct": 0,
     }
     assert artifact["trades_identity_max_abs_delta_usd"] == {
+        "gross": 0.0,
+        "cost_5pct": 0.0,
+    }
+    assert artifact["trades_identity_max_abs_residual_usd"] == {
+        "gross": 0.0,
+        "cost_5pct": 0.0,
+    }
+    assert artifact["trades_identity_max_abs_stored_slippage_departure_usd"] == {
         "gross": 0.0,
         "cost_5pct": 0.0,
     }
@@ -1277,13 +1364,23 @@ def test_artifact_writes_when_only_the_stored_slippage_disagrees(
         "gross": 1,
         "cost_5pct": 1,
     }
+    assert artifact["trades_identity_max_abs_residual_usd"] == {
+        "gross": 0.0,
+        "cost_5pct": 0.0,
+    }
+    assert artifact["trades_identity_max_abs_stored_slippage_departure_usd"] == {
+        "gross": 0.25,
+        "cost_5pct": 0.25,
+    }
     row = artifact["trades"]["cost_5pct"][0]
     assert row["stored_slippage_mismatch_count"] == 1
     assert row["slippage_cost_usd"] == pytest.approx(0.25)
     assert row["identity_delta_usd"] == pytest.approx(-0.25)
     assert row["expected_stored_slippage_delta_usd"] == pytest.approx(-0.25)
+    assert row["max_abs_stored_slippage_departure_usd"] == pytest.approx(0.25)
     note = note_path.read_text(encoding="utf-8")
     assert "stored slippage kept over gross - net-excl `gross`: 1 row(s)" in note
+    assert "max |departure| 0.25 USD" in note
 
 
 

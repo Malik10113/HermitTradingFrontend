@@ -159,6 +159,95 @@ def test_sampler_rejects_a_non_positive_lead() -> None:
         anticipate.sample_buckets(_fills(), _prices(), lead_s=0)
 
 
+def test_positive_after_a_cohort_fill_within_60s_is_dropped() -> None:
+    fills = _fills(
+        [
+            (1, BASE_TS + 1_000, "taker", 10.0, 5_000),
+            (1, BASE_TS + 1_030, "taker", 10.0, 5_000),
+        ]
+    )
+    dataset = anticipate.sample_buckets(
+        fills, _prices(stop=20_000, step=100), negatives_per_positive=0
+    )
+    positives = dataset.filter(pl.col("label") == 1)
+    assert positives.height == 1
+    assert positives["timestamp"].to_list() == [BASE_TS + 1_000]
+    assert anticipate.positive_counts(fills) == {
+        "taker_fills": 2,
+        "matched_positives": 1,
+        "dropped_by_matching": 1,
+    }
+
+
+def test_positive_exactly_60s_after_is_kept_and_same_second_does_not_disqualify() -> None:
+    spaced = _fills(
+        [
+            (1, BASE_TS + 1_000, "taker", 10.0, 5_000),
+            (1, BASE_TS + 1_060, "taker", 10.0, 5_000),
+        ]
+    )
+    dataset = anticipate.sample_buckets(
+        spaced, _prices(stop=20_000, step=100), negatives_per_positive=0
+    )
+    assert dataset.filter(pl.col("label") == 1)["timestamp"].to_list() == [
+        BASE_TS + 1_000,
+        BASE_TS + 1_060,
+    ]
+    assert anticipate.positive_counts(spaced)["matched_positives"] == 2
+
+    same_second = _fills(
+        [
+            (1, BASE_TS + 1_000, "taker", 10.0, 5_000),
+            (1, BASE_TS + 1_000, "taker", 20.0, 5_000),
+        ]
+    )
+    kept = anticipate.sample_buckets(
+        same_second, _prices(stop=20_000, step=100), negatives_per_positive=0
+    )
+    assert kept.filter(pl.col("label") == 1).height == 2
+    assert anticipate.positive_counts(same_second) == {
+        "taker_fills": 2,
+        "matched_positives": 2,
+        "dropped_by_matching": 0,
+    }
+
+
+def test_matched_classes_share_the_60s_window() -> None:
+    fills = _fills(
+        [
+            (1, BASE_TS + 1_000, "taker", 10.0, 5_000),
+            (1, BASE_TS + 1_030, "taker", 11.0, 5_000),  # burst: dropped
+            (1, BASE_TS + 5_000, "taker", 12.0, 5_000),  # isolated
+            (1, BASE_TS + 5_050, "maker", 13.0, 5_000),
+            (1, BASE_TS + 9_000, "taker", 14.0, 5_000),  # 3,950 s after a fill
+            (1, BASE_TS + 12_000, "maker", 15.0, 5_000),
+            (1, BASE_TS + 12_030, "taker", 16.0, 5_000),  # 30 s after a maker: dropped
+        ]
+    )
+    dataset = anticipate.sample_buckets(
+        fills, _prices(stop=20_000, step=1), seed=20261209
+    )
+
+    positives = dataset.filter(pl.col("label") == 1)
+    assert positives["timestamp"].to_list() == [
+        BASE_TS + 1_000,
+        BASE_TS + 5_000,
+        BASE_TS + 9_000,
+    ]
+    assert anticipate.positive_counts(fills) == {
+        "taker_fills": 5,
+        "matched_positives": 3,
+        "dropped_by_matching": 2,
+    }
+
+    fills_60s = positives["fills_60s"].drop_nulls()
+    trail_flow_60s = positives["trail_flow_60s"].drop_nulls()
+    secs = positives["secs_since_cohort_fill"].drop_nulls()
+    assert (fills_60s == 0).all()
+    assert (trail_flow_60s == 0).all()
+    assert (secs >= 55).all()
+
+
 # ---------------------------------------------------------------------------
 # Logistic
 # ---------------------------------------------------------------------------
@@ -372,7 +461,7 @@ def test_runner_missing_panel_exits_two(tmp_path: Path, script, capsys) -> None:
 def test_runner_artifact_is_byte_deterministic(tmp_path: Path, script) -> None:
     panel_path, membership_path, events_path = _write_inputs(tmp_path)
     preregistration = Path(config.ROOT) / "docs" / (
-        "COPY_TRADE_ANTICIPATION_PREREGISTRATION_2026-12-09.md"
+        "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V2_2026-12-10.md"
     )
     kwargs = {
         "panel_path": panel_path,
@@ -402,7 +491,9 @@ def test_runner_artifact_is_byte_deterministic(tmp_path: Path, script) -> None:
     assert note_a.read_bytes() == note_b.read_bytes()
 
     artifact = json.loads(out_a.read_text(encoding="utf-8"))
-    assert artifact["schema"] == "copy_trade_anticipation_v1"
+    assert artifact["schema"] == "copy_trade_anticipation_v2"
+    counts = artifact["dataset"]
+    assert counts["taker_fills"] == counts["matched_positives"] + counts["dropped_by_matching"]
     assert artifact["verdict"] in {"predictable", "not_predictable"}
     assert artifact["dataset"]["features"] == list(anticipate.FEATURES)
     assert artifact["preregistration"]["sha256"]

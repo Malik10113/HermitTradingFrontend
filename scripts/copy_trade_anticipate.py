@@ -42,10 +42,10 @@ DEFAULT_EVENTS = Path(config.FACTORS_DIR) / "trader_tape_events.parquet"
 DEFAULT_OUT = Path(config.FACTORS_DIR) / "copy_trade_anticipation.json"
 DEFAULT_NOTE = Path(config.FACTORS_DIR) / "copy_trade_anticipation_note.md"
 PREREGISTRATION = (
-    ROOT / "docs" / "COPY_TRADE_ANTICIPATION_PREREGISTRATION_2026-12-09.md"
+    ROOT / "docs" / "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V2_2026-12-10.md"
 )
 
-SCHEMA = "copy_trade_anticipation_v1"
+SCHEMA = "copy_trade_anticipation_v2"
 LABEL = "copy_trade_anticipation"
 
 PANEL_COLUMNS: tuple[str, ...] = (
@@ -189,6 +189,7 @@ def build_artifact(
 
     positives = int(dataset.filter(pl.col("label") == 1).height)
     negatives = int(dataset.filter(pl.col("label") == 0).height)
+    counts = anticipate.positive_counts(cohort)
 
     limitations = [
         "Case-control 1:4 sampling is not the population base rate: the "
@@ -211,6 +212,9 @@ def build_artifact(
         "Negatives are uniform buckets over each token's observed print span; "
         "a bucket within 60 s of any cohort fill, or inside its own 5 s "
         "prediction window, is dropped rather than replaced.",
+        "Positives are cohort taker fills with no other cohort fill on the "
+        "token in the preceding 60 s, matching the negatives' exclusion "
+        "(pre-registration v2); fills inside a burst are out of scope.",
         "Phase and time-to-kickoff come from the observed ESPN lifecycle "
         "schedule only; a missing kickoff row yields phase unknown, never a "
         "nominal duration.",
@@ -231,6 +235,7 @@ def build_artifact(
         "dataset": {
             "positives": positives,
             "negatives": negatives,
+            **counts,
             "features": list(anticipate.FEATURES),
         },
         "summary": summary,
@@ -283,6 +288,9 @@ def render_note(artifact: dict[str, Any]) -> str:
         "",
         f"- positives {dataset['positives']:,}; negatives "
         f"{dataset['negatives']:,}",
+        f"- taker fills before matching {dataset['taker_fills']:,}; matched "
+        f"positives {dataset['matched_positives']:,}; dropped by the 60 s "
+        f"matching rule {dataset['dropped_by_matching']:,}",
         f"- features: {', '.join('`' + name + '`' for name in dataset['features'])}",
         "",
         "## Monthly walk-forward",

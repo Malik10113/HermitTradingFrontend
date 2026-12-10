@@ -603,6 +603,29 @@ def test_duplicate_conversion_rows_book_one_leg_set() -> None:
     assert summary["duplicate_conversion_rows"] == 1
 
 
+def test_replay_burn_is_debited_before_a_second_conversion() -> None:
+    # Replay mode (holdings=None): the first conversion burns all 5 NO shares,
+    # so a second conversion of the same NO token must not be attributed.
+    activity = normalise_activity(
+        [
+            activity_row(token_id=NO_A, size=5.0, timestamp=100),
+            conversion_row(size=5.0, timestamp=200, transaction_hash="0xconv1"),
+            conversion_row(size=5.0, timestamp=300, transaction_hash="0xconv2"),
+        ]
+    )
+    legs = conversion_legs(activity, build_event_map(markets_frame()))
+
+    attributed = legs.filter(pl.col("status") == "attributed")
+    assert set(attributed["transaction_hash"].to_list()) == {"0xconv1"}
+    assert attributed.height == 3
+
+    unattributed = legs.filter(pl.col("status") == "unattributed")
+    assert unattributed.height == 1
+    row = unattributed.row(0, named=True)
+    assert row["transaction_hash"] == "0xconv2"
+    assert row["reason"] == "no_no_balance"
+
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------

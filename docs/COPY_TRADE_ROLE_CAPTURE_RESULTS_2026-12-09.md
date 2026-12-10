@@ -1,5 +1,9 @@
 # Copy-trade — role split, event panel and capture curve (2026-12-09)
 
+> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
+> changed: A19 (Cohort A was tagged by the fill month, not the pre-registered decision window). The figures below may move and have not been re-measured; see
+> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+
 > Descriptive execution measurements, pre-registered before running. **Not a profitability,
 > significance, effectiveness or tradeability claim.** No order was placed, no venue credential was
 > used and no fund moved.

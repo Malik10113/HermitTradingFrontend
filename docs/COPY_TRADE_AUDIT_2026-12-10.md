@@ -115,7 +115,35 @@ Recommended-order items 1–4 are closed in code, each with a regression test:
 | A12 | `3f86663` | `--tape` refuses an activity file that already holds TRADE rows. |
 | B1, B2 | `588f061` | Injected sleep forwarded to every `_request`; fetch tests 190.6 s → 5.5 s. `slow` marker registered; no data/tooling/indicator test reaches 5 s, so none is marked. |
 
-A8, A10, A11, A13–A24, B3–B8 and C1–C10 remain open.
+A8, A10, A11, A13–A24, B3–B8 and C1–C10 remained open after the first batch.
+
+### Batch 2 (2026-12-10, `/parallel` run `1210-1905`)
+
+The remaining A items are closed in code, each with a regression test. User decisions are marked (U).
+
+| Item | Commit | Resolution |
+|---|---|---|
+| A8 | `a66e8c5`, `e8fbf21` | An unresolved position, or the unresolved remainder of a partial exit, returns its stake to cash at release; net stays 0. The remainder case surfaced in review. |
+| A10 | `ba84c6a`, `8dfb709`, `6172db1` | The sizing model trains only on trades settled before the test month. (U) `oos_r2` is scored against the training-target mean. |
+| A11 | `d4e3cd2`, `e1033b2` | Expanding selection counts only trades settled before the month starts. Rows without an `exit_ts` column are refused. The grid runner had dropped that column and now passes it (found in review). |
+| A13 | — | Not a defect: the capture pre-registration (`COPY_TRADE_CAPTURE_CURVE_PREREGISTRATION_2026-12-09.md:56`) defines `d = 0` as including same-second fills, and existing tests pin it. |
+| A14 | `4761cbc` | Wallet state is built from buys deduplicated on `FILL_IDENTITY`. |
+| A15 | `aa22726`, `21608f5` | (U) Entry walks never fill at or after `resolved_ts`, or at or after the window end (half-open). |
+| A16 | `58c79d0` | (U) Each fill records `execution_source`; the Book fallback rate is counted, not asserted (1.0 today: no book data). |
+| A17 | `1578459`, `d0a472d` | Anticipation refuses a missing role column; null costs stay out of flow sums. (U) Volatility trend: an unmeasurable chase is skipped and counted as `chase_unavailable`. |
+| A18 | `9f5bcf9` | Net markout = markout − fee over rows that carry both; `n_paired_net_markout_bp_<h>` added. |
+| A19 | `2572ac6`, `542d65d`, `c0cd1e4`, `a422174` | (U) `backend/data/copy_trade/cohort_windows.py`: Cohort A = `consistency_primary`, applied to fills inside each decision month's window, in all five runners. Wallet skill scores on full prior history and evaluates only Cohort A fills. Runner tests fail under an all-months-union mutant. |
+| A20 | `7136f25` | Sizing SL/TP averages weighted by closed trades. |
+| A21 | `bfe2f0d` | Not active (ex-post diagnostic only); docstring guard. |
+| A22 | `7e57895` | Only explicit BUY/SELL trade sides move on-chain balances; others are counted as `unclassified_trade_rows`. |
+| A23 | `555163c` | (U) A sell without a `token_id` never times a lot. Real sells always carry `token_id`, so no real output moves. |
+| A24 | — | Not a defect: the fee pre-registration (§4) routes a missing league to the all-sports column. |
+
+**Not re-measured.** Results docs whose code paths changed carry a "not re-run" banner: entry
+filter (+ grid), sizing model, sizing SL/TP, stop policy v1/v2, exit policy, volatility trend, role
+capture, feasibility, price band, portfolio, risk sizer (both), entry attribution, performance.
+
+B3–B8 and C1–C10 remain open.
 
 Measured impact: `docs/COPY_TRADE_AUDIT_RERUN_2026-12-10.md`. A7 moves stop policy v1/v2, exit
 policy and sizing SL/TP materially. A6 alone moves nothing in those reports. Feasibility and price

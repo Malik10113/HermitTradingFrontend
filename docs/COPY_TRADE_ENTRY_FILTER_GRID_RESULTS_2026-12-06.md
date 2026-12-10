@@ -1,5 +1,9 @@
 # Copy-trade entry-filter grid-wide multiplicity and holdout results (2026-12-06)
 
+> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
+> changed: A11 (expanding selection read trades still open at month start), A8/A15 upstream. The figures below may move and have not been re-measured; see
+> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+
 Follow-up to the Stage 3 entry-filter study. Historical simulation output only:
 this document reports what the registered correction and replication measured,
 makes no claim of gain and is not a recommendation. No order was placed, no

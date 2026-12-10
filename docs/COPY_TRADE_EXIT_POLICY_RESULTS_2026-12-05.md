@@ -1,5 +1,9 @@
 # Copy-trade exit-policy comparison — Stage 4 results (2026-12-05)
 
+> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
+> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
+> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+
 > **Superseded numbers (2026-12-10).** The figures below were produced before audit fix A7
 > (partial-exit remainders held a position slot until the evaluation-window end). A before/after
 > re-run moves them materially; see `docs/COPY_TRADE_AUDIT_RERUN_2026-12-10.md`. The text below is

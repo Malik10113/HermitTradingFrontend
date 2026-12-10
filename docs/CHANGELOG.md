@@ -34,7 +34,9 @@ measured. Keep entries short enough to scan; link the commit or PR.
   event, leaving an empty primary table; fixed in `0c932cd`. A clean-context review then found the
   v1 text under-specified (own-fill carve-out, estimand, Cohort B, zero evidence, per-table
   exclusions, cluster unit), so v2 was frozen in `afa5c7d` before any corrected number was quoted;
-  v1 is kept unchanged and its artifact under `var/` is superseded. `--domain data --fast` green.
+  a second review found three prose inconsistencies, corrected in v3 (`9c65afd`) with no change to
+  the semantics or the numbers. v1/v2 remain on disk and their artifacts under `var/` are
+  superseded. `--domain data --fast` green.
 
 ## 2026-12-09  Fee re-score identity guard (F1G-001)
 
@@ -42,15 +44,15 @@ measured. Keep entries short enough to scan; link the commit or PR.
   exports `trades_identity_mismatch_count`, `trades_identity_max_abs_delta_usd`,
   `trades_identity_tolerance_usd` and `trades_stored_slippage_mismatch_count`, failing closed on a
   membership split or arithmetic mismatch while tolerating the documented stored-slippage class;
-  artifact `schema_version` 2 → 3.
+  artifact `schema_version` 2 → 4.
 - **Why:** the recovered F1G-001 latent major: `gross`/`slippage`/`net_excl` are summed on the
   `price_valid` set while `fees`/`net` are summed on the money-complete subset, so the documented
   identity was a property of the frozen tape, not of the code.
-- **Measured:** the fee re-score was rerun on the real inputs; it writes schema 3 with zero
-  identity mismatches and zero stored-slippage mismatches in all four regimes, max delta
-  9.1e-13. A synthetic membership split now raises before any artifact write.
+- **Measured:** the fee re-score was rerun on the real inputs; it writes schema 4 with zero
+  identity mismatches, zero stored-slippage mismatches and a 9.1e-13 maximum residual in all four
+  regimes. A synthetic membership split now raises before any artifact write.
 - **Notes:** the guard intentionally refuses a run that would publish a broken net; the fee
-  pre-registration text is corrected to the shipped schema 3 and field list.
+  pre-registration text is corrected to the shipped schema 4 and field list.
 
 ## 2026-12-09  Fee regimes, clean-wallet and duplicate audit
 

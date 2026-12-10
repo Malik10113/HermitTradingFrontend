@@ -581,7 +581,12 @@ def build_panel(
     if cohort.height == 0:
         return _empty_panel()
 
-    state = wallet_state_frame(buys)
+    # Wallet state is built from the same fill identities as the cohort, so a
+    # repeated source row cannot inflate flow_*/fills_* for later fills.
+    deduped_buys = model.add_token_ids(buys, condition_ids=conditions).unique(
+        subset=list(FILL_IDENTITY), keep="first", maintain_order=True
+    )
+    state = wallet_state_frame(deduped_buys)
     marks = forward_marks(prints, cohort)
     walks = stateless_walk(prints, cohort)
 

@@ -374,6 +374,63 @@ def test_wallet_sold_before_entry_skips_and_is_counted(script, frozen):
     assert summary["kinds"]["sold_after_entry"] == 1
 
 
+def _chase_inputs(script, frozen, events, signals):
+    spec, _digest = frozen
+    cohort = _cohort(script, events, signals)
+    prepared = _behavior_frame(_prepare(events, signals)[3])
+    features, _stats = script.build_features(cohort, actual_end={}, spec=spec)
+    behavior = script.build_behavior_index(
+        prepared,
+        {str(row["condition_id"]): int(row["condition_code"])
+         for row in cohort.signals.select("condition_id", "condition_code").unique().iter_rows(named=True)},
+        wallets=[WALLET],
+    )
+    return spec, cohort, features, behavior
+
+
+def test_empty_chase_window_is_a_counted_skip_not_chase_zero(script, frozen):
+    # Prints at 700 and 900 set sigma; the only later print (1_500) lies
+    # outside the signal's (1_000, 1_010] delay window, so the chase is
+    # unmeasurable.
+    events = [
+        _print(ts=700, price=0.48),
+        _print(ts=900, price=0.50),
+        _print(ts=1_500, price=0.52),
+    ]
+    signals = [_signal(ts=1_000, price=0.50, resolved_ts=3_000)]
+    spec, cohort, features, behavior = _chase_inputs(script, frozen, events, signals)
+    assert features[0]["sigma_price"] > 0.0
+
+    levels, summary = script.levels_for_delay(cohort, features, behavior, 10, spec=spec)
+
+    for name in ("chase", "full"):
+        assert levels[name][0].skip_reason == "chase_unavailable"
+        assert levels[name][0].chase_z is None
+        assert summary["gate_counts"][name]["chase_unavailable"] == 1
+    # The wallet-only gate set applies no chase gate and is unaffected.
+    assert levels["wallet"][0].skip_reason is None
+    assert levels["wallet"][0].chase_z is None
+    assert "chase_unavailable" not in summary["gate_counts"]["wallet"]
+
+
+def test_non_positive_sigma_makes_the_chase_unavailable(script, frozen):
+    events = [
+        _print(ts=700, price=0.48),
+        _print(ts=900, price=0.50),
+        _print(ts=1_001, price=0.52),
+    ]
+    signals = [_signal(ts=1_000, price=0.50, resolved_ts=3_000)]
+    spec, cohort, features, behavior = _chase_inputs(script, frozen, events, signals)
+    flat = [dict(feature, sigma_price=0.0) for feature in features]
+
+    levels, summary = script.levels_for_delay(cohort, flat, behavior, 10, spec=spec)
+
+    assert levels["chase"][0].skip_reason == "chase_unavailable"
+    assert levels["full"][0].skip_reason == "chase_unavailable"
+    assert levels["chase"][0].chase_z is None
+    assert levels["wallet"][0].skip_reason is None
+
+
 def test_wallet_buy_inside_delay_is_not_a_sell(script, frozen):
     spec, _digest = frozen
     events = [

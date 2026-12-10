@@ -87,6 +87,12 @@ GATE_SETS: dict[str, frozenset[str]] = {
     "full": frozenset({"chase", "trend", "vol_regime", "invalid_levels"}),
 }
 
+#: Gate sets that apply the chase gate.  A signal whose chase cannot be
+#: measured is skipped in these sets, counted as ``chase_unavailable``.
+CHASE_GATED_SETS: frozenset[str] = frozenset(
+    name for name, allowed in GATE_SETS.items() if "chase" in allowed
+)
+
 #: One row per (ablation, fill model, position policy).  ``None`` means the
 #: fixed-grid path (``adaptive=None``).
 CONFIG_PLAN: tuple[tuple[str, str | None, str, str], ...] = (
@@ -557,9 +563,13 @@ def levels_for_delay(
             since_ts=signal_ts + 1,
             until_ts=decision_ts + 1,
         )
-        p_now = float(prices[-1]) if len(prices) else price
         sigma = float(feature["sigma_price"])
-        chase_z = (p_now - price) / sigma if sigma > 0.0 else 0.0
+        # The chase is measurable only with a print in (signal_ts, decision_ts]
+        # and a positive sigma.  Otherwise chase_z is None, never 0.
+        chase_measurable = len(prices) > 0 and sigma > 0.0
+        chase_z: float | None = (
+            (float(prices[-1]) - price) / sigma if chase_measurable else None
+        )
         behavior = wallet_behavior.classify_wallet_behavior(
             # The classifier distinguishes an exit from a complement buy, so it
             # must see the wallet's complement-token buys too. Same-token buys
@@ -587,13 +597,17 @@ def levels_for_delay(
             entry_price=price,
             estimate=_estimate(feature),
             trend_z=float(feature["trend_z"]),
-            chase_z=chase_z,
+            # NaN is a placeholder only when unmeasurable: it never exceeds the
+            # chase threshold, and the chase gate is handled explicitly below.
+            chase_z=math.nan if chase_z is None else chase_z,
             spec=adaptive_spec(spec, vol_threshold=feature["vol_threshold"]),
         )
         for name, allowed in GATE_SETS.items():
             skip_reason: str | None = None
             if behavior.kind == "sold_before_entry":
                 skip_reason = "wallet_sold_before_entry"
+            elif name in CHASE_GATED_SETS and not chase_measurable:
+                skip_reason = "chase_unavailable"
             elif computed.skip_reason in allowed:
                 skip_reason = computed.skip_reason
             levels[name].append(
@@ -603,7 +617,7 @@ def levels_for_delay(
                     skip_reason=skip_reason,
                     sigma_price=computed.sigma_price,
                     trend_z=computed.trend_z,
-                    chase_z=computed.chase_z,
+                    chase_z=chase_z,
                 )
             )
             if skip_reason is not None:

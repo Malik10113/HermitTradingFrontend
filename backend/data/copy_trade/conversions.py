@@ -429,6 +429,32 @@ def _resolve(
         ["wallet", "timestamp", "type", "transaction_hash", "token_id"],
         nulls_last=True,
     )
+    # Only a wallet that holds a CONVERSION row can produce a resolution, so the
+    # other wallets are never materialised.  Each kept row carries just the
+    # columns read below.
+    wallet_key = pl.col("wallet").cast(pl.Utf8).fill_null("None")
+    conversion_wallets = (
+        ordered.filter(pl.col("type") == "CONVERSION")
+        .select(wallet_key.alias("__wallet"))
+        .get_column("__wallet")
+        .unique()
+        .to_list()
+    )
+    ordered = ordered.filter(wallet_key.is_in(conversion_wallets)).select(
+        [
+            "__position",
+            "wallet",
+            "timestamp",
+            "type",
+            "transaction_hash",
+            "token_id",
+            "side",
+            "size",
+            "usdc_size",
+            "event_slug",
+            "condition_id",
+        ]
+    )
     rows_by_wallet: dict[str, list[dict[str, Any]]] = {}
     for row in ordered.iter_rows(named=True):
         rows_by_wallet.setdefault(str(row["wallet"]), []).append(row)
@@ -802,31 +828,60 @@ def _expand_frame(
     preserved, so ``onchain.replay_balances`` consumes the result directly.
     """
 
-    by_row = {resolution.row_index: resolution for resolution in resolutions}
-    records: list[dict[str, Any]] = []
-    for position, row in enumerate(activity.iter_rows(named=True)):
-        if position in dropped_positions:
-            continue
-        resolution = by_row.get(position)
-        if resolution is None or resolution.status != _ATTRIBUTED:
-            records.append(dict(row))
-            continue
-        for leg in resolution.legs:
-            record = dict(row)
-            record["type"] = "TRADE"
-            record["condition_id"] = leg.condition_id
-            record["token_id"] = leg.token_id
-            record["side"] = leg.side
-            record["size"] = resolution.shares
-            record["price"] = None
-            record["outcome_index"] = None
-            records.append(record)
+    schema = dict(activity.schema)
+    columns = list(activity.columns)
+    indexed = activity.with_row_index("__pos")
+    attributed = [r for r in resolutions if r.status == _ATTRIBUTED]
 
-    if records:
-        return pl.DataFrame(
-            records, schema_overrides=dict(activity.schema)
-        ).select(list(activity.columns))
-    return pl.DataFrame(schema=dict(activity.schema))
+    kept = indexed
+    if dropped_positions:
+        kept = kept.filter(~pl.col("__pos").is_in(sorted(dropped_positions)))
+    if attributed:
+        kept = kept.filter(
+            ~pl.col("__pos").is_in(sorted(r.row_index for r in attributed))
+        )
+    base = kept.select(["__pos", *columns]).with_columns(
+        __sub=pl.lit(0, dtype=pl.Int64)
+    )
+    if not attributed:
+        return base.select(columns)
+
+    leg_records = [
+        {
+            "__pos": resolution.row_index,
+            "__sub": sub,
+            "leg_condition_id": leg.condition_id,
+            "leg_token_id": leg.token_id,
+            "leg_side": leg.side,
+            "leg_size": resolution.shares,
+        }
+        for resolution in attributed
+        for sub, leg in enumerate(resolution.legs)
+    ]
+    leg_schema = {
+        "__pos": pl.UInt32,
+        "__sub": pl.Int64,
+        "leg_condition_id": pl.Utf8,
+        "leg_token_id": pl.Utf8,
+        "leg_side": pl.Utf8,
+        "leg_size": pl.Float64,
+    }
+    leg_frame = pl.DataFrame(leg_records, schema=leg_schema)
+    legs = (
+        leg_frame.join(indexed.select(["__pos", *columns]), on="__pos", how="inner")
+        .with_columns(
+            type=pl.lit("TRADE").cast(schema["type"]),
+            condition_id=pl.col("leg_condition_id").cast(schema["condition_id"]),
+            token_id=pl.col("leg_token_id").cast(schema["token_id"]),
+            side=pl.col("leg_side").cast(schema["side"]),
+            size=pl.col("leg_size").cast(schema["size"]),
+            price=pl.lit(None).cast(schema["price"]),
+            outcome_index=pl.lit(None).cast(schema["outcome_index"]),
+        )
+        .select(["__pos", "__sub", *columns])
+    )
+    combined = pl.concat([base.select(["__pos", "__sub", *columns]), legs], how="vertical")
+    return combined.sort(["__pos", "__sub"]).select(columns)
 
 
 def conversion_plan(

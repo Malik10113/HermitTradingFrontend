@@ -6,15 +6,13 @@ is loaded the same way the other data tests load their runner.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-from pathlib import Path
 from typing import Any
 
 import polars as pl
 import pytest
 
-from backend import config
+from tests.data._helpers import load_script as _load_script
 
 WALLET = "0x" + "11" * 20
 TOKEN = 101
@@ -24,20 +22,9 @@ DECISION = 1_030
 WINDOW_END = 4_600
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_wallet_behavior_diagnostic.py"
-    spec = importlib.util.spec_from_file_location(
-        "htf_wallet_behavior_diagnostic", path
-    )
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_wallet_behavior_diagnostic")
 
 
 def _frame(rows: list[tuple[str, int, int, float]]) -> pl.DataFrame:

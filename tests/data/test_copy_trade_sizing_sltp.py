@@ -7,24 +7,22 @@ contracts, so a change to a leaf that breaks the wiring fails here.
 
 from __future__ import annotations
 
-import importlib.util
 import copy
 import json
 import math
 import re
-from pathlib import Path
 from typing import Any
 
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade import model, sltp
 from backend.data.copy_trade.sltp_contracts import (
     PROFILES,
     ExitSpec,
     SizingSpec,
 )
+from tests.data._helpers import load_script as _load_script
 
 HASH_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 WALLET = "0x" + "11" * 20
@@ -61,18 +59,9 @@ SIGNAL_SCHEMA = {
 }
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_sizing_sltp.py"
-    spec = importlib.util.spec_from_file_location("htf_copy_trade_sizing_sltp", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_sizing_sltp")
 
 
 def _print(

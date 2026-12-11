@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
 from backend.data.copy_trade import adaptive, model, sltp, volatility, wallet_behavior
+from backend.data.copy_trade.research.fmt import pct_feasibility as _pct
 from backend.data.copy_trade.sltp_contracts import (
     PROFILES,
     SIZING_MODES,
@@ -976,12 +977,6 @@ def _money(value: Any) -> str:
     if value is None:
         return "n/a"
     return f"{float(value):,.2f}"
-
-
-def _pct(value: Any) -> str:
-    if value is None:
-        return "n/a"
-    return f"{100.0 * float(value):.2f}%"
 
 
 def _exit_mix(totals: Mapping[str, Any]) -> str:

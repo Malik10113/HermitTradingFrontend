@@ -27,7 +27,7 @@ Audit context: docs/COPY_TRADE_AUDIT_2026-12-10.md (fix status, batch 2).
 - §"Cohort B": "`risk_first_sell_stop_500` +4,837.92 vs fixed +1,523.28 … but its drawdown is 881.42 vs 691.94" → net +4,937.78 vs +5,540.07, so the risk arm is now below the fixed arm. Drawdown is now 5,405.56 (risk) vs 1,944.77 (fixed); the earlier 881.42 vs 691.94 is superseded (artifact `cohorts/B/delays[1]/policies`, `max_drawdown_usd`).
 - §"What v2 adds": "Common entries: A 8,904 at 10 s and 8,881 at 30 s; B 1,258 and 1,284." → A 9,124 at 10 s and 9,114 at 30 s; B 1,591 and 1,587.
 
-Not re-measured in this pass: the 10 s rows (except common-entry counts), average position and realised-risk figures, Cohort B drawdowns and the rest of the metric set, and the monthly path.
+Not re-measured in this pass: the 10 s rows (except common-entry counts), average position and realised-risk figures, Cohort B drawdowns other than the 5 % first_sell pair above, and the rest of the metric set, and the monthly path.
 
 Partial exits with unknown settlement: 0 (0.00 USD)
 

@@ -469,3 +469,113 @@ def test_runner_tags_cohort_a_only_inside_the_decision_window(
     assert set(timestamps) == {JUN_20}
     assert MAY_20 not in timestamps and OCT_02 not in timestamps
     assert OTHER_VARIANT_WALLET not in cohort_a.get_column("wallet").to_list()
+
+
+# ---------------------------------------------------------------------------
+# Output pin for ratio_table / choose_delay (performance refactors must keep
+# these bytes-for-bytes identical: values, dtypes, row order, column order).
+# ---------------------------------------------------------------------------
+
+PIN_WALLETS: tuple[tuple[str, str], ...] = (
+    (WALLET_A, "A"),
+    (WALLET_B, "B"),
+    ("0x" + "cc" * 20, "A"),
+    ("0x" + "dd" * 20, "B"),
+    ("0x" + "ee" * 20, "B"),
+)
+PIN_LEAGUES: tuple[str, ...] = ("epl", "football", "sii")
+PIN_ROWS: int = 1_500
+PIN_TABLE_DIGEST: str = "2536793ba2015af81b41ca1f325a88a1e3fc5fcbbad520f3d6edfd41a19c1940"
+PIN_MAKER_DIGEST: str = "048a4265c26c1596dd8a0d5ef69ac8266e873094e5a660ccfe42e672799dfe66"
+PIN_CHOICE_DIGEST: str = "ec973dda09e9526fd1f2fc3b00ea390a2d2f308ea52119c650a7c512590d1e8c"
+
+
+def _pin_panel() -> pl.DataFrame:
+    """Seeded, deliberately awkward panel: ties, nulls, boundaries, empty groups."""
+
+    rng = np.random.default_rng(20261211)
+    rows: list[dict[str, object]] = []
+    for index in range(PIN_ROWS):
+        wallet, cohort = PIN_WALLETS[int(rng.integers(0, len(PIN_WALLETS)))]
+        # Maker rows only for the last two wallets, so the maker table has
+        # cohort/role groups that are empty for the taker table and vice versa.
+        role = "maker" if wallet in (PIN_WALLETS[3][0], PIN_WALLETS[4][0]) and index % 2 else "taker"
+        if rng.random() < 0.3:
+            # Coarse timestamps: many rows share every sort key, with different values.
+            timestamp = BASE_TS + 300 * int(rng.integers(-8, 24))
+        else:
+            timestamp = BASE_TS + int(rng.integers(-2 * 86_400, 2 * 86_400))
+        league = PIN_LEAGUES[int(rng.integers(0, len(PIN_LEAGUES)))]
+        if rng.random() < 0.04:
+            exec_price = None
+        else:
+            exec_price = float(
+                rng.choice([0.0, 0.05, 0.2, 0.5, 0.8, 0.85, 0.95, float(round(rng.random(), 4))])
+            )
+        base = float(round(rng.uniform(0.05, 0.95), 4))
+        if rng.random() < 0.05:
+            base = 0.0
+        row: dict[str, object] = {
+            "wallet": wallet,
+            "cohort": cohort,
+            "role": role,
+            "timestamp": timestamp,
+            "exec_price": exec_price,
+            "league": league,
+            "vwap_0s": None if rng.random() < 0.03 else base,
+        }
+        for delay in capture.DELAYS:
+            if delay == 0:
+                continue
+            draw = rng.random()
+            if draw < 0.04:
+                value: float | None = None
+            elif draw < 0.07:
+                value = 0.0
+            else:
+                value = float(round(base + rng.normal(0.0, 0.03), 4))
+            row[f"vwap_{delay}s"] = value
+        for horizon in capture.HORIZONS:
+            draw = rng.random()
+            if draw < 0.04:
+                value = None
+            elif draw < 0.06:
+                value = -0.01
+            else:
+                value = float(round(base + rng.normal(0.01, 0.05), 4))
+            row[f"mark_{horizon}s"] = value
+        rows.append(row)
+    # Exact duplicates of a few rows: ties in every column, identical values.
+    rows.extend(dict(rows[k]) for k in (0, 7, 42, 99))
+    return pl.DataFrame(rows, infer_schema_length=None)
+
+
+def _pin_digest(payload: object) -> str:
+    import hashlib
+
+    if isinstance(payload, pl.DataFrame):
+        text = str(payload.schema) + "\n" + payload.write_csv()
+    else:
+        text = repr(payload)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def test_ratio_table_outputs_are_pinned_before_optimising():
+    panel = _pin_panel()
+    table = capture.ratio_table(panel)
+    maker = capture.ratio_table(panel, role="maker")
+
+    assert table.columns == list(capture.CELL_SCHEMA)
+    assert table.schema == pl.Schema(capture.CELL_SCHEMA)
+    assert maker.schema == pl.Schema(capture.CELL_SCHEMA)
+    assert _pin_digest(table) == PIN_TABLE_DIGEST
+    assert _pin_digest(maker) == PIN_MAKER_DIGEST
+
+
+def test_choose_delay_outputs_are_pinned_before_optimising():
+    panel = _pin_panel()
+    taker = capture.ratio_table(panel, role="taker")
+    choices = {
+        cohort: capture.choose_delay(taker, cohort=cohort) for cohort in ("A", "B")
+    }
+    assert _pin_digest(choices) == PIN_CHOICE_DIGEST

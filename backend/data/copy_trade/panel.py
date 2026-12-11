@@ -254,7 +254,12 @@ def forward_marks(
 
     required_rows = ("token_id", "timestamp", "exec_price")
     _require(rows, required_rows, what="mark row frame")
-    arrays = _PrintArrays(prints)
+    return _forward_marks_arrays(_PrintArrays(prints), rows, horizons)
+
+
+def _forward_marks_arrays(
+    arrays: _PrintArrays, rows: pl.DataFrame, horizons: Sequence[int]
+) -> pl.DataFrame:
     count = rows.height
     timestamps = rows["timestamp"].to_numpy().astype(np.int64)
     exec_price = rows["exec_price"].to_numpy().astype(np.float64)
@@ -333,7 +338,15 @@ def stateless_walk(
 
     required_rows = ("token_id", "timestamp", "cost_usd")
     _require(rows, required_rows, what="walk row frame")
-    arrays = _PrintArrays(prints)
+    return _stateless_walk_arrays(_PrintArrays(prints), rows, delays, max_prints)
+
+
+def _stateless_walk_arrays(
+    arrays: _PrintArrays,
+    rows: pl.DataFrame,
+    delays: Sequence[int],
+    max_prints: int,
+) -> pl.DataFrame:
     count = rows.height
     timestamps = rows["timestamp"].to_numpy().astype(np.int64)
     targets = rows["cost_usd"].to_numpy().astype(np.float64)
@@ -594,13 +607,21 @@ def build_panel(
     # Wallet state is built from the same fill identities as the cohort, so a
     # repeated source row cannot inflate flow_*/fills_* for later fills.  The
     # same unmapped-condition rule applies to every BUY row that feeds state.
-    deduped_buys = _require_mapped(model.add_token_ids(buys, condition_ids=conditions))
-    deduped_buys = deduped_buys.unique(
+    # State is per wallet, so only cohort wallets are kept; their rows are the
+    # same rows the all-wallet frame would hand to them.
+    state_source = _require_mapped(model.add_token_ids(buys, condition_ids=conditions))
+    state_source = state_source.filter(
+        pl.col("wallet").str.to_lowercase().is_in(sorted(wallet_set))
+    )
+    deduped_buys = state_source.unique(
         subset=list(FILL_IDENTITY), keep="first", maintain_order=True
     )
     state = wallet_state_frame(deduped_buys)
-    marks = forward_marks(prints, cohort)
-    walks = stateless_walk(prints, cohort)
+
+    # The print tape is sorted once and shared by both walks.
+    arrays = _PrintArrays(prints)
+    marks = _forward_marks_arrays(arrays, cohort, MARK_HORIZONS)
+    walks = _stateless_walk_arrays(arrays, cohort, WALK_DELAYS, WALK_MAX_PRINTS)
 
     panel = (
         pl.concat([cohort, marks, walks], how="horizontal")

@@ -9,6 +9,9 @@ Synthetic in-memory fixtures only: no ``var/``, no network.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import random
 from datetime import datetime
 from typing import Any
 
@@ -336,3 +339,176 @@ def test_simulated_entry_one_second_past_the_search_window_is_missed() -> None:
     counters = trades.pop()["__counters__"]
     assert trades == []
     assert counters["missed"] == 1
+
+
+# ---------------------------------------------------------------------------
+# C9 — output pin for the functions whose implementation is optimised.
+#
+# Both snapshots are seeded and fixture-only.  Each is canonicalised to JSON
+# (exact float repr, int/float/None/NaN distinguished, list order kept) and
+# hashed.  The hash was generated from the pre-optimisation code, so any
+# change to a value, dtype, row order or column order breaks the pin.
+# ---------------------------------------------------------------------------
+
+PIN_WALLETS = ["0x" + f"{byte:02x}" * 20 for byte in (0x31, 0x32, 0x33, 0x34, 0x35)]
+PIN_SELL_INDEX_DIGEST = "b8f38b88ccc4fbe30255eafd3a124187dd1cec3afc6a4edba8620fa794976d5d"
+PIN_APPLY_PROFILE_DIGEST = "29cccbe3ad1465142d3d7b3eac86f268dbacea2a7a18c62aa4fa7ad8d16f76b7"
+
+
+def _pin_sells() -> pl.DataFrame:
+    rng = random.Random(20261211)
+    rows: list[tuple[Any, ...]] = []
+    prices = [0.2, 0.5, 0.5, 0.75, 0.0, None, float("nan"), 0.999]
+    costs = [100.0, 250.0, 0.0, None, 1_000.0, 37.5]
+    for _ in range(1_500):
+        wallet = rng.choice(PIN_WALLETS[:4])  # the fifth wallet has no sells
+        token = rng.randint(1, 6)  # token 6 has no sells at all
+        timestamp = BASE + 60 * rng.randint(0, 40)  # dense, many ties
+        rows.append((wallet, token, timestamp, rng.choice(prices), rng.choice(costs)))
+    return pl.DataFrame(
+        rows,
+        schema={
+            "wallet": pl.String,
+            "token_id": pl.Int64,
+            "timestamp": pl.Int64,
+            "exec_price": pl.Float64,
+            "cost_usd": pl.Float64,
+        },
+        orient="row",
+    )
+
+
+def _pin_sell_index_snapshot() -> list[Any]:
+    index = model.SellIndex(_pin_sells())
+    snapshot: list[Any] = []
+    seen_sets: list[set[tuple[str, int]]] = [
+        set(),
+        {(PIN_WALLETS[0], 1), (PIN_WALLETS[1], 2), (PIN_WALLETS[2], 3)},
+        {(wallet, token) for wallet in PIN_WALLETS for token in range(1, 7)},
+    ]
+    for wallet in PIN_WALLETS:
+        for token in range(1, 8):
+            for after_ts in (BASE - 60, BASE, BASE + 300, BASE + 1_200):
+                for before_ts in (BASE + 600, BASE + 2_400, BASE + 10**6):
+                    first = index.first_after(
+                        wallet, token, after_ts=after_ts, before_ts=before_ts
+                    )
+                    between = index.sells_between(
+                        wallet, token, after_ts=after_ts, before_ts=before_ts
+                    )
+                    snapshot.append(
+                        [wallet, token, after_ts, before_ts, first, [list(item) for item in between]]
+                    )
+    for seen in seen_sets:
+        snapshot.append(["missed_close", index.missed_close_count(seen)])
+        snapshot.append(
+            ["missed_close_signals", index.missed_close_count(seen, {(PIN_WALLETS[0], 1), (PIN_WALLETS[3], 5)})]
+        )
+    return snapshot
+
+
+def _pin_trades() -> list[dict[str, Any]]:
+    rng = random.Random(20261212)
+    trades: list[dict[str, Any]] = []
+    raw_entries = [0.1, 0.25, 0.4999, 0.5, 0.75, 0.9, 0.9995]
+    shares_choices = [100.0, 1234.5678, 0.0001, 4000.0]
+    raw_exits = [0.0005, 0.3, 0.5, 0.9995]
+    for index in range(300):
+        kind = rng.choice(["sell", "settlement", "unresolved"])
+        shares = rng.choice(shares_choices)
+        raw_entry = rng.choice(raw_entries)
+        raw_exit = float("nan") if kind == "unresolved" else rng.choice(raw_exits)
+        trade: dict[str, Any] = {
+            "wallet": PIN_WALLETS[index % len(PIN_WALLETS)],
+            "condition_id": f"cond-{index % 7}",
+            "condition_code": index % 7,
+            "token_symbol": "YES",
+            "token_id": index % 11,
+            "decision_month": "all",
+            "signal_ts": BASE + index,
+            "signal_month": "2025-06",
+            "entry_ts": BASE + index + 1,
+            "raw_entry": raw_entry,
+            "shares": shares,
+            "entry_cost_usd": shares * raw_entry,
+            "exit_kind": kind,
+            "exit_ts": BASE + index + 2 + rng.randint(0, 500),
+            "raw_exit": raw_exit,
+            "shares_sold": shares,
+            "shares_settled": 0.0,
+            "shares_unresolved": 0.0,
+            "remainder_kind": None,
+            "settlement_price": None,
+            "partial_exit": False,
+            "capacity_capped": index % 5 == 0,
+            "walk_prints": 1 + index % 4,
+            "delay_move_bps": None if index % 6 == 0 else float(index % 9) - 4.0,
+            "_index": index,
+            "_proceeds": shares * raw_entry,
+            "_net": 0.0,
+        }
+        if kind == "sell" and rng.random() < 0.3:
+            settled = shares * rng.choice([0.25, 0.4, 0.5])
+            trade["shares_settled"] = settled
+            trade["shares_sold"] = shares - settled
+            trade["remainder_kind"] = "settlement"
+            trade["settlement_price"] = rng.choice([0.0, 1.0])
+            trade["partial_exit"] = True
+        trades.append(trade)
+    trades.append({"__counters__": {"filled": len(trades), "missed": 0}})
+    return trades
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=False, allow_nan=True, separators=(",", ":"))
+
+
+def _sell_index_digest() -> str:
+    return hashlib.sha256(_canonical(_pin_sell_index_snapshot()).encode()).hexdigest()
+
+
+def _apply_profile_digest() -> str:
+    trades = _pin_trades()
+    snapshot: list[Any] = []
+    for profile in model.PROFILES:
+        rows, total_slip, total_entry = model.apply_profile(trades, profile)
+        snapshot.append([profile, rows, total_slip, total_entry])
+        for trade in trades:
+            values = model.profile_values(trade, profile)
+            snapshot.append(None if values is None else list(values))
+    return hashlib.sha256(_canonical(snapshot).encode()).hexdigest()
+
+
+def test_sell_index_outputs_are_pinned() -> None:
+    assert _sell_index_digest() == PIN_SELL_INDEX_DIGEST
+
+
+def test_apply_profile_outputs_are_pinned() -> None:
+    assert _apply_profile_digest() == PIN_APPLY_PROFILE_DIGEST
+
+
+def test_sell_index_tied_timestamps_keep_price_then_notional_order() -> None:
+    # Same wallet, token and timestamp: the index order is price, then notional.
+    sells = pl.DataFrame(
+        [
+            (PIN_WALLETS[0], 1, BASE, 0.7, 10.0),
+            (PIN_WALLETS[0], 1, BASE, 0.4, 20.0),
+            (PIN_WALLETS[0], 1, BASE, 0.4, 5.0),
+        ],
+        schema={
+            "wallet": pl.String,
+            "token_id": pl.Int64,
+            "timestamp": pl.Int64,
+            "exec_price": pl.Float64,
+            "cost_usd": pl.Float64,
+        },
+        orient="row",
+    )
+    index = model.SellIndex(sells)
+    assert index.first_after(PIN_WALLETS[0], 1, after_ts=BASE - 1, before_ts=BASE + 1) == (
+        BASE,
+        0.4,
+    )
+    between = index.sells_between(PIN_WALLETS[0], 1, after_ts=BASE - 1, before_ts=BASE)
+    assert [(ts, price) for ts, price, _shares in between] == [(BASE, 0.4), (BASE, 0.4), (BASE, 0.7)]
+    assert between[0][2] == pytest.approx(5.0 / 0.4)

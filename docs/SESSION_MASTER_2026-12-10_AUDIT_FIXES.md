@@ -52,5 +52,8 @@ evaluation window. A6 alone moves nothing. First runs: anticipation v2 `predicta
 3. Anticipation: the frozen negative rule also drops buckets followed by a cohort fill within 60 s;
    a v3 registration could test the AUC without that exclusion.
 4. Capture: a v2 registration (exclude d = 0, choose on even months, report on odd).
+5. Results produced with `model.py` that had partial wallet-sell exits are affected: a partial exit
+   with known settlement now settles its remainder per leg (`exit_partial_settled`), where the
+   earlier code excluded the whole trade. These results have not been re-run.
 
 Start a fresh session for the next objective.

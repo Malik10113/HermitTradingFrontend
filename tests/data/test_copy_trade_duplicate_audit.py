@@ -7,8 +7,10 @@ the sibling data repository; the one engine parity test runs
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import random
 from pathlib import Path
 from typing import Any
 
@@ -1226,4 +1228,141 @@ def test_primary_wallets_must_be_inside_the_replayed_union(
 
     with pytest.raises(ValueError, match="does not cover"):
         script.assert_primary_wallets_covered(["w1"], tmp_path / "membership.json")
+
+
+# --- Pin: attach_markouts / audit_summary outputs on a larger varied fixture ----
+#
+# The fixture is seeded inside this file (no data read).  It has heavy timestamp
+# ties, zero-price and zero-notional signals, mixed exit kinds, bare and paired
+# exit values, several wallets and markets, duplicate panel keys (ambiguous),
+# non-matching prints (null), null and NaN markouts, and a horizon that is null
+# for every panel row (an empty weighting group).  The digest covers exact values,
+# dtypes, column order, row order and dict key order of both outputs.
+
+PIN_WALLETS = (WALLET, OTHER, "0x" + "22" * 20, "0x" + "33" * 20)
+PIN_HORIZON_ORDER = ("1800s", "300s", "60s", "30s", "15s", "5s")
+PIN_SHA256 = "e86a3f680cbb7235a2c1ccedf33f30d2b32344139e9daa7cfa18c9db29387580"
+
+
+def _pin_fixture() -> tuple[pl.DataFrame, pl.DataFrame]:
+    rng = random.Random(1211)
+    signal_rows: list[dict[str, Any]] = []
+    for _ in range(240):
+        token = rng.randrange(6)
+        signal_rows.append(
+            {
+                "wallet": rng.choice(PIN_WALLETS),
+                "token_id": token,
+                "condition_id": f"cond-{token // 2}",
+                "timestamp": 1_000 + rng.randrange(60),
+                "signal_price": rng.choice([0.0, 0.2, 0.35, 0.5, 0.5, 0.65, 0.8]),
+                "signal_cost_usd": rng.choice([0.0, 0.0001, 50.0, 120.5, 300.0, 1000.0]),
+                "cohort": rng.choice(["A", "B"]),
+                "delay_seconds": rng.choice([5, 15]),
+            }
+        )
+    signals = pl.DataFrame(signal_rows)
+
+    exit_rng = random.Random(1212)
+    exit_by_key: dict[tuple[str, int], Any] = {}
+    for wallet in PIN_WALLETS:
+        for token in range(6):
+            if exit_rng.random() < 0.3:
+                continue
+            kind = exit_rng.choice(["sell", "settlement", "unresolved"])
+            exit_by_key[(wallet, token)] = (1_000 + exit_rng.randrange(70), kind)
+    exit_by_key[(PIN_WALLETS[0], 0)] = 1_030  # bare timestamp, no exit kind
+
+    panel_rng = random.Random(1213)
+    markout_columns = [f"markout_bp_{h}" for h in ("5s", "15s", "30s", "60s", "300s", "1800s")]
+
+    def _markout() -> float | None:
+        roll = panel_rng.random()
+        if roll < 0.15:
+            return None
+        if roll < 0.2:
+            return float("nan")
+        return round(panel_rng.uniform(-400.0, 400.0), 3)
+
+    panel_rows: list[dict[str, Any]] = []
+    for row in signal_rows:
+        exact = {
+            "wallet": row["wallet"],
+            "token_id": row["token_id"],
+            "timestamp": row["timestamp"],
+            "exec_price": row["signal_price"],
+            "shares": None,
+            "cost_usd": row["signal_cost_usd"],
+        }
+        roll = panel_rng.random()
+        copies: list[dict[str, Any]] = []
+        if roll < 0.6:
+            copies.append(exact)
+        if 0.6 <= roll < 0.7:
+            copies.extend([exact, dict(exact)])  # ambiguous print
+        if 0.7 <= roll < 0.8:
+            copies.append({**exact, "cost_usd": row["signal_cost_usd"] + 1.0})  # non-match
+        for copy in copies:
+            for column in markout_columns:
+                copy[column] = None if column == "markout_bp_1800s" else _markout()
+            panel_rows.append(copy)
+
+    panel = pl.DataFrame(
+        panel_rows,
+        schema={
+            "wallet": pl.String,
+            "token_id": pl.Int32,
+            "timestamp": pl.Int64,
+            "exec_price": pl.Float64,
+            "shares": pl.Float64,
+            "cost_usd": pl.Float64,
+            **{column: pl.Float64 for column in markout_columns},
+        },
+    )
+    skips = duplicate_audit.classify_signals(signals, exit_by_key=exit_by_key)
+    return skips, panel
+
+
+def _canonical(frame: pl.DataFrame) -> str:
+    return repr(
+        (
+            tuple(frame.columns),
+            tuple(str(dtype) for dtype in frame.dtypes),
+            tuple(frame.rows()),
+        )
+    )
+
+
+def test_pin_attach_markouts_and_audit_summary_outputs() -> None:
+    skips, panel = _pin_fixture()
+    assert skips.height > 100
+    assert set(skips["outcome"].to_list()) == {
+        duplicate_audit.OUTCOME_FILLED,
+        duplicate_audit.OUTCOME_SKIPPED,
+    }
+
+    joined = duplicate_audit.attach_markouts(skips, panel)
+    reordered = duplicate_audit.attach_markouts(
+        skips, panel, horizons=PIN_HORIZON_ORDER
+    )
+    assert _canonical(joined) == _canonical(reordered)
+    assert joined.columns == [
+        *duplicate_audit.SKIP_COLUMNS,
+        *(f"markout_bp_{h}" for h in ("5s", "15s", "30s", "60s", "300s", "1800s")),
+        "panel_matches",
+        "match_quality",
+    ]
+    assert set(joined["match_quality"].to_list()) == {"null", "exact", "ambiguous"}
+
+    summary = duplicate_audit.audit_summary(joined)
+    assert list(summary["markouts"]) == sorted(summary["markouts"])
+    for outcome_block in summary["markouts"].values():
+        assert list(outcome_block) == [f"markout_bp_{h}" for h in ("5s", "15s", "30s", "60s", "300s", "1800s")]
+        assert outcome_block["markout_bp_1800s"]["mean_bp"] is None
+        assert outcome_block["markout_bp_1800s"]["n"] == 0
+
+    digest = hashlib.sha256(
+        (_canonical(joined) + "\n" + repr(summary)).encode("utf-8")
+    ).hexdigest()
+    assert digest == PIN_SHA256, digest
 

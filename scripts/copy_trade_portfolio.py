@@ -113,6 +113,7 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "entry_cost_usd",
     "realized_net_usd",
     "exit_kind",
+    "remainder_kind",
     "holding_seconds",
 )
 TRADE_SCHEMA: dict[str, pl.DataType] = {
@@ -127,6 +128,7 @@ TRADE_SCHEMA: dict[str, pl.DataType] = {
     "entry_cost_usd": pl.Float64,
     "realized_net_usd": pl.Float64,
     "exit_kind": pl.String,
+    "remainder_kind": pl.String,
     "holding_seconds": pl.Int64,
 }
 
@@ -482,6 +484,7 @@ def trade_rows(
                 "entry_cost_usd": float(trade["entry_cost_usd"]),
                 "realized_net_usd": net,
                 "exit_kind": kind,
+                "remainder_kind": trade.get("remainder_kind"),
                 "holding_seconds": int(trade["holding_seconds"]),
             }
         )

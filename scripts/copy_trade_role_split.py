@@ -19,10 +19,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +33,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
 from backend.data.copy_trade import cohort_windows, model, roles
+from backend.data.copy_trade.research.io import (
+    atomic_write_text as _write_atomic,
+    relative_path as _relative,
+    sha256_file as _sha256_file,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EVENTS = Path(config.TRADER_TAPE_EVENTS_PATH)
@@ -57,26 +60,6 @@ COHORT_B_END_UTC = model.COHORT_B_END_UTC
 def _fail(message: str) -> int:
     print(f"{LABEL}: {message}", file=sys.stderr)
     return 2
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _relative(path: Path) -> str:
-    """Repo-relative when possible, so a run from a worktree hashes the same."""
-
-    resolved = path.resolve()
-    for base in (ROOT, Path(config.VAR_DIR).resolve().parent):
-        try:
-            return str(resolved.relative_to(base))
-        except ValueError:
-            continue
-    return str(path)
 
 
 def _epoch(text: str) -> int:
@@ -375,13 +358,6 @@ def build_artifact(
         "verdict": verdict,
         "limitations": limitations,
     }
-
-
-def _write_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def main(argv: list[str] | None = None) -> int:

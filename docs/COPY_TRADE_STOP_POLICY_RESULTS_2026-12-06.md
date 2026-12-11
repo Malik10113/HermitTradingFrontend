@@ -1,8 +1,25 @@
 # Copy-trade stop-only policies with portfolio reporting (2026-12-06)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same runner (`scripts/copy_trade_stop_policy.py`) and the same membership and factor inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6 (artifact `code_version` `402653bd…`). Artifacts are under `var/rerun_1211/stop_policy/`: `copy_trade_stop_policy.json` (sha256 `ee87723df6904a5f…`) and `copy_trade_stop_policy_note.md`.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---:|
+| Cohort A, 30s, `first_sell_none` net $ | -4,568.17 | -5,107.35 |
+| Cohort A, 30s, `first_sell_stop_500` net $ | -2,796.23 | -2,057.19 |
+| Cohort B, 30s, `first_sell_none` net $ (published artifact, not in the original body) | -2,419.42 | +618.73 (sign change) |
+
+Superseded statements (original body):
+
+- `## Cohort A — 30 s`, policy table, row `first_sell_none`: net USD -4,568.17. Re-run: -5,107.35.
+- `## Cohort A — 30 s`, policy table, row `first_sell_stop_500`: net USD -2,796.23. Re-run: -2,057.19.
+- `## Cohort A — 30 s`, "Against the same wallet exit with no stop", row `first_sell_stop_500`: net delta USD +1,771.95. Re-run: not available (delta not computed by F3-compare).
+- `## What this says, and what it does not`, bullet 2: "All three stop widths improve net there; the 5 % stop improves it most (+1,771.95)". Re-run: the 5 % stop net is -2,057.19 against -5,107.35 for no stop; the 10 % and 20 % widths are not available.
+
+Partial exits with unknown settlement: 0 (USD 0.00)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
 
 > **Superseded numbers (2026-12-10).** The figures below were produced before audit fix A7
 > (partial-exit remainders held a position slot until the evaluation-window end). A before/after

@@ -1,8 +1,28 @@
 # Copy-trade feasibility — consistency cohort and hindsight top five (2026-12-03)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 (unresolved stakes never returned to cash), A15 (entry walk bound), A16 (Book fallback now counted). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same runner (`scripts/copy_trade_feasibility.py`) and the same tape, membership and panel inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6 (artifact `code_version` `402653bd…`). Artifacts are under `var/rerun_1211/feasibility/`: `copy_trade_feasibility.json` (sha256 `7cecb4f22c89f503…`) and `copy_trade_feasibility_note.md`.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---:|
+| Cohort A, 0s, Frictionless, net excl fees $ | -5,661.22 | -4,325.82 |
+| Cohort A, 5min, Frictionless, net excl fees $ | -5,632.78 | -2,746.81 |
+| Cohort B, 5min, Frictionless, net excl fees $ | 141.45 | -1,111.82 |
+| Cohort B, 5min, Conservative, net excl fees $ | -126.61 | -1,419.40 |
+
+Only these four headline cells were located by key path in the re-run. Other headline cells are not available.
+
+Superseded statements (original body):
+
+- `## Headline — 5-minute delay and next bar`, Cohort B table, row `5min | Frictionless`: net excl fees $ 141.45. Re-run: -1,111.82 (sign change).
+- `## Headline — 5-minute delay and next bar`, Cohort B table, row `5min | Conservative`, and `## Delay ladder — Conservative`, Cohort B `5min`: -126.61. Re-run: -1,419.40.
+- `## Headline — 5-minute delay and next bar`, Cohort A table, row `5min | Frictionless`: -5,632.78. Re-run: -2,746.81.
+- `## Headline — 5-minute delay and next bar`, Cohort A table, row `0s | Frictionless`: -5,661.22. Re-run: -4,325.82.
+
+Partial exits with unknown settlement: 0 (USD 0.00)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
 
 > **Feasibility scoping result, not a verdict.** Nothing here is a profitability, significance, effectiveness or tradeability claim. Fees are **not available** in the tape and are never assumed zero; every net figure is `net_excl_fees`.
 

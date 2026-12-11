@@ -1,8 +1,22 @@
 # Copy-trade price-band / 0–30 second study (2026-12-04)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 (unresolved stakes never returned to cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same runner (`scripts/copy_trade_price_band.py`) and the same tape, membership and panel inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6 (artifact `code_version` `402653bd…`). Artifacts are under `var/rerun_1211/price_band/`: `copy_trade_price_band.json` (sha256 `0d2f5fb932da7497…`) and `copy_trade_price_band_note.md`.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---|
+| Cohort A, 0s, rolling 1m net excl fees $ (Summary) | -9,203.88 | not available (value present at `cohorts/A/selection[1]`; row mapping not located) |
+| Cohort B, 0s, best fixed band net excl fees $ (Summary) | 1,967.84 | not available (value present at `cohorts/B/fixed[10]` and `cohorts/B/selection[6]`; row mapping not located) |
+| Other Summary rows and Fixed-band rows | as published | not available (not located by key path) |
+
+The re-run verdict is moved: about a third of the published table figures do not appear in the re-run artifact.
+
+Superseded statements (original body): none listed. The re-run values for the Summary and Fragility statements were not located by key path, so no statement is confirmed as superseded.
+
+Partial exits with unknown settlement: 0 (USD 0.00)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
 
 > **Research variant, not a verdict.** Not a profitability, significance, effectiveness or tradeability claim. Fees are **not available** in the tape and are never assumed zero; every net figure is `net_excl_fees`. Cohort B is a hindsight set, not a selector.
 

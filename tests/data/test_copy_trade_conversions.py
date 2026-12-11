@@ -8,15 +8,12 @@ NO buy, one full-set conversion) and of the runner's deterministic note.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade.conversions import (
     ATTRIBUTION_SCHEMA,
     CONVERSION_LEG_COLUMNS,
@@ -32,6 +29,7 @@ from backend.data.copy_trade.onchain import (
     normalise_activity,
     normalise_snapshots,
 )
+from tests.data._helpers import load_script as _load_script
 
 WALLET = "0x" + "ab" * 20
 EVENT_ID = "331909"
@@ -48,19 +46,9 @@ YES_C, NO_C = "1003", "2003"
 DAY = "2026-01-01"
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_conversion_attribution.py"
-    spec = importlib.util.spec_from_file_location("htf_conversion_attribution", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_conversion_attribution")
 
 
 def markets_frame() -> pl.DataFrame:

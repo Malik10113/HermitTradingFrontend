@@ -8,9 +8,7 @@ and the model is numpy-only, so the whole file runs in a few seconds.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
-import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -18,8 +16,8 @@ import numpy as np
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade import direction
+from tests.data._helpers import load_script as _load_script
 
 BASE_TS = int(
     datetime.fromisoformat("2026-01-15T12:00:00+00:00").timestamp()
@@ -30,19 +28,9 @@ def _ts(month: str, day: int = 15) -> int:
     return int(datetime.fromisoformat(f"{month}-{day:02d}T12:00:00+00:00").timestamp())
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_direction.py"
-    spec = importlib.util.spec_from_file_location("htf_direction", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_direction")
 
 
 # ---------------------------------------------------------------------------

@@ -9,18 +9,16 @@ not a helper.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import re
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade.entry_filter_contracts import registration_hash
+from tests.data._helpers import load_script as _load_script
 
 REGENERATE = "uv run python scripts/copy_trade_entry_attribution.py"
 FORBIDDEN = re.compile(r"profit|edge|works", re.IGNORECASE)
@@ -52,19 +50,9 @@ def _settled_ts(month: str) -> int | None:
     return int(start.timestamp()) + 3600
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_entry_filters.py"
-    spec = importlib.util.spec_from_file_location("htf_entry_filters", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_entry_filters")
 
 
 @pytest.fixture(autouse=True)

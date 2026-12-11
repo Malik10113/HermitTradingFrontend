@@ -5,26 +5,14 @@ Synthetic in-memory monthly rows only: no ``var/``, no network.
 
 from __future__ import annotations
 
-import importlib.util
-from pathlib import Path
-
 import pytest
 
-from backend import config
-
-
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_sizing_sltp.py"
-    spec = importlib.util.spec_from_file_location("htf_copy_trade_sizing_sltp_audit", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
+from tests.data._helpers import load_script as _load_script
 
 
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_sizing_sltp")
 
 
 def _month(trades: int, position: float | None, holding: float | None) -> dict:

@@ -4,6 +4,8 @@
 
 Method: the same runner (`scripts/copy_trade_exit_policy.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifacts (untracked): `var/rerun_1211/exit_policy/copy_trade_exit_policy.json`, SHA-256 `6427bd557f82bbae…`, and the trades parquet.
 
+Audit context: docs/COPY_TRADE_AUDIT_2026-12-10.md (fix status, batch 2).
+
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---:|
 | Cohort A 30 s, common entries, n | 7,120 | 9,153 |

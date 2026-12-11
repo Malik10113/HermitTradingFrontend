@@ -4,6 +4,8 @@
 
 Method: the same runner (`scripts/copy_trade_entry_attribution.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifacts (untracked): `var/rerun_1211/entry_attribution/copy_trade_entry_attribution.json`, SHA-256 `7698ba37eaf9ca64…`, and the trades parquet, SHA-256 `6cfa4f8f9e2ae956…`.
 
+Audit context: docs/COPY_TRADE_AUDIT_2026-12-10.md (fix status, batch 2).
+
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---:|
 | Cohort A 30 s, filled | 10,597 | 10,872 |
@@ -12,7 +14,7 @@ Method: the same runner (`scripts/copy_trade_entry_attribution.py`) and the same
 | Cohort A 30 s, wallet-sell exits, n | 3,701 | 3,808 |
 | Cohort A 30 s, wallet-sell exits, net USD | +5,051.27 | +5,225.06 |
 | Cohort A 30 s, total net USD | −7,591.25 | −6,496.99 |
-| Cohort B, all delays | as published | unchanged (trade count 1,587 at 30 s) |
+| Cohort B, 30 s, filled | 1,587 | 1,587 (unchanged); other delays not re-measured |
 
 **Superseded statements** (original sentence, then the re-run figure):
 

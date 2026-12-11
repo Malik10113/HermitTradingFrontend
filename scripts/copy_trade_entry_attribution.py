@@ -20,13 +20,12 @@ from __future__ import annotations
 
 import argparse
 import bisect
-import importlib.util
 import json
 import math
-import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterable, Mapping, Sequence
 
 import polars as pl
@@ -35,6 +34,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
 from backend.data.copy_trade import attribution, model, sltp, wallet_history
+from backend.data.copy_trade.research import io as research_io
+from backend.data.copy_trade.research import runner_common
+from backend.data.copy_trade.research.io import atomic_write_text as _atomic_write_text
 from backend.data.copy_trade.sltp_contracts import ExitSpec, SizingSpec
 from backend.data.factors.preregistration import preregistration_hash
 from backend.data.versions import factor_data_version
@@ -179,19 +181,9 @@ TRADE_SCHEMA: dict[str, pl.DataType] = {
 }
 
 
-def _load_sltp():
-    """Load the frozen fixed-grid runner so its engine and cohort class are reused."""
-
-    path = ROOT / "scripts" / "copy_trade_sizing_sltp.py"
-    spec = importlib.util.spec_from_file_location("htf_entry_attribution_sltp", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
-SLTP = _load_sltp()
-BASE = SLTP.BASE
+# The cohort class lives in backend now; ``SLTP._Cohort`` is kept only as the
+# attribute the existing tests address.
+SLTP = SimpleNamespace(_Cohort=runner_common.Cohort)
 
 _PROFILE = model.PROFILE_TABLE["Conservative"]
 _EXIT_MAP: dict[str, str] = {
@@ -396,7 +388,7 @@ def build_cohorts(
             pl.col("wallet").is_in(cohort_wallets)
             & pl.col("token_id").is_in(token_ids)
         )
-        cohorts[cohort_id] = SLTP._Cohort(
+        cohorts[cohort_id] = runner_common.Cohort(
             cohort_id=cohort_id,
             label=label,
             hindsight=hindsight,
@@ -1263,13 +1255,6 @@ def trade_rows_frame(rows: Sequence[Mapping[str, Any]]) -> pl.DataFrame:
     return pl.DataFrame(data, schema=TRADE_SCHEMA)
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
-
-
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     _atomic_write_text(
         path,
@@ -1284,10 +1269,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    frame.write_parquet(temporary)
-    os.replace(temporary, path)
+    research_io.atomic_write_parquet(frame, path)
 
 
 def _display_path(path: Path) -> str:
@@ -1552,7 +1534,7 @@ def run(args: argparse.Namespace) -> int:
         {wallet for group in memberships.values() for wallet in group}
         | set(model.COHORT_B_WALLETS)
     )
-    buys, sells, _conditions, unusable_buys, unusable_sells = BASE.load_events(
+    buys, sells, _conditions, unusable_buys, unusable_sells = runner_common.load_events(
         event_frame=args.event_frame, wallets=wallets
     )
     cohorts, data_counts = build_cohorts(

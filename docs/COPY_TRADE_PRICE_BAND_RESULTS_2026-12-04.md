@@ -2,15 +2,17 @@
 
 ## Re-run 2026-12-11 (code 0cbd4c6)
 
-Method: the same runner (`scripts/copy_trade_price_band.py`) and the same tape, membership and panel inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6 (artifact `code_version` `402653bd…`). Artifacts are under `var/rerun_1211/price_band/`: `copy_trade_price_band.json` (sha256 `0d2f5fb932da7497…`) and `copy_trade_price_band_note.md`.
+Audit context: `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2).
+
+Method: the same runner (`scripts/copy_trade_price_band.py`) and the same tape, membership and panel inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6. Artifacts are under `var/rerun_1211/price_band/`: `copy_trade_price_band.json` (sha256 `0d2f5fb932da7497…`) and `copy_trade_price_band_note.md`.
 
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---|
-| Cohort A, 0s, rolling 1m net excl fees $ (Summary) | -9,203.88 | not available (value present at `cohorts/A/selection[1]`; row mapping not located) |
-| Cohort B, 0s, best fixed band net excl fees $ (Summary) | 1,967.84 | not available (value present at `cohorts/B/fixed[10]` and `cohorts/B/selection[6]`; row mapping not located) |
-| Other Summary rows and Fixed-band rows | as published | not available (not located by key path) |
+| Cohort A, 0s, rolling 1m net excl fees $ (Summary) | -9,203.88 | not available (value not present in the re-run artifact) |
+| Cohort B, 0s, best fixed band net excl fees $ (Summary) | 1,967.84 | not available (value not present in the re-run artifact) |
+| Other Summary rows and Fixed-band rows | not stated (not re-run) | not available (not located by key path) |
 
-The re-run verdict is moved: about a third of the published table figures do not appear in the re-run artifact.
+A heuristic screen (F3-compare §2) finds 197 of 572 table figures absent from the re-run artifact (34 %); this is not a per-figure verdict.
 
 Superseded statements (original body): none listed. The re-run values for the Summary and Fragility statements were not located by key path, so no statement is confirmed as superseded.
 

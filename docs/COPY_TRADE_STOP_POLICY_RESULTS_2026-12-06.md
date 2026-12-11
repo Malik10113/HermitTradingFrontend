@@ -2,7 +2,9 @@
 
 ## Re-run 2026-12-11 (code 0cbd4c6)
 
-Method: the same runner (`scripts/copy_trade_stop_policy.py`) and the same membership and factor inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6 (artifact `code_version` `402653bd…`). Artifacts are under `var/rerun_1211/stop_policy/`: `copy_trade_stop_policy.json` (sha256 `ee87723df6904a5f…`) and `copy_trade_stop_policy_note.md`.
+Audit context: `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2).
+
+Method: the same runner (`scripts/copy_trade_stop_policy.py`) and the same membership and factor inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6. Artifacts are under `var/rerun_1211/stop_policy/`: `copy_trade_stop_policy.json` (sha256 `ee87723df6904a5f…`) and `copy_trade_stop_policy_note.md`.
 
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---:|
@@ -14,8 +16,13 @@ Superseded statements (original body):
 
 - `## Cohort A — 30 s`, policy table, row `first_sell_none`: net USD -4,568.17. Re-run: -5,107.35.
 - `## Cohort A — 30 s`, policy table, row `first_sell_stop_500`: net USD -2,796.23. Re-run: -2,057.19.
-- `## Cohort A — 30 s`, "Against the same wallet exit with no stop", row `first_sell_stop_500`: net delta USD +1,771.95. Re-run: not available (delta not computed by F3-compare).
-- `## What this says, and what it does not`, bullet 2: "All three stop widths improve net there; the 5 % stop improves it most (+1,771.95)". Re-run: the 5 % stop net is -2,057.19 against -5,107.35 for no stop; the 10 % and 20 % widths are not available.
+- `## Cohort A — 30 s`, "Against the same wallet exit with no stop", row `first_sell_stop_500`: net delta USD +1,771.95. Re-run: +3,050.16 (`cohorts/A/delays[1]/policies[1]/delta_vs_no_stop/net_pnl_usd`).
+- `## What this says, and what it does not`, bullet 2: "All three stop widths improve net there; the 5 % stop improves it most (+1,771.95)". Re-run: the 5 % stop net is -2,057.19 against -5,107.35 for no stop; the 10 % and 20 % nets are -3,051.09 and -2,757.90 (deltas +2,056.26 and +2,349.45); the 5 % stop still improves most.
+- `## Cohort A — 30 s`, policy table, row `first_sell_none`: max drawdown USD 9,116.13. Re-run: 8,109.25 (`cohorts/A/delays[1]/policies[0]/max_drawdown_usd`).
+- `## Cohort A — 30 s`, policy table, row `first_sell_stop_500`: max drawdown USD 3,137.01. Re-run: 4,208.39 (`cohorts/A/delays[1]/policies[1]/max_drawdown_usd`).
+- `## What this says, and what it does not`, bullet 1: "Cohort A `first_sell` 9,116 → 3,137 USD at the 5 % stop". Re-run: 8,109 → 4,208 USD (same keys as above).
+- `## Cohort B — hindsight, not a selector`, 30 s paragraph (common entries 1,284): common entries re-run 1,587 (`cohorts/B/delays[1]/common_n`). `hold_stop_2000` +2,807.09 vs `hold_none` −736.45 → re-run +4,527.29 vs +91.88 (`cohorts/B/delays[1]/policies`, `hold_stop_2000` and `hold_none` net). The 5 % `first_sell` stop +1,523.28 with drawdown 691.94 → re-run +5,540.07 with drawdown 1,944.77 (`first_sell_stop_500`).
+- `## Cohort B — hindsight, not a selector`, 30 s paragraph: "the 20 % stop **raises** drawdown in that cell (9,348.36 vs 5,142.16)". No longer supported: the re-run shows the 20 % hold stop lowers drawdown (`hold_stop_2000` max drawdown 3,351.26 vs `hold_none` 5,142.16, `cohorts/B/delays[1]/policies`).
 
 Partial exits with unknown settlement: 0 (USD 0.00)
 

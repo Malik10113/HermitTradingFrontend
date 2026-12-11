@@ -2,7 +2,9 @@
 
 ## Re-run 2026-12-11 (code 0cbd4c6)
 
-Method: the same runner (`scripts/copy_trade_feasibility.py`) and the same tape, membership and panel inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6 (artifact `code_version` `402653bd…`). Artifacts are under `var/rerun_1211/feasibility/`: `copy_trade_feasibility.json` (sha256 `7cecb4f22c89f503…`) and `copy_trade_feasibility_note.md`.
+Audit context: `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2).
+
+Method: the same runner (`scripts/copy_trade_feasibility.py`) and the same tape, membership and panel inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6. Artifacts are under `var/rerun_1211/feasibility/`: `copy_trade_feasibility.json` (sha256 `7cecb4f22c89f503…`) and `copy_trade_feasibility_note.md`.
 
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---:|

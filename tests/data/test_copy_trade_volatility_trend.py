@@ -972,3 +972,63 @@ def test_provenance_paths_are_deterministic(script, tmp_path):
         assert "/worktree/" not in value
         assert "/tmp/" not in value
         assert not value.startswith("/")
+
+
+def _pin_threshold_features() -> list[dict[str, Any]]:
+    """Deterministic, tie-heavy, unsorted features spanning ~75 UTC days."""
+
+    base = 1_736_078_400
+    features: list[dict[str, Any]] = []
+    for index in range(640):
+        day = (index * index * 13) % 75
+        intraday = (index * 5417) % 86_400
+        features.append(
+            {
+                "signal_ts": base + day * 86_400 + intraday,
+                "sigma_price": ((index * 31) % 17) / 100.0,
+                "vol_threshold": None,
+                "vol_threshold_source": "pending",
+            }
+        )
+    return features
+
+
+def test_vol_threshold_outputs_are_pinned_before_optimising(script):
+    # Pin of the base ``_attach_vol_thresholds`` output: every threshold value
+    # (exact float repr), its source label, the per-config counts (key order
+    # included) and the list order.  Generated from the base code.
+    import hashlib
+
+    runs = []
+    for window_days, percentile in ((30, 0.9), (3, 0.5), (7, 0.0), (10, 1.0)):
+        spec = {
+            "gates": {
+                "vol_percentile": percentile,
+                "vol_percentile_window_days": window_days,
+            }
+        }
+        features = _pin_threshold_features()
+        counts = script._attach_vol_thresholds(features, spec)
+        for feature in features:
+            threshold = feature["vol_threshold"]
+            assert threshold is None or isinstance(threshold, float)
+        runs.append(
+            {
+                "counts": list(counts.items()),
+                "rows": [
+                    [
+                        feature["signal_ts"],
+                        feature["sigma_price"],
+                        feature["vol_threshold"],
+                        feature["vol_threshold_source"],
+                    ]
+                    for feature in features
+                ],
+            }
+        )
+    payload = json.dumps(runs, separators=(",", ":")).encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    # The fixture must exercise both branches, or the pin proves little.
+    assert any(row[2] is not None for run in runs for row in run["rows"])
+    assert any(row[2] is None for run in runs for row in run["rows"])
+    assert digest == "ab76cebcd790fd9954fca3460159a8a762d35ab6d845b05a4b563463fe6b9a4e"

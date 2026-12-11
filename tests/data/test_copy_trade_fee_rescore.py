@@ -7,9 +7,11 @@ historical schedule is checked on its published boundary dates.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
+import random
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1461,3 +1463,133 @@ def test_script_fails_before_writing_when_the_trade_identity_breaks(
     assert "membership divergence" in stderr
     assert repr(("historical", "delay_30s", 30, "2026-05")) in stderr
 
+# --- pinned outputs (guards the speed-up of the fee re-score) -----------------
+#
+# The digests pin the exact outputs of rescore_trades, rescore_panel and
+# aggregate_panel on a seeded synthetic fixture: every value, dtype, column
+# order and row order.  A digest change is a behaviour change, not a speed-up.
+# To regenerate after a deliberate semantic change, call _pin_digests() and
+# copy the result into PIN_DIGESTS.
+
+PIN_SEED = 20261211
+
+_PIN_BOUNDARIES = [
+    datetime(2026, 2, 17, 23, 59, tzinfo=UTC),
+    datetime(2026, 2, 18, 0, 0, tzinfo=UTC),
+    datetime(2026, 3, 29, 23, 59, 59, tzinfo=UTC),
+    datetime(2026, 3, 30, 0, 0, tzinfo=UTC),
+    datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
+    datetime(2026, 5, 1, 12, 0, tzinfo=UTC),
+    datetime(2026, 7, 9, 23, 59, tzinfo=UTC),
+    datetime(2026, 7, 10, 0, 0, tzinfo=UTC),
+]
+_PIN_LEAGUES = ["EPL", "epl", "ita1", "seriea", "NCAAB", "lal", "Serie A", None, ""]
+_PIN_PRICES = [None, 0.0, 0.01, 0.37, 0.5, 0.5, 0.92, 1.0, 1.2, -0.1]
+_PIN_ROLES = ["taker", "TAKER", " taker ", "maker", "MAKER", "mixed", "", None]
+_PIN_EXITS = ["settlement", "wallet_sell", "unresolved", None]
+_PIN_MARKOUTS = [None, -20.0, 0.0, 0.0, 12.5, 40.0]
+
+
+def _pin_trades(seed: int) -> pl.DataFrame:
+    rng = random.Random(seed)
+    rows = []
+    for _ in range(96):
+        rows.append(
+            _trade(
+                entry_ts=rng.choice(_PIN_BOUNDARIES + [None]),
+                signal_ts=rng.choice(_PIN_BOUNDARIES + [None]),
+                league=rng.choice(_PIN_LEAGUES),
+                exit_kind=rng.choice(_PIN_EXITS),
+                copy_entry_vwap=rng.choice(_PIN_PRICES),
+                entry_cost_usd=rng.choice([None, 0.0, 6.25, 50.0, 125.0]),
+                shares=rng.choice([None, 0.0, 1.0, 12.5, 100.0, 250.0]),
+                shares_sold=rng.choice([None, 0.0, 10.0, 40.0]),
+                shares_settled=rng.choice([None, -1.0, 0.0, 30.0, 100.0]),
+                wallet_leg_gross_usd=rng.choice([None, 0.0, -12.0, 4.5, 120.0]),
+                gross_pnl_usd=rng.choice([None, 0.0, 7.0, -3.25]),
+                slippage_cost_usd=rng.choice([None, 0.0, 0.5, 1.25]),
+                net_pnl_excl_fees_usd=rng.choice([None, 0.0, 9.0, -4.0]),
+            )
+        )
+    return _frame(rows, TRADE_SCHEMA)
+
+
+def _pin_panel(seed: int) -> pl.DataFrame:
+    rng = random.Random(seed + 1)
+    rows = []
+    for _ in range(128):
+        rows.append(
+            _panel_row(
+                wallet=rng.choice(["0xa", "0xb", "0xc", "0xd"]),
+                condition_id=rng.choice(["0xcond1", "0xcond2", "0xcond3"]),
+                token_symbol=rng.choice(["YES", "NO"]),
+                timestamp=rng.choice(_PIN_BOUNDARIES + [None]),
+                role=rng.choice(_PIN_ROLES),
+                exec_price=rng.choice(_PIN_PRICES),
+                shares=rng.choice([None, 0.0, 5.0, 100.0]),
+                cost_usd=rng.choice([None, 0.0, 2.5, 50.0]),
+                league=rng.choice(_PIN_LEAGUES),
+                markout_bp_5s=rng.choice(_PIN_MARKOUTS),
+                markout_bp_15s=rng.choice(_PIN_MARKOUTS),
+                markout_bp_30s=rng.choice(_PIN_MARKOUTS),
+                markout_bp_300s=rng.choice(_PIN_MARKOUTS),
+            )
+        )
+    return _frame(rows, PANEL_SCHEMA)
+
+
+def _digest(frame: pl.DataFrame) -> str:
+    payload = {
+        "schema": [[name, str(dtype)] for name, dtype in frame.schema.items()],
+        "rows": frame.rows(),
+    }
+    encoded = json.dumps(payload, default=str, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _pin_digests() -> dict[str, str]:
+    trades = _pin_trades(PIN_SEED)
+    panel = _pin_panel(PIN_SEED)
+    scored = pl.concat(
+        [
+            fee_rescore.rescore_panel(panel, regime)
+            for regime in ("gross", "cost_5pct", "historical")
+        ]
+    )
+    return {
+        "trades_historical": _digest(fee_rescore.rescore_trades(trades, "historical")),
+        "trades_cost_5pct_settle": _digest(
+            fee_rescore.rescore_trades(trades, "cost_5pct", settlement_fee_rate=0.02)
+        ),
+        "panel_historical": _digest(fee_rescore.rescore_panel(panel, "historical")),
+        "panel_stacked": _digest(scored),
+        "aggregate_panel": _digest(fee_rescore.aggregate_panel(scored)),
+        "aggregate_panel_empty": _digest(fee_rescore.aggregate_panel(scored.head(0))),
+    }
+
+
+PIN_DIGESTS: dict[str, str] = {
+    "trades_historical": "11965077a60b5a58e16e0eac4de5d07daef47fdcc254b71223e393bf72eca26c",
+    "trades_cost_5pct_settle": "17d9513d84427e4d564ef54dfac4aaf5f395ecec8d1ebfa8270a06b2869833d2",
+    "panel_historical": "fe4ef205ca5d56c4bb8d69b7ec7a61de59e06cbbb0ea9fe1ac9a38d912a15bb0",
+    "panel_stacked": "0ae8757d58a9d1589aa4bc3156aa31e99d554cf722713fa225510852bbfc798a",
+    "aggregate_panel": "cbd872bb74bbb518eaf5ecf7e4b428ccafd6fd31e957a670a010969d658b38bd",
+    "aggregate_panel_empty": "e6520da6b31b0cbe9844e677f66bb76a4c1537fc642ace99a3a3cb8ac851dc5c",
+}
+
+
+def test_pinned_fixture_is_varied_enough_to_guard_the_optimisation() -> None:
+    trades = _pin_trades(PIN_SEED)
+    panel = _pin_panel(PIN_SEED)
+    rescored_trades = fee_rescore.rescore_trades(trades, "historical")
+    rescored_panel = fee_rescore.rescore_panel(panel, "historical")
+    assert trades.height == 96 and panel.height == 128
+    assert rescored_trades["fee_status"].n_unique() >= 3
+    assert rescored_panel["fee_status"].n_unique() >= 3
+    assert rescored_panel["fee_rate"].n_unique() >= 3
+    assert panel["timestamp"].null_count() > 0 and panel["league"].null_count() > 0
+    assert panel["role"].null_count() > 0
+
+
+def test_fee_rescore_outputs_match_the_pinned_digests() -> None:
+    assert _pin_digests() == PIN_DIGESTS

@@ -6,11 +6,13 @@ Audit context: `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2).
 
 Method: the same runner (`scripts/copy_trade_sizing_sltp.py`) with the config-default settlement, the same tape, membership and panel inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6. Artifacts are under `var/rerun_1211/sizing_sltp/`: `copy_trade_sizing_sltp.json` (sha256 `07664db459e5ffc8…`) and `copy_trade_sizing_sltp_note.md`.
 
+Summary rule: a month left out of the weighted average because its average is NaN still counts in `trades_closed`; this is intentional and pinned by `tests/data/test_copy_trade_audit_sizing_summary.py`.
+
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---|
 | Wallet-only `none` row (fixed-stake baseline), Cohort A, 0s, Conservative net excl fees $ | -5,971.65 | -4,877.57 (`cohorts/A/delays[0]/sizing[0]/baseline/profiles/conservative/net_pnl_excl_fees_usd`) |
 | Wallet-only `none` row (fixed-stake baseline), Cohort A, 30s, Conservative net excl fees $ | -7,591.25 | -6,496.99 (`cohorts/A/delays[6]/sizing[0]/baseline/profiles/conservative/net_pnl_excl_fees_usd`) |
-| SL/TP walk-forward beats-baseline counts | — | not available (count not located by key path) |
+The script does not compute a SL/TP walk-forward beats-baseline count, so no figure is reported.
 
 The re-run verdict is moved by a screen: 1,605 of 3,269 published table figures do not appear in the re-run artifact.
 

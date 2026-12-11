@@ -16,7 +16,7 @@ Method: `scripts/copy_trade_profile.py --events var/factors/trader_tape_events.p
 | `portfolio_report`, s | 0.0001 | 0.00006 |
 | Whole-run wall clock / peak RSS | not stated | 9 s / 4.09 GB |
 
-Timings are on different load and hardware and are not comparable; the doc says seconds are not a benchmark contract. Only the counts are a like-for-like check.
+Timings are not comparable: the published run did not record its hardware or load (the original doc says only one machine, warm page cache); the doc says seconds are not a benchmark contract. Only the counts are a like-for-like check.
 
 Partial exits with unknown settlement: 0 (0.00 USD)
 
@@ -24,7 +24,7 @@ Partial exits with unknown settlement: 0 (0.00 USD)
 
 ### Superseded statements (re-run 2026-12-11)
 
-- None. The counts in §2 reproduce exactly. The stage timings in §2 (l.35–43) are not comparable across runs and are not restated as superseded; the re-run values are in the table above.
+- §2 stage timings (l.35–43) are superseded by the table above where they differ (load_events, print_index, sell_index, portfolio_report). The counts in §2 reproduce exactly.
 
 > Follow-on implementation of `docs/COPY_TRADE_CODE_REVIEW_2026-12-08.md`. Nothing here is a
 > profitability, significance, effectiveness or tradeability claim: no strategy result was

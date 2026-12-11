@@ -2,7 +2,7 @@
 
 ## Re-run 2026-12-11 (code 0cbd4c6)
 
-Method: `scripts/copy_trade_role_split.py` and `scripts/copy_trade_capture.py` on code 0cbd4c6 with the inputs listed in F3-compare §15, including membership `walkforward_consistency.json` (this document does not name a membership file); artifacts under `var/rerun_1211/role_capture/` (role split SHA-256 `5e570bd4…`, capture curve `89b13e02…`); only the figures in the table and the superseded list were re-measured.
+Method: `scripts/copy_trade_role_split.py` and `scripts/copy_trade_capture.py` on code 0cbd4c6 with the inputs listed in F3-compare §15, using membership `walkforward_consistency.json`, an assumed input (the published doc names no membership file and the artifact records no membership path or hash; F3-compare §15); artifacts under `var/rerun_1211/role_capture/` (role split SHA-256 `5e570bd4…`, capture curve `89b13e02…`); only the figures in the table and the superseded list were re-measured.
 
 | Figure | Published | Re-run 2026-12-11 |
 |---|---|---|

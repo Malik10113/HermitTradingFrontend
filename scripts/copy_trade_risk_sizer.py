@@ -51,7 +51,7 @@ from backend.data.versions import factor_data_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRATION = (
-    ROOT / "docs" / "copy_trade_risk_sizer_preregistration_2026-12-07.json"
+    ROOT / "docs" / "copy_trade_risk_sizer_preregistration_v2_2026-12-11.json"
 )
 DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_risk_sizer.json"
 DEFAULT_NOTE = ROOT / "var" / "factors" / "copy_trade_risk_sizer_note.md"
@@ -61,13 +61,21 @@ DEFAULT_TRADES = (
 
 REGISTRATION_SCHEMA = "copy_trade_risk_sizer_preregistration_v1"
 ARTIFACT_SCHEMA = "copy_trade_risk_sizer_v1"
+#: v1 registrations stay pinned to their own (85,057-row) inputs and refuse the
+#: amended rerun; the v2 registrations are the default study.
 FROZEN_REGISTRATION_SHA256 = (
-    "sha256:20ea837ce06c22b0fe93d626377d1e02bd253e096f061fb73cec81b1e5c176ce"
+    "sha256:4b8263864d100043a972f2ca43a3eba6f36c6f5c5789fb28a7c8ae41d1041bbd"
 )
 REGISTRATION_PINS = {
-    "copy_trade_risk_sizer_preregistration_2026-12-07.json": FROZEN_REGISTRATION_SHA256,
+    "copy_trade_risk_sizer_preregistration_2026-12-07.json": (
+        "sha256:20ea837ce06c22b0fe93d626377d1e02bd253e096f061fb73cec81b1e5c176ce"
+    ),
+    "copy_trade_risk_sizer_preregistration_v2_2026-12-11.json": FROZEN_REGISTRATION_SHA256,
     "copy_trade_risk_sizer_full_delays_preregistration_2026-12-07.json": (
         "sha256:296c362820754c81b46d85c94fa6cc15afb64ecc10dbb7d20e74f8b82ff3d6a5"
+    ),
+    "copy_trade_risk_sizer_full_delays_preregistration_v2_2026-12-11.json": (
+        "sha256:8ea2bf2da47f956dc6a5fb23bfc24770059e8d91aa6e9521812112f3f1e9ba1f"
     ),
 }
 STAGE1_REGISTRATION_SHA256 = (

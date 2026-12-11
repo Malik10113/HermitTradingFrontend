@@ -181,22 +181,32 @@ def _sigma_by_signal(
     )
     sigmas: dict[tuple[str, int, int], float] = {}
     reasons: dict[str, int] = {}
+    # Several wallets can copy the same (token, signal second) at the same price;
+    # the market history is then identical, so the estimate is computed once per
+    # unique key and reused.  The cache only saves the computation: the tally
+    # below still counts every cohort signal row, so a cache hit is counted in
+    # exactly the bucket its own estimate would have produced.
+    estimates: dict[tuple[int, int, float], Any] = {}
     for signal in cohort.signals.iter_rows(named=True):
         token_id = int(signal["token_id"])
         signal_ts = int(signal["timestamp"])
         price = float(signal["signal_price"])
-        times, prices, _notionals = cohort.prints.window_before(
-            token_id,
-            since_ts=signal_ts - int(window_seconds),
-            until_ts=signal_ts,
-        )
-        estimate = volatility_estimate(
-            times=times,
-            prices=prices,
-            signal_ts=signal_ts,
-            price=price,
-            spec=spec,
-        )
+        cache_key = (token_id, signal_ts, price)
+        estimate = estimates.get(cache_key)
+        if estimate is None:
+            times, prices, _notionals = cohort.prints.window_before(
+                token_id,
+                since_ts=signal_ts - int(window_seconds),
+                until_ts=signal_ts,
+            )
+            estimate = volatility_estimate(
+                times=times,
+                prices=prices,
+                signal_ts=signal_ts,
+                price=price,
+                spec=spec,
+            )
+            estimates[cache_key] = estimate
         key = (str(signal["wallet"]), token_id, signal_ts)
         if estimate.sigma_logit is not None and math.isfinite(estimate.sigma_logit):
             sigmas[key] = float(estimate.sigma_logit)

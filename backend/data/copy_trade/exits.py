@@ -41,10 +41,7 @@ from backend.data.copy_trade.sltp_contracts import (
 )
 
 __all__ = [
-    "ExposureKind",
-    "classify_exposure_change",
     "scan_exit",
-    "select_net_reduction_trigger",
     "select_reduction_trigger",
 ]
 
@@ -232,125 +229,6 @@ def select_reduction_trigger(
         # the threshold (0.5) and must still trigger.
         if fraction >= limit - 1e-12:
             return stamp, price, float(fraction)
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Stage 4 net-exposure reduction trigger (experimental, beside the gross one)
-# ---------------------------------------------------------------------------
-
-ExposureKind = str
-"""``"open" | "increase" | "hold" | "reduce" | "close" | "reverse"``."""
-
-_EXPOSURE_EPS = 1e-12
-"""Absolute tolerance for every zero / close / hold boundary below.
-
-Probability positions are floats assembled from signed share deltas, so an
-exposure that is meant to be flat can land a few ulp away from ``0.0``.  The
-band is deliberately tiny: it separates float noise from a real share change.
-"""
-
-
-def classify_exposure_change(previous: float, delta: float) -> ExposureKind:
-    """Classify one signed delta against the position before it.
-
-    ``previous`` is the position before the print and ``delta`` its signed share
-    change.  ``open`` starts a flat book, ``increase`` adds to the current side,
-    ``hold`` is a no-op, ``reduce`` trims without crossing zero, ``close`` lands
-    exactly on zero and ``reverse`` flips (or opens against) the side.  The
-    magnitude decides ``increase``/``reduce``, so the rules mirror for a short
-    position.  Zero, close and hold boundaries use ``_EXPOSURE_EPS``.  A
-    non-finite input is a contract violation for the caller, not a position, and
-    raises ``ValueError``.  Pure: no clock, no mutation, no I/O.
-    """
-
-    before = float(previous)
-    change = float(delta)
-    if not math.isfinite(before) or not math.isfinite(change):
-        raise ValueError(
-            "exposure change must be finite: "
-            f"previous={previous!r}, delta={delta!r}"
-        )
-    after = before + change
-
-    if math.isclose(change, 0.0, rel_tol=0.0, abs_tol=_EXPOSURE_EPS):
-        return "hold"
-    if math.isclose(before, 0.0, rel_tol=0.0, abs_tol=_EXPOSURE_EPS):
-        return "open" if change > 0.0 else "reverse"
-    if math.isclose(after, 0.0, rel_tol=0.0, abs_tol=_EXPOSURE_EPS):
-        return "close"
-    if (before > 0.0) == (after > 0.0):
-        return "increase" if abs(after) > abs(before) else "reduce"
-    return "reverse"
-
-
-def select_net_reduction_trigger(
-    *,
-    times: Sequence[int],
-    prices: Sequence[float],
-    deltas: Sequence[float],
-    at_signal_position: float | None,
-    threshold: float,
-    after_ts: int,
-    before_ts: int,
-) -> tuple[int, float, float] | None:
-    """First print at which net exposure has fallen ``threshold`` of ``Q0``.
-
-    ``deltas`` are signed share changes on the traded token in the same order as
-    ``times``: positive for BUY, negative for SELL, and may also carry transfer or
-    conversion legs.  ``at_signal_position`` is ``Q0``.  Returns
-    ``(ts, price, reduction_fraction)`` with the fraction capped at ``1.0``.
-
-    A print is eligible when ``after_ts < ts <= before_ts``; a print with a
-    non-finite or non-positive price, or a non-finite or zero delta, is skipped
-    without moving the running position.  ``Q0`` is frozen at the signal, so a
-    post-signal BUY pulls the reduction back rather than being ignored.  A
-    missing, non-finite or non-positive ``Q0`` means the threshold is never
-    reached.  ``threshold <= 0`` (or non-finite) is invalid input and raises
-    ``ValueError``; a threshold above ``1.0`` is left to the caller's validation
-    and simply never triggers because the fraction is capped.  Input validation
-    (lengths, then ``threshold``) runs before the ``Q0`` guard, so a missing
-    baseline never masks a malformed call.  Pure: no clock, no mutation of the
-    inputs, no I/O.
-    """
-
-    if not (len(times) == len(prices) == len(deltas)):
-        raise ValueError(
-            "net reduction trigger inputs must align: "
-            f"{len(times)} times, {len(prices)} prices, {len(deltas)} deltas"
-        )
-
-    limit = float(threshold)
-    if not math.isfinite(limit) or limit <= 0.0:
-        raise ValueError(
-            f"net reduction threshold must be greater than 0, got {threshold!r}"
-        )
-
-    if at_signal_position is None:
-        return None
-    baseline = float(at_signal_position)
-    if not math.isfinite(baseline) or baseline <= _EXPOSURE_EPS:
-        return None
-
-    position = baseline
-    for index in range(len(times)):
-        stamp = int(times[index])
-        if stamp <= int(after_ts) or stamp > int(before_ts):
-            continue
-        price = float(prices[index])
-        change = float(deltas[index])
-        if not math.isfinite(price) or price <= 0.0:
-            continue
-        if not math.isfinite(change) or change == 0.0:
-            continue
-        position += change
-        reduction = max(0.0, baseline - position) / baseline
-        if reduction > 1.0:
-            reduction = 1.0
-        # Same tolerance as the gross trigger: accumulated float error just
-        # under the threshold must still fire.
-        if reduction >= limit - 1e-12:
-            return stamp, price, float(reduction)
     return None
 
 

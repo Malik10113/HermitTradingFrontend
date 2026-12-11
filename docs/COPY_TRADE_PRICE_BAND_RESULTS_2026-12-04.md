@@ -8,8 +8,8 @@ Method: the same runner (`scripts/copy_trade_price_band.py`) and the same tape, 
 
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---|
-| Cohort A, 0s, rolling 1m net excl fees $ (Summary) | -9,203.88 | not available (value not present in the re-run artifact) |
-| Cohort B, 0s, best fixed band net excl fees $ (Summary) | 1,967.84 | not available (value not present in the re-run artifact) |
+| Cohort A, 0s, rolling 1m net excl fees $ (Summary) | -9,203.88 | -7,902.50 (`cohorts/A/selection[1]/net_pnl_excl_fees_usd`) |
+| Cohort B, 0s, best fixed band net excl fees $ (Summary) | 1,967.84 | 2,146.99 (`cohorts/B/fixed[10]/net_pnl_excl_fees_usd`, band 0.0100) |
 | Other Summary rows and Fixed-band rows | not stated (not re-run) | not available (not located by key path) |
 
 A heuristic screen (F3-compare §2) finds 197 of 572 table figures absent from the re-run artifact (34 %); this is not a per-figure verdict.

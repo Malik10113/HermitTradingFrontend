@@ -59,7 +59,7 @@ import polars as pl
 
 from backend.data.copy_trade.fee_regime import (
     FeeRegime,
-    historical_regime,
+    historical_sports_rate,
     regime_by_id,
     taker_fee_bps,
     taker_fee_usd,
@@ -219,8 +219,9 @@ def _optional_ts(value: Any) -> Any:
 def _historical_rate(ts: Any, league: Any) -> float | None:
     if ts is None:
         return None
-    resolved = historical_regime(ts, league if isinstance(league, str) else None)
-    return resolved.rate
+    # The same schedule lookup as ``historical_regime(...).rate``, without
+    # building a FeeRegime and its description for every row.
+    return historical_sports_rate(ts, league if isinstance(league, str) else None)
 
 
 def _entry_price(copy_entry_vwap: Any, entry_cost_usd: Any, shares: Any) -> float | None:
@@ -1302,15 +1303,16 @@ def aggregate_panel(rescored: pl.DataFrame) -> pl.DataFrame:
         for horizon in PANEL_HORIZONS
         if f"markout_bp_{horizon}" in rescored.columns
     ]
-    regimes = rescored["regime"].to_list()
-    roles = rescored["role"].to_list()
+    height = rescored.height
+    regimes = [str(value) for value in rescored["regime"].to_list()]
+    roles = [str(value) for value in rescored["role"].to_list()]
     costs = rescored["cost_usd"].to_list()
-    shares_values = rescored["shares"].to_list() if "shares" in rescored.columns else [None] * rescored.height
-    price_values = rescored["exec_price"].to_list() if "exec_price" in rescored.columns else [None] * rescored.height
+    shares_values = rescored["shares"].to_list() if "shares" in rescored.columns else [None] * height
+    price_values = rescored["exec_price"].to_list() if "exec_price" in rescored.columns else [None] * height
     fee_bps_values = (
         rescored["fee_bps_entry"].to_list()
         if "fee_bps_entry" in rescored.columns
-        else [None] * rescored.height
+        else [None] * height
     )
     markout_columns = {
         horizon: rescored[f"markout_bp_{horizon}"].to_list() for horizon in horizons
@@ -1327,105 +1329,96 @@ def aggregate_panel(rescored: pl.DataFrame) -> pl.DataFrame:
                     else _optional_float(markout_columns[horizon][index])
                     - 2.0 * fee_bps_values[index]
                 )
-                for index in range(rescored.height)
+                for index in range(height)
             ]
         )
         for horizon in horizons
     }
 
-    buckets: dict[tuple[str, str], dict[str, Any]] = {}
-    for index in range(rescored.height):
-        key = (str(regimes[index]), str(roles[index]))
-        bucket = buckets.setdefault(
-            key,
-            {
-                "n_fills": 0,
-                "weights": [],
-                "fee_weights": [],
-                "fee_mass": [],
-                "null_fee": 0,
-                "markout": {horizon: [] for horizon in horizons},
-                "null_markout": {horizon: 0 for horizon in horizons},
-                "paired": {horizon: [] for horizon in horizons},
-                "roundtrip": {horizon: [] for horizon in horizons},
-            },
-        )
-        bucket["n_fills"] += 1
-        weight = _fill_weight(costs[index], shares_values[index], price_values[index])
-        bucket["weights"].append(weight)
+    # One pass converts every input once and groups row indices by key; the
+    # sums below are exact (math.fsum) and independent of row order, so the
+    # per-bucket work is list comprehensions over index lists.
+    weights = [
+        _fill_weight(cost, shares, price)
+        for cost, shares, price in zip(costs, shares_values, price_values)
+    ]
+    fees = [_optional_float(value) for value in fee_bps_values]
+    markouts = {
+        horizon: [_optional_float(value) for value in markout_columns[horizon]]
+        for horizon in horizons
+    }
+    roundtrips = {
+        horizon: [_optional_float(value) for value in roundtrip_columns[horizon]]
+        for horizon in horizons
+    }
 
-        bps = _optional_float(fee_bps_values[index])
-        if bps is None:
-            bucket["null_fee"] += 1
+    indices_by_key: dict[tuple[str, str], list[int]] = {}
+    for index, key in enumerate(zip(regimes, roles)):
+        indices = indices_by_key.get(key)
+        if indices is None:
+            indices_by_key[key] = [index]
         else:
-            bucket["fee_weights"].append(weight)
-            bucket["fee_mass"].append(weight * bps)
-
-        for horizon in horizons:
-            markout = _optional_float(markout_columns[horizon][index])
-            if markout is None:
-                bucket["null_markout"][horizon] += 1
-                continue
-            bucket["markout"][horizon].append((weight, markout))
-            if bps is None:
-                # A markout without a fee has no net: it must not enter the
-                # net figures, or the markout and the fee cover different rows.
-                continue
-            bucket["paired"][horizon].append((weight, markout, bps))
-            roundtrip = _optional_float(roundtrip_columns[horizon][index])
-            if roundtrip is not None:
-                bucket["roundtrip"][horizon].append((weight, roundtrip))
+            indices.append(index)
 
     rows: list[dict[str, Any]] = []
-    for (regime, role), bucket in sorted(buckets.items()):
-        notional = math.fsum(bucket["weights"])
+    for (regime, role), indices in sorted(indices_by_key.items()):
+        notional = math.fsum([weights[i] for i in indices])
         row: dict[str, Any] = {
             "regime": regime,
             "role": role,
-            "n_fills": bucket["n_fills"],
+            "n_fills": len(indices),
             "notional_usd": notional,
-            "n_null_fee_bps_entry": bucket["null_fee"],
+            "n_null_fee_bps_entry": sum(1 for i in indices if fees[i] is None),
         }
-        fee_weight = math.fsum(bucket["fee_weights"])
-        fee_bps = None if fee_weight <= 0.0 else math.fsum(bucket["fee_mass"]) / fee_weight
+        fee_indices = [i for i in indices if fees[i] is not None]
+        fee_weight = math.fsum([weights[i] for i in fee_indices])
+        fee_bps = (
+            None
+            if fee_weight <= 0.0
+            else math.fsum([weights[i] * fees[i] for i in fee_indices]) / fee_weight
+        )
         row["fee_bps_entry"] = fee_bps
         for horizon in horizons:
-            pairs = bucket["markout"][horizon]
-            weight_sum = math.fsum(weight for weight, _ in pairs)
+            markout = markouts[horizon]
+            markout_indices = [i for i in indices if markout[i] is not None]
+            weight_sum = math.fsum([weights[i] for i in markout_indices])
             markout_bp = (
                 None
                 if weight_sum <= 0.0
-                else math.fsum(weight * value for weight, value in pairs) / weight_sum
+                else math.fsum([weights[i] * markout[i] for i in markout_indices])
+                / weight_sum
             )
             row[f"markout_bp_{horizon}"] = markout_bp
-            row[f"n_null_markout_bp_{horizon}"] = bucket["null_markout"][horizon]
+            row[f"n_null_markout_bp_{horizon}"] = len(indices) - len(markout_indices)
             # Net uses only rows that carry both a markout and a fee, so the
             # markout mean and the fee mean are taken over the same fills.
-            paired = bucket["paired"][horizon]
-            row[f"n_paired_net_markout_bp_{horizon}"] = len(paired)
-            weight_paired = math.fsum(weight for weight, _, _ in paired)
+            paired_indices = [i for i in markout_indices if fees[i] is not None]
+            row[f"n_paired_net_markout_bp_{horizon}"] = len(paired_indices)
+            weight_paired = math.fsum([weights[i] for i in paired_indices])
             if weight_paired <= 0.0:
                 paired_markout_bp = None
                 paired_fee_bps = None
             else:
                 paired_markout_bp = (
-                    math.fsum(weight * markout for weight, markout, _ in paired)
+                    math.fsum([weights[i] * markout[i] for i in paired_indices])
                     / weight_paired
                 )
                 paired_fee_bps = (
-                    math.fsum(weight * bps for weight, _, bps in paired) / weight_paired
+                    math.fsum([weights[i] * fees[i] for i in paired_indices])
+                    / weight_paired
                 )
             row[f"net_markout_bp_{horizon}"] = (
                 None
                 if paired_markout_bp is None or paired_fee_bps is None
                 else paired_markout_bp - paired_fee_bps
             )
-            pairs_roundtrip = bucket["roundtrip"][horizon]
-            weight_rt = math.fsum(weight for weight, _ in pairs_roundtrip)
+            roundtrip = roundtrips[horizon]
+            roundtrip_indices = [i for i in paired_indices if roundtrip[i] is not None]
+            weight_rt = math.fsum([weights[i] for i in roundtrip_indices])
             row[f"net_markout_roundtrip_bp_{horizon}"] = (
                 None
                 if weight_rt <= 0.0
-                else math.fsum(weight * value for weight, value in pairs_roundtrip)
+                else math.fsum([weights[i] * roundtrip[i] for i in roundtrip_indices])
                 / weight_rt
             )
         rows.append(row)

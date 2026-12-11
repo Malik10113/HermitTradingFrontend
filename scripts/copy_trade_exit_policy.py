@@ -28,10 +28,10 @@ import argparse
 import importlib.util
 import json
 import math
-import os
 import statistics
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterable, Mapping, Sequence
 
 import polars as pl
@@ -41,6 +41,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend import config
 from backend.data.copy_trade import attribution, inventory, model, sltp
 from backend.data.copy_trade.inventory import InventoryEvent, event_from_row
+from backend.data.copy_trade.research import io as research_io
+from backend.data.copy_trade.research import runner_common
+from backend.data.copy_trade.research.io import atomic_write_text as _atomic_write_text
 from backend.data.copy_trade.sltp_contracts import ExitSpec, SizingSpec
 from backend.data.factors.preregistration import preregistration_hash
 from backend.data.versions import factor_data_version
@@ -210,9 +213,8 @@ def _load_module(name: str, path: Path):
     return module
 
 
-SLTP = _load_module(
-    "htf_exit_policy_sltp", ROOT / "scripts" / "copy_trade_sizing_sltp.py"
-)
+# ``SLTP._Cohort`` is kept only as the attribute the existing tests address.
+SLTP = SimpleNamespace(_Cohort=runner_common.Cohort)
 ENTRY = _load_module(
     "htf_exit_policy_entry", ROOT / "scripts" / "copy_trade_entry_attribution.py"
 )
@@ -910,13 +912,6 @@ def trade_rows_frame(rows: Sequence[Mapping[str, Any]]) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
-
-
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     _atomic_write_text(
         path,
@@ -931,10 +926,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    frame.write_parquet(temporary)
-    os.replace(temporary, path)
+    research_io.atomic_write_parquet(frame, path)
 
 
 def _display_path(path: Path) -> str:
@@ -1342,7 +1334,7 @@ def run(
         {wallet for group in memberships.values() for wallet in group}
         | set(model.COHORT_B_WALLETS)
     )
-    cohorts, data_counts = SLTP.load_cohorts(
+    cohorts, data_counts = runner_common.load_cohorts(
         event_frame=args.event_frame, membership_path=args.membership
     )
 

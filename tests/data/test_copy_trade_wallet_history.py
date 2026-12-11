@@ -515,3 +515,52 @@ def test_repeated_queries_are_deterministic() -> None:
     second = ledger_.history(wallet, 7)
     assert first == second
     assert math.isfinite(first.brier or 0.0)
+
+
+def test_sells_frame_without_token_id_column_is_refused() -> None:
+    # A sell with no token_id COLUMN cannot define a holding; accepting it
+    # would silently make every holding None.  Refused, not read as null.
+    buys = [buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000)]
+    columns = {k: v for k, v in SELL_SCHEMA.items() if k != "token_id"}
+    sells = [
+        {k: v for k, v in sell_row(wallet="w", condition_id="c1", timestamp=150).items() if k != "token_id"}
+    ]
+    no_token_frame = pl.DataFrame(sells, schema=columns)
+
+    with pytest.raises(ValueError, match="'token_id' column"):
+        build_lots(buys=frame(buys, BUY_COLUMNS), sells=no_token_frame)
+
+
+def test_empty_sells_frame_without_token_id_column_is_refused() -> None:
+    buys = [buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000)]
+    columns = {k: v for k, v in SELL_SCHEMA.items() if k != "token_id"}
+
+    with pytest.raises(ValueError, match="'token_id' column"):
+        build_lots(
+            buys=frame(buys, BUY_COLUMNS),
+            sells=pl.DataFrame(schema=columns),
+        )
+
+
+def test_sell_rows_without_token_id_key_are_refused() -> None:
+    buys = [buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000)]
+    rows = [
+        {k: v for k, v in sell_row(wallet="w", condition_id="c1", timestamp=150).items() if k != "token_id"}
+    ]
+
+    with pytest.raises(ValueError, match="'token_id' key"):
+        build_lots(buys=frame(buys, BUY_COLUMNS), sells=rows)
+
+
+def test_null_token_id_values_in_existing_column_still_mean_token_less() -> None:
+    # The column is present; a null value keeps its meaning: the sell never
+    # times the lot, and the holding stays None rather than an error.
+    buys = [buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000)]
+    sells = [sell_row(wallet="w", condition_id="c1", token_id=None, timestamp=150)]
+
+    lots, observations = build_lots(
+        buys=frame(buys, BUY_COLUMNS), sells=frame(sells, SELL_COLUMNS)
+    )
+
+    assert lots[0].holding_seconds is None
+    assert len(observations) == 1

@@ -11,6 +11,7 @@ Synthetic in-memory fixtures only: no ``var/``, no network.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
 from typing import Any
 
@@ -424,3 +425,205 @@ def test_sltp_entry_print_before_resolution_is_used() -> None:
     result = _sltp_run(events, signals)
     assert len(result["trades"]) == 1
     assert result["trades"][0]["entry_ts"] == resolved - 1
+
+
+# ---------------------------------------------------------------------------
+# Partial wallet-sell exits (model.py): the sold leg books at its walked price
+# and the unsold remainder settles at a known 0/1 price.  Unknown settlement
+# keeps the whole trade excluded (pending the owner's decision).
+#
+# Scenario, shared by every test below: a 1,000 USD entry at 0.5 buys 2,000
+# shares.  The copied wallet sells into 600 USD of bids at 0.6, which absorb
+# 1,000 shares.  The other 1,000 shares are unsold.
+# ---------------------------------------------------------------------------
+
+PARTIAL_WALLET = model.COHORT_B_WALLETS[0]
+PARTIAL_RESOLVED = BASE + 1_000
+PARTIAL_WINDOW_END = BASE + 2_500
+
+
+def _partial_events(*, settlement: float | None, known: bool) -> list[dict[str, Any]]:
+    sell = _event(
+        wallet=PARTIAL_WALLET,
+        timestamp=BASE + 100,
+        price=0.5,
+        cost=500.0,
+        settlement=settlement,
+        known=known,
+        resolved=PARTIAL_RESOLVED,
+    )
+    sell["side"] = "SELL"
+    return [
+        # The copied wallet's buy is the signal; it is never its own fill.
+        _event(
+            wallet=PARTIAL_WALLET,
+            timestamp=BASE,
+            cost=100_000.0,
+            settlement=settlement,
+            known=known,
+            resolved=PARTIAL_RESOLVED,
+        ),
+        _event(wallet=OTHER, timestamp=BASE + 1, price=0.5, cost=1_000.0,
+               settlement=settlement, known=known, resolved=PARTIAL_RESOLVED),
+        sell,
+        _event(wallet=OTHER, timestamp=BASE + 200, price=0.6, cost=600.0,
+               settlement=settlement, known=known, resolved=PARTIAL_RESOLVED),
+    ]
+
+
+def _partial_model_run(
+    events: list[dict[str, Any]], *, window_end: int
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """``simulate_fills`` with BUY prints only, as the engine is fed in production."""
+
+    prepared = model.prepare_events(_frame(events))
+    prepared = model.add_token_ids(
+        prepared, condition_ids=sorted(prepared["condition_id"].unique().to_list())
+    )
+    signals = model.build_cohort_b_signals(prepared).with_columns(
+        pl.lit(window_end, dtype=pl.Int64).alias("window_end")
+    )
+    trades = model.simulate_fills(
+        signals,
+        prints=model.PrintIndex(prepared.filter(pl.col("side") == "BUY")),
+        sells=model.SellIndex(prepared.filter(pl.col("side") == "SELL")),
+        delay=0,
+    )
+    counters = trades.pop()["__counters__"]
+    return trades, counters
+
+
+def test_model_partial_exit_with_known_settlement_one_settles_the_remainder() -> None:
+    trades, counters = _partial_model_run(
+        _partial_events(settlement=1.0, known=True), window_end=PARTIAL_WINDOW_END
+    )
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade["exit_kind"] == "sell"
+    assert trade["remainder_kind"] == "settlement"
+    assert trade["shares"] == pytest.approx(2_000.0, abs=1e-9)
+    assert trade["shares_sold"] == pytest.approx(1_000.0, abs=1e-9)
+    assert trade["shares_settled"] == pytest.approx(1_000.0, abs=1e-9)
+    assert trade["shares_unresolved"] == pytest.approx(0.0, abs=1e-9)
+    assert trade["raw_exit"] == pytest.approx(0.6, abs=1e-12)
+    assert trade["settlement_price"] == pytest.approx(1.0, abs=1e-12)
+    assert trade["partial_exit"] is True
+    # The trade is released when the remainder settles, not at the sell.
+    assert trade["exit_ts"] == PARTIAL_RESOLVED
+    assert counters["exit_partial"] == 1
+    assert counters["exit_partial_settled"] == 1
+    assert counters["unresolved"] == 0
+
+    # Frictionless: no slippage.  Sold 1,000 @ 0.6 = 600; settled 1,000 @ 1.0
+    # = 1,000; proceeds 1,600 less the 1,000 entry = net 600 (gross 100 + 500).
+    frictionless, _slip, _entry = model.apply_profile([trade], "Frictionless")
+    row = frictionless[0]
+    assert row["gross_pnl_usd"] == pytest.approx(600.0, abs=1e-6)
+    assert row["slippage_cost_usd"] == pytest.approx(0.0, abs=1e-9)
+    assert row["net_pnl_excl_fees_usd"] == pytest.approx(600.0, abs=1e-6)
+    assert row["proceeds_usd"] == pytest.approx(1_600.0, abs=1e-6)
+
+    # Conservative (10 bps, min 0.001): the sold leg alone pays slippage.
+    # Entry 0.501 on 2,000 shares: cost 1,002, slippage 2.  Sell 0.599 on 1,000
+    # shares: proceeds 599, slippage 1.  Settled leg 1,000, no slippage.
+    # Net = 1,599 - 1,002 = 597 = gross 600 - slippage 3.
+    conservative, slip, _entry = model.apply_profile([trade], "Conservative")
+    row = conservative[0]
+    assert row["entry_cost_usd_profiled"] == pytest.approx(1_002.0, abs=1e-6)
+    assert row["exit_fill"] == pytest.approx(0.599, abs=1e-12)
+    assert row["slippage_cost_usd"] == pytest.approx(3.0, abs=1e-6)
+    assert row["gross_pnl_usd"] == pytest.approx(600.0, abs=1e-6)
+    assert row["proceeds_usd"] == pytest.approx(1_599.0, abs=1e-6)
+    assert row["net_pnl_excl_fees_usd"] == pytest.approx(597.0, abs=1e-6)
+    assert slip == pytest.approx(3.0, abs=1e-6)
+
+
+def test_model_partial_exit_with_known_settlement_zero_books_the_loss() -> None:
+    trades, counters = _partial_model_run(
+        _partial_events(settlement=0.0, known=True), window_end=PARTIAL_WINDOW_END
+    )
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade["exit_kind"] == "sell"
+    assert trade["remainder_kind"] == "settlement"
+    assert trade["shares_settled"] == pytest.approx(1_000.0, abs=1e-9)
+    assert trade["settlement_price"] == 0.0
+    assert counters["exit_partial_settled"] == 1
+    assert counters["unresolved"] == 0
+
+    # Sold 600 plus a worthless remainder (0) against the 1,000 entry: net -400.
+    rows, _slip, _entry = model.apply_profile([trade], "Frictionless")
+    assert rows[0]["proceeds_usd"] == pytest.approx(600.0, abs=1e-6)
+    assert rows[0]["net_pnl_excl_fees_usd"] == pytest.approx(-400.0, abs=1e-6)
+
+
+def test_model_partial_exit_with_unknown_settlement_stays_excluded() -> None:
+    # Pins the existing rule.  The owner has not decided this case yet.
+    trades, counters = _partial_model_run(
+        _partial_events(settlement=None, known=False), window_end=PARTIAL_WINDOW_END
+    )
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade["exit_kind"] == "unresolved"
+    assert trade["remainder_kind"] == "unresolved"
+    assert trade["shares_sold"] == pytest.approx(1_000.0, abs=1e-9)
+    assert trade["shares_unresolved"] == pytest.approx(1_000.0, abs=1e-9)
+    assert trade["shares_settled"] == 0.0
+    assert math.isnan(trade["raw_exit"])
+    assert counters["exit_partial"] == 1
+    assert counters.get("exit_partial_settled", 0) == 0
+    assert counters["unresolved"] == 1
+    rows, _slip, _entry = model.apply_profile(trades, "Frictionless")
+    assert rows[0]["net_pnl_excl_fees_usd"] is None
+    assert rows[0]["gross_pnl_usd"] is None
+
+
+def test_model_summary_reports_partial_settled_exits() -> None:
+    trades, counters = _partial_model_run(
+        _partial_events(settlement=1.0, known=True), window_end=PARTIAL_WINDOW_END
+    )
+    rows, slip, entry = model.apply_profile(trades, "Frictionless")
+    summary = model.summarise_run(
+        rows, counters, delay=0, profile="Frictionless",
+        total_slippage_usd=slip, total_entry_cost_usd=entry,
+    )
+    assert summary["exit_partial"] == 1
+    assert summary["exit_partial_settled"] == 1
+    assert summary["unresolved_positions"] == 0
+    assert summary["net_pnl_excl_fees_usd"] == pytest.approx(600.0, abs=1e-6)
+
+
+def test_partial_exit_with_known_settlement_matches_sltp_frictionless() -> None:
+    """Parity: model.py and sltp.py book the same net for the same partial exit.
+
+    Both engines take the same event frame and the same signal, with no stop or
+    take (sltp's ``ExitSpec`` is all ``None``).  Frictionless has no slippage,
+    so the nets must agree exactly.  The inputs are identical; the engines
+    differ only in code.
+    """
+
+    events = _partial_events(settlement=1.0, known=True)
+    model_trades, _counters = _partial_model_run(events, window_end=PARTIAL_WINDOW_END)
+    model_rows, _slip, _entry = model.apply_profile(model_trades, "Frictionless")
+
+    signals = [
+        _signal(
+            ts=BASE,
+            wallet=PARTIAL_WALLET,
+            cond="cond-1",
+            window_end=PARTIAL_WINDOW_END,
+            resolved_ts=PARTIAL_RESOLVED,
+            settlement=1.0,
+            known=True,
+        )
+    ]
+    sltp_result = _sltp_run(events, signals)
+    sltp_rows = sltp_result["profiles"]["frictionless"]["_trade_rows"]
+
+    assert len(model_rows) == 1
+    assert len(sltp_rows) == 1
+    assert model_rows[0]["net_pnl_excl_fees_usd"] == pytest.approx(600.0, abs=1e-6)
+    assert sltp_rows[0]["net"] == pytest.approx(600.0, abs=1e-6)
+    assert model_rows[0]["net_pnl_excl_fees_usd"] == pytest.approx(
+        sltp_rows[0]["net"], abs=1e-9
+    )

@@ -764,6 +764,7 @@ def simulate_fills(
         "partial": 0,
         "exit_missed": 0,
         "exit_partial": 0,
+        "exit_partial_settled": 0,
         "max_positions": 0,
         "below_minimum": 0,
         "missed_close": 0,
@@ -852,15 +853,48 @@ def simulate_fills(
         )
         if sell_missed:
             counters["exit_missed"] += 1
+        # Share split of the position, mirroring sltp's trade shape: the sold
+        # leg, the leg settled at the market's known price, and the leg with no
+        # price at all.  Exactly one of the three carries the whole position.
+        sold_shares = 0.0
+        settled_shares = 0.0
+        unresolved_shares = 0.0
+        remainder_kind: str | None = None
+        settlement_price: float | None = None
+        known_settlement = _known_settlement(row)
         if _exit_kind == "unresolved":
             counters["unresolved"] += 1
-        elif exit_fill_used < shares - 1e-9:
+            unresolved_shares = float(shares)
+        elif _exit_kind == "sell" and exit_fill_used < shares - 1e-9:
             counters["exit_partial"] += 1
-            # A partial exit cannot be priced honestly for the unsold remainder.
-            # Exclude the whole trade rather than inventing a blend.
-            _exit_kind = "unresolved"
-            raw_exit = float("nan")
-            counters["unresolved"] += 1
+            sold_shares = float(exit_fill_used)
+            remainder = float(shares) - sold_shares
+            if known_settlement is not None:
+                # The sold leg books at its walked price; the unsold remainder
+                # settles at the market's known 0/1 price, so the trade stays.
+                # Cash is released only once the remainder settles.
+                counters["exit_partial_settled"] += 1
+                remainder_kind = "settlement"
+                settled_shares = remainder
+                settlement_price = known_settlement
+                exit_ts = max(
+                    int(exit_ts), _settlement_stamp(row, entry_fill_ts)
+                )
+            else:
+                # Settlement unknown: the unsold remainder cannot be priced
+                # honestly, so the whole trade is excluded rather than blended.
+                # This rule is pending the owner's decision.
+                remainder_kind = "unresolved"
+                unresolved_shares = remainder
+                _exit_kind = "unresolved"
+                raw_exit = float("nan")
+                counters["unresolved"] += 1
+        elif _exit_kind == "sell":
+            sold_shares = float(shares)
+        else:
+            # A settlement exit (no wallet sell): the whole position settles.
+            settled_shares = float(shares)
+            settlement_price = float(raw_exit)
 
         delay_bps = None
         if math.isfinite(float(first_price)) and float(row["signal_price"]) > 0:
@@ -882,6 +916,12 @@ def simulate_fills(
             "exit_kind": _exit_kind,
             "exit_ts": int(exit_ts),
             "raw_exit": float(raw_exit),
+            "shares_sold": float(sold_shares),
+            "shares_settled": float(settled_shares),
+            "shares_unresolved": float(unresolved_shares),
+            "remainder_kind": remainder_kind,
+            "settlement_price": settlement_price,
+            "partial_exit": remainder_kind is not None and sold_shares > 0.0,
             "capacity_capped": partial,
             "walk_prints": int(used),
             "delay_move_bps": delay_bps,
@@ -891,6 +931,14 @@ def simulate_fills(
             # slot is released: ``_proceeds`` carries the cash returned.
             trade["_proceeds"] = float(entry_cost)
             trade["_net"] = 0.0
+        elif remainder_kind == "settlement":
+            # Partially settled: the sold leg at its walked price plus the
+            # settled remainder at the known price.  Raw (unslipped) prices, as
+            # for every other exit; profiles apply slippage to the sold leg only.
+            trade["_proceeds"] = (
+                sold_shares * float(raw_exit) + settled_shares * float(settlement_price)
+            )
+            trade["_net"] = trade["_proceeds"] - entry_cost
         elif _exit_kind == "settlement":
             trade["_proceeds"] = float(shares) * float(raw_exit)
             trade["_net"] = trade["_proceeds"] - entry_cost
@@ -919,6 +967,34 @@ def simulate_fills(
     return trades
 
 
+def _window_end(row: Mapping[str, Any], entry_fill_ts: int) -> int:
+    """The signal's window end, always after the copy's own entry."""
+
+    window_end = int(row["window_end"]) if row.get("window_end") is not None else entry_fill_ts
+    if window_end <= entry_fill_ts:
+        window_end = entry_fill_ts + 1
+    return window_end
+
+
+def _known_settlement(row: Mapping[str, Any]) -> float | None:
+    """The market's settlement price when it is known and finite, else ``None``."""
+
+    settlement = row.get("token_settlement")
+    if not bool(row.get("settlement_known")) or settlement is None:
+        return None
+    if not math.isfinite(float(settlement)):
+        return None
+    return float(settlement)
+
+
+def _settlement_stamp(row: Mapping[str, Any], entry_fill_ts: int) -> int:
+    """Epoch second at which the token settles: resolution, else window end."""
+
+    resolution = row.get("resolved_ts")
+    stamp = int(resolution) if resolution is not None else _window_end(row, entry_fill_ts)
+    return max(stamp, int(entry_fill_ts))
+
+
 def _resolve_exit(
     row: Mapping[str, Any],
     *,
@@ -940,11 +1016,7 @@ def _resolve_exit(
     wallet = str(row["wallet"])
     token_id = int(row["token_id"])
     resolution = row.get("resolved_ts")
-    settlement = row.get("token_settlement")
-    known = bool(row.get("settlement_known"))
-    window_end = int(row["window_end"]) if row.get("window_end") is not None else entry_fill_ts
-    if window_end <= entry_fill_ts:
-        window_end = entry_fill_ts + 1
+    window_end = _window_end(row, entry_fill_ts)
     # A wallet sell at or after the market's resolution is not an exit: the
     # token was already settled.  Bound the search by the earlier of the two.
     effective_end = (
@@ -1002,12 +1074,11 @@ def _resolve_exit(
         # as a missed exit and the position is held to settlement, never priced
         # at a fabricated print.
         sell_missed = True
-    if known and settlement is not None and math.isfinite(float(settlement)):
-        stamp = int(resolution) if resolution is not None else window_end
-        stamp = max(stamp, entry_fill_ts)
-        return stamp, "settlement", float(settlement), stamp, float(shares), sell_missed
-    stamp = int(resolution) if resolution is not None else window_end
-    stamp = max(stamp, entry_fill_ts)
+    settled = _known_settlement(row)
+    if settled is not None:
+        stamp = _settlement_stamp(row, entry_fill_ts)
+        return stamp, "settlement", settled, stamp, float(shares), sell_missed
+    stamp = _settlement_stamp(row, entry_fill_ts)
     return stamp, "unresolved", float("nan"), stamp, 0.0, sell_missed
 
 
@@ -1061,12 +1132,22 @@ def profile_values(
         )
     raw_exit = float(trade["raw_exit"])
     if kind == "sell":
+        # A partial exit with a settled remainder: the sold leg is the walked
+        # shares at the profiled sell price; the settled leg is at the known
+        # price with no slippage.  Trades without the field (sltp legs, full
+        # sells) have no settled shares and take the exact original arithmetic.
+        settled_shares = float(trade.get("shares_settled") or 0.0)
+        sold_shares = shares - settled_shares
         fill_exit = profiled_price(
             raw_exit, is_buy=False, slippage_bps=slippage_bps, min_abs_slippage=min_abs
         )
-        exit_slip = shares * (raw_exit - fill_exit)
-        gross = shares * (raw_exit - raw_entry)
-        proceeds = shares * fill_exit
+        exit_slip = sold_shares * (raw_exit - fill_exit)
+        gross = sold_shares * (raw_exit - raw_entry)
+        proceeds = sold_shares * fill_exit
+        if settled_shares > 0.0:
+            settle = float(trade["settlement_price"])
+            gross += settled_shares * (settle - raw_entry)
+            proceeds += settled_shares * settle
     else:
         fill_exit = raw_exit
         exit_slip = 0.0
@@ -1307,6 +1388,7 @@ def summarise_run(
         "below_minimum_skips": int(counters.get("below_minimum", 0)),
         "missed_closes": int(counters.get("missed_close", 0)),
         "unresolved_positions": int(counters.get("unresolved", 0)),
+        "exit_partial_settled": int(counters.get("exit_partial_settled", 0)),
         "exit_missed": int(counters.get("exit_missed", 0)),
         "exit_partial": int(counters.get("exit_partial", 0)),
         "gross_pnl_usd": _round(gross),

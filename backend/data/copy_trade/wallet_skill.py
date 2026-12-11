@@ -85,14 +85,15 @@ def trailing_score(fills: pl.DataFrame) -> pl.DataFrame:
     valid = frame[MARKOUT_COLUMN].is_not_null().to_numpy()
     cost = frame["cost_usd"].cast(pl.Float64).fill_null(0.0).to_numpy()
     clipped = np.clip(markout, -CLIP_BP, CLIP_BP)
+    timestamps = frame["timestamp"].cast(pl.Int64).to_numpy()
+    # The frame is sorted by wallet, so each wallet is one contiguous slice.
+    wallet_codes = frame.select(pl.col("wallet").rle_id()).to_series().to_numpy()
+    edges = np.concatenate(
+        ([0], np.flatnonzero(np.diff(wallet_codes)) + 1, [n])
+    ).tolist()
 
-    offset = 0
-    for wallet in frame["wallet"].unique(maintain_order=True).to_list():
-        block = frame.filter(pl.col("wallet") == wallet)
-        size = block.height
-        ts = block["timestamp"].cast(pl.Int64).to_numpy()
-        lo = offset
-        hi = offset + size
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        ts = timestamps[lo:hi]
         block_valid = valid[lo:hi]
         weight = np.where(block_valid, cost[lo:hi], 0.0)
         weighted = weight * clipped[lo:hi]
@@ -117,7 +118,6 @@ def trailing_score(fills: pl.DataFrame) -> pl.DataFrame:
         with np.errstate(divide="ignore", invalid="ignore"):
             ratio = np.where(ok, total_wm / np.where(ok, total_w, 1.0), np.nan)
         scores[lo:hi] = ratio
-        offset = hi
 
     return frame.with_columns(
         pl.Series("trailing_score", scores).fill_nan(None).cast(pl.Float64),
@@ -250,12 +250,19 @@ def _stationary_indices(rng: np.random.Generator, n: int, block: int) -> np.ndar
     offsets = np.cumsum(lengths) - lengths
     inside = offsets < n
     taken = np.where(inside, np.minimum(lengths, n - offsets), 0)
-    chunks: list[np.ndarray] = []
-    for start, size in zip(starts, taken):
-        if size <= 0:
-            break
-        chunks.append((start + np.arange(size)) % n)
-    flat = np.concatenate(chunks) if chunks else np.empty(0, dtype=np.int64)
+    # Vectorised form of the per-block loop: kept block j contributes
+    # (starts[j] + k) % n for k in [0, sizes[j]) at output positions
+    # [seg[j], seg[j] + sizes[j]), so k = position - seg[j]. The RNG draws
+    # are unchanged, so the drawn indices are identical.
+    kept = taken > 0
+    sizes = taken[kept]
+    chunk_starts = starts[kept]
+    total = int(sizes.sum())
+    if total:
+        seg = np.cumsum(sizes) - sizes
+        flat = (np.repeat(chunk_starts - seg, sizes) + np.arange(total)) % n
+    else:
+        flat = np.empty(0, dtype=np.int64)
     while flat.size < n:
         extra = (rng.integers(0, n, size=n) + np.arange(n)) % n
         flat = np.concatenate((flat, extra))

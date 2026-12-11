@@ -437,9 +437,15 @@ def attach_markouts(
     _require(panel, JOIN_KEYS + markout_columns, what="panel frame")
 
     key_frame = list(JOIN_KEYS)
+    # One group-by pass: the first panel row of each key carries the markouts (in
+    # first-appearance order, as the old unique(keep="first") kept them), and a
+    # key with more than one panel row has its markouts nulled.
     matches = (
-        panel.select([*key_frame, *markout_columns])
-        .with_columns(pl.len().over(key_frame).alias("_panel_matches"))
+        panel.group_by(key_frame, maintain_order=True)
+        .agg(
+            [pl.len().alias("_panel_matches")]
+            + [pl.col(column).first().alias(column) for column in markout_columns]
+        )
         .with_columns(
             [
                 pl.when(pl.col("_panel_matches") == 1)
@@ -449,7 +455,6 @@ def attach_markouts(
                 for column in markout_columns
             ]
         )
-        .unique(subset=key_frame, keep="first", maintain_order=True)
     )
 
     joined = skips.join(matches, on=key_frame, how="left").with_columns(

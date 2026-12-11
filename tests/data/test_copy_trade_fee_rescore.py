@@ -8,7 +8,6 @@ historical schedule is checked on its published boundary dates.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import math
 import random
@@ -18,8 +17,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade import fee_rescore
+from tests.data._helpers import load_script as _load_script
 
 UTC = timezone.utc
 
@@ -106,18 +105,9 @@ def _panel_row(**overrides) -> dict:
     return row
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_fee_rescore.py"
-    spec = importlib.util.spec_from_file_location("htf_copy_trade_fee_rescore", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_fee_rescore")
 
 
 # --- trade legs -------------------------------------------------------------

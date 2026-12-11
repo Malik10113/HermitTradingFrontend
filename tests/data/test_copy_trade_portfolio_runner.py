@@ -8,12 +8,10 @@ so the fast suite never runs ``sltp.simulate`` over the real signal universe.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import inspect
 import json
 import re
 import shutil
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +20,7 @@ import pytest
 
 from backend import config
 from backend.data.copy_trade import portfolio
+from tests.data._helpers import load_script as _load_script
 
 FORBIDDEN_NOTE_WORDS = ("profit", "edge", "works")
 HASH_TOKEN = re.compile(r"sha256:[0-9a-f]{64}")
@@ -40,19 +39,9 @@ VAR_ROOT = Path(config.ROOT) / "var"
 PYTEST_OUTPUT = VAR_ROOT / "factors" / "_pytest"
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_portfolio.py"
-    spec = importlib.util.spec_from_file_location("htf_portfolio", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_portfolio")
 
 
 @pytest.fixture(autouse=True)

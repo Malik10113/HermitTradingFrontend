@@ -8,17 +8,15 @@ deterministic artifacts -- is what is tested.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 import threading
 from pathlib import Path
 
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade.onchain import ACTIVITY_COLUMNS, ACTIVITY_TYPES, SNAPSHOT_COLUMNS
+from tests.data._helpers import load_script as _load_script
 
 W1 = "0x" + "1" * 40
 W2 = "0x" + "2" * 40
@@ -27,17 +25,7 @@ D1 = "2024-08-31"
 D2 = "2024-09-30"
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "fetch_wallet_inventory.py"
-    spec = importlib.util.spec_from_file_location("htf_fetch_wallet_inventory", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-SCRIPT = _load_script()
+SCRIPT = _load_script("fetch_wallet_inventory")
 
 
 # ---------------------------------------------------------------------------

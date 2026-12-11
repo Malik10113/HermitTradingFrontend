@@ -2,7 +2,7 @@
 
 ## Re-run 2026-12-11 (code 0cbd4c6)
 
-Method: the same registered runner (`scripts/copy_trade_volatility_trend.py`) on the same `var/factors` event frame (factor data version `sha256:73c737dd…`), with outputs under `var/rerun_1211/volatility_trend/` (`copy_trade_volatility_trend.json` sha256 `d6c46ba8…`, `copy_trade_volatility_trend_note.md` sha256 `9ef8a107…`); the §3 and §4 figures and the §7 fixed-grid comparison were compared, while §5 and §6 were not re-compared in full; their 30 s full-gates `first_fill_past` rows are superseded (§5 Cohort A net -3,994.00 USD, 13,906 closed; §6 Cohort A stop 5,163, take 2,181, wallet sell 3,786, settlement 2,776; Cohort B values in `cohorts/B/delays[6]`), and the §6 30 s wallet-behaviour counts and the §7 percentages were checked against the re-run `wallet_behavior` block and the diagnostic artifact `var/rerun_1211/wallet_behavior/copy_trade_wallet_behavior_diagnostic.json` and match. At 0 s and 1 s the re-run does not match the published run: 0 closed trades at 0 s in both cohorts, and 833 (Cohort A) / 62 (Cohort B) closed trades at 1 s, against 15,857 / 1,436 published. The cause is not established; the 0 s and 1 s rows are not used in any conclusion here. The fix status of the 2026-12-10 audit batches is in `docs/COPY_TRADE_AUDIT_2026-12-10.md`.
+Method: the same registered runner (`scripts/copy_trade_volatility_trend.py`) on the same `var/factors` event frame (factor data version `sha256:73c737dd…`), with outputs under `var/rerun_1211/volatility_trend/` (`copy_trade_volatility_trend.json` sha256 `d6c46ba8…`, `copy_trade_volatility_trend_note.md` sha256 `9ef8a107…`); the §3 and §4 figures and the §7 fixed-grid comparison were compared, while §5 and §6 were not re-compared in full; their 30 s full-gates `first_fill_past` rows are superseded (§5 Cohort A net -3,994.00 USD, 13,906 closed; §6 Cohort A stop 5,163, take 2,181, wallet sell 3,786, settlement 2,776; Cohort B values in `cohorts/B/delays[6]`), and the §6 30 s wallet-behaviour counts and the §7 percentages were checked against the re-run `wallet_behavior` block and the diagnostic artifact `var/rerun_1211/wallet_behavior/copy_trade_wallet_behavior_diagnostic.json` and match. At 0 s and 1 s the re-run does not match the published run: 0 closed trades at 0 s in both cohorts, and 833 (Cohort A) / 62 (Cohort B) closed trades at 1 s, against 15,857 / 1,436 published. The cause of the 30 s change is discussed in "Cause of the 2026-12-11 change" below (consistent with commit `d0a472d`, not isolated); the 0 s and 1 s rows are not used in any conclusion here. The fix status of the 2026-12-10 audit batches is in `docs/COPY_TRADE_AUDIT_2026-12-10.md`.
 
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---:|
@@ -42,6 +42,28 @@ Method: the same registered runner (`scripts/copy_trade_volatility_trend.py`) on
 §4 Closed, Gross, Slippage and Stop / take columns are also superseded by the re-run for every row except Cohort B `wallet_only`; the re-run values sit at the same keys as the net figures in var/rerun_1211/volatility_trend/copy_trade_volatility_trend.json.
 
 Unresolved exits at 30 s, full-gates `first_fill_past`, `fixed_stake`, Conservative: 0 in Cohort A and 0 in Cohort B (`exit_kinds.unresolved`). Unresolved exits are excluded from net, so no USD figure applies.
+
+### Cause of the 2026-12-11 change
+
+Status: **consistent with, not isolated.** The re-run shows the mechanism of commit `d0a472d` (`fix(copy-trade): skip signals whose chase cannot be measured`) at 30 s and at 0 s / 1 s, and the published artifact does not. The 30 s net move is not attributed to `d0a472d` alone: this study was not re-run per commit, so the attribution is open.
+
+Measured values (historical simulation output; no performance claim):
+
+- Headline, Cohort A, 30 s, `volatility_chase_trend_regime` / `first_fill_past` / `fixed_stake` / Conservative, `totals/conservative/net_pnl_excl_fees_usd`: published -9,198.32 (`var/factors/copy_trade_volatility_trend.json`, `cohorts/A/delays/6/ablations/volatility_chase_trend_regime/sizing/fixed_stake/fill_models/first_fill_past/totals/conservative`); re-run -3,994.00 (`var/rerun_1211/volatility_trend/copy_trade_volatility_trend.json`, same path). Difference +5,204.32 between the two values.
+- Chase-unavailable share at 30 s: `cohorts/A/delays/6/gate_counts/chase/chase_unavailable` = 50,899 of `cohorts/A/signals` = 284,938, i.e. 17.9 % (re-run artifact). The published artifact has no `chase_unavailable` key on that path; its `gate_counts/chase` holds only `chase` 268 and `wallet_sold_before_entry` 2,386.
+- Code version: published `provenance/code_version` `0d9bc359…`; re-run `0cbd4c6733…`. `d0a472d` is an ancestor of the re-run code.
+- 0 s: every Cohort A signal is `skip_chase_unavailable` (284,938; `cohorts/A/delays/0/ablations/volatility_chase_trend_regime/sizing/fixed_stake/fill_models/first_fill_past/counters`), so 0 closed trades. The published 0 s `gate_counts/chase` is `{}`, and its `counters/closed_trades` is 15,857. The rule predicts this: at 0 s the window (signal_ts, decision_ts] contains no print, so the chase is unmeasurable.
+- 1 s: `skip_chase_unavailable` 281,726 and `closed_trades` 833 (re-run) against 15,857 published (`cohorts/A/delays/1/...`, same path).
+- 30 s full gates, Cohort A (`cohorts/A/delays/6/gate_counts/full`): published `trend` 1,853, `vol_regime` 32,375, `invalid_levels` 3, `chase` 268, `wallet_sold_before_entry` 2,386; re-run `chase_unavailable` 50,899, `chase` 268, `trend` 1,312, `vol_regime` 30,042, `wallet_sold_before_entry` 2,386. The chase-unavailable check runs before the trend and volatility gates, so signals that were trend or volatility skips move into this count.
+
+Why it is not isolated:
+
+1. The two artifacts are separated by many commits: 181 commits from `0d9bc35` to `d0a472d^` and 58 from `d0a472d` to `0cbd4c6` (`git rev-list --count`). Several touch the same runner or copy-trade model, for example `82efb7b` (partial-exit settlement), `21608f5` (entry walk window) and `a66e8c5` (unresolved stake returned to cash). None was tested alone.
+2. The runner has no cohort, delay or ablation selector. Its `--help` at `d0a472d^` and at `d0a472d` is identical: registration, event-frame, membership, panel, settlement, output, note, note-only, workers. A restricted pair of runs (Cohort A, 30 s, before and after `d0a472d`) therefore cannot be made with the runner as it stands. The full study takes about 2,835 s at 4.6 GB peak RSS, and was not re-run for this attribution.
+3. Other counters move at 30 s: `counters/max_positions` is 21,104 published and 0 re-run, and `duplicate_position` is 208,820 published and 184,594 re-run. Skipped signals change which signals reach the position cap, so the chase effect cannot be separated from these counters.
+4. The runner stores no trade rows, only the JSON summary. The realised net of the 50,899 chase-unavailable signals under the published code is not in any artifact.
+
+What would settle it: run the registered study at `d0a472d^` and at `d0a472d` with a cohort-A, 30 s restriction added to the runner (a runner change, not made here), and compare the 30 s `net_pnl_excl_fees_usd` and the `chase_unavailable` counters.
 
 > Figures below are the original publication; where the table above differs, the re-run supersedes them.
 

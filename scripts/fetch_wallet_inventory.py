@@ -42,6 +42,7 @@ import polars as pl
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from backend.data.copy_trade.research import io as research_io  # noqa: E402
 from backend.data.copy_trade.onchain import (  # noqa: E402
     ACTIVITY_COLUMNS,
     ACTIVITY_SCHEMA,
@@ -895,10 +896,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    frame.write_parquet(temporary)
-    os.replace(temporary, path)
+    research_io.atomic_write_parquet(frame, path)
 
 
 def _pick(row: Mapping[str, Any], aliases: Sequence[str]) -> Any:

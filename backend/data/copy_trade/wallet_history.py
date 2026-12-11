@@ -233,6 +233,29 @@ def _sell_record(row: object) -> tuple[object, ...] | None:
     )
 
 
+def _require_column(frame: object, name: str, *, label: str) -> None:
+    """Refuse a frame that lacks ``name`` entirely.
+
+    A missing column is not a null value: reading it as null would silently
+    make every holding ``None``.  Null values inside an existing column keep
+    their own meaning (see :func:`build_lots`).
+    """
+
+    columns = getattr(frame, "columns", None)
+    if columns is not None:
+        if name not in list(columns):
+            raise ValueError(
+                f"{label} frame has no '{name}' column; a {label} without it "
+                "cannot define a holding, so the frame is refused"
+            )
+        return
+    for row in _rows(frame):
+        if _field(row, name) is _MISSING:
+            raise ValueError(
+                f"{label} rows have no '{name}' key; the rows are refused"
+            )
+
+
 def build_lots(*, buys: Any, sells: Any) -> tuple[list[WalletLot], list[WalletSell]]:
     """Normalise event frames into realised buy lots and sell observations.
 
@@ -241,12 +264,14 @@ def build_lots(*, buys: Any, sells: Any) -> tuple[list[WalletLot], list[WalletSe
     ``sells`` must carry ``wallet, condition_id, timestamp, exec_price,
     cost_usd, token_settlement, settlement_known, resolved_ts``; a
     ``token_id`` column is required for a sell to define a holding: it must
-    equal the lot's token, and a token-less sell never times a lot.
+    equal the lot's token, and a token-less sell (null value) never times a
+    lot.  A ``sells`` frame with no ``token_id`` column raises ``ValueError``.
 
     Rows without a known settlement, a usable price/cost or a binary outcome
     are dropped: no value is invented for them.
     """
 
+    _require_column(sells, "token_id", label="sells")
     buy_records = [record for record in map(_buy_record, _rows(buys)) if record]
     sell_records = [record for record in map(_sell_record, _rows(sells)) if record]
 

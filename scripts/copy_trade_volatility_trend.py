@@ -444,22 +444,26 @@ def _attach_vol_thresholds(
         buckets.setdefault(day_start, []).append(index)
     # Rolling list of ``(day_start, sigmas)`` for earlier days still inside the
     # window.  Each day enters and leaves the sample at most once.
-    rolling: list[tuple[int, list[float]]] = []
+    # Each day's sigmas are kept as one float64 array; the window sample is a
+    # single concatenation of the arrays still inside it, in the same order as
+    # a per-element rebuild would produce, so ``np.percentile`` sees identical
+    # input.
+    rolling: list[tuple[int, np.ndarray]] = []
     for day_start in sorted(buckets):
         cutoff = day_start - window_seconds
         while rolling and rolling[0][0] < cutoff:
             rolling.pop(0)
         if rolling:
-            sample = np.asarray(
-                [sigma for _bucket_day, sigmas in rolling for sigma in sigmas],
-                dtype=np.float64,
-            )
+            sample = np.concatenate([sigmas for _bucket_day, sigmas in rolling])
             threshold: float | None = float(np.percentile(sample, percentile))
         else:
             threshold = None
         source_key = source if threshold is not None else "insufficient_prior_days"
         indices = buckets[day_start]
-        day_sigmas = [float(features[index]["sigma_price"]) for index in indices]
+        day_sigmas = np.asarray(
+            [float(features[index]["sigma_price"]) for index in indices],
+            dtype=np.float64,
+        )
         for index in indices:
             feature = features[index]
             feature["vol_threshold"] = threshold

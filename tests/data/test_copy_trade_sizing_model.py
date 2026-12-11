@@ -9,6 +9,7 @@ import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -351,3 +352,110 @@ def test_note_only_rejects_a_foreign_artifact(script, tmp_path):
         )
         == 2
     )
+
+
+def _pin_cohort():
+    """Deterministic cohort with ties, duplicate keys, empty tokens and edge timestamps."""
+    import polars as pl
+
+    from backend.data.copy_trade.model import PrintIndex
+
+    rng = np.random.default_rng(20261211)
+    print_rows = {"token_id": [], "timestamp": [], "exec_price": [], "cost_usd": []}
+    for token in (1, 2, 3):
+        for _ in range(240):
+            # Seconds are drawn from a coarse grid so many prints share a second.
+            print_rows["token_id"].append(token)
+            print_rows["timestamp"].append(int(rng.integers(0, 40)) * 90)
+            print_rows["exec_price"].append(round(float(rng.uniform(0.2, 0.8)), 3))
+            print_rows["cost_usd"].append(round(float(rng.uniform(5.0, 400.0)), 2))
+    prints = PrintIndex(pl.DataFrame(print_rows))
+
+    signal_rows = {"wallet": [], "token_id": [], "timestamp": [], "signal_price": []}
+    timestamps = [10, 90, 1800, 1800, 3600, 3600, 5400, 7200, 7200, 9000]
+    for index in range(70):
+        signal_rows["wallet"].append(("w1", "w2", "w3")[index % 3])
+        # Token 4 has no prints at all: the empty-window branch.
+        signal_rows["token_id"].append((1, 2, 3, 4)[int(rng.integers(0, 4))])
+        signal_rows["timestamp"].append(timestamps[int(rng.integers(0, len(timestamps)))])
+        signal_rows["signal_price"].append((0.3, 0.5, 0.5, 0.71)[int(rng.integers(0, 4))])
+    # Same (token, second, price) for several wallets, plus the same second at a new price.
+    for wallet in ("w1", "w2", "w3"):
+        signal_rows["wallet"].append(wallet)
+        signal_rows["token_id"].append(2)
+        signal_rows["timestamp"].append(1800)
+        signal_rows["signal_price"].append(0.5)
+    signal_rows["wallet"].append("w2")
+    signal_rows["token_id"].append(2)
+    signal_rows["timestamp"].append(1800)
+    signal_rows["signal_price"].append(0.45)
+    signals = pl.DataFrame(signal_rows)
+    return SimpleNamespace(signals=signals, prints=prints)
+
+
+def _reference_sigma(cohort, window_seconds: int):
+    """Uncached per-row reference: the pre-cache semantics of _sigma_by_signal."""
+    from backend.data.copy_trade.volatility import VolatilitySpec, estimate_volatility
+
+    spec = VolatilitySpec(
+        horizon_seconds=900,
+        window_seconds=int(window_seconds),
+        ewma_lambda=0.94,
+        order_flow_k=None,
+        use_spread=False,
+    )
+    sigmas: dict = {}
+    reasons: dict = {}
+    for signal in cohort.signals.iter_rows(named=True):
+        token_id = int(signal["token_id"])
+        signal_ts = int(signal["timestamp"])
+        times, prices, _ = cohort.prints.window_before(
+            token_id, since_ts=signal_ts - int(window_seconds), until_ts=signal_ts
+        )
+        estimate = estimate_volatility(
+            times=times,
+            prices=prices,
+            signal_ts=signal_ts,
+            price=float(signal["signal_price"]),
+            tau_seconds=None,
+            spread=None,
+            volume_usd=None,
+            spec=spec,
+        )
+        key = (str(signal["wallet"]), token_id, signal_ts)
+        if estimate.sigma_logit is not None and math.isfinite(estimate.sigma_logit):
+            sigmas[key] = float(estimate.sigma_logit)
+        reason = str(estimate.reason or "none")
+        reasons[reason] = reasons.get(reason, 0) + 1
+    return sigmas, reasons
+
+
+@pytest.mark.parametrize("window_seconds", [3600, 1800])
+def test_pin_sigma_by_signal_matches_uncached_reference(script, window_seconds):
+    cohort = _pin_cohort()
+    sigmas, reasons = script._sigma_by_signal(cohort, window_seconds=window_seconds)
+    expected_sigmas, expected_reasons = _reference_sigma(cohort, window_seconds)
+    # Exact equality: values, types, insertion (row) order and reason-key order.
+    assert list(sigmas.items()) == list(expected_sigmas.items())
+    assert all(type(value) is float for value in sigmas.values())
+    assert list(reasons.items()) == list(expected_reasons.items())
+    assert sum(reasons.values()) == cohort.signals.height
+
+
+@pytest.mark.parametrize(
+    ("window_seconds", "expected_keys", "expected_reasons"),
+    [
+        (3600, 49, {"insufficient_history": 43, "missing_tau": 31}),
+        (1800, 49, {"insufficient_history": 51, "missing_tau": 23}),
+    ],
+)
+def test_pin_sigma_by_signal_reason_tally_and_size_are_fixed(
+    script, window_seconds, expected_keys, expected_reasons
+):
+    # Counts pinned from the base (uncached) code on this fixture.
+    cohort = _pin_cohort()
+    sigmas, reasons = script._sigma_by_signal(cohort, window_seconds=window_seconds)
+    assert cohort.signals.height == 74
+    # 74 cohort rows collapse to 49 distinct (wallet, token, second) keys.
+    assert len(sigmas) == expected_keys
+    assert reasons == expected_reasons

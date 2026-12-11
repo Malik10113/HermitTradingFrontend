@@ -48,6 +48,46 @@ Code version of the observed run: `ac04555aa553eb1ed10f42a037facdee3e36d571`.
 Both files are generated and untracked; two reruns reproduced them
 byte-for-byte.
 
+### Cause of the 2026-12-11 change
+
+Measured, not inferred: the runner was run three times on the same inputs
+(factor data version `sha256:73c737dd…`, membership data version
+`sha256:044734f0…`, same registration SHA-256), at three code points. The
+artifacts are copied to `var/rerun_1211b/c1_stop_policy/`:
+
+| Point | Code | Artifact | SHA-256 (first 8) |
+|---|---|---|---|
+| C0 | `3f86663` (parent of `52ce2de`, before audit fix A7) | `C0.json` | `8740d018…` |
+| C1 | `52ce2de` (audit fix A7 alone) | `C1.json` | `5da19a4e…` |
+| C2 | `0cbd4c6` (batch-3 tip, this re-run) | `C2.json` | `6d856acf…` |
+
+Key paths are under `cohorts/`; `delays[1]` is the 30 s delay and `policies[i]`
+is the policy named in the row (`policies[0]` `first_sell_none`,
+`policies[1]` `first_sell_stop_500`, `policies[4]` `hold_none`).
+
+| Cell | Key | C0 | C1 | C2 |
+|---|---|---:|---:|---:|
+| Cohort B, 30 s, common entries | `B/delays[1]/common_n` | 1,284 | 1,587 | 1,587 |
+| Cohort B, 30 s, `first_sell_none` net $ | `B/delays[1]/policies[0]/net_pnl_excl_fees_usd` | -2,419.42 | +618.73 | +618.73 |
+| Cohort B, 30 s, `first_sell_stop_500` net $ | `B/delays[1]/policies[1]/net_pnl_excl_fees_usd` | +1,523.28 | +5,540.07 | +5,540.07 |
+| Cohort B, 30 s, `hold_none` net $ | `B/delays[1]/policies[4]/net_pnl_excl_fees_usd` | -736.45 | +91.88 | +91.88 |
+| Cohort A, 30 s, common entries | `A/delays[1]/common_n` | 8,881 | 9,114 | 9,114 |
+| Cohort A, 30 s, `first_sell_none` net $ | `A/delays[1]/policies[0]/net_pnl_excl_fees_usd` | -4,568.17 | -5,107.35 | -5,107.35 |
+| Cohort A, 30 s, `first_sell_stop_500` net $ | `A/delays[1]/policies[1]/net_pnl_excl_fees_usd` | -2,796.23 | -2,057.19 | -2,057.19 |
+| Cohort A, 30 s, `hold_none` net $ | `A/delays[1]/policies[4]/net_pnl_excl_fees_usd` | -888.32 | -1,394.48 | -1,394.48 |
+
+C0 reproduces the published cells (cohort B `first_sell_none` −2,419.42 and
+cohort A `first_sell_none` −4,568.17 / `first_sell_stop_500` −2,796.23), so the
+published values match the pre-A7 code on these inputs.
+
+Cause: fix A7 (`52ce2de`) alone moves the cohort B 30 s cells. It raises the
+common entry set from 1,284 to 1,587 and flips the sign of `first_sell_none`
+from −2,419.42 to +618.73. Batch 3 (`52ce2de` to `0cbd4c6`) changes no numeric
+value in the artifact: C1 and C2 differ only in `generated_from/code_version`.
+So the sign change is caused by A7, and batch 3 does not change these figures.
+This is historical simulation output on these inputs, not evidence that any
+policy is profitable.
+
 ## What was tested
 
 Eight **stop-only** policies: two wallet anchors (`first_sell`,

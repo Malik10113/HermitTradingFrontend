@@ -37,6 +37,8 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
+from backend.data.copy_trade.research import policy_common
+from backend.data.copy_trade.research.fmt import usd_or_na
 from backend.data.copy_trade.entry_filter_grid import (
     cell_minima,
     correct_family,
@@ -91,24 +93,9 @@ class RunnerError(RuntimeError):
     """A pinned input or registered rule did not hold."""
 
 
-def _display_path(path: Path) -> str:
-    candidate = Path(path)
-    try:
-        return candidate.relative_to(ROOT).as_posix()
-    except ValueError:
-        return candidate.name
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return "sha256:" + digest.hexdigest()
-
-
-def _prefixed(digest: str) -> str:
-    return digest if digest.startswith("sha256:") else f"sha256:{digest}"
+_display_path = policy_common.display_path
+_sha256_file = policy_common.sha256_file_prefixed
+_prefixed = policy_common.prefixed_digest
 
 
 def _clean(value: Any, *, key: str | None = None) -> Any:
@@ -561,10 +548,7 @@ def _p_value(value: Any) -> str:
     return "n/a" if value is None else f"{float(value):.6f}"
 
 
-def _usd(value: Any) -> str:
-    if value is None:
-        return "n/a"
-    return f"{float(value):,.2f}"
+_usd = usd_or_na
 
 
 def _reject(value: Any) -> str:

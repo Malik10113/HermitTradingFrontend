@@ -35,6 +35,7 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
+import numpy as np
 import polars as pl
 
 SCHEMA: Final[str] = "copy_trade_duplicate_audit_v1"
@@ -525,43 +526,47 @@ def audit_summary(skips_with_markouts: pl.DataFrame) -> dict[str, object]:
             if row[column] is not None
         }
 
-    def weighted_mean(rows: Sequence[Mapping[str, Any]], column: str) -> dict[str, Any]:
-        pairs = [
-            (float(row["cost_usd"]), float(row[column]))
-            for row in rows
-            if row[column] is not None
-            and row["cost_usd"] is not None
-            and math.isfinite(float(row[column]))
-            and float(row["cost_usd"]) > 0
-        ]
-        total = math.fsum(weight for weight, _ in pairs)
-        if not pairs or total <= 0:
-            return {"mean_bp": None, "notional_usd": _round(total), "n": len(pairs)}
-        value = math.fsum(weight * mark for weight, mark in pairs) / total
+    # One columnar pass per outcome: the group key is str(outcome) (a null
+    # outcome keys as "None", as the row-wise grouping always did).  NaN and null
+    # costs compare False against ``> 0`` and NaN markouts fail ``isfinite``, so
+    # the numpy mask is exactly the row-wise filter.  ``math.fsum`` is correctly
+    # rounded and order-independent, so the sums match the row-wise loop.
+    outcome_keys = ordered["outcome"].cast(pl.String).fill_null("None")
+    cost_all = ordered["cost_usd"].cast(pl.Float64)
+    cost_np = cost_all.to_numpy()
+    cost_present = cost_all.is_not_null().to_numpy()
+    mark_np = {
+        column: ordered[column].cast(pl.Float64).to_numpy()
+        for column in markout_columns
+    }
+    key_np = outcome_keys.to_numpy()
+
+    def weighted_mean_np(in_group: Any, column: str) -> dict[str, Any]:
+        mark = mark_np[column][in_group]
+        cost = cost_np[in_group]
+        mask = np.isfinite(mark) & (cost > 0)
+        weights = cost[mask]
+        marks = mark[mask]
+        n_pairs = int(mask.sum())
+        total = math.fsum(weights.tolist())
+        if n_pairs == 0 or total <= 0:
+            return {"mean_bp": None, "notional_usd": _round(total), "n": n_pairs}
+        value = math.fsum((weights * marks).tolist()) / total
         return {
             "mean_bp": _round(value),
             "notional_usd": _round(total),
-            "n": len(pairs),
+            "n": n_pairs,
         }
-
-    rows = list(ordered.iter_rows(named=True))
-    by_outcome: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        by_outcome.setdefault(str(row["outcome"]), []).append(row)
 
     markouts: dict[str, dict[str, dict[str, Any]]] = {}
     notional: dict[str, float | None] = {}
-    for outcome in sorted(by_outcome):
-        cohort_rows = by_outcome[outcome]
+    for outcome in sorted(set(key_np.tolist())):
+        in_group = key_np == outcome
         markouts[outcome] = {
-            column: weighted_mean(cohort_rows, column) for column in markout_columns
+            column: weighted_mean_np(in_group, column) for column in markout_columns
         }
         notional[outcome] = _round(
-            math.fsum(
-                float(row["cost_usd"])
-                for row in cohort_rows
-                if row["cost_usd"] is not None
-            )
+            math.fsum(cost_np[in_group & cost_present].tolist())
         )
 
     ambiguous = ordered.filter(pl.col("match_quality") == "ambiguous")

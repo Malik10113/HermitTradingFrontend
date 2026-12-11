@@ -1,8 +1,6 @@
 # Two-stage risk sizer — results (2026-12-07)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+> **Not re-measured (2026-12-11).** The re-run on code 0cbd4c6 stopped at the runner's frozen-input guard: the upstream entry-filter trade rows changed after the audit fixes (SHA-256 `6cfa4f8f…` vs pinned `d6802c45…`, 87,404 vs 85,057 published rows; F3-compare §9, §12). The figures below predate the audit fixes and may move. Re-measuring needs an amended registration with the new input hash (owner decision).
 
 > Historical simulation output. **Not evidence of profitability** and not a
 > trading recommendation. No order was placed, no venue credential was used and

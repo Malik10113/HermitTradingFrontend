@@ -1,8 +1,30 @@
 # Copy-trade — implementation performance and exit-boundary programme (2026-12-08)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: `scripts/copy_trade_profile.py --events var/factors/trader_tape_events.parquet --sample 200` on code 0cbd4c6, artifact `var/rerun_1211/performance/copy_trade_profile.json` (SHA-256 prefix `53a0fde4…`); the run took 9 s wall and 4.09 GB peak RSS (F3-compare §16).
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---|---|
+| Prints / sells / conditions / tokens (`counts`) | 7,780,757 / 411,136 / 5,988 / 11,921 | unchanged (7,780,757 / 411,136 / 5,988 / 11,921) |
+| `load_events`, s (`stages[0].seconds`) | 3.59 | 5.77 |
+| `print_index`, s | 1.87 | 1.36 |
+| `sell_index`, s | 0.80 | 0.25 |
+| `price_path_index`, s | 0.002 | 0.002 |
+| `window_lookups`, s | 0.002 | 0.002 |
+| `exit_scans`, s | 0.001 | 0.001 |
+| `portfolio_report`, s | 0.0001 | 0.00006 |
+| Whole-run wall clock / peak RSS | not stated | 9 s / 4.09 GB |
+
+Timings are on different load and hardware and are not comparable; the doc says seconds are not a benchmark contract. Only the counts are a like-for-like check.
+
+Partial exits with unknown settlement: 0 (0.00 USD)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
+
+### Superseded statements (re-run 2026-12-11)
+
+- None. The counts in §2 reproduce exactly. The stage timings in §2 (l.35–43) are not comparable across runs and are not restated as superseded; the re-run values are in the table above.
 
 > Follow-on implementation of `docs/COPY_TRADE_CODE_REVIEW_2026-12-08.md`. Nothing here is a
 > profitability, significance, effectiveness or tradeability claim: no strategy result was

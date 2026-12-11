@@ -1,8 +1,6 @@
 # Copy-trade entry-filter grid-wide multiplicity and holdout results (2026-12-06)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A11 (expanding selection read trades still open at month start), A8/A15 upstream. The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+> **Not re-measured (2026-12-11).** The re-run on code 0cbd4c6 stopped at the runner's frozen-input guard: the upstream entry-filter output changed after the audit fixes (Stage 3 artifact SHA-256 `62cd2159…` vs pinned `6080bf48…`; F3-compare §11). The figures below predate the audit fixes and may move. Re-measuring needs an amended registration with the new input hash (owner decision).
 
 Follow-up to the Stage 3 entry-filter study. Historical simulation output only:
 this document reports what the registered correction and replication measured,

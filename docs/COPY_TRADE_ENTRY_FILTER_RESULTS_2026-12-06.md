@@ -1,8 +1,42 @@
 # Copy-trade entry filters — Stage 3 results (2026-12-06)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A11 (expanding selection read trades still open at month start), A8/A15 upstream. The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same runner, `scripts/copy_trade_entry_filters.py`, on code 0cbd4c6, reading the Stage 1 attribution re-run on the same code (`var/rerun_1211/entry_attribution/`, 87,404 trade rows); factor data version unchanged (`sha256:73c737dd…`); artifacts under `var/rerun_1211/entry_filters/`, stage-3 artifact SHA-256 `62cd2159…`.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---:|
+| Cohort A, 0 s, baseline n (`cells[0].baseline.n`) | 10,519 | 10,912 |
+| Cohort A, 0 s, baseline net, USD excl. fees (`cells[0].baseline.net_pnl_usd`) | −5,971.65 | −4,877.57 |
+| Cohort A, 0 s, `0.00 <= p < 0.10` evaluated n (`cells[0].specs[0].evaluated.n`) | 709 | 732 |
+| Trade rows (Stage 1) | 85,057 | 87,404 |
+| Stage 3 artifact SHA-256 | `6080bf48…` | `62cd2159…` |
+| Factor data version | `73c737dd…` | unchanged |
+
+Partial exits with unknown settlement: 0 (0.00 USD)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
+
+### Superseded statements (re-run 2026-12-11)
+
+- §1 Source (l.18–21): "85,057 rows, `sha256:d6802c45…`" → 87,404 rows, trade-row SHA-256 `6cfa4f8f…` (F3-compare §9).
+- §2 (l.73–75): "row count (85,057)" → 87,404.
+- §2 (l.82): artifact `6080bf48…` → `62cd2159…`; note SHA-256 not available.
+- §3 Cohort A tables (l.108–116, l.132–142): every Cohort A row superseded. Re-run baseline net by delay 0/1/5/10/15/20/30 s: −4,877.57 / −4,877.57 / −11,503.35 / −11,447.39 / −6,283.30 / −6,540.85 / −6,496.99. Cohort B tables (l.118–128, l.144–154) reproduce exactly on the re-run.
+- §4 Cohort A expanding selected tables (l.166–184): every Cohort A cell superseded. E.g. `0.25 <= p < 0.50` selected net 0 s −870.75 (1,039 rows) and 30 s −358.93 (1,036 rows), was +1,101.57 (1,653) and +1,685.31.
+- §5 Holm tables, Cohort A (l.198–240): superseded. Re-run 30 s full-sample p by band: price 1.0000 / 1.0000 / 0.0705 / 1.0000 / 1.0000 / 1.0000; ROI 1.0000 ×5. Re-run 30 s expanding p: price 1.0000 / 0.0101 / 0.2066 / 1.0000 / 0.2066 / 0.5060; ROI `ROI >= 50%` 0.1272.
+- §5 paragraph (l.242–254): "five adjusted values below 0.05 … only two survive" → re-run: eight full-sample values below 0.05 (5 s: price `0.90–1.00` 0.0443, ROI `20–50%` 0.0081; 10 s: price `0.00–0.10` 0.0404, `0.10–0.25` 0.0498, `0.25–0.50` 0.0498, `0.75–0.90` 0.0498, `0.90–1.00` 0.0330, ROI `20–50%` 0.0054); 16 expanding entries below 0.05 across 0–30 s (0 s and 1 s rows identical).
+- §6 Cohort A rows (l.263–273) superseded; re-run 30 s percentile CI (low, high) per trade: price `0.00–0.10` (−1.02, 0.05); `0.10–0.25` (−4.05, 1.06); `0.25–0.50` (−2.63, 4.40); `0.50–0.75` (−3.89, 0.61); `0.75–0.90` (−2.81, 1.03); `0.90–1.00` (−0.26, 0.31); ROI `<−20%` (−0.91, 3.27); `−20–0%` (−3.19, 2.63); `0–20%` (−1.81, 0.71); `20–50%` (−8.11, 4.94); `≥50%` (−0.96, 3.41).
+- §6 (l.286–289): "the only cohort-A interval that excludes zero is `0.50 <= p < 0.75`" → no Cohort A 30 s interval excludes zero on the re-run.
+- §7 Cohort A rows (l.295–301): baseline n 0 s 10,912; 1 s 10,912; 5 s 10,896; 10 s 10,899; 15 s 10,890; 20 s 10,883; 30 s 10,872. Unresolved stays 3 at every delay.
+- §8 bullet 1: "−6,401.17 of −7,591.25 at 30 s and −12,119.86 of −12,143.69 at 10 s" → −5,551.01 of −6,496.99 (30 s) and −11,356.51 of −11,447.39 (10 s).
+- §8 bullet 2: "between −4,574.21 and −7,238.34, and −7,054.74 at 30 s" → between −3,574.35 and −6,404.44; −5,861.69 at 30 s.
+- §8 bullet 2: `0.90 <= p <= 1.00` "+20.45 to +90.85 … [-0.23, 0.32]" → +14.12 to +90.04; 30 s interval [−0.26, 0.31] (still straddles zero).
+- §8 bullet 3: `0.25 <= p < 0.50` positive at 0 s/1 s (1,901.84), 15 s (1,379.99), 20 s (2,257.88), 30 s (2,738.16); negative at 5 s (−1,927.73) and 10 s (−1,812.30). Expanding selected: 0 s −870.75; 10 s −1,855.92; 30 s −358.93 (sign pattern changed at 0 s and 30 s).
+- §8 bullet 4: ROI `≥ 50%` full-sample +249.44 to +299.76; expanding +245.56 to +293.98; 294 kept rows at 30 s; 30 s interval [−0.96, 3.41]; Holm p at 30 s 1.0000 (full) and 0.1272 (expanding). (The "only band positive at every delay" wording was already contradicted by the published ROI `<−20%` row and is unchanged here.)
+- §8 bullet 5: "every expanding selected net … between −3,202.83 and +1,685.31 and none is significant" → between −3,888.11 and +980.60; expanding paired p below 0.05 do occur (§5 above).
+- §8 bullet 6: "Correcting the expanding p changes the conclusion … only two … remain" → superseded by the §5 paragraph above. The grid-wide statement (grid Holm p 0.4407 / 0.5759, holdout p 0.7776 / 0.2931) cites `COPY_TRADE_ENTRY_FILTER_GRID_RESULTS_2026-12-06.md`, which was not re-measured.
+- Not re-checked on the re-run: §9 paired-month ranges; §10 reproduction hashes (l.388–393) other than the stage-3 artifact hash above.
 
 > Historical simulation output. This is **not evidence of profitability** and not a trading
 > recommendation. No order was placed, no venue credential was used and no fund moved. Fees are

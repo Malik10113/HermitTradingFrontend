@@ -41,11 +41,11 @@ claims continue to be read only from the walk-forward statistics and the accepta
 
 | Input | Path | sha256 |
 |---|---|---|
-| Copy-trade panel (rebuilt, scratch) | `var/scratch/anticipation_v3/copy_trade_panel.parquet` | `PINNED BEFORE RUN: <filled by the master>` |
-| Code commit used for the rebuild | git SHA of post-batch-4 `master` | `PINNED BEFORE RUN: <filled by the master>` |
-| Trader tape events | `var/factors/trader_tape_events.parquet` | `PINNED BEFORE RUN: <filled by the master>` |
-| Cohort membership | `var/factors/walkforward_consistency.json` | `PINNED BEFORE RUN: <filled by the master>` |
-| This registration | `docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_V3_2026-12-11.md` | `PINNED BEFORE RUN: <filled by the master>` |
+| Copy-trade panel (rebuilt, scratch) | `var/scratch/anticipation_v3/copy_trade_panel.parquet` | `sha256:64dfe90d066f33e4ee3c2b2d9d40f1aa8c2187254b8a446e96c5e85a85f6beaf` (1,361,013 rows; byte-identical to the rebuild at code `aa476b2`; the rebuilt copy is at `var/rerun_1211b/research/copy_trade_panel.parquet`, and the published `var/research/copy_trade_panel.parquet` has the same hash) |
+| Code commit used for the rebuild | git SHA of post-batch-4 `master` | `aa476b2553f0366c3ef325609396fe4112f3f7e4` (git SHA, not sha256) |
+| Trader tape events | `var/factors/trader_tape_events.parquet` | `sha256:9840adda6d0788dbeb78b6fb09f906936418450466e3e0825e300262eebff6c1` (15,582,910 rows; 496,159,439 bytes) |
+| Cohort membership | `var/factors/walkforward_consistency.json` | `sha256:b47d4999a305eeeff931380123a3bad76a52eaea6107cee1b80f9fd892322e63` (JSON, 121,549 bytes) |
+| This registration | `docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_V3_2026-12-11.md` | not available: self-referential (a file cannot hash its own pinned value); identified by the commit that contains it |
 
 The panel is built by `scripts/build_copy_trade_panel.py --out var/scratch/anticipation_v3/copy_trade_panel.parquet`
 (with `--events` and `--membership` as above). **The published `var/research/copy_trade_panel.parquet` is not

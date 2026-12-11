@@ -564,3 +564,43 @@ def test_null_token_id_values_in_existing_column_still_mean_token_less() -> None
 
     assert lots[0].holding_seconds is None
     assert len(observations) == 1
+
+
+def test_buys_frame_without_token_id_column_is_refused() -> None:
+    # A buy with no token_id COLUMN would be dropped row by row and silently
+    # vanish; refused up front, naming the buys frame.
+    buys = [buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000)]
+    columns = {k: v for k, v in BUY_SCHEMA.items() if k != "token_id"}
+    no_token_frame = pl.DataFrame(
+        [{k: v for k, v in row.items() if k != "token_id"} for row in buys],
+        schema=columns,
+    )
+
+    with pytest.raises(ValueError, match="buys frame has no 'token_id' column"):
+        build_lots(buys=no_token_frame, sells=frame([], SELL_COLUMNS))
+
+
+def test_buy_rows_without_token_id_key_are_refused() -> None:
+    rows = [
+        {k: v for k, v in buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000).items() if k != "token_id"}
+    ]
+
+    with pytest.raises(ValueError, match="buys rows have no 'token_id' key"):
+        build_lots(buys=rows, sells=frame([], SELL_COLUMNS))
+
+
+def test_sell_rows_list_without_token_id_key_are_refused_with_buys_intact() -> None:
+    buys = [buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000)]
+    rows = [
+        {k: v for k, v in sell_row(wallet="w", condition_id="c1", timestamp=150).items() if k != "token_id"}
+    ]
+
+    with pytest.raises(ValueError, match="sells rows have no 'token_id' key"):
+        build_lots(buys=frame(buys, BUY_COLUMNS), sells=rows)
+
+
+def test_build_lots_empty_sequences_return_empty_results() -> None:
+    lots, sells = build_lots(buys=[], sells=[])
+
+    assert lots == []
+    assert sells == []

@@ -6,11 +6,14 @@ access, no network, no wall clock.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import random
 import sys
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -719,3 +722,170 @@ def test_build_artifact_scores_full_history_and_evaluates_cohort_only(
     assert artifact["universe"]["fills"] == 1
     assert artifact["universe"]["scoreable_fills"] == 1
     assert artifact["universe"]["wallets"] == 1
+
+
+# ---------------------------------------------------------------------------
+# performance pins: outputs must stay bit-identical while the code is optimised
+# ---------------------------------------------------------------------------
+
+PIN_SEED: int = 20261211
+PIN_TRAILING_DIGEST: str = "f88cb0fd2f98c743e93c79f317e701db6f40246eca935ba56ae80581ccba0fbd"
+PIN_INDEX_DIGEST: str = "23f67f5927a0ed34b874349f44d8a72b2d7f63c6e0fafeb8e39ef85a025319ce"
+PIN_INTERVAL: tuple[float, float] = (8.062327426666668, 24.643438745128204)
+PIN_SMALL_INTERVAL: tuple[float, float] = (-2736.3796666666667, -1629.692)
+
+
+def _pin_fixture() -> pl.DataFrame:
+    """Seeded, shuffled, multi-wallet panel with ties, nulls and empty groups.
+
+    Wallet ``0x08`` has only null markouts (an empty scoring group), wallet
+    ``0x09`` has a single fill, wallet ``0x07`` is dense with zero-cost fills,
+    and wallet ``0x06`` reuses six timestamps so many rows tie on
+    ``(wallet, timestamp)``.  Rows are shuffled, so the input is unsorted.
+    """
+
+    rng = random.Random(PIN_SEED)
+    markouts = [
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        -1.0,
+        2.5,
+        -7.25,
+        300.0,
+        -4_999.5,
+        5_000.0,
+        9_000.0,
+        -12_000.0,
+        None,
+        None,
+    ]
+    costs = [0.0, 1.0, 2.5, 10.0, 10.0, 1_000.0]
+    boundary = [
+        0,
+        wallet_skill.HORIZON_S,
+        wallet_skill.LOOKBACK_S,
+        wallet_skill.LOOKBACK_S + wallet_skill.HORIZON_S,
+        wallet_skill.LOOKBACK_S + wallet_skill.HORIZON_S + 1,
+        wallet_skill.LOOKBACK_S + 1,
+    ]
+    rows: list[dict[str, object]] = []
+    for position, wallet in enumerate(
+        ["0x01", "0x02", "0x03", "0x04", "0x05", "0x06", "0x07", "0x08", "0x09"]
+    ):
+        if wallet == "0x09":
+            count = 1
+        elif wallet == "0x08":
+            count = 25
+        else:
+            count = 40 + 3 * position
+        for index in range(count):
+            if wallet == "0x02":
+                ts = boundary[index % len(boundary)] + 10 * (index // len(boundary))
+            elif wallet == "0x06":
+                ts = 1_700_000_000 + 300 * rng.randrange(6)
+            elif wallet == "0x07":
+                ts = 1_700_000_000 + rng.randrange(0, 2 * DAY)
+            else:
+                ts = 1_700_000_000 + rng.randrange(0, 120 * DAY, 60)
+            mark = None if wallet == "0x08" else rng.choice(markouts)
+            cost = 0.0 if wallet == "0x07" and index % 4 == 0 else rng.choice(costs)
+            rows.append(_fill(ts, mark, wallet=wallet, cost=cost))
+    rng.shuffle(rows)
+    return _panel(rows)
+
+
+def _digest_frame(frame: pl.DataFrame) -> str:
+    """Exact digest of column names, dtypes, row order and every value."""
+
+    payload = {
+        "schema": [[name, str(dtype)] for name, dtype in frame.schema.items()],
+        "values": {name: frame[name].to_list() for name in frame.columns},
+    }
+    text = json.dumps(payload, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _reference_trailing(frame: pl.DataFrame) -> list[tuple[float | None, int]]:
+    """Plain-Python O(N^2) restatement of the trailing-score contract."""
+
+    rows = frame.to_dicts()
+    expected: list[tuple[float | None, int]] = []
+    for row in rows:
+        priors = [
+            other
+            for other in rows
+            if other["wallet"] == row["wallet"]
+            and other["markout_bp_300s"] is not None
+            and row["timestamp"] - wallet_skill.LOOKBACK_S
+            <= other["timestamp"]
+            <= row["timestamp"] - wallet_skill.HORIZON_S
+        ]
+        count = len(priors)
+        if row["markout_bp_300s"] is None or count < wallet_skill.MIN_PRIOR_FILLS:
+            expected.append((None, count))
+            continue
+        total_w = sum(float(other["cost_usd"] or 0.0) for other in priors)
+        total_wm = sum(
+            float(other["cost_usd"] or 0.0)
+            * float(np.clip(other["markout_bp_300s"], -wallet_skill.CLIP_BP, wallet_skill.CLIP_BP))
+            for other in priors
+        )
+        if total_w <= 0.0:
+            expected.append((None, count))
+        else:
+            expected.append((total_wm / total_w, count))
+    return expected
+
+
+def test_pin_trailing_score_outputs_are_bit_identical():
+    scored = wallet_skill.trailing_score(_pin_fixture())
+    assert scored.height == 369
+    assert scored.columns[-2:] == ["trailing_score", "prior_fills"]
+    assert _digest_frame(scored) == PIN_TRAILING_DIGEST
+
+
+def test_pin_trailing_score_matches_plain_python_reference():
+    scored = wallet_skill.trailing_score(_pin_fixture())
+    expected = _reference_trailing(scored)
+    actual = list(zip(scored["trailing_score"].to_list(), scored["prior_fills"].to_list()))
+    assert [count for _, count in actual] == [count for _, count in expected]
+    for (score, _), (want, _) in zip(actual, expected):
+        if want is None:
+            assert score is None
+        else:
+            assert score == pytest.approx(want, rel=1e-9, abs=1e-9)
+    assert any(score is None for score, _ in actual)
+    assert any(score is not None for score, _ in actual)
+
+
+def test_pin_stationary_indices_consume_rng_in_order():
+    rng = np.random.default_rng(7)
+    chunks = []
+    for n, block in [(1, 1), (5, 20), (20, 20), (57, 20), (400, 20), (400, 1), (1000, 7)]:
+        chunks.append(wallet_skill._stationary_indices(rng, n, block))
+    digest = hashlib.sha256()
+    for chunk in chunks:
+        assert chunk.dtype == np.int64
+        digest.update(chunk.tobytes())
+    digest.update(str(int(rng.integers(0, 10**9))).encode("ascii"))
+    assert digest.hexdigest() == PIN_INDEX_DIGEST
+
+
+def test_pin_bootstrap_interval_is_bit_identical():
+    rng = random.Random(PIN_SEED)
+    bottom = [round(rng.gauss(0.0, 40.0), 3) for _ in range(150)]
+    top = [round(rng.gauss(8.0, 35.0), 3) for _ in range(130)]
+    bottom[::17] = [0.0] * len(bottom[::17])
+    assert wallet_skill.top_minus_bottom_interval(bottom, top) == PIN_INTERVAL
+
+
+def test_pin_bootstrap_interval_small_resample_count_and_block_one():
+    rng = random.Random(PIN_SEED + 1)
+    bottom = [rng.choice([0.0, 0.0, 1.0, -3.0, 4_000.0]) for _ in range(90)]
+    top = [rng.choice([0.0, 2.0, 5.0, -6_000.0]) for _ in range(75)]
+    interval = wallet_skill.top_minus_bottom_interval(
+        bottom, top, block=1, resamples=60, seed=99, level=0.9
+    )
+    assert interval == PIN_SMALL_INTERVAL

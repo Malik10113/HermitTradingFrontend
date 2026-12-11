@@ -499,7 +499,8 @@ def _pin_panel() -> pl.DataFrame:
         wallet, cohort = PIN_WALLETS[int(rng.integers(0, len(PIN_WALLETS)))]
         # Maker rows only for the last two wallets, so the maker table has
         # cohort/role groups that are empty for the taker table and vice versa.
-        role = "maker" if wallet in (PIN_WALLETS[3][0], PIN_WALLETS[4][0]) and index % 2 else "taker"
+        maker_wallets = (PIN_WALLETS[3][0], PIN_WALLETS[4][0])
+        role = "maker" if wallet in maker_wallets and index % 2 else "taker"
         if rng.random() < 0.3:
             # Coarse timestamps: many rows share every sort key, with different values.
             timestamp = BASE_TS + 300 * int(rng.integers(-8, 24))
@@ -510,7 +511,9 @@ def _pin_panel() -> pl.DataFrame:
             exec_price = None
         else:
             exec_price = float(
-                rng.choice([0.0, 0.05, 0.2, 0.5, 0.8, 0.85, 0.95, float(round(rng.random(), 4))])
+                rng.choice(
+                    [0.0, 0.05, 0.2, 0.5, 0.8, 0.85, 0.95, float(round(rng.random(), 4))]
+                )
             )
         base = float(round(rng.uniform(0.05, 0.95), 4))
         if rng.random() < 0.05:

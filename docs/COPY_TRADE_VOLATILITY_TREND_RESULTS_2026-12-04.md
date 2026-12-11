@@ -2,7 +2,7 @@
 
 ## Re-run 2026-12-11 (code 0cbd4c6)
 
-Method: the same registered runner (`scripts/copy_trade_volatility_trend.py`) on the same `var/factors` event frame (factor data version `sha256:73c737dd…`), with outputs under `var/rerun_1211/volatility_trend/` (`copy_trade_volatility_trend.json` sha256 `d6c46ba8…`, `copy_trade_volatility_trend_note.md` sha256 `9ef8a107…`); the §3 and §4 figures and the §7 fixed-grid comparison were compared, while §5, §6 and the §7 wallet-behaviour percentages were not re-compared and remain unverified against the re-run.
+Method: the same registered runner (`scripts/copy_trade_volatility_trend.py`) on the same `var/factors` event frame (factor data version `sha256:73c737dd…`), with outputs under `var/rerun_1211/volatility_trend/` (`copy_trade_volatility_trend.json` sha256 `d6c46ba8…`, `copy_trade_volatility_trend_note.md` sha256 `9ef8a107…`); the §3 and §4 figures and the §7 fixed-grid comparison were compared, while §5 and §6 were not re-compared in full; their 30 s full-gates `first_fill_past` rows are superseded (§5 Cohort A net -3,994.00 USD, 13,906 closed; §6 Cohort A stop 5,163, take 2,181, wallet sell 3,786, settlement 2,776; Cohort B values in `cohorts/B/delays[6]`), and the §6 30 s wallet-behaviour counts and the §7 percentages were checked against the re-run `wallet_behavior` block and the diagnostic artifact `var/rerun_1211/wallet_behavior/copy_trade_wallet_behavior_diagnostic.json` and match. At 0 s and 1 s the re-run does not match the published run: 0 closed trades at 0 s in both cohorts, and 833 (Cohort A) / 62 (Cohort B) closed trades at 1 s, against 15,857 / 1,436 published. The cause is not established; the 0 s and 1 s rows are not used in any conclusion here. The fix status of the 2026-12-10 audit batches is in `docs/COPY_TRADE_AUDIT_2026-12-10.md`.
 
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---:|
@@ -23,12 +23,14 @@ Method: the same registered runner (`scripts/copy_trade_volatility_trend.py`) on
 | §4 Cohort A `volatility_no_gates` net (USD) | -5,942.53 | -4,570.91 |
 | §4 Cohort A `volatility_chase` net (USD) | -7,041.71 | -1,368.99 |
 | §4 Cohort A `volatility_chase_trend_regime` `trigger_limit` net (USD) | -10,447.47 | -5,549.43 |
+| §4 Cohort A `volatility_chase_trend_regime` `first_fill_past` net (USD) | -9,198.32 | -3,994.00 |
 | §4 Cohort A `position_policy_permanent` net (USD) | -5,773.14 | -3,424.75 |
-| §4 Cohort B `wallet_only` net (USD) | 618.73 | unchanged |
+| §4 Cohort B `wallet_only` net (USD) | 618.73 | 618.73 |
 | §4 Cohort B `fixed_grid` net (USD) | 1,088.32 | 3,340.75 |
 | §4 Cohort B `volatility_no_gates` net (USD) | 238.90 | 4,769.03 |
 | §4 Cohort B `volatility_chase` net (USD) | 242.77 | 2,987.56 |
 | §4 Cohort B `volatility_chase_trend_regime` `trigger_limit` net (USD) | -733.66 | 2,002.14 |
+| §4 Cohort B `volatility_chase_trend_regime` `first_fill_past` net (USD) | 877.18 | 3,357.75 |
 | §4 Cohort B `position_policy_permanent` net (USD) | 1,280.87 | 1,544.94 |
 
 **Superseded statements (original body, quoted):**
@@ -37,7 +39,9 @@ Method: the same registered runner (`scripts/copy_trade_volatility_trend.py`) on
 - §7, paragraph 3, sentence 2: "The adaptive cells are worse than that fixed-grid cell for both cohorts at 30 s, with fees excluded as in every net figure here." Re-run: adaptive -3,994.00 vs fixed-grid -1,664.85 (Cohort A); adaptive 3,357.75 vs fixed-grid 3,340.75 (Cohort B). The "worse for both cohorts" direction no longer holds.
 - §4, Cohort B table, row `volatility_chase_trend_regime` / `trigger_limit`: net excl fees "-733.66" becomes 2,002.14 (sign flip).
 
-Partial exits with unknown settlement: 0 (0.00 USD)
+§4 Closed, Gross, Slippage and Stop / take columns are also superseded by the re-run for every row except Cohort B `wallet_only`; the re-run values sit at the same keys as the net figures in var/rerun_1211/volatility_trend/copy_trade_volatility_trend.json.
+
+Unresolved exits at 30 s, full-gates `first_fill_past`, `fixed_stake`, Conservative: 0 in Cohort A and 0 in Cohort B (`exit_kinds.unresolved`). Unresolved exits are excluded from net, so no USD figure applies.
 
 > Figures below are the original publication; where the table above differs, the re-run supersedes them.
 

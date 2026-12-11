@@ -11,10 +11,8 @@ Research only: no orders, no venue credentials, no profitability claim.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import math
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,7 +23,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
 from backend.data.copy_trade import bands, model
+from backend.data.copy_trade.research import fmt as research_fmt
+from backend.data.copy_trade.research import io as research_io
+from backend.data.copy_trade.research import runner_common
 from backend.data.factors.preregistration import preregistration_hash
+from backend.data.versions import factor_data_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PREREGISTRATION = ROOT / "docs" / "copy_trade_price_band_preregistration_2026-12-04.json"
@@ -36,16 +38,9 @@ PREREGISTRATION_SCHEMA = "copy_trade_price_band_preregistration_v1"
 PROFILES = ("Frictionless", "Conservative", "Stress")
 
 
-def _load_base():
-    path = ROOT / "scripts" / "copy_trade_feasibility.py"
-    spec = importlib.util.spec_from_file_location("htf_copy_trade_base", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
-BASE = _load_base()
+_pct = research_fmt.pct_feasibility
+_atomic_write_text = research_io.atomic_write_text
+_atomic_write_json = research_io.atomic_write_json_indent
 
 
 def load_preregistration(path: Path) -> tuple[dict[str, Any], str]:
@@ -489,30 +484,10 @@ def write_note(path: Path, artifact: dict[str, Any]) -> None:
     _atomic_write_text(path, "\n".join(lines))
 
 
-def _pct(value: Any) -> str:
-    if value is None:
-        return "n/a"
-    return f"{100.0 * float(value):.2f}%"
-
-
 def _num(value: Any) -> str:
     if value is None:
         return "n/a"
     return f"{float(value):,.4f}"
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    _atomic_write_text(
-        path,
-        json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n",
-    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -530,12 +505,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         spec, digest = load_preregistration(args.preregistration)
-        data = BASE.validate_versions(
+        data = runner_common.validate_versions(
             spec=spec,
             event_frame=args.event_frame,
             membership_path=args.membership,
             panel_path=args.panel,
             tape_path=Path(config.FOOTBALL_TAPE),
+            current_factor=factor_data_version(),
         )
         membership = json.loads(args.membership.read_text(encoding="utf-8"))
         memberships = membership["memberships"]["consistency_primary"]
@@ -544,7 +520,7 @@ def main(argv: list[str] | None = None) -> int:
             {wallet for group in memberships.values() for wallet in group}
             | set(model.COHORT_B_WALLETS)
         )
-        buys, sells, condition_count, unusable_buys, unusable_sells = BASE.load_events(
+        buys, sells, condition_count, unusable_buys, unusable_sells = runner_common.load_events(
             event_frame=args.event_frame, wallets=wallets
         )
         cohort_a = model.build_cohort_a_signals(

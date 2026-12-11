@@ -298,6 +298,59 @@ def test_pairs_absent_from_history_are_not_candidates() -> None:
     assert chosen["2025-03"] == Pair(3000, 3000)
 
 
+def test_nan_net_row_does_not_count_toward_min_trades() -> None:
+    # Pair A (the wider, so ordered first) has 6 resolved trades plus a 6-trade
+    # row whose net is NaN.  The NaN row is unresolved, so A has 6 trades (< 10)
+    # and is not eligible; B is.  If the NaN trades were counted, A would win
+    # because a NaN net never displaces the first candidate.
+    nan = float("nan")
+    results = [
+        row(3000, 3000, "2025-01", 10.0, 6),
+        row(3000, 3000, "2025-01", nan, 6),
+        row(2000, 2000, "2025-01", 1.0, 10),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(2000, 2000)
+
+
+def test_nan_net_row_does_not_contribute_to_net_sum() -> None:
+    # Pair A nets 10.0 (the NaN row adds nothing); B nets 9.0.  If the NaN
+    # leaked into A's sum, A's net would be NaN and B would win on comparison.
+    nan = float("nan")
+    results = [
+        row(1000, 1000, "2025-01", 10.0, 10),
+        row(1000, 1000, "2025-01", nan, 0),
+        row(2000, 2000, "2025-01", 9.0, 10),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(1000, 1000)
+
+
+def test_none_net_row_is_excluded_like_nan() -> None:
+    # Same shape as the NaN case: the unresolved row's 10 trades must not count.
+    results = [
+        row(1000, 1000, "2025-01", 10.0, 6),
+        row(1000, 1000, "2025-01", None, 10),  # type: ignore[arg-type]
+        row(2000, 2000, "2025-01", 1.0, 10),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(2000, 2000)
+
+
+def test_finite_rows_are_unchanged_by_unresolved_filter() -> None:
+    # Adding and removing an unresolved row for an unrelated pair must not move
+    # the choice made from finite rows.
+    nan = float("nan")
+    finite = [
+        row(1000, 1000, "2025-01", 10.0, 10),
+        row(2000, 2000, "2025-01", 9.0, 10),
+    ]
+    with_unresolved = [*finite, row(3000, 3000, "2025-01", nan, 50)]
+    assert select_pairs(
+        months=MONTHS, results=finite, method="expanding"
+    ) == select_pairs(months=MONTHS, results=with_unresolved, method="expanding")
+
+
 def test_results_for_unknown_months_are_ignored() -> None:
     results = [
         row(3000, 3000, "2024-12", 1_000.0, 20),

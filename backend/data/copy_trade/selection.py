@@ -92,6 +92,15 @@ def _selection(pair: Pair) -> Pair | None:
     return pair
 
 
+def _is_unresolved_net(value: object) -> bool:
+    """A null or NaN net is unresolved: it adds to neither the sum nor the count.
+
+    Owner decision 2026-12-11: NaN is treated exactly like None.
+    """
+
+    return value is None or (isinstance(value, float) and math.isnan(value))
+
+
 def _aggregate(
     results: Iterable[PairMonthly], months: Sequence[str]
 ) -> tuple[
@@ -101,7 +110,8 @@ def _aggregate(
     """Per-pair per-month net values and closed-trade counts.
 
     Months outside ``months`` are ignored rather than invented: this function
-    only ever answers for the months it was asked about.
+    only ever answers for the months it was asked about.  Rows with an
+    unresolved net are skipped entirely, so their trades do not count either.
     """
 
     known = set(months)
@@ -110,6 +120,8 @@ def _aggregate(
     for row in results:
         month = row.month
         if month not in known:
+            continue
+        if _is_unresolved_net(row.net_usd):
             continue
         nets.setdefault(row.pair, {}).setdefault(month, []).append(
             float(row.net_usd)

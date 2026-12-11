@@ -72,6 +72,18 @@ def test_nan_monthly_average_is_left_out_of_weighted_mean(script):
     assert summary["holding_seconds_avg"] == 60.0
 
 
+def test_nan_position_drops_out_of_position_mean_but_trades_still_count(script):
+    # Owner decision 2026-12-11: the NaN position month is left out of the
+    # position mean, but its 9 trades still count in trades_closed and the
+    # holding mean is computed from both months.
+    nan = float("nan")
+    rows = [_month(1, 100.0, 60.0), _month(9, nan, 30.0)]
+    summary = script._summarise_months(rows, profile="none")
+    assert summary["trades_closed"] == 10
+    assert summary["position_usd_avg"] == 100.0
+    assert summary["holding_seconds_avg"] == pytest.approx((1 * 60.0 + 9 * 30.0) / 10)
+
+
 def test_all_nan_averages_yield_none(script):
     nan = float("nan")
     rows = [_month(2, nan, nan), _month(5, nan, nan)]

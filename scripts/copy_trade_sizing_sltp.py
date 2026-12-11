@@ -363,6 +363,9 @@ def _select_for_group(
 
 
 def _summarise_months(rows: Sequence[dict[str, Any]], *, profile: str) -> dict[str, Any]:
+    # Rule (owner decision 2026-12-11): a month whose average is NaN/None is left
+    # out of the trade-weighted position and holding means, but its trades_closed
+    # still count in the total. Intentional; do not "fix" by dropping the trades.
     net = math.fsum(float(row["net_pnl_excl_fees_usd"]) for row in rows)
     gross = math.fsum(float(row["gross_pnl_usd"]) for row in rows)
     slip = math.fsum(float(row["slippage_cost_usd"]) for row in rows)

@@ -499,14 +499,17 @@ def _summarise_months(rows: Sequence[dict[str, Any]], *, profile: str) -> dict[s
 def _trade_weighted_mean(pairs: Iterable[tuple[Any, Any]]) -> float | None:
     """Mean of monthly per-trade averages, weighted by each month's trades_closed.
 
-    Months with no closed trades or a missing average are excluded; if none
-    remain the result is None (never 0).
+    Months with no closed trades, a missing average (None) or a NaN average are
+    excluded; if none remain the result is None (never 0).
     """
-    eligible = [
-        (int(count), float(avg))
-        for count, avg in pairs
-        if avg is not None and int(count) > 0
-    ]
+    eligible = []
+    for count, avg in pairs:
+        if avg is None or int(count) <= 0:
+            continue
+        value = float(avg)
+        if math.isnan(value):
+            continue
+        eligible.append((int(count), value))
     total = sum(count for count, _ in eligible)
     if total == 0:
         return None

@@ -607,42 +607,59 @@ class SellIndex:
     """First sell by a copied wallet after an entry, keyed by (wallet, token)."""
 
     def __init__(self, sells: pl.DataFrame):
-        self._groups: dict[
-            tuple[str, int], tuple[np.ndarray, np.ndarray, np.ndarray]
-        ] = {}
+        # One dict entry per (wallet, token) group, pointing at a half-open
+        # ``[start, end)`` slice of the shared, sorted arrays below.
+        self._groups: dict[tuple[str, int], tuple[int, int]] = {}
+        self._times = np.empty(0, dtype=np.int64)
+        self._prices = np.empty(0, dtype=np.float64)
+        self._shares = np.empty(0, dtype=np.float64)
         if sells.height == 0:
             return
         ordered = sells.sort(["wallet", "token_id", "timestamp", "exec_price", "cost_usd"])
-        keys = list(zip(ordered["wallet"].to_list(), ordered["token_id"].to_list()))
-        times = ordered["timestamp"].to_numpy().astype(np.int64)
-        prices = ordered["exec_price"].to_numpy().astype(np.float64)
+        # Group starts where the (wallet, token) pair changes.  ``ne_missing``
+        # keeps a null wallet as its own group, as the tuple comparison did.
+        changed = (
+            pl.col("wallet").ne_missing(pl.col("wallet").shift(1))
+            | pl.col("token_id").ne_missing(pl.col("token_id").shift(1))
+        )
+        new_group = np.array(ordered.select(changed.alias("new")).to_series().to_numpy(), dtype=bool)
+        new_group[0] = True
+        starts = np.flatnonzero(new_group)
+        ends = np.r_[starts[1:], len(ordered)]
+        self._groups = {
+            (str(wallet), int(token)): (int(start), int(end))
+            for wallet, token, start, end in zip(
+                ordered["wallet"].gather(starts).to_list(),
+                ordered["token_id"].gather(starts).to_list(),
+                starts.tolist(),
+                ends.tolist(),
+            )
+        }
+        self._times = ordered["timestamp"].to_numpy().astype(np.int64)
+        self._prices = ordered["exec_price"].to_numpy().astype(np.float64)
         # A sell print's share quantity is its notional at the execution price.
         # An unusable price yields a non-finite share count that
         # :meth:`sells_between` filters out; ``first_after`` keeps its exact
         # time/price behaviour and never reads this array.
         costs = ordered["cost_usd"].to_numpy().astype(np.float64)
         with np.errstate(divide="ignore", invalid="ignore"):
-            shares = np.abs(costs) / prices
-        if not keys:
-            return
-        start = 0
-        for index in range(1, len(keys) + 1):
-            if index == len(keys) or keys[index] != keys[start]:
-                key = (str(keys[start][0]), int(keys[start][1]))
-                self._groups[key] = (
-                    times[start:index],
-                    prices[start:index],
-                    shares[start:index],
-                )
-                start = index
+            self._shares = np.abs(costs) / self._prices
+
+    def _slice(self, group: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        start, end = group
+        return (
+            self._times[start:end],
+            self._prices[start:end],
+            self._shares[start:end],
+        )
 
     def first_after(
         self, wallet: str, token_id: int, *, after_ts: int, before_ts: int
     ) -> tuple[int, float] | None:
-        group = self._groups.get((str(wallet), int(token_id)))
-        if group is None:
+        span = self._groups.get((str(wallet), int(token_id)))
+        if span is None:
             return None
-        times, prices, _shares = group
+        times, prices, _shares = self._slice(span)
         position = int(np.searchsorted(times, after_ts, side="right"))
         if position >= len(times):
             return None
@@ -665,10 +682,10 @@ class SellIndex:
         non-positive price or share quantity are skipped.  Read-only.
         """
 
-        group = self._groups.get((str(wallet), int(token_id)))
-        if group is None:
+        span = self._groups.get((str(wallet), int(token_id)))
+        if span is None:
             return ()
-        times, prices, shares = group
+        times, prices, shares = self._slice(span)
         left = int(np.searchsorted(times, int(after_ts), side="right"))
         right = int(np.searchsorted(times, int(before_ts), side="right"))
         eligible: list[tuple[int, float, float]] = []
@@ -691,8 +708,8 @@ class SellIndex:
         """Sells in tokens the copy signalled but never held: missed closes."""
 
         return sum(
-            len(times)
-            for key, (times, _prices, _shares) in self._groups.items()
+            end - start
+            for key, (start, end) in self._groups.items()
             if key not in seen and (signal_keys is None or key in signal_keys)
         )
 

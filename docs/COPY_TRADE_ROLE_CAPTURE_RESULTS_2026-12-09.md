@@ -1,8 +1,37 @@
 # Copy-trade — role split, event panel and capture curve (2026-12-09)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A19 (Cohort A was tagged by the fill month, not the pre-registered decision window). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: `scripts/copy_trade_role_split.py` and `scripts/copy_trade_capture.py` on code 0cbd4c6 with the inputs listed in F3-compare §15, including membership `walkforward_consistency.json` (this document does not name a membership file); artifacts under `var/rerun_1211/role_capture/` (role split SHA-256 `5e570bd4…`, capture curve `89b13e02…`); only the figures in the table and the superseded list were re-measured.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---|---|
+| Cohort A fills, role split (`cohorts/A/fills`) | 634,291 | 285,728 |
+| Maker share of fills (`cohorts/A/maker_share`) | 89.3% | 97.2% |
+| Taker share of fills (`cohorts/A/taker_fills` / `fills`, 7,959 / 285,728) | 10.7% | 2.8% |
+| Taker markout @ 30 s, bp (`cohorts/A/markout_by_role/taker/30`) | +41.63 [+24.97, +59.57] | +139.53 [+66.14, +214.77] |
+| Maker markout @ 30 s, bp (`cohorts/A/markout_by_role/maker/30`) | −5.00 [−14.82, +4.83] | −9.38 [−22.27, +3.80] |
+| Pre-registered verdict (`verdict`) | taker | taker |
+| Cohort B taker / maker @ 30 s, bp | −36.35 / −18.10 | unchanged |
+| Capture ratio, cohort A taker, 30 s horizon, 5 s delay (`cells`, all/all/all) | 0.358 [0.091, 0.534] | 0.324 [0.089, 0.555] |
+| Capture ratio, same, 15 s delay | 0.332 [0.186, 0.472] | 0.266 [−0.002, 0.520] |
+
+Partial exits with unknown settlement: 0 (0.00 USD)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
+
+### Superseded statements (re-run 2026-12-11)
+
+- §1 (l.18): "Cohort A (point-in-time, 634,291 fills)" → 285,728 fills.
+- §1 table (l.23–24): see the table above (shares, markouts and intervals).
+- §3 table (l.60–62), n column: 101,741 / 101,728 / 101,693 at 0 / 5 / 15 s → 6,387 / 6,385 / 6,383.
+- §3 (l.60–62): 0 s ratio 1.000 unchanged; 5 s 0.358 → 0.324; 15 s 0.332 → 0.266 (intervals in the table above).
+- §3 (l.65–66): "roughly 36% … roughly 33%" → roughly 32% and roughly 27%.
+- §3 (l.74–76, corrected-rule reading): "5 s and 15 s are usable" → on the re-run 5 s passes `ci_lo > 0` (0.089) and 15 s does not (−0.002). This reading remains post hoc.
+- §5 (l.92–94): "~64% of the 30 s move is gone by … 5 s" → about 68% (1 − 0.324).
+- §7 (l.129–130): "11% of fills, +41.6 bp at 30 s" → 2.8% of fills, +139.53 bp at 30 s.
+- §7 (l.132–133): "0.358 [0.091, 0.534]; fifteen seconds keeps 0.332 [0.186, 0.472]" → 0.324 [0.089, 0.555]; 0.266 [−0.002, 0.520].
+- Not re-run and therefore unverified against the re-run cohort: §2 (panel), §6 (anticipation), §8 (direction v3), §9–§12 (acquisition, throughput, persistence, 429 analysis). Their figures are not restated here.
 
 > Descriptive execution measurements, pre-registered before running. **Not a profitability,
 > significance, effectiveness or tradeability claim.** No order was placed, no venue credential was

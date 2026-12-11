@@ -1,8 +1,35 @@
 # Copy-trade stop-only policies v2: risk-to-stop and full metrics (2026-12-06)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same runner (`scripts/copy_trade_stop_policy_v2.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifact (untracked): `var/rerun_1211/stop_policy_v2/copy_trade_stop_policy_v2.json`, SHA-256 `cf4a3f33cb597b6c…`.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---:|
+| Cohort A 30 s, fixed stake, `first_sell`, no stop, net USD | −4,568.17 | −5,107.35 |
+| Cohort A 30 s, fixed stake, `first_sell`, 5 % stop, net USD | −2,796.23 | −2,057.19 |
+| Cohort A 30 s, fixed stake, `first_sell`, 10 % stop, net USD | −3,714.24 | −3,051.09 |
+| Cohort A 30 s, fixed stake, `hold`, no stop, net USD | −888.32 | −1,394.48 |
+| Cohort A 30 s, risk-to-stop, `first_sell`, 5 % stop, net USD | −2,694.69 | −1,955.66 |
+| Cohort A 30 s, risk-to-stop, `first_sell`, 10 % stop, net USD | −3,994.63 | −3,331.47 |
+| Cohort A 30 s, risk − fixed, `first_sell`, 5 / 10 / 20 % stop, USD | +101.53 / −280.38 / −280.36 | unchanged (+101.53 / −280.38 / −280.37) |
+| Cohort B 30 s, fixed stake, 5 % stop, net USD | +1,523.28 | +5,540.07 |
+| Cohort B 30 s, risk-to-stop, 5 % stop, net USD | +4,837.92 | +4,937.78 |
+| Common entries, Cohort A, 30 s | 8,881 | 9,114 |
+| Common entries, Cohort B, 30 s | 1,284 | 1,587 |
+
+**Superseded statements** (original sentence, then the re-run figure):
+
+- §"Fixed-stake stops (v1 replication)": "Cohort A 30 s `first_sell` net −4,568.17 … becomes −2,796.23 … at the 5 % stop" → no stop −5,107.35; 5 % stop −2,057.19.
+- §"Full metric set", row "Net USD": "−4,568.17 | −888.32" → −5,107.35 | −1,394.48.
+- §"Cohort B": "`risk_first_sell_stop_500` +4,837.92 vs fixed +1,523.28" → +4,937.78 vs +5,540.07; the risk arm is now below the fixed arm.
+- §"What v2 adds": "Common entries: A 8,904 at 10 s and 8,881 at 30 s; B 1,258 and 1,284." → A 9,124 at 10 s and 9,114 at 30 s; B 1,591 and 1,587.
+
+Not re-measured in this pass: the 10 s rows (except common-entry counts), average position and realised-risk figures, Cohort B drawdowns and the rest of the metric set, and the monthly path.
+
+Partial exits with unknown settlement: 0 (0.00 USD)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
 
 > **Superseded numbers (2026-12-10).** The figures below were produced before audit fix A7
 > (partial-exit remainders held a position slot until the evaluation-window end). A before/after

@@ -1,8 +1,35 @@
 # Copy-trade exit-policy comparison — Stage 4 results (2026-12-05)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same runner (`scripts/copy_trade_exit_policy.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifacts (untracked): `var/rerun_1211/exit_policy/copy_trade_exit_policy.json`, SHA-256 `6427bd557f82bbae…`, and the trades parquet.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---:|
+| Cohort A 30 s, common entries, n | 7,120 | 9,153 |
+| Cohort A 30 s, common entries, `any_sell_full`, net USD | −3,260.28 | −5,393.47 |
+| Cohort A 30 s, common entries, `reduce_50_full`, net USD | −729.49 | −3,634.75 |
+| Cohort A 30 s, common entries, `reduce_50_proportional`, net USD | −878.14 | −3,494.71 |
+| Cohort A 30 s, common entries, `reduce_100_full`, net USD | −1,697.96 | −4,542.46 |
+| Cohort A 30 s, common entries, `hold_to_settlement`, net USD | −257.01 | −1,860.36 |
+| Cohort A 30 s, all entries, `any_sell_full`, net USD | −7,591.25 | −6,496.99 |
+| Cohort A 30 s, all entries, `reduce_50_full`, net USD | −5,392.39 | −4,059.75 |
+| Cohort A 30 s, all entries, `reduce_50_proportional`, net USD | −3,612.77 | −5,065.34 |
+| Cohort A 30 s, all entries, `reduce_100_full`, net USD | −5,674.25 | −4,855.96 |
+| Cohort A 30 s, all entries, `hold_to_settlement`, net USD | −695.70 | unchanged |
+
+**Superseded statements** (original sentence, then the re-run figure):
+
+- §3: "Holding to settlement is the least-negative policy. Among the sell policies, the 50 % full-position exit is the least bad at 30 s, but it still trails holding by $472.49." → Holding is still the least negative policy at 30 s. The least-negative sell policy is now the 50 % proportional exit (−3,494.71), ahead of the 50 % full exit (−3,634.75).
+- §3 table and the 30 s row of §4: the common-entry n and net values → see the table above.
+- §6 table, Cohort A 30 s rows: the all-entry net values → see the table above.
+- §7: "the policy total is negative (−$729.49)" → −$3,634.75 for `reduce_50_full`.
+
+Not re-measured in this pass: §4 rows other than 30 s, all of §5 (Cohort B), the Cohort B line of §6, the §7 trigger buckets, and holding-time means. The §8 ordering claims were checked at 30 s, Cohort A only.
+
+Partial exits with unknown settlement: not available (artifact lacks remainder_kind)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
 
 > **Superseded numbers (2026-12-10).** The figures below were produced before audit fix A7
 > (partial-exit remainders held a position slot until the evaluation-window end). A before/after

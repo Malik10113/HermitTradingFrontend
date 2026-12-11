@@ -73,3 +73,20 @@ def test_all_excluded_yields_none(script):
     summary = script._summarise_months(rows, profile="none")
     assert summary["position_usd_avg"] is None
     assert summary["holding_seconds_avg"] is None
+
+
+def test_nan_monthly_average_is_left_out_of_weighted_mean(script):
+    nan = float("nan")
+    rows = [_month(1, 100.0, 60.0), _month(9, nan, nan)]
+    summary = script._summarise_months(rows, profile="none")
+    assert summary["trades_closed"] == 10
+    assert summary["position_usd_avg"] == 100.0
+    assert summary["holding_seconds_avg"] == 60.0
+
+
+def test_all_nan_averages_yield_none(script):
+    nan = float("nan")
+    rows = [_month(2, nan, nan), _month(5, nan, nan)]
+    summary = script._summarise_months(rows, profile="none")
+    assert summary["position_usd_avg"] is None
+    assert summary["holding_seconds_avg"] is None

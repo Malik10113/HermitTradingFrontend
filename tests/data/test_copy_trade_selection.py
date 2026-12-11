@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import random
 from datetime import datetime, timezone
 
 import pytest
 
-from backend.data.copy_trade.entry_filters import FilterSpec, select_specs
+from backend.data.copy_trade.entry_filter_contracts import (
+    FILTER_FIELD,
+    SELECTION_MODES,
+)
+from backend.data.copy_trade.entry_filters import (
+    FilterSpec,
+    apply_filter,
+    monthly_net,
+    select_specs,
+    specs_for_family,
+)
 from backend.data.copy_trade.selection import (
     MIN_SELECTION_TRADES,
     SELECTION_METHODS,
@@ -533,3 +546,122 @@ def test_expanding_selection_accepts_exit_ts_none_as_unsettled() -> None:
     ]
     feb = _entry_selection(rows)["2026-02"]
     assert feb["selected"] is True
+
+
+# ---------------------------------------------------------------------------
+# pin: select_specs / monthly_net / apply_filter outputs before optimisation
+# ---------------------------------------------------------------------------
+
+_PIN_MONTHS = (
+    "2025-10",
+    "2025-11",
+    "2025-12",
+    "2026-01",
+    "2026-02",
+    "2026-03",
+    "2026-04",
+    "2026-05",
+    "2026-06",
+)
+_PIN_NETS = (1.0, -1.0, 2.5, -2.5, 0.1, 0.2, -0.3, 0.0)
+_PIN_SHA256 = "4ded8b0fead73d09b76c30867c10a6e1ca9c44b1b693f4e9b6aba01489de9594"
+
+
+def _pin_rows() -> list[dict]:
+    """480 seeded rows: ties, nulls, a gap month, boundary and float exits."""
+
+    rng = random.Random(20261211)
+    rows: list[dict] = []
+    for _ in range(480):
+        decided: str | None = rng.choice(_PIN_MONTHS)
+        if decided == "2026-03":
+            decided = "2026-04"  # keeps 2026-03 an empty month of the path
+        if rng.random() < 0.03:
+            decided = None
+        base = _utc(f"{decided or '2025-10'}-01")
+        roll = rng.random()
+        if roll < 0.12:
+            exit_ts: int | float | None = None
+        elif roll < 0.20:
+            exit_ts = base  # exits exactly at the start of its own month
+        elif roll < 0.25:
+            exit_ts = _utc(f"{rng.choice(_PIN_MONTHS)}-01")  # exact boundary
+        else:
+            exit_ts = base + rng.randrange(-20, 120) * 86400 + rng.randrange(86400)
+        if exit_ts is not None and rng.random() < 0.05:
+            exit_ts = float(exit_ts) + 0.5  # truncated by int() in the selector
+        roll = rng.random()
+        if roll < 0.18:
+            net: float | None = None
+        elif roll < 0.45:
+            net = rng.choice(_PIN_NETS)
+        else:
+            net = round(rng.uniform(-40.0, 60.0), 4)
+        price = (
+            None
+            if rng.random() < 0.04
+            else rng.choice((0.0, 0.25, 0.33, 0.5, 0.75, 0.9, 1.0))
+            if rng.random() < 0.5
+            else round(rng.random(), 4)
+        )
+        wallet_roi = (
+            None if rng.random() < 0.04 else round(rng.uniform(-0.5, 1.5), 3)
+        )
+        rows.append(
+            {
+                "decision_month": decided,
+                "exit_ts": exit_ts,
+                "net_pnl_excl_fees_usd": net,
+                "condition_id": f"0xc{rng.randrange(40):02d}",
+                "wallet": f"0xw{rng.randrange(7)}",
+                FILTER_FIELD["price_band"]: price,
+                FILTER_FIELD["wallet_roi"]: wallet_roi,
+                "wallet_insufficient_history": rng.random() < 0.05,
+                "cohort": "pin",
+                "delay_seconds": 0,
+            }
+        )
+    return rows
+
+
+def _pin_outputs() -> dict:
+    rows = _pin_rows()
+    out: dict = {"monthly_all": monthly_net(rows)}
+    for family in ("price_band", "wallet_roi"):
+        for spec in specs_for_family(family):
+            kept, coverage = apply_filter(rows, spec)
+            entry: dict = {
+                "coverage": coverage,
+                "monthly_kept": monthly_net(kept),
+                "selections": {},
+            }
+            for mode in SELECTION_MODES:
+                for min_trades in (1, 3, 10):
+                    entry["selections"][f"{mode}/{min_trades}"] = select_specs(
+                        kept,
+                        mode=mode,
+                        spec=spec,
+                        min_selection_trades=min_trades,
+                    )
+            out[f"{family}/{spec.label}"] = entry
+    return out
+
+
+def test_pinned_expanding_path_readable_values() -> None:
+    selection = _pin_outputs()["price_band/p090_100"]["selections"]["expanding/10"]
+    assert selection["selected_months"] == [
+        "2026-01",
+        "2026-02",
+        "2026-04",
+        "2026-05",
+        "2026-06",
+    ]
+    assert selection["selected_n"] == 62
+    assert selection["selected_net_pnl_usd"] == 356.0009
+
+
+def test_select_specs_outputs_are_pinned_before_optimisation() -> None:
+    # Key order, value types (int vs float vs None) and list order are all in
+    # the canonical JSON; any drift in one of them changes the digest.
+    canonical = json.dumps(_pin_outputs(), allow_nan=False)
+    assert hashlib.sha256(canonical.encode("utf-8")).hexdigest() == _PIN_SHA256

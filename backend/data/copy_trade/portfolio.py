@@ -145,36 +145,47 @@ def _exit_order(row: Mapping[str, Any]) -> tuple[str, str, int]:
     return (str(row["wallet"]), str(row["token_id"]), int(row["_pos"]))
 
 
-def _equity_curve(rows: Sequence[Mapping[str, Any]], base_usd: float) -> list[dict[str, Any]]:
-    """Build the exit-point equity curve from validated rows."""
+def _walk_ticks(
+    rows: Sequence[Mapping[str, Any]],
+) -> list[tuple[int, list[dict[str, Any]], float, int]]:
+    """The single open/closed walk behind every event-tick series.
+
+    Returns ``(ts, exits, open_cost_usd, open_positions)`` per distinct event
+    timestamp, ascending.  Exits are applied before entries, so a position
+    closed at ``ts`` is not open after it, and a trade whose exit already fired
+    never opens.  The state is the one after all events at ``ts``.
+    """
 
     events = _events_by_ts(rows)
     open_cost: dict[int, float] = {}
     closed: set[int] = set()
-    cumulative = 0.0
-    curve: list[dict[str, Any]] = []
-
+    ticks: list[tuple[int, list[dict[str, Any]], float, int]] = []
     for ts in sorted(events):
         bucket = events[ts]
-        # Exits first: a position closed at this timestamp is not open after it,
-        # and an unresolved exit still closes with zero booked net.
+        # An unresolved exit still closes with zero booked net.
         for row in bucket["exits"]:
             pos = int(row["_pos"])
             if pos in open_cost:
                 del open_cost[pos]
             else:
                 closed.add(pos)
-        cumulative += sum(float(row["realized_net_usd"]) for row in bucket["exits"])
-        # Then entries: a trade whose exit was already processed stays closed.
         for row in bucket["entries"]:
             pos = int(row["_pos"])
             if pos in closed:
                 continue
             open_cost[pos] = float(row["entry_cost_usd"])
+        ticks.append((ts, bucket["exits"], math.fsum(open_cost.values()), len(open_cost)))
+    return ticks
 
-        open_cost_usd = math.fsum(open_cost.values())
-        open_positions = len(open_cost)
-        for row in bucket["exits"]:
+
+def _equity_from_ticks(
+    ticks: Sequence[tuple[int, list[dict[str, Any]], float, int]], base_usd: float
+) -> list[dict[str, Any]]:
+    cumulative = 0.0
+    curve: list[dict[str, Any]] = []
+    for ts, exits, open_cost_usd, open_positions in ticks:
+        cumulative += sum(float(row["realized_net_usd"]) for row in exits)
+        for row in exits:
             curve.append(
                 {
                     "ts": ts,
@@ -186,6 +197,21 @@ def _equity_curve(rows: Sequence[Mapping[str, Any]], base_usd: float) -> list[di
                 }
             )
     return curve
+
+
+def _concurrency_from_ticks(
+    ticks: Sequence[tuple[int, list[dict[str, Any]], float, int]],
+) -> list[dict[str, Any]]:
+    return [
+        {"ts": ts, "open_positions": open_positions, "open_cost_usd": open_cost_usd}
+        for ts, _exits, open_cost_usd, open_positions in ticks
+    ]
+
+
+def _equity_curve(rows: Sequence[Mapping[str, Any]], base_usd: float) -> list[dict[str, Any]]:
+    """Build the exit-point equity curve from validated rows."""
+
+    return _equity_from_ticks(_walk_ticks(rows), base_usd)
 
 
 def _base_from_curve(curve: Sequence[Mapping[str, Any]]) -> float:
@@ -284,31 +310,7 @@ def utilisation_series(
 
 
 def _concurrency(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    events = _events_by_ts(rows)
-    open_cost: dict[int, float] = {}
-    closed: set[int] = set()
-    out: list[dict[str, Any]] = []
-    for ts in sorted(events):
-        bucket = events[ts]
-        for row in bucket["exits"]:
-            pos = int(row["_pos"])
-            if pos in open_cost:
-                del open_cost[pos]
-            else:
-                closed.add(pos)
-        for row in bucket["entries"]:
-            pos = int(row["_pos"])
-            if pos in closed:
-                continue
-            open_cost[pos] = float(row["entry_cost_usd"])
-        out.append(
-            {
-                "ts": ts,
-                "open_positions": len(open_cost),
-                "open_cost_usd": math.fsum(open_cost.values()),
-            }
-        )
-    return out
+    return _concurrency_from_ticks(_walk_ticks(rows))
 
 
 def concurrency_series(trades: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -441,8 +443,9 @@ def _summary_from(
 
 
 def _summary(rows: Sequence[Mapping[str, Any]], base_usd: float) -> dict[str, Any]:
-    curve = _equity_curve(rows, base_usd)
-    concurrency = _concurrency(rows)
+    ticks = _walk_ticks(rows)
+    curve = _equity_from_ticks(ticks, base_usd)
+    concurrency = _concurrency_from_ticks(ticks)
     twmu, skipped_nonpositive_equity = _mean_utilization(rows, concurrency, base_usd)
     return _summary_from(
         rows,
@@ -471,8 +474,9 @@ def build_report(
 
     base = float(base_usd)
     rows = _validated(trades)
-    curve = _equity_curve(rows, base)
-    concurrency = _concurrency(rows)
+    ticks = _walk_ticks(rows)
+    curve = _equity_from_ticks(ticks, base)
+    concurrency = _concurrency_from_ticks(ticks)
     drawdown = drawdown_series(curve)
     utilisation = _utilisation_from(rows, concurrency, base)
     daily = daily_returns(curve)

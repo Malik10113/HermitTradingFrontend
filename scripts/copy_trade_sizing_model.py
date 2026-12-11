@@ -46,7 +46,7 @@ from backend.data.versions import factor_data_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRATION = (
-    ROOT / "docs" / "copy_trade_sizing_model_preregistration_2026-12-07.json"
+    ROOT / "docs" / "copy_trade_sizing_model_preregistration_v2_2026-12-11.json"
 )
 DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_sizing_model.json"
 DEFAULT_NOTE = ROOT / "var" / "factors" / "copy_trade_sizing_model_note.md"
@@ -56,9 +56,22 @@ DEFAULT_TRADES = (
 
 REGISTRATION_SCHEMA = "copy_trade_sizing_model_preregistration_v1"
 ARTIFACT_SCHEMA = "copy_trade_sizing_model_v1"
-FROZEN_REGISTRATION_SHA256 = (
+#: v1 stays pinned to its own 85,057-row trades; v2 is the default study.
+V1_REGISTRATION_SHA256 = (
     "sha256:878f8a930b02941576e9ae22b6faca5cf0ea3f0813d330420ab98679cb9788e3"
 )
+FROZEN_REGISTRATION_SHA256 = (
+    "sha256:e8a0dc16f62b3bea9cc6749ca9c4fb67f9e5b46f1ef63f0dec081f28fbeb3577"
+)
+#: Stage 1 trades each registration may pin (digest -> sha256 of the rows).
+PINNED_STAGE1_TRADES_SHA256 = {
+    V1_REGISTRATION_SHA256: (
+        "sha256:d6802c4534402643ae634275085141102fec307c412add9adc359d90ae4f5ba1"
+    ),
+    FROZEN_REGISTRATION_SHA256: (
+        "sha256:6cfa4f8f9e2ae956924fb7dab83190e3d3d058506ba280848872bcd024ec5e19"
+    ),
+}
 STAGE1_REGISTRATION_SHA256 = (
     "sha256:c8190d4a3b76670aa5da68262bd3304f64a5f746a9efbc12f2c38fc735ff3206"
 )
@@ -130,14 +143,13 @@ def _load_registration(path: Path) -> tuple[dict[str, Any], str]:
     if spec.get("status") != "frozen":
         raise RunnerError(f"registration {path} is not frozen")
     digest = BASE._prefixed(preregistration_hash(spec))
-    if digest != FROZEN_REGISTRATION_SHA256:
+    if digest not in PINNED_STAGE1_TRADES_SHA256:
         raise RunnerError(
             f"registration hash mismatch for {_display_path(Path(path))}: "
-            f"{digest!r} != pinned {FROZEN_REGISTRATION_SHA256!r}"
+            f"{digest!r} is not a pinned registration "
+            f"{sorted(PINNED_STAGE1_TRADES_SHA256)!r}"
         )
-    if spec["inputs"]["stage1_trades_sha256"] != (
-        "sha256:d6802c4534402643ae634275085141102fec307c412add9adc359d90ae4f5ba1"
-    ):
+    if spec["inputs"]["stage1_trades_sha256"] != PINNED_STAGE1_TRADES_SHA256[digest]:
         raise RunnerError("registration does not pin the observed Stage 1 rows")
     return spec, digest
 
@@ -656,11 +668,11 @@ def note_only(args: argparse.Namespace) -> int:
         raise RunnerError(
             f"artifact {args.output} has schema {schema!r}, expected {ARTIFACT_SCHEMA!r}"
         )
-    if artifact.get("registration_sha256") != FROZEN_REGISTRATION_SHA256:
+    if artifact.get("registration_sha256") not in PINNED_STAGE1_TRADES_SHA256:
         raise RunnerError(
             f"artifact {args.output} carries registration digest "
-            f"{artifact.get('registration_sha256')!r} != pinned "
-            f"{FROZEN_REGISTRATION_SHA256!r}; refusing to render a note"
+            f"{artifact.get('registration_sha256')!r} != a pinned registration; "
+            "refusing to render a note"
         )
     for key in ("inputs", "model", "execution", "cohort", "delays", "fees", "generated_from"):
         if key not in artifact:

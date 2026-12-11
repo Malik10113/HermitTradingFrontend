@@ -220,6 +220,50 @@ def test_full_delay_registration_is_pinned_and_has_all_delays(script):
     assert spec["execution"]["delays_seconds"] == [0, 1, 5, 10, 15, 20, 30]
 
 
+def test_v2_registrations_are_default_and_pinned_to_amended_inputs(script):
+    docs = Path(config.ROOT) / "docs"
+    spec, digest = script._load_registration(script.DEFAULT_REGISTRATION)
+    assert script.DEFAULT_REGISTRATION.name == (
+        "copy_trade_risk_sizer_preregistration_v2_2026-12-11.json"
+    )
+    assert digest == script.FROZEN_REGISTRATION_SHA256
+    assert spec["supersedes"]["hash"] == script.REGISTRATION_PINS[
+        "copy_trade_risk_sizer_preregistration_2026-12-07.json"
+    ]
+    assert spec["inputs"]["stage1_trades_sha256"] == (
+        "sha256:6cfa4f8f9e2ae956924fb7dab83190e3d3d058506ba280848872bcd024ec5e19"
+    )
+    assert spec["inputs"]["stage1_trades_rows"] == 87404
+    full_path = docs / "copy_trade_risk_sizer_full_delays_preregistration_v2_2026-12-11.json"
+    full, full_digest = script._load_registration(full_path)
+    assert full_digest == script.REGISTRATION_PINS[full_path.name]
+    assert full["inputs"]["stage1_trades_rows"] == 87404
+    assert full["execution"]["delays_seconds"] == [0, 1, 5, 10, 15, 20, 30]
+
+
+def test_v1_registration_stays_pinned_and_refuses_the_amended_rows(script, tmp_path):
+    import polars as pl
+
+    v1 = Path(config.ROOT) / "docs" / "copy_trade_risk_sizer_preregistration_2026-12-07.json"
+    spec, digest = script._load_registration(v1)
+    assert digest == script.REGISTRATION_PINS[v1.name]
+    assert spec["inputs"]["stage1_trades_rows"] == 85057
+    rows = tmp_path / "trades.parquet"
+    pl.DataFrame({"x": [1]}).write_parquet(rows)
+    with pytest.raises(script.RunnerError, match="SHA-256"):
+        script._load_rows(rows, spec)
+
+
+def test_tampered_v2_registration_byte_is_rejected(script, tmp_path):
+    text = script.DEFAULT_REGISTRATION.read_text(encoding="utf-8")
+    altered_text = text.replace('"k": 20.0', '"k": 21.0', 1)
+    assert altered_text != text
+    altered = tmp_path / script.DEFAULT_REGISTRATION.name
+    altered.write_text(altered_text, encoding="utf-8")
+    with pytest.raises(script.RunnerError, match="hash mismatch"):
+        script._load_registration(altered)
+
+
 # --- _sigma_by_signal: one estimate per unique (token, second, price) ----------
 # The memo dedupes computation only; the reason tally counts every cohort row.
 

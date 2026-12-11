@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -296,6 +297,73 @@ def test_stage3_artifact_pin_mismatch_fails_closed(script, tmp_path):
     fake.write_text('{"schema": "copy_trade_entry_filters_v1"}', encoding="utf-8")
     with pytest.raises(script.RunnerError, match="SHA-256"):
         script.load_stage3_artifact(fake, registration=registration)
+
+
+def test_v2_registration_is_the_default_and_pins_the_amended_inputs(script):
+    assert script.DEFAULT_REGISTRATION.name == (
+        "copy_trade_entry_filter_grid_preregistration_v2_2026-12-11.json"
+    )
+    spec, digest = script.load_registration(script.DEFAULT_REGISTRATION)
+    assert digest == script.FROZEN_REGISTRATION_SHA256
+    assert spec["supersedes"]["hash"] == script.V1_REGISTRATION_SHA256
+    pins = spec["inputs"]
+    assert pins["stage1_trades_sha256"] == (
+        "sha256:6cfa4f8f9e2ae956924fb7dab83190e3d3d058506ba280848872bcd024ec5e19"
+    )
+    assert pins["stage1_trades_rows"] == 87404
+    assert pins["stage3_artifact_sha256"] == (
+        "sha256:880399a63c73790eb5ca2ca2ce1a040b6b3fb71c0509a159323fd110871498f0"
+    )
+    # Unchanged inputs keep their v1 values.
+    assert pins["stage3_registration_sha256"] == (
+        "sha256:be0d9f5d9055c06df03db7f13ce1e41e83ebf56c3eb2f6b05db8928d5a6d5ae3"
+    )
+
+
+def test_v1_registration_stays_pinned_and_refuses_the_amended_rows(script, tmp_path):
+    import polars as pl
+
+    spec, digest = script.load_registration(script.V1_REGISTRATION)
+    assert digest == script.V1_REGISTRATION_SHA256
+    assert spec["inputs"]["stage1_trades_rows"] == 85057
+    rows = tmp_path / "trades.parquet"
+    pl.DataFrame({"x": [1]}).write_parquet(rows)
+    with pytest.raises(script.RunnerError, match="SHA-256"):
+        script.load_rows(rows, registration=spec)
+    fake = tmp_path / "stage3.json"
+    fake.write_text('{"schema": "copy_trade_entry_filters_v1"}', encoding="utf-8")
+    with pytest.raises(script.RunnerError, match="SHA-256"):
+        script.load_stage3_artifact(fake, registration=spec)
+
+
+def test_tampered_v2_registration_byte_is_rejected(script, tmp_path):
+    text = script.DEFAULT_REGISTRATION.read_text(encoding="utf-8")
+    altered_text = text.replace('"alpha": 0.05', '"alpha": 0.06', 1)
+    assert altered_text != text
+    altered = tmp_path / "altered_v2.json"
+    altered.write_text(altered_text, encoding="utf-8")
+    with pytest.raises(script.RunnerError, match="hash mismatch"):
+        script.load_registration(altered)
+
+
+def test_v2_guard_accepts_the_amended_rerun_inputs(script):
+    base = Path(
+        os.environ.get("HTF_RERUN_1211B", "/root/HermitTradingFrontend/var/rerun_1211b")
+    )
+    artifact = base / "entry_filters" / "copy_trade_entry_filters.json"
+    trades = base / "entry_attribution" / "copy_trade_entry_attribution_trades.parquet"
+    if not (artifact.is_file() and trades.is_file()):
+        pytest.skip(f"amended rerun outputs not present under {base}")
+    if not config.LIFECYCLE_PATH.exists():
+        # factor_data_version hashes the lifecycle artifact when present; without
+        # it this checkout derives a different version and the guard refuses.
+        pytest.skip(
+            f"lifecycle artifact {config.LIFECYCLE_PATH} absent; "
+            "factor_data_version is not comparable in this checkout"
+        )
+    registration, _ = script.load_registration(script.DEFAULT_REGISTRATION)
+    script.load_stage3_artifact(artifact, registration=registration)
+    assert script.load_rows(trades, registration=registration)["rows_count"] == 87404
 
 
 # ---------------------------------------------------------------------------

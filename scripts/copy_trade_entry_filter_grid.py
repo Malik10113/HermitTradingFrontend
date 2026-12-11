@@ -52,6 +52,9 @@ from backend.data.versions import factor_data_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRATION = (
+    ROOT / "docs" / "copy_trade_entry_filter_grid_preregistration_v2_2026-12-11.json"
+)
+V1_REGISTRATION = (
     ROOT / "docs" / "copy_trade_entry_filter_grid_preregistration_2026-12-06.json"
 )
 DEFAULT_STAGE3_ARTIFACT = ROOT / "var" / "factors" / "copy_trade_entry_filters.json"
@@ -65,9 +68,17 @@ REGISTRATION_SCHEMA = "copy_trade_entry_filter_grid_preregistration_v1"
 ARTIFACT_SCHEMA = "copy_trade_entry_filter_grid_v1"
 STAGE3_SCHEMA = "copy_trade_entry_filters_v1"
 
-#: Runtime pin of the frozen registration: a changed document is a new study.
-FROZEN_REGISTRATION_SHA256 = (
+#: Runtime pins of the frozen registrations: a changed document is a new study.
+#: v1 is accepted only with its own pinned inputs (the 85,057-row data), so it
+#: keeps refusing the amended rerun. v2 is the default study.
+V1_REGISTRATION_SHA256 = (
     "sha256:0256dce270030db9512864cd5a2cd9823305c8a9dce1d42be5ab9f307fc18768"
+)
+FROZEN_REGISTRATION_SHA256 = (
+    "sha256:b06e839dece45fee863295d81c8fa0fc1853568d61b7adef7642fdd83e8eb84c"
+)
+PINNED_REGISTRATION_SHA256 = frozenset(
+    {V1_REGISTRATION_SHA256, FROZEN_REGISTRATION_SHA256}
 )
 
 TRADE_COLUMNS: tuple[str, ...] = (
@@ -165,10 +176,10 @@ def load_registration(path: Path) -> tuple[dict[str, Any], str]:
     if spec.get("status") != "frozen":
         raise RunnerError(f"registration {path} is not frozen")
     digest = _prefixed(preregistration_hash(spec))
-    if digest != FROZEN_REGISTRATION_SHA256:
+    if digest not in PINNED_REGISTRATION_SHA256:
         raise RunnerError(
             f"registration hash mismatch for {_display_path(Path(path))}: "
-            f"{digest!r} != pinned {FROZEN_REGISTRATION_SHA256!r}"
+            f"{digest!r} is not a pinned registration {sorted(PINNED_REGISTRATION_SHA256)!r}"
         )
     return spec, digest
 
@@ -758,11 +769,11 @@ def note_only(args: argparse.Namespace) -> int:
         raise RunnerError(
             f"artifact {args.output} has schema {schema!r}, expected {ARTIFACT_SCHEMA!r}"
         )
-    if artifact.get("registration_sha256") != FROZEN_REGISTRATION_SHA256:
+    if artifact.get("registration_sha256") not in PINNED_REGISTRATION_SHA256:
         raise RunnerError(
             f"artifact {args.output} carries registration digest "
-            f"{artifact.get('registration_sha256')!r} != pinned "
-            f"{FROZEN_REGISTRATION_SHA256!r}; refusing to render a note"
+            f"{artifact.get('registration_sha256')!r} != a pinned registration; "
+            "refusing to render a note"
         )
     for key in ("inputs", "grid", "replication", "fees", "generated_from"):
         if key not in artifact:

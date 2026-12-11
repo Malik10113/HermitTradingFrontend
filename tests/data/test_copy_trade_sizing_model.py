@@ -310,6 +310,42 @@ def test_registration_pin_and_tamper(script, tmp_path):
         script._load_registration(altered)
 
 
+def test_v2_registration_is_default_and_pins_the_amended_trades(script):
+    assert script.DEFAULT_REGISTRATION.name == (
+        "copy_trade_sizing_model_preregistration_v2_2026-12-11.json"
+    )
+    spec, digest = script._load_registration(script.DEFAULT_REGISTRATION)
+    assert digest == script.FROZEN_REGISTRATION_SHA256
+    assert spec["supersedes"]["hash"] == script.V1_REGISTRATION_SHA256
+    assert spec["inputs"]["stage1_trades_rows"] == 87404
+    assert spec["inputs"]["stage1_trades_sha256"] == (
+        "sha256:6cfa4f8f9e2ae956924fb7dab83190e3d3d058506ba280848872bcd024ec5e19"
+    )
+
+
+def test_v1_registration_stays_pinned_and_refuses_the_amended_rows(script, tmp_path):
+    import polars as pl
+
+    v1 = Path(config.ROOT) / "docs" / "copy_trade_sizing_model_preregistration_2026-12-07.json"
+    spec, digest = script._load_registration(v1)
+    assert digest == script.V1_REGISTRATION_SHA256
+    assert spec["inputs"]["stage1_trades_rows"] == 85057
+    rows = tmp_path / "trades.parquet"
+    pl.DataFrame({"x": [1]}).write_parquet(rows)
+    with pytest.raises(script.RunnerError, match="SHA-256"):
+        script._load_rows(rows, spec)
+
+
+def test_tampered_v2_registration_byte_is_rejected(script, tmp_path):
+    text = script.DEFAULT_REGISTRATION.read_text(encoding="utf-8")
+    altered_text = text.replace('"alpha": 1.0', '"alpha": 1.5', 1)
+    assert altered_text != text
+    altered = tmp_path / script.DEFAULT_REGISTRATION.name
+    altered.write_text(altered_text, encoding="utf-8")
+    with pytest.raises(script.RunnerError, match="hash mismatch"):
+        script._load_registration(altered)
+
+
 def test_override_list_falls_back_to_base_for_unknown_keys(script):
     import polars as pl
 

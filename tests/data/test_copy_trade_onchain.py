@@ -776,3 +776,147 @@ def test_token_reference_prefers_the_held_module():
     preferred = onchain._token_reference(token_map, assets={"222"})
     assert preferred[("0xabc", "YES")][0] == "222"
     assert preferred[("0xabc", "NO")][0] == "222"
+
+
+# ---------------------------------------------------------------------------
+# Pin: replay / reconcile outputs on a larger deterministic fixture.
+#
+# Written before the C3 speed-up.  The digests cover values, dtypes, row order
+# and column order of every output, so an optimisation that changes any of them
+# fails here.  The fixture is seeded and built in this file only.
+# ---------------------------------------------------------------------------
+
+import hashlib
+import json
+import random
+
+_PIN_WALLETS = tuple("0x" + f"{i:02x}" * 20 for i in range(1, 8))
+_PIN_TOKENS = tuple(str(10**12 + i) for i in range(9))
+_PIN_CONDITIONS = tuple("0x" + f"{i:02x}" * 32 for i in range(1, 5))
+_PIN_DATES = ("2026-01-01", "2026-01-02", "2026-01-03", "2026-01-05")
+_PIN_START = 1_767_225_600  # 2026-01-01T00:00:00Z
+_PIN_SIDES = ("BUY", "SELL", "buy", "sell", "", None, "HOLD")
+_PIN_TYPES = ("TRADE",) * 6 + ("SPLIT", "MERGE", "REDEEM", "CONVERSION", "REWARD")
+
+
+def _pin_size(rng: random.Random) -> float | None:
+    roll = rng.random()
+    if roll < 0.04:
+        return None
+    if roll < 0.06:
+        return float("nan")
+    if roll < 0.07:
+        return 0.0
+    if roll < 0.075:
+        return float("inf")
+    return round(rng.uniform(0.01, 20.0), 3)
+
+
+def _pin_activity_frame(seed: int = 20261211, n: int = 400) -> pl.DataFrame:
+    rng = random.Random(seed)
+    rows: list[dict[str, object]] = []
+    for _ in range(n):
+        timestamp = None if rng.random() < 0.03 else _PIN_START + 3600 * rng.randint(0, 96)
+        token_roll = rng.random()
+        if token_roll < 0.03:
+            token: str | None = None
+        elif token_roll < 0.06:
+            token = ""
+        else:
+            token = rng.choice(_PIN_TOKENS)
+        rows.append(
+            {
+                "proxy_wallet": rng.choice(_PIN_WALLETS[:6]),
+                "timestamp": timestamp,
+                "type": rng.choice(_PIN_TYPES),
+                "condition_id": rng.choice(_PIN_CONDITIONS),
+                "token_id": token,
+                "side": rng.choice(_PIN_SIDES),
+                "size": _pin_size(rng),
+                "usdc_size": rng.choice((0.0, 1.5, None)),
+                "price": rng.choice((0.25, 0.5, None)),
+                "outcome_index": rng.choice((0, 1, None)),
+                "transaction_hash": f"0x{rng.randint(0, 40):02x}",
+                "event_slug": rng.choice(("ev-a", "ev-b", "")),
+                "title": "t",
+            }
+        )
+    return normalise_activity(rows)
+
+
+def _pin_snapshot_frame(seed: int = 20261212) -> pl.DataFrame:
+    rng = random.Random(seed)
+    frames = []
+    for day in _PIN_DATES:
+        rows = []
+        for wallet in _PIN_WALLETS:
+            for token in rng.sample(_PIN_TOKENS, k=rng.randint(0, 4)):
+                rows.append(
+                    snapshot_row(
+                        wallet=wallet,
+                        asset=token,
+                        condition_id=rng.choice(_PIN_CONDITIONS),
+                        size=round(rng.uniform(-1.0, 25.0), 3),
+                    )
+                )
+        frames.append(normalise_snapshots(rows, date=day))
+    return pl.concat(frames, how="vertical")
+
+
+def _canonical(value: object) -> object:
+    """Lossless JSON-able form: floats by hex (sign, NaN and inf included)."""
+
+    if isinstance(value, pl.DataFrame):
+        return {
+            "columns": value.columns,
+            "dtypes": [str(dtype) for dtype in value.dtypes],
+            "rows": [[_canonical(cell) for cell in row] for row in value.rows()],
+        }
+    if isinstance(value, dict):
+        return [[str(key), _canonical(item)] for key, item in value.items()]
+    if isinstance(value, (list, tuple)):
+        return [_canonical(item) for item in value]
+    if isinstance(value, float):
+        return ["float", value.hex()]
+    return [type(value).__name__, repr(value)]
+
+
+def _digest(value: object) -> str:
+    text = json.dumps(_canonical(value), separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+_PIN_REPLAY_DIGESTS: dict[str, str] = {
+    "replay_all": "0762081be5ca1dabe8916f16be6740d09db24f16256346b1e94a5206ee90d58d",
+    "replay_cut": "db7097a2d3693d6cfec906473d7df07f1a74024edb69f65d4efb1dcf31e6ef06",
+    "balance_at": "4b4767b6d1fb5b6ce2aee2d3683cf74f71985ebaadd3b9297ac94f7a675fd52a",
+    "reconcile": "a4a6397e12cfe4e5b186c983899fbbb7ed2feed3d03d59b9166ee2bc3de8bec6",
+}
+
+
+def _pin_observed() -> dict[str, object]:
+    activity = _pin_activity_frame()
+    snapshots = _pin_snapshot_frame()
+    return {
+        "replay_all": replay_balances(activity),
+        "replay_cut": replay_balances(activity, until_ts=_PIN_START + 2 * 86_400 - 1),
+        "balance_at": balance_at(activity, _PIN_WALLETS[1], ts=_PIN_START + 86_400),
+        "reconcile": reconcile(
+            activity, snapshots, wallets=_PIN_WALLETS, dates=_PIN_DATES
+        ),
+    }
+
+
+def test_pin_fixture_has_ties_nulls_and_empty_groups() -> None:
+    activity = _pin_activity_frame()
+    assert activity.height > 300
+    assert activity["timestamp"].null_count() > 0
+    assert (activity["token_id"] == "").sum() > 0
+    assert activity["size"].null_count() > 0
+    assert activity["timestamp"].is_duplicated().sum() > 0
+    assert _PIN_WALLETS[6] not in set(activity["wallet"].to_list())
+
+
+def test_pin_replay_and_reconcile_outputs_are_unchanged() -> None:
+    observed = {name: _digest(value) for name, value in _pin_observed().items()}
+    assert observed == _PIN_REPLAY_DIGESTS

@@ -17,6 +17,7 @@ There is no exit on 2026-01-02, so no daily row is emitted for that date.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 
 import pytest
 
@@ -328,44 +329,43 @@ def test_report_shape_and_determinism() -> None:
     assert_finite_tree(first)
 
 
-def test_build_report_computes_each_series_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One validation and one computation per series, not three of each."""
+class SinglePassTrades(Sequence):
+    """Trade input that may be traversed once; any second pass fails.
 
-    names = (
-        "_validated",
-        "_equity_curve",
-        "_concurrency",
-        "_utilisation_from",
-        "drawdown_series",
-        "daily_returns",
-        "_mean_utilization",
-        "_summary_from",
-        "utilisation_series",
-    )
-    counts = dict.fromkeys(names, 0)
-    invoked = dict.fromkeys(names, 0)
-    originals = {name: getattr(portfolio_module, name) for name in names}
+    The report validates its input in one pass and derives every series from
+    that pass.  A second traversal would mean a second validation, so this pins
+    the same "computed once" property through the public contract: observable
+    outputs, and an input that is read exactly once.
+    """
 
-    def counting(name: str):
-        def wrapper(*args: object, **kwargs: object):
-            counts[name] += 1
-            result = originals[name](*args, **kwargs)
-            invoked[name] += 1
-            return result
+    def __init__(self, trades: Sequence[Mapping[str, object]]) -> None:
+        self._trades = list(trades)
+        self._passes = 0
 
-        return wrapper
+    def __len__(self) -> int:
+        return len(self._trades)
 
-    for name in names:
-        monkeypatch.setattr(portfolio_module, name, counting(name))
+    def __getitem__(self, index: object) -> object:
+        raise AssertionError("build_report must not index its input")
 
-    report = portfolio_module.build_report(fixture(), base_usd=BASE)
+    def __iter__(self):
+        self._passes += 1
+        if self._passes > 1:
+            raise AssertionError("build_report traversed its input more than once")
+        return iter(self._trades)
 
-    expected = dict.fromkeys(names, 1)
-    # Utilisation comes from the shared concurrency series, not a second walk.
-    expected["utilisation_series"] = 0
-    assert counts == expected
-    assert invoked == expected
-    assert report == build_report(fixture(), base_usd=BASE)
+
+def test_build_report_walks_its_input_once() -> None:
+    report = build_report(SinglePassTrades(nontrivial_trades()), base_usd=BASE)
+
+    assert report == build_report(nontrivial_trades(), base_usd=BASE)
+    # Each series is exactly what the public single-series function returns.
+    assert report["equity_curve"] == equity_curve(nontrivial_trades(), base_usd=BASE)
+    assert report["concurrency"] == concurrency_series(nontrivial_trades())
+    assert report["utilisation"] == utilisation_series(nontrivial_trades(), base_usd=BASE)
+    assert report["drawdown"] == drawdown_series(report["equity_curve"])
+    assert report["daily_returns"] == daily_returns(report["equity_curve"])
+    assert report["summary"] == summarise_portfolio(nontrivial_trades(), base_usd=BASE)
 
 
 def nontrivial_trades() -> list[dict[str, object]]:

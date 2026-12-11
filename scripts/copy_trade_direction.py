@@ -26,9 +26,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -39,6 +37,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
 from backend.data.copy_trade import cohort_windows, direction
+from backend.data.copy_trade.research.fmt import fmt_number as _fmt
+from backend.data.copy_trade.research.io import (
+    atomic_write_text as _write_atomic,
+    relative_path as _relative,
+    sha256_file as _sha256_file,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PANEL = Path(config.VAR_DIR) / "research" / "copy_trade_panel.parquet"
@@ -63,24 +67,6 @@ PANEL_COLUMNS: tuple[str, ...] = direction.PANEL_COLUMNS
 def _fail(message: str) -> int:
     print(f"{LABEL}: {message}", file=sys.stderr)
     return 2
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _relative(path: Path) -> str:
-    resolved = path.resolve()
-    for base in (ROOT, Path(config.VAR_DIR).resolve().parent):
-        try:
-            return str(resolved.relative_to(base))
-        except ValueError:
-            continue
-    return str(path)
 
 
 def load_panel(path: Path) -> pl.DataFrame:
@@ -204,12 +190,6 @@ def build_artifact(
 # ---------------------------------------------------------------------------
 
 
-def _fmt(value: Any, digits: int = 3) -> str:
-    if value is None:
-        return "not available"
-    return f"{float(value):,.{digits}f}"
-
-
 def render_note(artifact: dict[str, Any]) -> str:
     """Render the note from the artifact alone; no number is typed by hand."""
 
@@ -317,13 +297,6 @@ def render_note(artifact: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
-
-
-def _write_atomic(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def main(argv: list[str] | None = None) -> int:

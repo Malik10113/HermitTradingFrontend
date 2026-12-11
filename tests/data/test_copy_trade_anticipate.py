@@ -7,6 +7,7 @@ and the model is numpy-only, so the whole file runs in a few seconds.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -617,3 +618,142 @@ def test_runner_feeds_only_decision_window_fills_to_the_sampler(
         JUN_20 + 120,
     }
     assert OTHER_VARIANT_WALLET not in cohort.get_column("wallet").to_list()
+
+
+def test_runner_records_full_input_provenance_hashes(tmp_path: Path, script) -> None:
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        events_path=events_path,
+        preregistration_path=script.PREREGISTRATION,
+    )
+
+    def digest(path: Path) -> str:
+        return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+    inputs = artifact["inputs"]
+    assert inputs["panel"]["sha256"] == digest(panel_path)
+    assert inputs["membership"]["sha256"] == digest(membership_path)
+    assert inputs["events"]["sha256"] == digest(events_path)
+    # The short panel hash stays as it was; it is a prefix of the full one.
+    assert artifact["panel"]["sha256_16"] == inputs["panel"]["sha256"][len("sha256:") :][:16]
+    assert artifact["preregistration"]["sha256"] == hashlib.sha256(
+        script.PREREGISTRATION.read_bytes()
+    ).hexdigest()
+
+
+def test_runner_prereg_flag_records_the_given_file(tmp_path: Path, script) -> None:
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    prereg_path = tmp_path / "prereg_alt.md"
+    prereg_path.write_text("alternative registration fixture\n", encoding="utf-8")
+    out = tmp_path / "out.json"
+    note = tmp_path / "note.md"
+    argv = [
+        "--panel",
+        str(panel_path),
+        "--membership",
+        str(membership_path),
+        "--events",
+        str(events_path),
+        "--prereg",
+        str(prereg_path),
+        "--out",
+        str(out),
+        "--note",
+        str(note),
+    ]
+    assert script.main(argv) == 0
+    artifact = json.loads(out.read_text(encoding="utf-8"))
+    assert artifact["preregistration"]["path"] == script._relative(prereg_path)
+    assert artifact["preregistration"]["sha256"] == hashlib.sha256(
+        prereg_path.read_bytes()
+    ).hexdigest()
+    assert artifact["preregistration"]["sha256"] != hashlib.sha256(
+        script.PREREGISTRATION.read_bytes()
+    ).hexdigest()
+
+
+def test_runner_missing_prereg_exits_two(tmp_path: Path, script, capsys) -> None:
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    code = script.main(
+        [
+            "--panel",
+            str(panel_path),
+            "--membership",
+            str(membership_path),
+            "--events",
+            str(events_path),
+            "--prereg",
+            str(tmp_path / "absent.md"),
+        ]
+    )
+    assert code == 2
+    assert "missing preregistration input" in capsys.readouterr().err
+
+
+def _share_dataset(
+    per_month: tuple[tuple[tuple[float | None, ...], tuple[float | None, ...]], ...],
+) -> pl.DataFrame:
+    """Rows per month: (positive fills_60s values, negative fills_60s values)."""
+
+    rows: list[dict[str, object]] = []
+    for index, (positive_fills, negative_fills) in enumerate(per_month):
+        month = f"2026-0{index + 1}"
+        for label, fills, price in (
+            (1, positive_fills, 2.0),
+            (0, negative_fills, -1.0),
+        ):
+            for fill in fills:
+                row: dict[str, object] = {
+                    "label": label,
+                    "month": month,
+                    "token_id": 1,
+                    "timestamp": BASE_TS,
+                }
+                row.update({name: 0.0 for name in anticipate.FEATURES})
+                row["price"] = price
+                row["fills_60s"] = fill
+                rows.append(row)
+    return pl.DataFrame(rows, schema_overrides={"fills_60s": pl.Float64})
+
+
+def test_fills_60s_nonzero_share_is_recorded_per_class(
+    tmp_path: Path, script, monkeypatch
+) -> None:
+    # Hand-counted: positives 0,2,1,3,0,0 -> 3 of 6 non-zero = 0.5.
+    # Negatives 0,null,0,1,0,0 -> null excluded, 1 of 5 non-zero = 0.2.
+    dataset = _share_dataset(
+        (
+            ((0.0, 2.0), (0.0, None)),
+            ((1.0, 3.0), (0.0, 1.0)),
+            ((0.0, 0.0), (0.0, 0.0)),
+        )
+    )
+    monkeypatch.setattr(script.anticipate, "sample_buckets", lambda *_: dataset)
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        events_path=events_path,
+        preregistration_path=script.PREREGISTRATION,
+    )
+    share = artifact["diagnostics"]["fills_60s_nonzero_share"]
+    assert share == pytest.approx({"positive": 0.5, "negative": 0.2})
+
+
+def test_fills_60s_nonzero_share_is_none_for_an_empty_class(
+    tmp_path: Path, script, monkeypatch
+) -> None:
+    dataset = _share_dataset((((), (0.0, 1.0)), ((), (0.0, 0.0))))
+    monkeypatch.setattr(script.anticipate, "sample_buckets", lambda *_: dataset)
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        events_path=events_path,
+        preregistration_path=script.PREREGISTRATION,
+    )
+    share = artifact["diagnostics"]["fills_60s_nonzero_share"]
+    assert share["positive"] is None
+    assert share["negative"] == pytest.approx(1 / 4)

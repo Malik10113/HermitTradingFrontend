@@ -169,3 +169,170 @@ def test_production_signal_builders_emit_both_columns() -> None:
     assert empty.height == 0
     assert "window_end" in model._empty_signals().columns
     assert "resolved_ts" in model._empty_signals().columns
+
+
+# ---------------------------------------------------------------------------
+# S1-005 — execution_source labels are pinned, not inferred
+# ---------------------------------------------------------------------------
+
+EXPECTED_EXECUTION_SOURCE = {
+    "Frictionless": "Frictionless",
+    "Optimistic": "Optimistic",
+    "Conservative": "Conservative",
+    "Stress": "Stress",
+    "Book": "conservative_fallback",
+}
+
+
+def test_profile_set_is_pinned() -> None:
+    assert tuple(EXPECTED_EXECUTION_SOURCE) == model.PROFILES
+
+
+@pytest.mark.parametrize("profile", sorted(EXPECTED_EXECUTION_SOURCE))
+def test_execution_source_label_for_a_closed_fill(profile: str) -> None:
+    signals, buys = _signals_and_buys(_one_signal_rows())
+    trades = _simulate(signals, buys)
+    trades.pop()
+    assert len(trades) == 1
+    rows, _slip, _entry = model.apply_profile(trades, profile)
+    assert len(rows) == 1
+    assert rows[0]["profile"] == profile
+    assert rows[0]["execution_source"] == EXPECTED_EXECUTION_SOURCE[profile]
+
+
+@pytest.mark.parametrize("profile", sorted(EXPECTED_EXECUTION_SOURCE))
+def test_execution_source_label_for_an_unresolved_fill(profile: str) -> None:
+    trade = {
+        "wallet": WALLET,
+        "raw_entry": 0.5,
+        "shares": 100.0,
+        "exit_kind": "unresolved",
+        "raw_exit": float("nan"),
+    }
+    rows, slip, entry = model.apply_profile([trade], profile)
+    assert len(rows) == 1
+    assert rows[0]["execution_source"] == EXPECTED_EXECUTION_SOURCE[profile]
+    assert rows[0]["net_pnl_excl_fees_usd"] is None
+    assert slip == 0.0
+    # The run totals count closed fills only; an unresolved row adds no entry cost.
+    assert entry == 0.0
+
+
+def test_execution_source_is_not_a_profile_alias_for_book() -> None:
+    # Book is the only profile whose label differs from its name.
+    assert model._execution_source("Book") == "conservative_fallback"
+    for profile in EXPECTED_EXECUTION_SOURCE:
+        if profile != "Book":
+            assert model._execution_source(profile) == profile
+
+
+def test_unknown_profile_is_refused_not_relabelled() -> None:
+    with pytest.raises(ValueError, match="unknown profile"):
+        model.apply_profile([], "Realistic")
+
+
+# ---------------------------------------------------------------------------
+# S1 — the entry search window is inclusive at start + SEARCH_WINDOW_SECONDS
+# ---------------------------------------------------------------------------
+
+
+def _print_index(rows: list[tuple[int, int, float, float]]) -> model.PrintIndex:
+    """``(token_id, timestamp, exec_price, cost_usd)`` prints."""
+
+    return model.PrintIndex(
+        pl.DataFrame(
+            rows,
+            schema={
+                "token_id": pl.Int64,
+                "timestamp": pl.Int64,
+                "exec_price": pl.Float64,
+                "cost_usd": pl.Float64,
+            },
+            orient="row",
+        )
+    )
+
+
+def test_search_window_is_one_hour() -> None:
+    assert model.SEARCH_WINDOW_SECONDS == 3600
+
+
+def test_walk_uses_a_print_exactly_at_the_search_window_end() -> None:
+    start = BASE
+    index = _print_index([(1, start + model.SEARCH_WINDOW_SECONDS, 0.5, 100.0)])
+    walked = index.walk(1, start_ts=start, target_usd=100.0, signal_ts=start - 1)
+    assert walked is not None
+    raw_entry, filled, shares, used, first_price, first_ts, last_ts = walked
+    assert filled == pytest.approx(100.0)
+    assert last_ts == start + model.SEARCH_WINDOW_SECONDS
+    assert first_ts == start + model.SEARCH_WINDOW_SECONDS
+    assert used == 1
+
+
+def test_walk_refuses_a_print_one_second_after_the_search_window() -> None:
+    start = BASE
+    index = _print_index([(1, start + model.SEARCH_WINDOW_SECONDS + 1, 0.5, 100.0)])
+    assert index.walk(1, start_ts=start, target_usd=100.0, signal_ts=start - 1) is None
+
+
+def test_walk_stops_at_the_window_and_keeps_the_later_print_unconsumed() -> None:
+    start = BASE
+    index = _print_index(
+        [
+            (1, start + 1, 0.5, 50.0),
+            (1, start + model.SEARCH_WINDOW_SECONDS, 0.5, 50.0),
+            (1, start + model.SEARCH_WINDOW_SECONDS + 1, 0.5, 50.0),
+        ]
+    )
+    walked = index.walk(1, start_ts=start, target_usd=500.0, signal_ts=start - 1)
+    assert walked is not None
+    _raw, filled, _shares, used, _fp, _ft, last_ts = walked
+    assert used == 2
+    assert filled == pytest.approx(100.0)
+    assert last_ts == start + model.SEARCH_WINDOW_SECONDS
+    # The print past the window was never consumed.
+    assert index.remaining[2] == pytest.approx(50.0)
+
+
+def test_simulated_entry_at_the_search_window_end_is_filled() -> None:
+    signal_ts = BASE
+    rows = [
+        _event(wallet=WALLET, timestamp=signal_ts, cost=1_000.0),
+        _event(
+            wallet=OTHER,
+            timestamp=signal_ts + model.SEARCH_WINDOW_SECONDS,
+            cost=5_000.0,
+        ),
+    ]
+    signals, buys = _signals_and_buys(rows)
+    signals = signals.with_columns(
+        pl.lit(signal_ts + 10 * model.SEARCH_WINDOW_SECONDS, dtype=pl.Int64).alias(
+            "window_end"
+        )
+    )
+    trades = _simulate(signals, buys)
+    trades.pop()
+    assert len(trades) == 1
+    assert trades[0]["entry_ts"] == signal_ts + model.SEARCH_WINDOW_SECONDS
+
+
+def test_simulated_entry_one_second_past_the_search_window_is_missed() -> None:
+    signal_ts = BASE
+    rows = [
+        _event(wallet=WALLET, timestamp=signal_ts, cost=1_000.0),
+        _event(
+            wallet=OTHER,
+            timestamp=signal_ts + model.SEARCH_WINDOW_SECONDS + 1,
+            cost=5_000.0,
+        ),
+    ]
+    signals, buys = _signals_and_buys(rows)
+    signals = signals.with_columns(
+        pl.lit(signal_ts + 10 * model.SEARCH_WINDOW_SECONDS, dtype=pl.Int64).alias(
+            "window_end"
+        )
+    )
+    trades = _simulate(signals, buys)
+    counters = trades.pop()["__counters__"]
+    assert trades == []
+    assert counters["missed"] == 1

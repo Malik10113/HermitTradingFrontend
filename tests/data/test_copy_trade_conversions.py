@@ -807,3 +807,147 @@ def test_runner_exits_two_on_a_zero_row_snapshots_frame(
 
     assert code == 2
     assert not paths["output"].exists()
+
+
+# ---------------------------------------------------------------------------
+# Pin: conversion resolution and expansion on a larger deterministic fixture.
+#
+# Written before the C3 speed-up.  The digests cover values, dtypes, row order
+# and column order of the expanded activity, the legs and the summary, both
+# without holdings (replay mode) and with a timestamped holdings frame.
+# ---------------------------------------------------------------------------
+
+import hashlib
+import json
+import random
+
+_PIN_CONV_WALLETS = (WALLET, "0x" + "cd" * 20, "0x" + "ef" * 20)
+_PIN_CONV_TOKENS = (YES_A, NO_A, YES_B, NO_B, YES_C, NO_C, YES_D, NO_D)
+
+
+def _pin_conversion_activity(seed: int = 20261213, n: int = 220):
+    rng = random.Random(seed)
+    rows: list[dict[str, object]] = []
+    for _ in range(n):
+        wallet = rng.choice(_PIN_CONV_WALLETS)
+        timestamp = None if rng.random() < 0.02 else 60 * rng.randint(0, 40)
+        if rng.random() < 0.25:
+            rows.append(
+                conversion_row(
+                    proxy_wallet=wallet,
+                    timestamp=timestamp,
+                    condition_id=rng.choice((CONVERSION_CONDITION, CONDITION_A, CONDITION_D, "")),
+                    event_slug=rng.choice((EVENT_SLUG, EVENT_SLUG_Z, "", "unknown-slug")),
+                    size=rng.choice((5.0, 2.25, 1.0, 0.0, None, 3.5)),
+                    usdc_size=rng.choice((0.0, 0.0, 1.0)),
+                    transaction_hash=f"0xc{rng.randint(0, 3):x}",
+                    title=rng.choice(("Arsenal Fulham", "relabelled")),
+                )
+            )
+        else:
+            rows.append(
+                activity_row(
+                    proxy_wallet=wallet,
+                    timestamp=timestamp,
+                    type=rng.choice(("TRADE", "TRADE", "TRADE", "SPLIT", "MERGE", "REDEEM")),
+                    condition_id=rng.choice((CONDITION_A, CONDITION_B, CONDITION_C, CONDITION_D)),
+                    token_id=rng.choice(_PIN_CONV_TOKENS),
+                    side=rng.choice(("BUY", "SELL", "buy", "", "HOLD")),
+                    size=rng.choice((5.0, 2.25, 1.0, 4.0, 0.5, None)),
+                    usdc_size=rng.choice((0.0, 2.5)),
+                    transaction_hash=f"0x{rng.randint(0, 25):x}",
+                    event_slug=rng.choice((EVENT_SLUG, EVENT_SLUG_Z)),
+                )
+            )
+    return normalise_activity(rows)
+
+
+def _pin_holdings(seed: int = 20261214) -> pl.DataFrame:
+    rng = random.Random(seed)
+    rows = []
+    for wallet in _PIN_CONV_WALLETS:
+        for token in _PIN_CONV_TOKENS:
+            for timestamp in rng.sample(range(0, 2400, 60), 6):
+                rows.append(
+                    {
+                        "wallet": wallet,
+                        "token_id": token,
+                        "shares": rng.choice((0.0, 1.0, 2.5, 5.0, 4.25)),
+                        "timestamp": timestamp,
+                    }
+                )
+    return pl.DataFrame(
+        rows,
+        schema_overrides={
+            "wallet": pl.Utf8,
+            "token_id": pl.Utf8,
+            "shares": pl.Float64,
+            "timestamp": pl.Int64,
+        },
+    )
+
+
+def _pin_canonical(value: object) -> object:
+    if isinstance(value, pl.DataFrame):
+        return {
+            "columns": value.columns,
+            "dtypes": [str(dtype) for dtype in value.dtypes],
+            "rows": [[_pin_canonical(cell) for cell in row] for row in value.rows()],
+        }
+    if isinstance(value, dict):
+        return [[str(key), _pin_canonical(item)] for key, item in value.items()]
+    if isinstance(value, (list, tuple)):
+        return [_pin_canonical(item) for item in value]
+    if isinstance(value, float):
+        return ["float", value.hex()]
+    return [type(value).__name__, repr(value)]
+
+
+def _pin_digest(value: object) -> str:
+    text = json.dumps(_pin_canonical(value), separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+_PIN_CONVERSION_DIGESTS: dict[str, str] = {
+    "replay_expanded": "8ed52afb11bf30da602a6d67d2f934695391dcc866490f1b6b4cac62fdebb81b",
+    "replay_legs": "e5dcd823fc6a3403be65eaf88aae476934346bd69c36405b84183304f9b1c2a1",
+    "replay_duplicates": "56376f4f540760eb3a9150b40c7fcdacc98ebe0601c5d22d25432cb059ec7c47",
+    "replay_summary": "60a0b9d69f7fab951142f2ffcc7ae5e4ab9d707cc98e81a6bb94a2e5186d40e0",
+    "held_expanded": "905bf487863329280ff20b0fb8d58161651341b3f759fb44ae361d364db26448",
+    "held_legs": "7a8ca8586231220c95a4bf0566644490d1a9124c109ffaa7827fc458153179d4",
+    "held_summary": "ffe4b9ad176e32cf646b8cfdf5731eaeac0e1b427c09fe48c7b11cef3b45f629",
+}
+
+
+def _pin_conversion_observed() -> dict[str, object]:
+    event_map = build_event_map(two_event_markets())
+    activity = _pin_conversion_activity()
+    replay = conversion_plan(activity, event_map)
+    held = conversion_plan(activity, event_map, holdings=_pin_holdings())
+    return {
+        "replay_expanded": replay.expanded,
+        "replay_legs": replay.legs,
+        "replay_duplicates": replay.duplicate_conversion_rows,
+        "replay_summary": attribution_summary(
+            replay.legs, duplicate_conversion_rows=replay.duplicate_conversion_rows
+        ),
+        "held_expanded": held.expanded,
+        "held_legs": held.legs,
+        "held_summary": attribution_summary(
+            held.legs, duplicate_conversion_rows=held.duplicate_conversion_rows
+        ),
+    }
+
+
+def test_pin_conversion_fixture_exercises_every_branch() -> None:
+    observed = _pin_conversion_observed()
+    legs = observed["replay_legs"]
+    assert set(legs["status"].to_list()) == {"attributed", "unattributed"}
+    assert observed["replay_duplicates"] > 0
+    assert len(set(observed["replay_legs"]["reason"].to_list())) > 2
+    assert observed["held_legs"].height != observed["replay_legs"].height
+
+
+def test_pin_conversion_outputs_are_unchanged() -> None:
+    observed = {name: _pin_digest(value) for name, value in _pin_conversion_observed().items()}
+    assert observed == _PIN_CONVERSION_DIGESTS

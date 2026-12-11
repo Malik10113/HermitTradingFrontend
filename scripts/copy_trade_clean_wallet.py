@@ -435,7 +435,7 @@ def _percentile(values: list[float], quantile: float) -> float:
     return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
 
 
-def _interval(samples: list[float], draws: int) -> tuple[float | None, float | None]:
+def _interval(samples: list[float]) -> tuple[float | None, float | None]:
     if not samples:
         return None, None
     tail = (1.0 - CI_LEVEL) / 2.0
@@ -501,7 +501,7 @@ def difference_bootstrap(
                 continue
             samples.append(numer_naked / weight_naked - numer_clean / weight_clean)
 
-    low, high = _interval(samples, draws)
+    low, high = _interval(samples)
     return {
         "statistic": f"mean markout {horizon} taker naked minus clean "
         "(notional-weighted, bp)",
@@ -564,7 +564,7 @@ def covered_bootstrap(
                 continue
             samples.append(numer / weight)
 
-    low, high = _interval(samples, draws)
+    low, high = _interval(samples)
     return {
         "statistic": f"mean markout {horizon} taker covered fills "
         "(notional-weighted, bp)",
@@ -617,7 +617,7 @@ def bucket_bootstrap(
                 continue
             samples.append(numer / weight)
 
-    low, high = _interval(samples, draws)
+    low, high = _interval(samples)
     return {
         "bucket": bucket,
         "statistic": f"mean markout {horizon} taker {bucket} "

@@ -560,7 +560,7 @@ def test_bucket_summary_keeps_clean_row_when_clean_set_is_empty() -> None:
 
 def test_interval_is_the_registered_5_95_percentile(script) -> None:
     samples = [float(value) for value in range(101)]
-    low, high = script._interval(samples, 100)
+    low, high = script._interval(samples)
     # 0.05 and 0.95 quantiles of 0..100 (linear interpolation).
     assert low == pytest.approx(5.0)
     assert high == pytest.approx(95.0)

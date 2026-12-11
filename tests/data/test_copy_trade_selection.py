@@ -470,6 +470,50 @@ def test_row_without_exit_ts_is_not_settled_and_does_not_count() -> None:
     assert march["reason"] == "prior_net_nonpositive"
 
 
+def _feb_path(rows: list[dict], min_selection_trades: int) -> dict:
+    # Feb is decided on the January rows; the Feb placeholder only makes Feb a
+    # month of the path.
+    spec = FilterSpec(family="price_band", label="test", low=None, high=None)
+    path = select_specs(
+        [*rows, _trade("2026-02", None, None)],
+        mode="expanding",
+        spec=spec,
+        min_selection_trades=min_selection_trades,
+    )
+    return {entry["month"]: entry for entry in path["months"]}["2026-02"]
+
+
+def test_settled_row_with_null_net_does_not_reach_min_selection_trades() -> None:
+    # A January trade settles (exit_ts in January) with an unresolved net.  It
+    # is not a resolved trade, so one such row cannot satisfy a minimum of 1.
+    feb = _feb_path([_trade("2026-01", _utc("2026-01-20"), None)], 1)
+    assert feb["selected"] is False
+    assert feb["reason"] == "insufficient_prior"
+
+
+def test_null_net_rows_do_not_count_toward_minimum_next_to_resolved_row() -> None:
+    # One resolved and one unresolved settled trade: the resolved count is 1,
+    # below the minimum of 2, so February is not selected.
+    rows = [
+        _trade("2026-01", _utc("2026-01-20"), None),
+        _trade("2026-01", _utc("2026-01-21"), 2.0),
+    ]
+    feb = _feb_path(rows, 2)
+    assert feb["selected"] is False
+    assert feb["reason"] == "insufficient_prior"
+
+
+def test_settled_row_with_real_net_reaches_min_selection_trades() -> None:
+    # The same two-trade minimum is met once a second resolved net exists.
+    rows = [
+        _trade("2026-01", _utc("2026-01-20"), None),
+        _trade("2026-01", _utc("2026-01-21"), 2.0),
+        _trade("2026-01", _utc("2026-01-22"), 3.0),
+    ]
+    feb = _feb_path(rows, 2)
+    assert feb["selected"] is True
+    assert feb["reason"] is None
+
 
 def test_expanding_selection_refuses_rows_without_exit_ts_key() -> None:
     # A row with no exit_ts key at all is a schema error, not an unsettled trade.

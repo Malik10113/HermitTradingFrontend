@@ -389,11 +389,12 @@ def _month_start_s(month: str) -> int:
 
 
 def _settled_prior(rows: Sequence[Mapping[str, Any]], month: str) -> tuple[int, float]:
-    """Settled trade count and net from months strictly before ``month``.
+    """Resolved trade count and net from months strictly before ``month``.
 
     A row counts only when its ``exit_ts`` is strictly before the start of
-    ``month``.  A row with a missing ``exit_ts`` is not settled and does not
-    count, so its count and net are never invented.
+    ``month`` and its net is resolved.  A row with a missing ``exit_ts`` is not
+    settled, and a settled row with a null net is not resolved: neither counts
+    toward the selection minimum, so their count and net are never invented.
     """
 
     start = _month_start_s(month)
@@ -406,10 +407,11 @@ def _settled_prior(rows: Sequence[Mapping[str, Any]], month: str) -> tuple[int, 
         exit_ts = row.get(EXIT_TS_COLUMN)
         if exit_ts is None or int(exit_ts) >= start:
             continue
-        count += 1
         net = _finite_number(row.get(VALUE_COLUMN))
-        if net is not None:
-            nets.append(net)
+        if net is None:
+            continue
+        count += 1
+        nets.append(net)
     return count, (math.fsum(nets) if nets else 0.0)
 
 

@@ -27,6 +27,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
+from backend.data.copy_trade.research import policy_common
+from backend.data.copy_trade.research.fmt import usd_or_na
 from backend.data.copy_trade.stop_policy import (
     common_entry,
     run_policy,
@@ -71,10 +73,11 @@ EXIT = BASE.EXIT
 _clean = BASE._clean
 _atomic_write_json = BASE._atomic_write_json
 _atomic_write_text = BASE._atomic_write_text
-_resolve_output = BASE._resolve_output
-_display_path = BASE._display_path
-_sha256_file = BASE._sha256_file
-_membership_version = BASE._membership_version
+_resolve_output = policy_common.resolve_output
+_display_path = policy_common.display_path
+_sha256_file = policy_common.sha256_file_prefixed
+_prefixed = policy_common.prefixed_digest
+_membership_version = policy_common.membership_version
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +98,7 @@ def load_registration(path: Path) -> tuple[dict[str, Any], str]:
         )
     if spec.get("status") != "frozen":
         raise RunnerError(f"registration {path} is not frozen")
-    digest = BASE._prefixed(preregistration_hash(spec))
+    digest = _prefixed(preregistration_hash(spec))
     if digest != FROZEN_REGISTRATION_SHA256:
         raise RunnerError(
             f"registration hash mismatch for {_display_path(Path(path))}: "
@@ -302,8 +305,7 @@ def build_artifact(
 # ---------------------------------------------------------------------------
 
 
-def _usd(value: Any) -> str:
-    return "n/a" if value is None else f"{float(value):,.2f}"
+_usd = usd_or_na
 
 
 def _pct_fraction(value: Any) -> str:

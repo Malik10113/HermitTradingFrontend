@@ -17,7 +17,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.util
 import json
 import os
@@ -29,6 +28,9 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
+from backend.data.copy_trade.research import policy_common
+from backend.data.copy_trade.research.fmt import usd_or_na as _usd
+from backend.data.copy_trade.research.policy_common import RunnerError
 from backend.data.copy_trade.stop_policy import (
     common_entry,
     run_policy,
@@ -58,10 +60,6 @@ _P_VALUE_KEYS = frozenset({"p_raw", "p_adj", "p_adjusted", "p_two_sided"})
 _PUBLIC_DECIMALS = 6
 
 
-class RunnerError(RuntimeError):
-    """A pinned input or registered rule did not hold."""
-
-
 def _load_module(name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -77,24 +75,11 @@ EXIT = _load_module(
 )
 
 
-def _display_path(path: Path) -> str:
-    candidate = Path(path)
-    try:
-        return candidate.relative_to(ROOT).as_posix()
-    except ValueError:
-        return candidate.name
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return "sha256:" + digest.hexdigest()
-
-
-def _prefixed(digest: str) -> str:
-    return digest if digest.startswith("sha256:") else f"sha256:{digest}"
+_display_path = policy_common.display_path
+_sha256_file = policy_common.sha256_file_prefixed
+_prefixed = policy_common.prefixed_digest
+_membership_version = policy_common.membership_version
+_resolve_output = policy_common.resolve_output
 
 
 def _clean(value: Any, *, key: str | None = None) -> Any:
@@ -195,17 +180,6 @@ def _validate_spec(spec: Mapping[str, Any]) -> None:
         raise RunnerError("only first_fill_past is registered")
     if execution["take_bps"] is not None:
         raise RunnerError("the study is stop-only; take_bps must be null")
-
-
-def _membership_version(path: Path) -> str:
-    try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise RunnerError(f"cannot read membership {path}: {error}") from error
-    version = payload.get("data_version")
-    if not isinstance(version, str) or not version:
-        raise RunnerError(f"membership {path} has no data_version")
-    return version
 
 
 # ---------------------------------------------------------------------------
@@ -361,10 +335,6 @@ def build_artifact(
 # ---------------------------------------------------------------------------
 
 
-def _usd(value: Any) -> str:
-    return "n/a" if value is None else f"{float(value):,.2f}"
-
-
 def _fraction_pct(value: Any) -> str:
     return "n/a" if value is None else f"{float(value) * 100.0:.2f} %"
 
@@ -481,19 +451,6 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         ]
     )
     return "\n".join(lines)
-
-
-def _resolve_output(path: Path, *, label: str) -> Path:
-    resolved = Path(path).resolve()
-    var_root = (ROOT / "var").resolve()
-    try:
-        resolved.relative_to(var_root)
-    except ValueError as error:
-        raise RunnerError(
-            f"{label} {path} resolves to {resolved}, outside {var_root}; "
-            "generated artifacts must be written under var/"
-        ) from error
-    return resolved
 
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:

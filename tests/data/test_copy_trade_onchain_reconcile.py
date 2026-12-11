@@ -8,9 +8,7 @@ exactly and misses a second token by a hand-computed residual.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 
@@ -18,12 +16,12 @@ import pytest
 
 import polars as pl
 
-from backend import config
 from backend.data.copy_trade.onchain import (
     LEDGER_SCHEMA,
     normalise_activity,
     normalise_snapshots,
 )
+from tests.data._helpers import load_script as _load_script
 
 WALLET_A = "0x" + "ab" * 20
 WALLET_B = "0x" + "cd" * 20
@@ -36,19 +34,9 @@ DAY = "2026-01-01"
 SCRIPT_PREFIX = "copy_trade_onchain_reconcile:"
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_onchain_reconcile.py"
-    spec = importlib.util.spec_from_file_location("htf_onchain_reconcile", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_onchain_reconcile")
 
 
 def activity_row(**overrides: object) -> dict[str, object]:

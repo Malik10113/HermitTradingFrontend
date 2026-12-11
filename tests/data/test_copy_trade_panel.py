@@ -7,7 +7,6 @@ marks, capture walk and wallet state can be checked exactly.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 from typing import Any
@@ -15,8 +14,8 @@ from typing import Any
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade import model, panel
+from tests.data._helpers import load_script as _load_script
 
 WALLET_A = "0x" + "aa" * 20
 WALLET_B = "0x" + "bb" * 20
@@ -46,18 +45,9 @@ EVENT_SCHEMA = {
 }
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "build_copy_trade_panel.py"
-    spec = importlib.util.spec_from_file_location("htf_build_copy_trade_panel", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("build_copy_trade_panel")
 
 
 def _fill(**overrides: Any) -> dict[str, Any]:

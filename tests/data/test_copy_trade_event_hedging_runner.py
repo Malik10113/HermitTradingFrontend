@@ -10,10 +10,8 @@ claim language.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import re
-import sys
 from pathlib import Path
 
 import polars as pl
@@ -21,6 +19,7 @@ import pytest
 
 from backend import config
 from backend.data.copy_trade.model import COHORT_B_WALLETS
+from tests.data._helpers import load_script as _load_script
 
 SCRIPT_PATH = Path(config.ROOT) / "scripts" / "copy_trade_event_hedging.py"
 REGISTRATION_PATH = (
@@ -76,20 +75,9 @@ TAPE_SCHEMA: dict[str, pl.DataType] = {
 }
 
 
-def _load_script():
-    spec = importlib.util.spec_from_file_location(
-        "htf_event_hedging_runner", SCRIPT_PATH
-    )
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_event_hedging")
 
 
 @pytest.fixture(autouse=True)

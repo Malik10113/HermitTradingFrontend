@@ -26,6 +26,7 @@ from backend.data.copy_trade.inventory import (
     InventoryBook,
     event_from_row,
 )
+from backend.data.copy_trade.research.columns import require_frame_columns
 
 __all__ = [
     "EVENT_INPUT_COLUMNS",
@@ -153,9 +154,9 @@ class EventHedgeState:
 def _require_columns(
     frame: pl.DataFrame, columns: Sequence[str], what: str
 ) -> None:
-    missing = [column for column in columns if column not in frame.columns]
-    if missing:
-        raise ValueError(f"{what} frame is missing column(s): {', '.join(missing)}")
+    """Positional ``what`` kept: the golden test calls this copy positionally."""
+
+    require_frame_columns(frame, columns, what=what)
 
 
 def hedge_state(
@@ -285,7 +286,7 @@ def normalize_events(
     """
 
     del epsilon  # share validity is the book's strict positivity, not a tolerance
-    _require_columns(events, EVENT_INPUT_COLUMNS, "events")
+    _require_columns(events, EVENT_INPUT_COLUMNS, what="events")
     frame = _coerce_events(events)
     counts = {key: 0 for key in DROP_KEYS}
 
@@ -532,8 +533,8 @@ def roll_up(
     identified by its economic tuple and removed from ``tied_events`` once.
     """
 
-    _require_columns(signals, SIGNAL_INPUT_COLUMNS, "signals")
-    _require_columns(events, EVENT_INPUT_COLUMNS, "events")
+    _require_columns(signals, SIGNAL_INPUT_COLUMNS, what="signals")
+    _require_columns(events, EVENT_INPUT_COLUMNS, what="events")
 
     row_type = signals.schema["signal_row"]
     if row_type == pl.Boolean or not row_type.is_integer():

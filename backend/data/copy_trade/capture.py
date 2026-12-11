@@ -36,6 +36,10 @@ from typing import Any, Final
 import numpy as np
 import polars as pl
 
+from backend.data.copy_trade.research.columns import (
+    require_columns as _require_columns,
+)
+
 #: Frozen delay ladder, in seconds.  ``d = 1`` is excluded by the
 #: pre-registration because the tape is whole-second and equals ``d = 0``.
 DELAYS: Final[tuple[int, ...]] = (0, 5, 15, 30)
@@ -84,12 +88,6 @@ SEGMENT_COLUMNS: Final[tuple[str, ...]] = ("month", "league", "price_band")
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _require_columns(frame: pl.DataFrame, columns: Sequence[str]) -> None:
-    missing = [name for name in columns if name not in frame.columns]
-    if missing:
-        raise ValueError(f"missing columns: {', '.join(sorted(missing))}")
 
 
 def _prepare(panel: pl.DataFrame, role: str | None) -> pl.DataFrame:

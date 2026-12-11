@@ -41,6 +41,8 @@ from typing import Final
 
 import polars as pl
 
+from backend.data.copy_trade.research.columns import require_frame_columns
+
 #: Frozen output column order of :func:`inventory_coverage`.
 COVERAGE_COLUMNS: Final[tuple[str, ...]] = (
     "wallet",
@@ -126,9 +128,9 @@ _COVERAGE_SCHEMA: Final[dict[str, pl.DataType]] = {
 def _require_columns(
     frame: pl.DataFrame, columns: Sequence[str], what: str
 ) -> None:
-    missing = [column for column in columns if column not in frame.columns]
-    if missing:
-        raise ValueError(f"{what} frame is missing column(s): {', '.join(missing)}")
+    """Positional ``what`` kept: the golden test calls this copy positionally."""
+
+    require_frame_columns(frame, columns, what=what)
 
 
 def _order_tie_break(columns: Iterable[str]) -> str | None:
@@ -253,7 +255,7 @@ def inventory_coverage(
     bound masquerading as the registered share.
     """
 
-    _require_columns(events, EVENT_COLUMNS, "wallet events")
+    _require_columns(events, EVENT_COLUMNS, what="wallet events")
     restricted = _restrict(events, wallets)
     if restricted.height == 0:
         return pl.DataFrame(schema=_COVERAGE_SCHEMA)
@@ -304,7 +306,7 @@ def fill_coverage(
     so the causality is visible without re-deriving the order.
     """
 
-    _require_columns(events, EVENT_COLUMNS, "wallet events")
+    _require_columns(events, EVENT_COLUMNS, what="wallet events")
     restricted = _restrict(events, wallets)
     if restricted.height == 0:
         return restricted.head(0).select(
@@ -417,8 +419,8 @@ def attach_buckets(panel: pl.DataFrame, coverage: pl.DataFrame) -> pl.DataFrame:
     flag is a separate question and is never written here.
     """
 
-    _require_columns(panel, ("wallet",), "panel")
-    _require_columns(coverage, ("wallet", "naked_share"), "coverage")
+    _require_columns(panel, ("wallet",), what="panel")
+    _require_columns(coverage, ("wallet", "naked_share"), what="coverage")
     if coverage["wallet"].n_unique() != coverage.height:
         raise ValueError("coverage frame has more than one row per wallet")
 
@@ -474,7 +476,7 @@ def bucket_summary(
     _require_columns(
         panel_with_buckets,
         ("wallet_bucket", "role", "wallet", "cost_usd", *markout_columns),
-        "panel with buckets",
+        what="panel with buckets",
     )
 
     rows: list[dict[str, object]] = []
@@ -539,7 +541,7 @@ def wallet_bucket_counts(
     _require_columns(
         panel_with_buckets,
         ("wallet_bucket", "wallet", "markout_bp_30s"),
-        "panel with buckets",
+        what="panel with buckets",
     )
     schema = {
         "bucket": pl.Utf8,

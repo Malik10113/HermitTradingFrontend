@@ -35,7 +35,7 @@ import heapq
 import math
 import statistics
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -1156,6 +1156,67 @@ def _missed_close_count(
 # ---------------------------------------------------------------------------
 
 
+def _fold_profile_legs(
+    legs: Sequence[dict[str, Any]], source: str
+) -> dict[int, model.ProfileValues]:
+    """One profile's per-trade numbers, folded from the leg records once.
+
+    Closed legs of a trade are summed in leg order from zero (a partial exit
+    books a sold leg and a settled leg).  An unclosed leg stands in only until a
+    closed one arrives and never adds to the totals.  Keys keep first-leg order.
+    """
+
+    folded: dict[int, model.ProfileValues] = {}
+    for leg in legs:
+        values = model.profile_values(leg, source)
+        if values is None:
+            continue
+        index = int(leg["trade_index"])
+        current = folded.get(index)
+        if not values.closed:
+            if current is None:
+                folded[index] = values
+            continue
+        if current is None or not current.closed:
+            folded[index] = values._replace(
+                entry_cost_usd=0.0 + values.entry_cost_usd,
+                gross_pnl_usd=0.0 + values.gross_pnl_usd,
+                slippage_cost_usd=0.0 + values.slippage_cost_usd,
+                net_pnl_excl_fees_usd=0.0 + values.net_pnl_excl_fees_usd,
+            )
+            continue
+        folded[index] = current._replace(
+            entry_cost_usd=current.entry_cost_usd + values.entry_cost_usd,
+            gross_pnl_usd=current.gross_pnl_usd + values.gross_pnl_usd,
+            slippage_cost_usd=current.slippage_cost_usd + values.slippage_cost_usd,
+            net_pnl_excl_fees_usd=current.net_pnl_excl_fees_usd
+            + values.net_pnl_excl_fees_usd,
+            fill_exit=values.fill_exit,
+            proceeds_usd=values.proceeds_usd,
+        )
+    return folded
+
+
+def _trade_rows_from(
+    folded: Mapping[int, model.ProfileValues],
+) -> dict[int, dict[str, float]]:
+    """Per-trade rows for ``_trade_rows``; unclosed trades carry zeros and ``closed=0``."""
+
+    rows: dict[int, dict[str, float]] = {}
+    for index, values in folded.items():
+        if not values.closed:
+            rows[index] = {"net": 0.0, "gross": 0.0, "slip": 0.0, "entry": 0.0, "closed": 0}
+            continue
+        rows[index] = {
+            "net": float(values.net_pnl_excl_fees_usd),
+            "gross": float(values.gross_pnl_usd),
+            "slip": float(values.slippage_cost_usd),
+            "entry": float(values.entry_cost_usd),
+            "closed": 1,
+        }
+    return rows
+
+
 def _aggregate(
     *,
     trades: list[dict[str, Any]],
@@ -1217,53 +1278,8 @@ def _aggregate(
     blocks: dict[str, Any] = {}
     for profile in profiles:
         source = _PROFILE_SOURCE[profile]
-        by_trade: dict[int, dict[str, float]] | None = None
-        values_by_trade: list[model.ProfileValues | None] | None = None
-        if collect_trades:
-            profiled, _slip, _entry = model.apply_profile(legs, source)
-            by_trade = {}
-            for row in profiled:
-                index = int(row["trade_index"])
-                bucket = by_trade.setdefault(
-                    index,
-                    {"net": 0.0, "gross": 0.0, "slip": 0.0, "entry": 0.0, "closed": 0},
-                )
-                if row.get("net_pnl_excl_fees_usd") is None:
-                    continue
-                bucket["net"] += float(row["net_pnl_excl_fees_usd"])
-                bucket["gross"] += float(row["gross_pnl_usd"])
-                bucket["slip"] += float(row["slippage_cost_usd"])
-                bucket["entry"] += float(row["entry_cost_usd_profiled"])
-                bucket["closed"] = 1
-        else:
-            # The grid path needs the same five numbers, so it folds the legs
-            # into one small tuple per trade without building a row dict.
-            values_by_trade = [None] * len(trades)
-            for leg in legs:
-                values = model.profile_values(leg, source)
-                if values is None:
-                    continue
-                index = int(leg["trade_index"])
-                current = values_by_trade[index]
-                if not values.closed:
-                    if current is None:
-                        values_by_trade[index] = values
-                    continue
-                if current is None or not current.closed:
-                    values_by_trade[index] = values
-                    continue
-                # A partial exit books a sell leg and a settlement leg on the
-                # same trade: add them in leg order, exactly like the buckets.
-                values_by_trade[index] = current._replace(
-                    entry_cost_usd=current.entry_cost_usd + values.entry_cost_usd,
-                    gross_pnl_usd=current.gross_pnl_usd + values.gross_pnl_usd,
-                    slippage_cost_usd=current.slippage_cost_usd
-                    + values.slippage_cost_usd,
-                    net_pnl_excl_fees_usd=current.net_pnl_excl_fees_usd
-                    + values.net_pnl_excl_fees_usd,
-                    fill_exit=values.fill_exit,
-                    proceeds_usd=values.proceeds_usd,
-                )
+        folded = _fold_profile_legs(legs, source)
+        by_trade = _trade_rows_from(folded) if collect_trades else None
 
         monthly: dict[str, dict[str, Any]] = {}
         wallet_month: dict[str, dict[str, dict[str, float]]] | None = (
@@ -1313,24 +1329,12 @@ def _aggregate(
             gross = 0.0
             slip = 0.0
             used_entry = 0.0
-            if values_by_trade is not None:
-                values = values_by_trade[position]
-                if values is not None and values.closed:
-                    net = values.net_pnl_excl_fees_usd
-                    gross = values.gross_pnl_usd or 0.0
-                    slip = values.slippage_cost_usd or 0.0
-                    used_entry = values.entry_cost_usd
-            else:
-                bucket = (
-                    by_trade.get(trade["trade_index"])
-                    if by_trade is not None
-                    else None
-                )
-                if bucket is not None and bucket["closed"]:
-                    net = bucket["net"]
-                    gross = bucket["gross"]
-                    slip = bucket["slip"]
-                    used_entry = bucket["entry"]
+            values = folded.get(trade["trade_index"])
+            if values is not None and values.closed:
+                net = values.net_pnl_excl_fees_usd
+                gross = values.gross_pnl_usd or 0.0
+                slip = values.slippage_cost_usd or 0.0
+                used_entry = values.entry_cost_usd
             if net is None:
                 exit_kinds["unresolved"] = exit_kinds.get("unresolved", 0) + 1
                 continue

@@ -93,3 +93,27 @@ def test_wallet_state_ignores_an_exact_duplicate_source_row():
     assert clean_row["fills_60s"] == 2
     assert dup_row["flow_60s_usd"] == clean_row["flow_60s_usd"]
     assert dup_row["fills_60s"] == clean_row["fills_60s"]
+
+
+def test_unmapped_condition_on_a_non_cohort_buy_is_refused_not_kept():
+    # WALLET_B is outside the cohort, but its BUY row still feeds wallet state.
+    # A null condition maps to code -1; the cohort path raises on that, and the
+    # wallet-state path must apply the same rule instead of keeping token_id -1.
+    wallet_b = "0x" + "bb" * 20
+    cohort_fill = _fill(timestamp=1_000, log_index=0, tx_fingerprint=1)
+    stray = _fill(
+        wallet=wallet_b, timestamp=1_010, log_index=1, tx_fingerprint=2, condition_id=None
+    )
+    events = _events([cohort_fill, stray])
+    kwargs = {"wallets": [WALLET_A], "condition_ids": [CONDITION]}
+
+    try:
+        panel.build_panel(events, **kwargs)
+    except ValueError as exc:
+        assert "outside the token mapping" in str(exc)
+    else:
+        raise AssertionError("expected the unmapped non-cohort BUY to be refused")
+
+    # Without the stray row the same cohort still builds.
+    built = panel.build_panel(_events([cohort_fill]), **kwargs)
+    assert built.height == 1

@@ -81,7 +81,11 @@ def _cell_rows(cohort_id: str, sizing_mode: str) -> list[dict]:
     """
 
     scale = 1.0 if sizing_mode == "fixed_stake" else 0.5
-    common = {"cohort": cohort_id, "sizing_mode": sizing_mode}
+    common = {
+        "cohort": cohort_id,
+        "sizing_mode": sizing_mode,
+        "remainder_kind": None,
+    }
     return [
         {
             **common,
@@ -749,6 +753,48 @@ def test_unresolved_trade_books_zero_net(script):
         },
     )
     assert rows[0]["realized_net_usd"] == 0.0
+
+
+def test_trade_rows_carry_remainder_kind(script):
+    def _trade(index: int, exit_kind: str, **extra) -> dict:
+        return {
+            "trade_index": index,
+            "wallet": "w",
+            "token_id": 1,
+            "condition_code": 1,
+            "entry_ts": 10,
+            "exit_ts": 20,
+            "entry_cost_usd": 10.0,
+            "exit_kind": exit_kind,
+            "holding_seconds": 10,
+            **extra,
+        }
+
+    result = {
+        "trades": [
+            _trade(0, "settlement", remainder_kind="settlement"),
+            _trade(1, "unresolved", remainder_kind="unresolved"),
+            _trade(2, "wallet_sell"),
+        ],
+        "profiles": {
+            "frictionless": {
+                "_trade_rows": {
+                    0: {"net": 5.0, "closed": 1},
+                    2: {"net": -1.0, "closed": 1},
+                }
+            }
+        },
+    }
+    rows = script.trade_rows("A", "fixed_stake", result)
+    assert [row["remainder_kind"] for row in rows] == [
+        "settlement",
+        "unresolved",
+        None,
+    ]
+    frame = script.trade_frame(rows)
+    assert "remainder_kind" in frame.columns
+    assert frame.schema["remainder_kind"] == pl.String
+    assert frame["remainder_kind"].to_list() == ["settlement", "unresolved", None]
 
 
 def test_trade_frame_schema_and_frozen_order(script):

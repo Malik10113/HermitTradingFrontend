@@ -605,14 +605,15 @@ def build_panel(
         return _empty_panel()
 
     # Wallet state is built from the same fill identities as the cohort, so a
-    # repeated source row cannot inflate flow_*/fills_* for later fills.  The
-    # same unmapped-condition rule applies to every BUY row that feeds state.
-    # State is per wallet, so only cohort wallets are kept; their rows are the
-    # same rows the all-wallet frame would hand to them.
-    state_source = _require_mapped(model.add_token_ids(buys, condition_ids=conditions))
-    state_source = state_source.filter(
-        pl.col("wallet").str.to_lowercase().is_in(sorted(wallet_set))
+    # repeated source row cannot inflate flow_*/fills_* for later fills.  State
+    # is per wallet, so only cohort wallets are kept; the unmapped-condition
+    # refusal then applies to exactly the BUY rows that feed state, the same
+    # rows the cohort path checks.  Rows from other wallets never reach state.
+    state_source = model.add_token_ids(
+        buys.filter(pl.col("wallet").str.to_lowercase().is_in(sorted(wallet_set))),
+        condition_ids=conditions,
     )
+    state_source = _require_mapped(state_source)
     deduped_buys = state_source.unique(
         subset=list(FILL_IDENTITY), keep="first", maintain_order=True
     )

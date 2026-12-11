@@ -202,25 +202,38 @@ def test_wallet_state_ignores_an_exact_duplicate_source_row():
     assert dup_row["fills_60s"] == clean_row["fills_60s"]
 
 
-def test_unmapped_condition_on_a_non_cohort_buy_is_refused_not_kept():
-    # WALLET_B is outside the cohort, but its BUY row still feeds wallet state.
-    # A null condition maps to code -1; the cohort path raises on that, and the
-    # wallet-state path must apply the same rule instead of keeping token_id -1.
-    wallet_b = "0x" + "bb" * 20
+WALLET_B = "0x" + "bb" * 20
+
+
+def test_null_condition_buy_from_a_non_cohort_wallet_is_ignored():
+    # WALLET_B is outside the cohort and its BUY has a null condition.  It never
+    # feeds wallet state, so the refusal must not fire and the output must equal
+    # the output of the same frame without that row.
     cohort_fill = _fill(timestamp=1_000, log_index=0, tx_fingerprint=1)
     stray = _fill(
-        wallet=wallet_b, timestamp=1_010, log_index=1, tx_fingerprint=2, condition_id=None
+        wallet=WALLET_B, timestamp=1_010, log_index=1, tx_fingerprint=2, condition_id=None
     )
-    events = _events([cohort_fill, stray])
+    kwargs = {"wallets": [WALLET_A], "condition_ids": [CONDITION]}
+
+    with_stray = panel.build_panel(_events([cohort_fill, stray]), **kwargs)
+    without_stray = panel.build_panel(_events([cohort_fill]), **kwargs)
+
+    assert with_stray.height == 1
+    assert with_stray.equals(without_stray)
+
+
+def test_null_condition_buy_from_a_cohort_wallet_is_refused():
+    # The same null-condition BUY from a cohort wallet feeds wallet state and
+    # must be refused rather than kept with token_id -1.
+    cohort_fill = _fill(timestamp=1_000, log_index=0, tx_fingerprint=1)
+    stray = _fill(
+        wallet=WALLET_A, timestamp=1_010, log_index=1, tx_fingerprint=2, condition_id=None
+    )
     kwargs = {"wallets": [WALLET_A], "condition_ids": [CONDITION]}
 
     try:
-        panel.build_panel(events, **kwargs)
+        panel.build_panel(_events([cohort_fill, stray]), **kwargs)
     except ValueError as exc:
         assert "outside the token mapping" in str(exc)
     else:
-        raise AssertionError("expected the unmapped non-cohort BUY to be refused")
-
-    # Without the stray row the same cohort still builds.
-    built = panel.build_panel(_events([cohort_fill]), **kwargs)
-    assert built.height == 1
+        raise AssertionError("expected the unmapped cohort-wallet BUY to be refused")

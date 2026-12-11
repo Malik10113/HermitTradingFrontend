@@ -265,12 +265,26 @@ def build_lots(*, buys: Any, sells: Any) -> tuple[list[WalletLot], list[WalletSe
     cost_usd, token_settlement, settlement_known, resolved_ts``; a
     ``token_id`` column is required for a sell to define a holding: it must
     equal the lot's token, and a token-less sell (null value) never times a
-    lot.  A ``sells`` frame with no ``token_id`` column raises ``ValueError``.
+    lot.
+
+    ``token_id`` is refused, not read as null, when it is absent.  Input
+    contract, applied to both ``buys`` and ``sells``:
+
+    * a frame (anything with ``.columns``, e.g. Polars or pandas) lacking
+      ``token_id`` raises ``ValueError`` naming the frame (``buys`` or
+      ``sells``);
+    * a sequence of row mappings: every row must contain the key
+      ``token_id`` or ``ValueError`` is raised.  The value may be null: for a
+      sell a null value means a token-less sell; for a buy a null value keeps
+      the row-level drop below;
+    * an empty sequence is accepted and yields no lots and no sells, since
+      nothing can be dropped.
 
     Rows without a known settlement, a usable price/cost or a binary outcome
     are dropped: no value is invented for them.
     """
 
+    _require_column(buys, "token_id", label="buys")
     _require_column(sells, "token_id", label="sells")
     buy_records = [record for record in map(_buy_record, _rows(buys)) if record]
     sell_records = [record for record in map(_sell_record, _rows(sells)) if record]

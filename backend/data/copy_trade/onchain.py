@@ -322,24 +322,54 @@ def _trade_side(value: Any) -> str | None:
     return upper if upper in {"BUY", "SELL"} else None
 
 
-def _signed_contribution(row: Mapping[str, Any]) -> tuple[str, float] | None:
-    """``(component, signed shares)`` for a balance-moving row, else ``None``."""
+def _side_normal(frame: pl.DataFrame) -> pl.Series:
+    """``_trade_side`` of every row's side as a Utf8 series (``None`` = unclassified).
 
-    type_ = str(row["type"])
-    component = _COMPONENT.get(type_)
-    if component is None:
-        return None
-    size = _finite_or_none(row["size"])
-    if size is None:
-        return None
-    if type_ == "TRADE":
-        side = _trade_side(row["side"])
-        if side is None:
-            return None
-        size = size if side == "BUY" else -size
-    elif type_ in {"MERGE", "REDEEM"}:
-        size = -size
-    return component, size
+    One call per distinct side value, not per row.
+    """
+
+    sides = frame.get_column("side").to_list()
+    normal = {value: _trade_side(value) for value in set(sides)}
+    return pl.Series("side", [normal[value] for value in sides], dtype=pl.Utf8)
+
+
+def _balance_contributions(frame: pl.DataFrame) -> pl.DataFrame:
+    """One row per balance-moving row: ``(wallet, token_id, timestamp, type, component, shares)``.
+
+    Vectorised form of the row rule: the type must be in ``_COMPONENT``, the size
+    finite, and a ``TRADE`` must carry a BUY or SELL side (``+`` / ``-``).
+    ``MERGE`` and ``REDEEM`` subtract, ``SPLIT`` adds.  Tokens are not filtered.
+    """
+
+    base = frame.select(
+        pl.col("wallet").cast(pl.Utf8).fill_null("None"),
+        pl.col("token_id").cast(pl.Utf8),
+        pl.col("timestamp"),
+        pl.col("type").cast(pl.Utf8).fill_null("None"),
+        pl.col("size").cast(pl.Float64),
+    ).with_columns(side=_side_normal(frame))
+    is_trade = pl.col("type") == "TRADE"
+    shares = (
+        pl.when(is_trade & (pl.col("side") == "BUY")).then(pl.col("size"))
+        .when(is_trade & (pl.col("side") == "SELL")).then(-pl.col("size"))
+        .when(pl.col("type") == "SPLIT").then(pl.col("size"))
+        .when(pl.col("type").is_in(["MERGE", "REDEEM"])).then(-pl.col("size"))
+    )
+    component = (
+        pl.when(is_trade).then(pl.lit("trade_shares"))
+        .when(pl.col("type") == "SPLIT").then(pl.lit("split_shares"))
+        .when(pl.col("type") == "MERGE").then(pl.lit("merge_shares"))
+        .when(pl.col("type") == "REDEEM").then(pl.lit("redeem_shares"))
+    )
+    return (
+        base.with_columns(component=component, shares=shares)
+        .filter(
+            pl.col("size").is_finite().fill_null(False)
+            & pl.col("component").is_not_null()
+            & pl.col("shares").is_not_null()
+        )
+        .select(["wallet", "token_id", "timestamp", "type", "component", "shares"])
+    )
 
 
 def _date_cut_ts(value: str) -> int:
@@ -630,28 +660,35 @@ def replay_balances(activity: pl.DataFrame, *, until_ts: int | None = None) -> p
     be attributed to the event type that caused it.
     """
 
-    frame = activity
+    return _ledger_from_contributions(_balance_contributions(activity), until_ts=until_ts)
+
+
+def _ledger_from_contributions(
+    contributions: pl.DataFrame, *, until_ts: int | None
+) -> pl.DataFrame:
+    """Per-``(wallet, token_id)`` ledger from :func:`_balance_contributions` rows.
+
+    Each component is the ``math.fsum`` of its group, so the result does not depend
+    on row order; the fold ``fsum(components)`` is the same as before.
+    """
+
+    frame = contributions
     if until_ts is not None:
         frame = frame.filter(
             pl.col("timestamp").is_not_null() & (pl.col("timestamp") <= int(until_ts))
         )
-
-    # Accumulate each component as a list and fold with ``math.fsum``: a running
-    # ``+`` would let a cancellation lose the low bit, and the residual is
-    # supposed to be numerically meaningful.
+    rows = (
+        frame.filter(pl.col("token_id").is_not_null() & (pl.col("token_id") != ""))
+        .select(["wallet", "token_id", "component", "shares"])
+        .iter_rows()
+    )
     buckets: dict[tuple[str, str], dict[str, list[float]]] = {}
-    columns = ("wallet", "token_id", "type", "side", "size")
-    for row in frame.select(columns).iter_rows(named=True):
-        token_id = row["token_id"]
-        if token_id is None or token_id == "":
-            continue
-        contribution = _signed_contribution(row)
-        if contribution is None:
-            continue
-        component, shares = contribution
-        key = (str(row["wallet"]), str(token_id))
-        per_type = buckets.setdefault(key, {name: [] for name in _COMPONENTS})
-        per_type[component].append(shares)
+    for wallet, token_id, component, shares_value in rows:
+        per_type = buckets.get((wallet, token_id))
+        if per_type is None:
+            per_type = {name: [] for name in _COMPONENTS}
+            buckets[(wallet, token_id)] = per_type
+        per_type[component].append(shares_value)
 
     records: list[dict[str, Any]] = []
     for (wallet, token_id), per_type in buckets.items():
@@ -685,6 +722,16 @@ def balance_at(activity: pl.DataFrame, wallet: str, *, ts: int) -> pl.DataFrame:
     )
     ledger = replay_balances(cut)
     return ledger.filter(pl.col("wallet") == str(wallet))
+
+
+def _partition_by_wallet(frame: pl.DataFrame) -> dict[str, pl.DataFrame]:
+    """``wallet -> rows`` for one frame, keeping each wallet's rows in frame order."""
+
+    parts: dict[str, pl.DataFrame] = {}
+    for key, part in frame.partition_by("wallet", as_dict=True, maintain_order=True).items():
+        wallet = key[0] if isinstance(key, tuple) else key
+        parts[str(wallet)] = part
+    return parts
 
 
 def reconcile(
@@ -755,8 +802,9 @@ def reconcile(
 
     ledger_by_cut: dict[int, pl.DataFrame] = {}
     snapshots_by_date: dict[str, pl.DataFrame] = {}
+    contributions = _balance_contributions(scoped)
     for day, cut in cuts.items():
-        ledger_by_cut[cut] = replay_balances(scoped, until_ts=cut).select(
+        ledger_by_cut[cut] = _ledger_from_contributions(contributions, until_ts=cut).select(
             ["wallet", "token_id", "shares"]
         )
         snapshots_by_date[day] = snapshots.filter(pl.col("date") == day).select(
@@ -779,10 +827,23 @@ def reconcile(
     snapshot_only_tokens = 0
     snapshot_rows = 0
 
+    # One partition per frame, order-preserving: each (wallet, date) reads the same
+    # rows, in the same order, as a per-pair ``filter`` would.
+    ledger_parts: dict[int, dict[str, pl.DataFrame]] = {
+        cut: _partition_by_wallet(frame) for cut, frame in ledger_by_cut.items()
+    }
+    snapshot_parts: dict[str, dict[str, pl.DataFrame]] = {
+        day: _partition_by_wallet(frame) for day, frame in snapshots_by_date.items()
+    }
+
     for wallet in wallet_list:
         for day in date_list:
-            ledger = ledger_by_cut[cuts[day]].filter(pl.col("wallet") == wallet)
-            snapshot = snapshots_by_date[day].filter(pl.col("wallet") == wallet)
+            ledger = ledger_parts[cuts[day]].get(wallet)
+            if ledger is None:
+                ledger = ledger_by_cut[cuts[day]].head(0)
+            snapshot = snapshot_parts[day].get(wallet)
+            if snapshot is None:
+                snapshot = snapshots_by_date[day].head(0)
             merged = ledger.join(snapshot, on=["wallet", "token_id"], how="full")
 
             checkpoint_ledger: list[float] = []
@@ -858,20 +919,28 @@ def reconcile(
         by_type_rows = by_type_rows.filter(
             pl.col("timestamp").is_not_null() & (pl.col("timestamp") <= last_cut)
         )
+    type_names = by_type_rows.get_column("type").cast(pl.Utf8).fill_null("None").to_list()
+    sides_normal = _side_normal(by_type_rows).to_list()
     type_counts: dict[str, int] = {}
-    type_shares: dict[str, list[float]] = {}
-    unclassified_trade_rows = 0
-    for row in by_type_rows.select(["type", "side", "size"]).iter_rows(named=True):
-        type_ = str(row["type"])
+    for type_ in type_names:
         type_counts[type_] = type_counts.get(type_, 0) + 1
-        type_shares.setdefault(type_, [])
-        if type_ == "TRADE" and _trade_side(row["side"]) is None:
-            unclassified_trade_rows += 1
-        contribution = _signed_contribution(row)
-        if contribution is not None:
-            type_shares[type_].append(contribution[1])
+    unclassified_trade_rows = sum(
+        1
+        for type_, side in zip(type_names, sides_normal)
+        if type_ == "TRADE" and side is None
+    )
+    shares_by_type = {
+        type_: values
+        for type_, values in _balance_contributions(by_type_rows)
+        .group_by("type")
+        .agg(pl.col("shares"))
+        .iter_rows()
+    }
     by_type = {
-        type_: {"rows": type_counts[type_], "shares": math.fsum(type_shares[type_])}
+        type_: {
+            "rows": type_counts[type_],
+            "shares": math.fsum(shares_by_type.get(type_, [])),
+        }
         for type_ in sorted(type_counts)
     }
 

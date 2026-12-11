@@ -781,3 +781,177 @@ def test_conflicting_condition_mapping_raises() -> None:
     )
     with pytest.raises(ValueError, match="more than one"):
         roll_up(signal_frame([signal_row(1)]), events)
+
+
+# ---------------------------------------------------------------------------
+# Pin: exact outputs on a larger, seeded fixture.  The values below were
+# produced by the pre-optimisation roll_up and must not change under a
+# performance refactor: values, dtypes, row order and column order are all
+# compared exactly.
+
+_PIN_WALLETS = (WALLET, OTHER, "0x" + "AB" * 20)  # the last one is mixed case
+_PIN_MATCH_2 = "epl-2026-01-02-liv-mci"
+_PIN_CONDITIONS: dict[str, tuple[str, str]] = {
+    HOME: (MATCH, "home"),
+    AWAY: (MATCH, "away"),
+    DRAW: (MATCH, "draw"),
+    "0x" + "11" * 20: (_PIN_MATCH_2, "home"),
+    "0x" + "12" * 20: (_PIN_MATCH_2, "away"),
+}
+_PIN_OUTPUT_DTYPES: list[tuple[str, pl.DataType]] = [
+    ("signal_row", pl.Int64),
+    ("wallet", pl.Utf8),
+    ("condition_id", pl.Utf8),
+    ("timestamp", pl.Int64),
+    ("match_key", pl.Utf8),
+    ("leg", pl.Utf8),
+    ("legs_held", pl.Int64),
+    ("yes_legs", pl.Int64),
+    ("no_legs", pl.Int64),
+    ("event_hedged", pl.Boolean),
+    ("yes_share_total", pl.Float64),
+    ("no_share_total", pl.Float64),
+    ("pre_signal_events", pl.Int64),
+    ("tied_events", pl.Int64),
+]
+
+
+class _Lcg:
+    """Fixed linear congruential generator: the fixture is reproducible."""
+
+    def __init__(self, seed: int) -> None:
+        self.state = seed
+
+    def below(self, n: int) -> int:
+        self.state = (self.state * 1103515245 + 12345) % (2**31)
+        return (self.state >> 16) % n
+
+
+def _pin_fixture() -> tuple[pl.DataFrame, pl.DataFrame]:
+    rng = _Lcg(20261211)
+    conditions = list(_PIN_CONDITIONS)
+    events: list[dict[str, object]] = []
+    for _ in range(96):
+        condition = conditions[rng.below(len(conditions))]
+        match, leg = _PIN_CONDITIONS[condition]
+        wallet: str | None = _PIN_WALLETS[rng.below(len(_PIN_WALLETS))]
+        if rng.below(31) == 0:
+            wallet = None
+        match_key: str | None = match
+        if rng.below(29) == 0:
+            match_key = None
+        timestamp: int | None = rng.below(40)
+        if rng.below(23) == 0:
+            timestamp = None
+        fingerprint = rng.below(12)
+        if rng.below(5) == 0:
+            fingerprint += 2**63  # above the signed range: uint64 ordering
+        events.append(
+            event_row(
+                wallet=wallet,
+                condition_id=condition,
+                match_key=match_key,
+                leg=leg,
+                timestamp=timestamp,
+                log_index=rng.below(3),
+                tx_fingerprint=fingerprint,
+                token_symbol="YES" if rng.below(2) == 0 else "NO",
+                side="BUY" if rng.below(4) else "SELL",
+                shares=(1.0, 2.0, 2.5, 5.0)[rng.below(4)],
+                price=(0.25, 0.5, 0.75)[rng.below(3)],
+            )
+        )
+
+    signals: list[dict[str, object]] = []
+    for index in range(44):
+        signal_id = (index * 7) % 44  # permuted, so signal_row is not sorted
+        if rng.below(3) == 0:
+            source = events[rng.below(len(events))]
+            signals.append(
+                signal_row(
+                    signal_id,
+                    wallet=str(source["wallet"] or _PIN_WALLETS[0]),
+                    condition_id=str(source["condition_id"]),
+                    timestamp=int(source["timestamp"] or 0),
+                    token_symbol=str(source["token_symbol"]),
+                    price=float(source["price"]),  # type: ignore[arg-type]
+                    shares=float(source["shares"]),  # type: ignore[arg-type]
+                    cost_usd=float(source["cost_usd"]),  # type: ignore[arg-type]
+                )
+            )
+            continue
+        condition = conditions[rng.below(len(conditions))]
+        if rng.below(9) == 0:
+            condition = UNKNOWN_CONDITION
+        signals.append(
+            signal_row(
+                signal_id,
+                wallet=_PIN_WALLETS[rng.below(len(_PIN_WALLETS))],
+                condition_id=condition,
+                timestamp=rng.below(45),
+                token_symbol="YES" if rng.below(2) == 0 else "NO",
+                price=(0.25, 0.5, 0.75)[rng.below(3)],
+                shares=(1.0, 2.0, 2.5)[rng.below(3)],
+                cost_usd=0.5,
+            )
+        )
+    return signal_frame(signals), event_frame(events)
+
+
+_PIN_EXPECTED: list[tuple[object, ...]] = [
+    (0, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0101010101010101010101010101010101010101', 33, 'epl-2026-01-01-ars-che', 'home', 3, 3, 3, True, 10.0, 18.5, 14, 1),
+    (1, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0202020202020202020202020202020202020202', 22, 'epl-2026-01-01-ars-che', 'away', 3, 3, 3, True, 24.5, 26.0, 26, 0),
+    (2, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0101010101010101010101010101010101010101', 21, 'epl-2026-01-01-ars-che', 'home', 3, 3, 2, True, 22.5, 24.0, 24, 2),
+    (3, '0xabababababababababababababababababababab', '0x0101010101010101010101010101010101010101', 22, 'epl-2026-01-01-ars-che', 'home', 3, 3, 3, True, 24.5, 26.0, 26, 0),
+    (4, '0xabababababababababababababababababababab', '0x1212121212121212121212121212121212121212', 3, 'epl-2026-01-02-liv-mci', 'away', 0, 0, 0, False, 0.0, 0.0, 0, 0),
+    (5, '0xabababababababababababababababababababab', '0x1212121212121212121212121212121212121212', 38, 'epl-2026-01-02-liv-mci', 'away', 2, 2, 2, True, 26.0, 16.5, 17, 1),
+    (6, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0202020202020202020202020202020202020202', 9, 'epl-2026-01-01-ars-che', 'away', 1, 0, 1, False, 0.0, 2.5, 1, 3),
+    (7, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0202020202020202020202020202020202020202', 31, 'epl-2026-01-01-ars-che', 'away', 3, 3, 3, True, 10.0, 18.5, 14, 0),
+    (8, '0xabababababababababababababababababababab', '0x0303030303030303030303030303030303030303', 11, 'epl-2026-01-01-ars-che', 'draw', 3, 3, 2, True, 20.0, 14.0, 13, 1),
+    (9, '0xabababababababababababababababababababab', '0x1111111111111111111111111111111111111111', 15, 'epl-2026-01-02-liv-mci', 'home', 2, 2, 2, True, 3.0, 9.5, 6, 1),
+    (10, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0303030303030303030303030303030303030303', 43, 'epl-2026-01-01-ars-che', 'draw', 2, 2, 2, True, 22.0, 39.5, 37, 0),
+    (11, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0303030303030303030303030303030303030303', 6, 'epl-2026-01-01-ars-che', 'draw', 1, 0, 1, False, 0.0, 2.5, 1, 0),
+    (12, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x1111111111111111111111111111111111111111', 25, 'epl-2026-01-02-liv-mci', 'home', 2, 1, 2, False, 2.0, 22.0, 8, 0),
+    (13, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0303030303030303030303030303030303030303', 32, 'epl-2026-01-01-ars-che', 'draw', 3, 3, 2, True, 23.5, 35.0, 33, 1),
+    (14, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0303030303030303030303030303030303030303', 29, 'epl-2026-01-01-ars-che', 'draw', 3, 3, 2, True, 28.5, 35.0, 32, 1),
+    (15, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0303030303030303030303030303030303030303', 0, 'epl-2026-01-01-ars-che', 'draw', 0, 0, 0, False, 0.0, 0.0, 0, 0),
+    (16, '0xabababababababababababababababababababab', '0x0303030303030303030303030303030303030303', 24, 'epl-2026-01-01-ars-che', 'draw', 3, 3, 2, True, 24.5, 29.0, 28, 2),
+    (17, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0303030303030303030303030303030303030303', 12, 'epl-2026-01-01-ars-che', 'draw', 3, 2, 1, True, 7.0, 7.5, 7, 1),
+    (18, '0xabababababababababababababababababababab', '0x0101010101010101010101010101010101010101', 8, 'epl-2026-01-01-ars-che', 'home', 3, 3, 2, True, 15.0, 14.0, 10, 0),
+    (19, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0101010101010101010101010101010101010101', 19, 'epl-2026-01-01-ars-che', 'home', 3, 2, 2, True, 7.0, 13.5, 10, 0),
+    (20, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x1212121212121212121212121212121212121212', 37, 'epl-2026-01-02-liv-mci', 'away', 2, 2, 2, True, 4.0, 24.0, 10, 0),
+    (21, '0xabababababababababababababababababababab', '0x0202020202020202020202020202020202020202', 2, 'epl-2026-01-01-ars-che', 'away', 1, 1, 0, False, 5.0, 0.0, 1, 4),
+    (22, '0xabababababababababababababababababababab', '0x0202020202020202020202020202020202020202', 43, 'epl-2026-01-01-ars-che', 'away', 2, 2, 2, True, 22.0, 39.5, 37, 0),
+    (23, '0xabababababababababababababababababababab', '0x0303030303030303030303030303030303030303', 38, 'epl-2026-01-01-ars-che', 'draw', 2, 2, 2, True, 22.0, 37.5, 36, 0),
+    (24, '0xABABABABABABABABABABABABABABABABABABABAB', '0x1111111111111111111111111111111111111111', 8, 'epl-2026-01-02-liv-mci', 'home', 2, 2, 0, True, 3.0, 0.0, 3, 1),
+    (25, '0xabababababababababababababababababababab', '0x0303030303030303030303030303030303030303', 26, 'epl-2026-01-01-ars-che', 'draw', 3, 3, 2, True, 28.5, 30.0, 31, 1),
+    (26, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0202020202020202020202020202020202020202', 25, 'epl-2026-01-01-ars-che', 'away', 3, 3, 2, True, 26.5, 30.0, 30, 1),
+    (27, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x1111111111111111111111111111111111111111', 41, 'epl-2026-01-02-liv-mci', 'home', 2, 2, 2, True, 5.0, 24.0, 11, 0),
+    (28, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0101010101010101010101010101010101010101', 10, 'epl-2026-01-01-ars-che', 'home', 3, 3, 2, True, 15.0, 14.0, 10, 2),
+    (29, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0101010101010101010101010101010101010101', 9, 'epl-2026-01-01-ars-che', 'home', 1, 0, 1, False, 0.0, 2.5, 1, 3),
+    (30, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0101010101010101010101010101010101010101', 20, 'epl-2026-01-01-ars-che', 'home', 3, 2, 2, True, 7.0, 13.5, 10, 1),
+    (31, '0xabababababababababababababababababababab', '0x0202020202020202020202020202020202020202', 19, 'epl-2026-01-01-ars-che', 'away', 3, 3, 2, True, 22.5, 24.0, 24, 0),
+    (32, '0xabababababababababababababababababababab', '0x0202020202020202020202020202020202020202', 2, 'epl-2026-01-01-ars-che', 'away', 1, 1, 0, False, 5.0, 0.0, 1, 4),
+    (33, '0xabababababababababababababababababababab', '0x1111111111111111111111111111111111111111', 37, 'epl-2026-01-02-liv-mci', 'home', 2, 2, 2, True, 20.0, 16.5, 15, 1),
+    (34, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0303030303030303030303030303030303030303', 4, 'epl-2026-01-01-ars-che', 'draw', 3, 1, 2, False, 5.0, 14.0, 7, 1),
+    (35, '0xabababababababababababababababababababab', '0x0202020202020202020202020202020202020202', 9, 'epl-2026-01-01-ars-che', 'away', 3, 3, 2, True, 15.0, 14.0, 10, 0),
+    (36, '0xABABABABABABABABABABABABABABABABABABABAB', '0x0303030303030303030303030303030303030303', 25, 'epl-2026-01-01-ars-che', 'draw', 3, 3, 2, True, 26.5, 30.0, 30, 1),
+    (37, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0101010101010101010101010101010101010101', 39, 'epl-2026-01-01-ars-che', 'home', 3, 3, 3, True, 13.5, 23.5, 17, 0),
+    (38, '0xabababababababababababababababababababab', '0x1111111111111111111111111111111111111111', 16, 'epl-2026-01-02-liv-mci', 'home', 2, 2, 2, True, 5.0, 9.5, 7, 0),
+    (39, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x1212121212121212121212121212121212121212', 30, 'epl-2026-01-02-liv-mci', 'away', 2, 2, 2, True, 4.0, 24.0, 10, 0),
+    (40, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x1212121212121212121212121212121212121212', 30, 'epl-2026-01-02-liv-mci', 'away', 2, 2, 2, True, 4.0, 24.0, 10, 0),
+    (41, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x0303030303030303030303030303030303030303', 33, 'epl-2026-01-01-ars-che', 'draw', 3, 3, 3, True, 10.0, 18.5, 14, 1),
+    (42, '0xABABABABABABABABABABABABABABABABABABABAB', '0x1111111111111111111111111111111111111111', 28, 'epl-2026-01-02-liv-mci', 'home', 2, 2, 2, True, 10.0, 11.5, 11, 0),
+    (43, '0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd', '0x1212121212121212121212121212121212121212', 21, 'epl-2026-01-02-liv-mci', 'away', 2, 1, 2, False, 2.0, 22.0, 8, 0),
+]
+
+
+def test_roll_up_pinned_outputs_on_seeded_fixture() -> None:
+    signals, events = _pin_fixture()
+    normalized, _counts = normalize_events(events)
+    result = roll_up(signals, normalized)
+
+    assert result.columns == list(OUTPUT_COLUMNS)
+    assert list(result.schema.items()) == _PIN_OUTPUT_DTYPES
+    assert result.rows() == _PIN_EXPECTED
+    assert repr(result.rows()) == repr(_PIN_EXPECTED)

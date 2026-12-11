@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import shutil
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +15,7 @@ from backend.data.copy_trade.stop_policy import (
     summarise_policy,
     validate_policy,
 )
+from tests.data._helpers import load_script as _load_script
 
 VAR_ROOT = Path(config.ROOT) / "var"
 PYTEST_OUTPUT = VAR_ROOT / "factors" / "_pytest_stop_policy_v2"
@@ -38,19 +37,9 @@ POLICY_IDS = (
 )
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_stop_policy_v2.py"
-    spec = importlib.util.spec_from_file_location("htf_stop_policy_v2", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_stop_policy_v2")
 
 
 @pytest.fixture(autouse=True)

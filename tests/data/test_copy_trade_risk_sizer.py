@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import shutil
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,24 +21,15 @@ from backend.data.copy_trade.risk_sizer import (
     vol_only_fractions,
     wallet_q,
 )
+from tests.data._helpers import load_script as _load_script
 
 VAR_ROOT = Path(config.ROOT) / "var"
 PYTEST_OUTPUT = VAR_ROOT / "factors" / "_pytest_risk_sizer"
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_risk_sizer.py"
-    spec = importlib.util.spec_from_file_location("htf_risk_sizer", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_risk_sizer")
 
 
 @pytest.fixture(autouse=True)

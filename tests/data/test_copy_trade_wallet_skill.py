@@ -7,35 +7,23 @@ access, no network, no wall clock.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import random
-import sys
 from pathlib import Path
 
 import numpy as np
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade import wallet_skill
+from tests.data._helpers import load_script as _load_script
 
 DAY = 86_400
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_wallet_skill.py"
-    spec = importlib.util.spec_from_file_location("htf_wallet_skill", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_wallet_skill")
 
 
 def _fill(
@@ -663,7 +651,7 @@ def test_build_universe_filters_role_and_missing_markout():
             _fill(3, 100.0, wallet="0xbb"),
         ]
     )
-    universe = _load_script().build_universe(frame, {"0xaa"})
+    universe = _load_script("copy_trade_wallet_skill").build_universe(frame, {"0xaa"})
     assert universe.height == 1
     assert universe["wallet"].to_list() == ["0xaa"]
 

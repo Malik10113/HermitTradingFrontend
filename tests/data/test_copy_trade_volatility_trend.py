@@ -7,20 +7,17 @@ registration, so a change to a leaf that breaks the wiring fails here.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import multiprocessing
 import re
-import sys
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade import model
+from tests.data._helpers import load_script as _load_script
 
 HASH_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
 WALLET = "0x" + "11" * 20
@@ -56,23 +53,9 @@ SIGNAL_SCHEMA = {
 }
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_volatility_trend.py"
-    spec = importlib.util.spec_from_file_location(
-        "htf_copy_trade_volatility_trend", path
-    )
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    # Register before exec so the fork pool can resolve the module-level worker
-    # by its ``__module__`` name when the tasks are pickled.
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_volatility_trend")
 
 
 @pytest.fixture(scope="module")

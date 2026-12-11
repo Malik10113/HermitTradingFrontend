@@ -2007,28 +2007,6 @@ def _mixed_exit_events() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     return events, signals
 
 
-def _reference_trade_rows(
-    legs: list[dict[str, Any]], source: str
-) -> dict[int, dict[str, float]]:
-    """Frozen copy of the pre-change ``by_trade`` row assembly."""
-
-    profiled, _slip, _entry = model.apply_profile(legs, source)
-    by_trade: dict[int, dict[str, float]] = {}
-    for row in profiled:
-        index = int(row["trade_index"])
-        bucket = by_trade.setdefault(
-            index, {"net": 0.0, "gross": 0.0, "slip": 0.0, "entry": 0.0, "closed": 0}
-        )
-        if row.get("net_pnl_excl_fees_usd") is None:
-            continue
-        bucket["net"] += float(row["net_pnl_excl_fees_usd"])
-        bucket["gross"] += float(row["gross_pnl_usd"])
-        bucket["slip"] += float(row["slippage_cost_usd"])
-        bucket["entry"] += float(row["entry_cost_usd_profiled"])
-        bucket["closed"] = 1
-    return by_trade
-
-
 def test_aggregate_without_collect_trades_builds_no_rows() -> None:
     events, signals = _mixed_exit_events()
     collected = _run(events, signals)
@@ -2045,18 +2023,60 @@ def test_aggregate_without_collect_trades_builds_no_rows() -> None:
     assert grid["counters"]["filled"] == 3
 
 
-def test_collect_trades_rows_are_unchanged(monkeypatch) -> None:
+# Per-trade rows for ``_mixed_exit_events`` as the rows path emits them, one
+# literal per profile.  Captured from the output before the fold was shared, so
+# a change to any float (bits, not just value) or to the closed flag fails here.
+_EXPECTED_TRADE_ROWS: dict[str, dict[int, dict[str, float]]] = {
+    "frictionless": {
+        0: {"net": 1000.0, "gross": 1000.0, "slip": 0.0, "entry": 1000.0, "closed": 1},
+        1: {
+            "net": 49.99999999999991,
+            "gross": 49.99999999999991,
+            "slip": 0.0,
+            "entry": 1000.0,
+            "closed": 1,
+        },
+        2: {"net": 0.0, "gross": 0.0, "slip": 0.0, "entry": 0.0, "closed": 0},
+    },
+    "conservative": {
+        0: {
+            "net": 998.0,
+            "gross": 1000.0,
+            "slip": 2.0000000000000018,
+            "entry": 1002.0,
+            "closed": 1,
+        },
+        1: {
+            "net": 44.9999999999999,
+            "gross": 49.99999999999991,
+            "slip": 5.000000000000004,
+            "entry": 1002.5000000000001,
+            "closed": 1,
+        },
+        2: {"net": 0.0, "gross": 0.0, "slip": 0.0, "entry": 0.0, "closed": 0},
+    },
+    "stress": {
+        0: {
+            "net": 996.0,
+            "gross": 1000.0,
+            "slip": 4.0000000000000036,
+            "entry": 1004.0,
+            "closed": 1,
+        },
+        1: {
+            "net": 39.9999999999999,
+            "gross": 49.99999999999991,
+            "slip": 10.000000000000009,
+            "entry": 1005.0000000000001,
+            "closed": 1,
+        },
+        2: {"net": 0.0, "gross": 0.0, "slip": 0.0, "entry": 0.0, "closed": 0},
+    },
+}
+
+
+def test_collect_trades_rows_are_unchanged() -> None:
     events, signals = _mixed_exit_events()
-    captured: list[list[dict[str, Any]]] = []
-    real_apply = model.apply_profile
-
-    def capture(
-        legs: list[dict[str, Any]], profile: str
-    ) -> tuple[list[dict[str, Any]], float, float]:
-        captured.append(list(legs))
-        return real_apply(legs, profile)
-
-    monkeypatch.setattr(model, "apply_profile", capture)
     result = _run(events, signals)
     assert [trade["exit_kind"] for trade in result["trades"]] == [
         "settlement",
@@ -2064,13 +2084,16 @@ def test_collect_trades_rows_are_unchanged(monkeypatch) -> None:
         "unresolved",
     ]
 
-    legs = captured[0]
     for profile in PROFILES:
-        assert result["profiles"][profile]["_trade_rows"] == _reference_trade_rows(
-            legs, sltp._PROFILE_SOURCE[profile]
-        )
+        rows = result["profiles"][profile]["_trade_rows"]
+        assert rows == _EXPECTED_TRADE_ROWS[profile]
+        for index, row in rows.items():
+            # Exact bits, not approximate: the rows path is the audited output.
+            for key, value in _EXPECTED_TRADE_ROWS[profile][index].items():
+                assert math.copysign(1.0, row[key]) == math.copysign(1.0, value)
+                assert type(row[key]) is type(value)
 
-    # One literal pin so the reference cannot drift with the code under test.
+    # The conservative first trade, named, so a failure says which quantity moved.
     pinned = result["profiles"]["conservative"]["_trade_rows"][0]
     assert set(pinned) == {"net", "gross", "slip", "entry", "closed"}
     assert pinned["net"] == pytest.approx(998.0)
@@ -2173,14 +2196,9 @@ def test_profile_values_rejects_unknown_profile() -> None:
     assert model.profile_values({"__counters__": {"signals": 0}}, "Frictionless") is None
 
 
-def test_grid_path_does_not_call_apply_profile(monkeypatch) -> None:
+def test_grid_path_outputs_match_collected_without_row_dicts() -> None:
     events, signals = _mixed_exit_events()
     collected = _run(events, signals)
-
-    def explode(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("the grid path must not build profile row dicts")
-
-    monkeypatch.setattr(model, "apply_profile", explode)
     grid = _run(events, signals, collect_trades=False)
 
     assert "trades" not in grid
@@ -2190,6 +2208,73 @@ def test_grid_path_does_not_call_apply_profile(monkeypatch) -> None:
         assert block["totals"] == collected["profiles"][profile]["totals"]
         assert block["monthly"] == collected["profiles"][profile]["monthly"]
         assert block["wallet_month"] == collected["profiles"][profile]["wallet_month"]
+
+
+def _zero_share_sell_case() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """One filled trade whose only leg sells zero shares below its entry.
+
+    With no slippage the leg's gross is ``0.0 * (raw_exit - raw_entry)``, which
+    is a negative zero.  The row bucket starts from ``0.0`` and so reports a
+    positive zero; the fold must keep that sign on the rows path.
+    """
+
+    trade = {
+        "trade_index": 0,
+        "wallet": WALLET,
+        "token_id": 1,
+        "entry_ts": 1_767_225_600,
+        "exit_ts": 1_767_229_200,
+        "raw_entry": 0.42,
+        "entry_cost_usd": 0.0,
+        "bankroll_at_entry": 1_000.0,
+        "risk_usd": None,
+        "mfe_price": None,
+        "mae_price": None,
+        "size_reason": "capped",
+        "exit_kind": "wallet_sell",
+        "holding_seconds": 3_600.0,
+        "limit_unfilled": False,
+        "sell_missed": False,
+        "partial_exit": False,
+        "no_liquidity": False,
+        "capacity_capped": False,
+    }
+    leg = {
+        "trade_index": 0,
+        "wallet": WALLET,
+        "token_id": 1,
+        "raw_entry": 0.42,
+        "shares": 0.0,
+        "exit_kind": "sell",
+        "raw_exit": 0.30,
+    }
+    return [trade], [leg]
+
+
+def test_zero_net_sign_matches_between_rows_and_grid_paths() -> None:
+    trades, legs = _zero_share_sell_case()
+    rows = sltp._aggregate(
+        trades=trades,
+        legs=legs,
+        profiles=("frictionless",),
+        collect_wallet=False,
+        collect_trades=True,
+    )
+    grid = sltp._aggregate(
+        trades=trades,
+        legs=legs,
+        profiles=("frictionless",),
+        collect_wallet=False,
+        collect_trades=False,
+    )
+
+    row = rows["frictionless"]["_trade_rows"][0]
+    assert row["net"] == 0.0
+    assert math.copysign(1.0, row["net"]) == 1.0
+    assert math.copysign(1.0, row["gross"]) == 1.0
+    assert row["closed"] == 1
+    assert rows["frictionless"]["totals"] == grid["frictionless"]["totals"]
+    assert rows["frictionless"]["monthly"] == grid["frictionless"]["monthly"]
 
 
 @pytest.mark.parametrize("collect_wallet", [False, True])

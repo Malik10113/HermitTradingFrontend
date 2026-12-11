@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
 from backend.data.copy_trade import sltp
+from backend.data.copy_trade.research.fmt import usd_or_na as _usd
 from backend.data.copy_trade.risk_sizer import (
     PRICE_EDGES,
     final_fractions,
@@ -461,10 +462,6 @@ def build_artifact(
 # ---------------------------------------------------------------------------
 # Note
 # ---------------------------------------------------------------------------
-
-
-def _usd(value: Any) -> str:
-    return "n/a" if value is None else f"{float(value):,.2f}"
 
 
 def _pct(value: Any) -> str:

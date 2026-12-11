@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import math
 import os
@@ -39,6 +38,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
 from backend.data.copy_trade import model, portfolio, sltp
+from backend.data.copy_trade.research import policy_common, runner_common
+from backend.data.copy_trade.research.fmt import usd_or_na
 from backend.data.copy_trade.sltp_contracts import ExitSpec, SizingSpec
 from backend.data.factors.preregistration import preregistration_hash
 from backend.data.versions import factor_data_version
@@ -369,33 +370,10 @@ def validate_registration(spec: Mapping[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-_SLTP: Any = None
-
-
-def _sltp():
-    """The sizing/SLTP study module, loaded on first simulation only."""
-
-    global _SLTP
-    if _SLTP is None:
-        _SLTP = _load_module(
-            "htf_portfolio_sltp", ROOT / "scripts" / "copy_trade_sizing_sltp.py"
-        )
-    return _SLTP
-
-
 def prepare_cohorts(*, event_frame: Path, membership: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load the two copy cohorts through the frozen study's loader."""
 
-    return _sltp().load_cohorts(
+    return runner_common.load_cohorts(
         event_frame=Path(event_frame), membership_path=Path(membership)
     )
 
@@ -650,12 +628,7 @@ def code_version() -> str:
     return config.code_version()
 
 
-def _display_path(path: Path) -> str:
-    candidate = Path(path)
-    try:
-        return candidate.relative_to(ROOT).as_posix()
-    except ValueError:
-        return candidate.name
+_display_path = policy_common.display_path
 
 
 def _resolve_output(path: Path, *, label: str) -> Path:
@@ -704,10 +677,7 @@ def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _usd(value: Any) -> str:
-    if value is None:
-        return "n/a"
-    return f"{float(value):,.2f}"
+_usd = usd_or_na
 
 
 def _pct(value: Any) -> str:

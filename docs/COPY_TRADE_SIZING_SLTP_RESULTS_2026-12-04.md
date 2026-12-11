@@ -1,8 +1,22 @@
 # Copy-trade sizing + stop/take study (2026-12-04)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 (unresolved stakes never returned to cash), A15 (entry walk not bounded by resolution/window end), A20 (unweighted averages). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same runner (`scripts/copy_trade_sizing_sltp.py`) with the config-default settlement, the same tape, membership and panel inputs, factor data version `sha256:73c737dd…`, on code 0cbd4c6 (artifact `code_version` `402653bd…`). Artifacts are under `var/rerun_1211/sizing_sltp/`: `copy_trade_sizing_sltp.json` (sha256 `07664db459e5ffc8…`) and `copy_trade_sizing_sltp_note.md`.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---|
+| Wallet-only `none` row, Cohort A, 0s, Conservative net excl fees $ | -5,971.65 | not available (not located by key path) |
+| Wallet-only `none` row, Cohort A, 30s, Conservative net excl fees $ | -7,591.25 | not available (value not in this artifact) |
+| SL/TP walk-forward beats-baseline counts | — | not available (count not located by key path) |
+
+The re-run verdict is moved by a screen: 1,605 of 3,269 published table figures do not appear in the re-run artifact.
+
+Superseded statements (original body): none determined. No statement was confirmed as superseded.
+
+Partial exits with unknown settlement: 0 (USD 0.00)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
 
 > **Superseded numbers (2026-12-10).** The figures below were produced before audit fix A7
 > (partial-exit remainders held a position slot until the evaluation-window end). A before/after

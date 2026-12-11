@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -39,6 +38,7 @@ import polars as pl
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from backend.data.copy_trade.research.io import atomic_write_text as _atomic_write_text  # noqa: E402
 from backend.data.copy_trade.onchain import (  # noqa: E402
     ACTIVITY_COLUMNS,
     LEDGER_SCHEMA,
@@ -74,13 +74,6 @@ class ReconcileError(Exception):
 # ---------------------------------------------------------------------------
 # IO
 # ---------------------------------------------------------------------------
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:

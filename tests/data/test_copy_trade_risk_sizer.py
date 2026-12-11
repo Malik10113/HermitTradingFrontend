@@ -339,3 +339,25 @@ def test_sigma_by_signal_reason_counts_tally_every_cohort_row(script, monkeypatc
     assert duplicate_values[("w1", 7, 2000)] == single_values[("w1", 7, 2000)]
     assert duplicate_values[("w4", 9, 1500)] == single_values[("w3", 9, 1500)]
 
+
+
+def test_sigma_by_signal_insufficient_history_carries_no_sigma(script, monkeypatch):
+    # Token 9 at 1_500 s has one collapsed print: insufficient history. Its sigma
+    # is None in both fields, never a 0.0 that could be read as a measurement.
+    _counting_estimates(script, monkeypatch)
+    values, reasons = script._sigma_by_signal(
+        _stub_cohort([_signal("w3", 9, 1500, 0.61)])
+    )
+    assert reasons == {"insufficient_history": 1}
+    assert values[("w3", 9, 1500)] == {"logit": None, "price": None}
+
+
+def test_insufficient_signal_is_not_sized_and_is_counted(script):
+    fractions = {("w1", 7, 2000): 0.03, ("w3", 9, 1500): 0.02}
+    hit = script._suppress_insufficient(
+        fractions, {("w3", 9, 1500), ("w9", 1, 1)}
+    )
+    # Only the listed key present in the map is suppressed, and it is counted.
+    assert hit == 1
+    assert fractions == {("w1", 7, 2000): 0.03, ("w3", 9, 1500): 0.0}
+

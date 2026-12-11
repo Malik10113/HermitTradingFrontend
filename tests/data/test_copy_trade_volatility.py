@@ -198,10 +198,12 @@ def test_short_history_is_insufficient_but_keeps_the_deadline_term(count: int) -
 
     assert result.observations == count
     assert result.reason == "insufficient_history"
-    assert result.realized_component == 0.0
-    assert result.sigma_logit == 0.0
+    # No realised variance was measured: None, never a 0.0 standing in for it.
+    assert result.realized_component is None
+    assert result.sigma_logit is None
+    assert result.sigma_price is None
+    # The deadline term is computed from tau alone, so it is still reported.
     assert result.deadline_component > 0.0
-    assert result.sigma_price == pytest.approx(result.deadline_component)
 
 
 def test_insufficient_history_takes_precedence_over_missing_tau() -> None:
@@ -210,6 +212,9 @@ def test_insufficient_history_takes_precedence_over_missing_tau() -> None:
     assert result.observations == 0
     assert result.reason == "insufficient_history"
     assert result.deadline_component == 0.0
+    assert result.sigma_price is None
+    assert result.sigma_logit is None
+    assert result.realized_component is None
 
 
 def test_identical_inputs_produce_identical_results() -> None:

@@ -38,9 +38,13 @@ class VolatilitySpec:
 
 @dataclass(frozen=True)
 class VolatilityEstimate:
-    sigma_price: float
-    sigma_logit: float
-    realized_component: float
+    # ``sigma_price``, ``sigma_logit`` and ``realized_component`` are ``None``
+    # when fewer than two observations exist (``reason ==
+    # "insufficient_history"``): no realised variance was measured, and 0.0
+    # would read as a measurement. Every other case carries real floats.
+    sigma_price: float | None
+    sigma_logit: float | None
+    realized_component: float | None
     deadline_component: float
     order_flow_component: float | None
     observations: int
@@ -118,11 +122,15 @@ def estimate_volatility(
         if pair_weight > 0.0:
             var_per_min = weighted_sum / pair_weight
 
-    sigma_logit = math.sqrt(max(var_per_min, 0.0))
+    insufficient = observations < 2
     budget = _variance_budget(price)
-    realized = (
-        sigma_logit * math.sqrt(spec.horizon_seconds / 60.0) * budget
-    )
+    sigma_logit: float | None = None
+    realized: float | None = None
+    if not insufficient:
+        sigma_logit = math.sqrt(max(var_per_min, 0.0))
+        realized = (
+            sigma_logit * math.sqrt(spec.horizon_seconds / 60.0) * budget
+        )
 
     missing_tau = tau_seconds is None or tau_seconds <= 0
     if missing_tau:
@@ -149,11 +157,13 @@ def estimate_volatility(
                 / 3600.0
             )
 
-    sigma_price = math.sqrt(
-        realized**2 + deadline**2 + (order_flow or 0.0) ** 2
-    )
+    sigma_price: float | None = None
+    if realized is not None:
+        sigma_price = math.sqrt(
+            realized**2 + deadline**2 + (order_flow or 0.0) ** 2
+        )
 
-    if observations < 2:
+    if insufficient:
         reason: str | None = "insufficient_history"
     elif missing_tau:
         reason = "missing_tau"

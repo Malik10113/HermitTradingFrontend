@@ -254,14 +254,44 @@ def _ema(values: Sequence[float], span: int) -> float:
     return current
 
 
-def _trend_z(times: Sequence[int], prices: Sequence[float], sigma_logit: float) -> float:
-    """Last logit per minute bucket, then ``(EMA5 - EMA30) / (sigma * sqrt(30))``."""
+def _levels_sigma(estimate: VolatilityEstimate) -> float:
+    """The price sigma the stop and volatility gates have always used.
+
+    With history, :attr:`VolatilityEstimate.sigma_price` is that value. With
+    insufficient history it is ``None`` (no realised variance was measured); the
+    levels then use the deadline and order-flow components alone, exactly the
+    floats this script computed before the ``None`` contract, so the frozen
+    outputs do not move. The ``None`` never reaches arithmetic here.
+    """
+
+    if estimate.sigma_price is not None:
+        return float(estimate.sigma_price)
+    return math.sqrt(
+        estimate.deadline_component**2
+        + (estimate.order_flow_component or 0.0) ** 2
+    )
+
+
+def _levels_estimate(estimate: VolatilityEstimate, sigma: float) -> VolatilityEstimate:
+    """``estimate`` with ``sigma_price`` set to the levels sigma (see above)."""
+
+    return VolatilityEstimate(**{**vars(estimate), "sigma_price": sigma})
+
+
+def _trend_z(
+    times: Sequence[int], prices: Sequence[float], sigma_logit: float | None
+) -> float:
+    """Last logit per minute bucket, then ``(EMA5 - EMA30) / (sigma * sqrt(30))``.
+
+    A ``None`` sigma (insufficient history) takes the same neutral branch as a
+    non-positive one.
+    """
 
     buckets: dict[int, float] = {}
     for stamp, price in zip(times, prices):
         buckets[int(stamp) // 60] = _logit(float(price))
     values = [buckets[key] for key in sorted(buckets)]
-    if len(values) < 2 or sigma_logit <= 0.0:
+    if len(values) < 2 or sigma_logit is None or sigma_logit <= 0.0:
         return 0.0
     return (_ema(values, 5) - _ema(values, 30)) / (sigma_logit * math.sqrt(30.0))
 
@@ -377,11 +407,14 @@ def build_features(
             volume_usd=None,
             spec=vol_spec,
         )
+        # ``None`` when history is insufficient; treated as a missing sigma.
         sigma_logit = estimate.sigma_logit
         # ``_trend_z`` needs two minute buckets and a positive sigma; when either
         # is missing it returns the neutral 0 and the run records why.
         minute_buckets = {int(stamp) // 60 for stamp in times}
-        trend_available = len(minute_buckets) >= 2 and sigma_logit > 0.0
+        trend_available = (
+            len(minute_buckets) >= 2 and sigma_logit is not None and sigma_logit > 0.0
+        )
         if not trend_available:
             trend_unavailable += 1
         tau_counts[tau_source] += 1
@@ -393,7 +426,7 @@ def build_features(
                 "tau_source": tau_source,
                 "tau_seconds": tau,
                 "estimate": estimate,
-                "sigma_price": estimate.sigma_price,
+                "sigma_price": _levels_sigma(estimate),
                 "sigma_logit": sigma_logit,
                 "trend_available": trend_available,
                 "trend_z": _trend_z(times, prices, sigma_logit),
@@ -600,7 +633,7 @@ def levels_for_delay(
 
         computed = adaptive.compute_levels(
             entry_price=price,
-            estimate=_estimate(feature),
+            estimate=_levels_estimate(_estimate(feature), sigma),
             trend_z=float(feature["trend_z"]),
             # NaN is a placeholder only when unmeasurable: it never exceeds the
             # chase threshold, and the chase gate is handled explicitly below.

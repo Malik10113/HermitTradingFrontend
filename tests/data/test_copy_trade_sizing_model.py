@@ -434,17 +434,21 @@ def test_pin_sigma_by_signal_matches_uncached_reference(script, window_seconds):
 @pytest.mark.parametrize(
     ("window_seconds", "expected_keys", "expected_reasons"),
     [
-        (3600, 49, {"insufficient_history": 43, "missing_tau": 31}),
-        (1800, 49, {"insufficient_history": 51, "missing_tau": 23}),
+        # Only measured sigmas enter the map: 49 distinct (wallet, token, second)
+        # keys, of which 28 (3600 s) / 34 (1800 s) have insufficient history and
+        # carry no sigma (None), so they are absent. The pre-None code kept those
+        # as 0.0 and reported 49 keys.
+        (3600, 21, {"insufficient_history": 43, "missing_tau": 31}),
+        (1800, 15, {"insufficient_history": 51, "missing_tau": 23}),
     ],
 )
 def test_pin_sigma_by_signal_reason_tally_and_size_are_fixed(
     script, window_seconds, expected_keys, expected_reasons
 ):
-    # Counts pinned from the base (uncached) code on this fixture.
+    # Counts pinned on this fixture; the reason tally is unchanged by the None
+    # contract, only the number of measured sigmas is.
     cohort = _pin_cohort()
     sigmas, reasons = script._sigma_by_signal(cohort, window_seconds=window_seconds)
     assert cohort.signals.height == 74
-    # 74 cohort rows collapse to 49 distinct (wallet, token, second) keys.
     assert len(sigmas) == expected_keys
     assert reasons == expected_reasons

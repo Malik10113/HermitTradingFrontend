@@ -43,7 +43,7 @@ from typing import Any, Mapping
 
 import polars as pl
 
-from .onchain import ACTIVITY_COLUMNS, APPLIED_TYPES, SHARE_EPSILON
+from .onchain import ACTIVITY_COLUMNS, APPLIED_TYPES, SHARE_EPSILON, _trade_side
 
 __all__ = [
     "ATTRIBUTION_SCHEMA",
@@ -342,14 +342,10 @@ def _trade_side_sign(side: Any) -> float | None:
     balance and is never read as a sell.
     """
 
-    if not isinstance(side, str):
+    normal = _trade_side(side)
+    if normal is None:
         return None
-    upper = side.upper()
-    if upper == "BUY":
-        return 1.0
-    if upper == "SELL":
-        return -1.0
-    return None
+    return 1.0 if normal == "BUY" else -1.0
 
 
 def _applied_delta(row: Mapping[str, Any]) -> tuple[str, float] | None:

@@ -419,3 +419,180 @@ def choose_delay(
         "usable": bool(float(best["ci_lo"]) > 0.5),
         "ci_selection": CI_SELECTION,
     }
+
+
+# ---------------------------------------------------------------------------
+# Capture v2: split-sample delay choice (registration V2, 2026-12-11)
+# ---------------------------------------------------------------------------
+#
+# Cell definitions, bootstrap and the usable threshold are the v1 functions
+# above, reused unchanged.  v2 changes only which signals feed which step:
+# the candidate set excludes d = 0, the delay is chosen on CHOOSE-role months
+# and every reported figure is computed on REPORT-role months.
+
+#: v2 candidate execution delays.  ``d = 0`` is the anchor of ``raw`` and is
+#: never a candidate (registration V2, change 1).
+V2_CANDIDATE_DELAYS: Final[tuple[int, ...]] = (5, 15, 30)
+
+#: v2 month roles.  Distinct UTC months are numbered 1, 2, 3, ... ascending;
+#: even positions choose, odd positions report (owner decision 2026-12-11).
+V2_CHOOSE: Final[str] = "choose"
+V2_REPORT: Final[str] = "report"
+
+#: Label for a report-month interval; it was not used to choose the delay.
+V2_CI_SAMPLE: Final[str] = "report_months_odd_not_selected"
+
+V2_REASON_NO_CHOICE: Final[str] = (
+    "not available: no CHOOSE-month cell is reportable for a candidate delay"
+)
+V2_REASON_NO_DELAY: Final[str] = (
+    "not available: no execution delay was chosen on CHOOSE months"
+)
+V2_REASON_NO_REPORT_CELL: Final[str] = (
+    "not available: no REPORT-month cell for the chosen delay"
+)
+V2_REASON_NOT_REPORTABLE: Final[str] = (
+    "not available: REPORT-month cell below 200 signals or non-positive mean raw move"
+)
+
+
+def month_assignment(panel: pl.DataFrame) -> list[dict[str, Any]]:
+    """Number the distinct UTC months of ``panel`` ascending from 1.
+
+    Even positions have role :data:`V2_CHOOSE`, odd positions :data:`V2_REPORT`.
+    The month of a row is its UTC calendar month of ``timestamp``.  A null
+    timestamp is an error, never a month.
+    """
+
+    months = _prepare(panel, None)["month"].unique().to_list()
+    if any(month is None for month in months):
+        raise ValueError("timestamp must not be null")
+    return [
+        {
+            "month": month,
+            "position": position,
+            "role": V2_CHOOSE if position % 2 == 0 else V2_REPORT,
+        }
+        for position, month in enumerate(sorted(months), start=1)
+    ]
+
+
+def months_in_role(assignment: Sequence[dict[str, Any]], role: str) -> list[str]:
+    """The months of :func:`month_assignment` that carry ``role``, ascending."""
+
+    if role not in (V2_CHOOSE, V2_REPORT):
+        raise ValueError("role must be 'choose' or 'report'")
+    return [str(row["month"]) for row in assignment if row["role"] == role]
+
+
+def restrict_to_months(panel: pl.DataFrame, months: Sequence[str]) -> pl.DataFrame:
+    """Prepared rows of ``panel`` whose UTC month is in ``months``.
+
+    ``panel`` is not modified.  An empty ``months`` gives an empty frame with
+    the prepared schema, so an empty role yields empty tables, not an error.
+    """
+
+    prepared = _prepare(panel, None)
+    if not months:
+        return prepared.clear()
+    return prepared.filter(pl.col("month").is_in(list(months)))
+
+
+def choose_delay_v2(
+    choose_table: pl.DataFrame,
+    *,
+    cohort: str,
+    role: str,
+    horizon: int = 30,
+) -> dict[str, Any]:
+    """The v2 execution delay for one cohort/role, from CHOOSE-month cells only.
+
+    ``choose_table`` is :func:`ratio_table` over the CHOOSE-role months.  The
+    candidate set is :data:`V2_CANDIDATE_DELAYS`, so ``d = 0`` cannot be
+    chosen.  The v1 rule (:func:`choose_delay`) picks the highest lower bound,
+    ties to the smaller delay.  The interval of the chosen delay is a choice
+    input, not a result, so only the delay is returned.
+    """
+
+    _require_columns(
+        choose_table, ["cohort", "role", "delay", "horizon", "ratio", "ci_lo"]
+    )
+    candidates = choose_table.filter(
+        (pl.col("role") == role) & pl.col("delay").is_in(list(V2_CANDIDATE_DELAYS))
+    )
+    choice = choose_delay(candidates, cohort=cohort, horizon=horizon)
+    chosen = choice["chosen_delay_s"]
+    return {
+        "cohort": cohort,
+        "role": role,
+        "horizon_s": int(horizon),
+        "candidate_delays_s": list(V2_CANDIDATE_DELAYS),
+        "excluded_delays_s": [0],
+        "chosen_delay_s": chosen,
+        "reason": None if chosen is not None else V2_REASON_NO_CHOICE,
+    }
+
+
+def report_delay_v2(
+    report_table: pl.DataFrame,
+    *,
+    cohort: str,
+    role: str,
+    chosen_delay_s: int | None,
+    horizon: int = 30,
+) -> dict[str, Any]:
+    """The v2 reported cell for the chosen delay, from REPORT-month cells only.
+
+    ``report_table`` is :func:`ratio_table` over the REPORT-role months.  The
+    usable flag is the v1 test (interval lower bound strictly above 0.5), read
+    on this odd-month interval.  Any field that cannot be computed is ``None``
+    with a ``reason``; no number is estimated.
+    """
+
+    result: dict[str, Any] = {
+        "cohort": cohort,
+        "role": role,
+        "horizon_s": int(horizon),
+        "delay_s": None if chosen_delay_s is None else int(chosen_delay_s),
+        "n": None,
+        "mean_raw_bp": None,
+        "mean_capture_bp": None,
+        "ratio": None,
+        "ci_lo": None,
+        "ci_hi": None,
+        "usable": None,
+        "ci_selection": V2_CI_SAMPLE,
+        "reason": None,
+    }
+    if chosen_delay_s is None:
+        result["reason"] = V2_REASON_NO_DELAY
+        return result
+
+    pooled = report_table.filter(
+        (pl.col("cohort") == cohort)
+        & (pl.col("role") == role)
+        & (pl.col("horizon") == int(horizon))
+        & (pl.col("delay") == int(chosen_delay_s))
+        & (pl.col("month") == ALL)
+        & (pl.col("league") == ALL)
+        & (pl.col("price_band") == ALL)
+    )
+    if pooled.height == 0:
+        result["reason"] = V2_REASON_NO_REPORT_CELL
+        return result
+
+    row = pooled.row(0, named=True)
+    result["n"] = int(row["n"])
+    if row["ratio"] is None or row["ci_lo"] is None or row["ci_hi"] is None:
+        result["reason"] = V2_REASON_NOT_REPORTABLE
+        return result
+
+    result.update(
+        mean_raw_bp=_round(row["mean_raw_bp"]),
+        mean_capture_bp=_round(row["mean_capture_bp"]),
+        ratio=_round(row["ratio"]),
+        ci_lo=_round(row["ci_lo"]),
+        ci_hi=_round(row["ci_hi"]),
+        usable=bool(float(row["ci_lo"]) > 0.5),
+    )
+    return result

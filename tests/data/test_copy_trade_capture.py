@@ -570,3 +570,338 @@ def test_choose_delay_outputs_are_pinned_before_optimising():
         cohort: capture.choose_delay(taker, cohort=cohort) for cohort in ("A", "B")
     }
     assert _pin_digest(choices) == PIN_CHOICE_DIGEST
+
+
+# ---------------------------------------------------------------------------
+# Capture v2: split-sample delay choice (registration V2, 2026-12-11)
+# ---------------------------------------------------------------------------
+
+MAY_01 = BASE_TS  # 2025-05-01T00:00:00Z, an odd calendar month
+JUN_01 = BASE_TS + 31 * 86_400  # 2025-06-01T00:00:00Z, an even calendar month
+JUL_01 = JUN_01 + 30 * 86_400  # 2025-07-01T00:00:00Z
+AUG_01 = JUL_01 + 31 * 86_400  # 2025-08-01T00:00:00Z
+
+# With vwap_0s = 0.5 and mark = 0.6 the per-signal ratio is constant:
+# capture/raw = (0.6 - v) / 0.1, so 0.55 -> 0.5, 0.50 -> 1.0, 0.52 -> 0.8.
+FLAT_VW = {5: 0.5, 15: 0.5, 30: 0.5}
+CHOOSE_VW = {5: 0.55, 15: 0.5, 30: 0.52}  # best delay in CHOOSE months: 15 s
+REPORT_VW = {5: 0.5, 15: 0.55, 30: 0.52}  # 15 s ratio is 0.5 in REPORT months
+
+
+def _month_rows(
+    *,
+    start: int,
+    vwaps: dict[int, float],
+    count: int = 210,
+    role: str = "taker",
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for offset in range(count):
+        row = _row(role=role, timestamp=start + offset)
+        for delay, value in vwaps.items():
+            row[f"vwap_{delay}s"] = value
+        rows.append(row)
+    return rows
+
+
+def _assignment_triples(panel: pl.DataFrame) -> list[tuple[str, int, str]]:
+    return [
+        (row["month"], row["position"], row["role"])
+        for row in capture.month_assignment(panel)
+    ]
+
+
+def test_month_assignment_starts_in_an_odd_calendar_month():
+    panel = _frame(
+        _month_rows(start=MAY_01, vwaps=FLAT_VW, count=1)
+        + _month_rows(start=JUN_01, vwaps=FLAT_VW, count=1)
+        + _month_rows(start=JUL_01, vwaps=FLAT_VW, count=1)
+    )
+    assert _assignment_triples(panel) == [
+        ("2025-05", 1, "report"),
+        ("2025-06", 2, "choose"),
+        ("2025-07", 3, "report"),
+    ]
+
+
+def test_month_assignment_starts_in_an_even_calendar_month():
+    panel = _frame(
+        _month_rows(start=JUN_01, vwaps=FLAT_VW, count=1)
+        + _month_rows(start=JUL_01, vwaps=FLAT_VW, count=1)
+        + _month_rows(start=AUG_01, vwaps=FLAT_VW, count=1)
+    )
+    # Numbering starts at the first sample month, not at a calendar parity.
+    assert _assignment_triples(panel) == [
+        ("2025-06", 1, "report"),
+        ("2025-07", 2, "choose"),
+        ("2025-08", 3, "report"),
+    ]
+
+
+def test_month_boundary_is_utc_midnight():
+    panel = _frame(
+        [_row(timestamp=JUN_01 - 1), _row(timestamp=JUN_01)]
+    )
+    assert _assignment_triples(panel) == [
+        ("2025-05", 1, "report"),
+        ("2025-06", 2, "choose"),
+    ]
+
+
+def test_v2_never_chooses_the_zero_delay_anchor():
+    # v1's rule ranks d = 0 first (ratio one, zero width); v2 must not.
+    table = _choice_table([(0, 0.9), (5, 0.6), (15, 0.6), (30, 0.2)])
+    assert capture.choose_delay(table, cohort="A")["chosen_delay_s"] == 0
+    choice = capture.choose_delay_v2(table, cohort="A", role="taker")
+    assert choice["chosen_delay_s"] == 5  # tie between 5 and 15 -> smaller
+    assert choice["candidate_delays_s"] == [5, 15, 30]
+    assert choice["excluded_delays_s"] == [0]
+
+
+def test_choice_and_report_use_only_their_own_months():
+    panel = _frame(
+        _month_rows(start=MAY_01, vwaps=REPORT_VW)  # position 1: report
+        + _month_rows(start=JUN_01, vwaps=CHOOSE_VW)  # position 2: choose
+    )
+    assignment = capture.month_assignment(panel)
+    choose_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_CHOOSE)
+        )
+    )
+    report_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_REPORT)
+        )
+    )
+    assert set(choose_table["month"].to_list()) <= {capture.ALL, "2025-06"}
+    assert set(report_table["month"].to_list()) <= {capture.ALL, "2025-05"}
+
+    choice = capture.choose_delay_v2(choose_table, cohort="A", role="taker")
+    assert choice["chosen_delay_s"] == 15
+    report = capture.report_delay_v2(
+        report_table,
+        cohort="A",
+        role="taker",
+        chosen_delay_s=choice["chosen_delay_s"],
+    )
+    # Only the 210 REPORT-month signals; pooling both months would give 420
+    # signals and a ratio of 0.75 instead of 0.5.
+    assert report["n"] == 210
+    assert report["ratio"] == pytest.approx(0.5)
+    assert report["ci_lo"] == pytest.approx(0.5)
+    assert report["usable"] is False
+    assert report["reason"] is None
+    assert report["ci_selection"] == capture.V2_CI_SAMPLE
+
+
+def test_empty_choose_role_gives_none_with_reason():
+    panel = _frame(_month_rows(start=MAY_01, vwaps=REPORT_VW))
+    assignment = capture.month_assignment(panel)
+    assert _assignment_triples(panel) == [("2025-05", 1, "report")]
+    choose_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_CHOOSE)
+        )
+    )
+    assert choose_table.height == 0
+    choice = capture.choose_delay_v2(choose_table, cohort="A", role="taker")
+    assert choice["chosen_delay_s"] is None
+    assert choice["reason"] == capture.V2_REASON_NO_CHOICE
+
+    report_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_REPORT)
+        )
+    )
+    report = capture.report_delay_v2(
+        report_table,
+        cohort="A",
+        role="taker",
+        chosen_delay_s=choice["chosen_delay_s"],
+    )
+    assert report["delay_s"] is None
+    assert report["ratio"] is None and report["ci_lo"] is None
+    assert report["ci_hi"] is None and report["usable"] is None
+    assert report["reason"] == capture.V2_REASON_NO_DELAY
+
+
+def test_chosen_delay_without_report_data_is_none_with_reason():
+    # REPORT month holds only maker rows, so there is no taker REPORT cell.
+    panel = _frame(
+        _month_rows(start=JUN_01, vwaps=CHOOSE_VW)
+        + _month_rows(start=MAY_01, vwaps=REPORT_VW, role="maker")
+    )
+    assignment = capture.month_assignment(panel)
+    choose_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_CHOOSE)
+        )
+    )
+    choice = capture.choose_delay_v2(choose_table, cohort="A", role="taker")
+    assert choice["chosen_delay_s"] == 15
+    report_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_REPORT)
+        )
+    )
+    report = capture.report_delay_v2(
+        report_table, cohort="A", role="taker", chosen_delay_s=15
+    )
+    assert report["delay_s"] == 15
+    assert report["n"] is None and report["ratio"] is None
+    assert report["usable"] is None
+    assert report["reason"] == capture.V2_REASON_NO_REPORT_CELL
+
+
+def test_report_cell_below_minimum_is_none_with_reason():
+    panel = _frame(
+        _month_rows(start=JUN_01, vwaps=CHOOSE_VW)
+        + _month_rows(start=MAY_01, vwaps=REPORT_VW, count=199)
+    )
+    assignment = capture.month_assignment(panel)
+    choose_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_CHOOSE)
+        )
+    )
+    choice = capture.choose_delay_v2(choose_table, cohort="A", role="taker")
+    report_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_REPORT)
+        )
+    )
+    report = capture.report_delay_v2(
+        report_table, cohort="A", role="taker", chosen_delay_s=choice["chosen_delay_s"]
+    )
+    assert report["n"] == 199
+    assert report["ratio"] is None and report["ci_lo"] is None
+    assert report["usable"] is None
+    assert report["reason"] == capture.V2_REASON_NOT_REPORTABLE
+
+
+def test_null_timestamp_is_an_error_not_a_month():
+    panel = _frame([_row(timestamp=BASE_TS), _row(timestamp=None)])
+    with pytest.raises(ValueError):
+        capture.month_assignment(panel)
+
+
+def _write_v2_inputs(tmp_path: Path) -> tuple[Path, Path]:
+    rows = _month_rows(start=MAY_01, vwaps=REPORT_VW)
+    rows += _month_rows(start=MAY_01, vwaps=REPORT_VW, role="maker")
+    rows += _month_rows(start=JUN_01, vwaps=CHOOSE_VW)
+    rows += _month_rows(start=JUN_01, vwaps=CHOOSE_VW, role="maker")
+    panel_path = tmp_path / "panel.parquet"
+    _frame(rows).write_parquet(panel_path)
+    membership_path = tmp_path / "membership.json"
+    # Decision months 2025-03 and 2025-04 together cover the May and June fills.
+    membership_path.write_text(
+        json.dumps(
+            {
+                "memberships": {
+                    "consistency_primary": {
+                        "2025-03": [WALLET_A],
+                        "2025-04": [WALLET_A],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return panel_path, membership_path
+
+
+def test_v2_artifact_splits_choice_and_report_by_month(tmp_path, script):
+    panel_path, membership_path = _write_v2_inputs(tmp_path)
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        preregistration_path=script.PREREGISTRATION_V2,
+        spec="v2",
+    )
+    assert artifact["schema"] == "copy_trade_capture_curve_v2"
+    assert artifact["preregistration"]["path"].endswith(
+        "COPY_TRADE_CAPTURE_CURVE_PREREGISTRATION_V2_2026-12-11.md"
+    )
+    assert artifact["preregistration"]["sha256"]
+    assert artifact["month_assignment"] == [
+        {"month": "2025-05", "position": 1, "role": "report"},
+        {"month": "2025-06", "position": 2, "role": "choose"},
+    ]
+    assert artifact["candidate_delays_s"] == [5, 15, 30]
+    assert artifact["excluded_delays_s"] == [0]
+    assert artifact["choose"]["months"] == ["2025-06"]
+    assert artifact["report"]["months"] == ["2025-05"]
+    assert {cell["month"] for cell in artifact["choose"]["cells"]} <= {
+        capture.ALL,
+        "2025-06",
+    }
+    assert {cell["month"] for cell in artifact["report"]["cells"]} <= {
+        capture.ALL,
+        "2025-05",
+    }
+    assert artifact["choose"]["primary"]["chosen_delay_s"] == 15
+    report = artifact["report"]["primary"]
+    assert report["delay_s"] == 15
+    assert report["n"] == 210
+    assert report["ratio"] == pytest.approx(0.5)
+    assert report["usable"] is False
+
+
+def test_v2_main_writes_v2_paths_reproducibly(tmp_path, script):
+    panel_path, membership_path = _write_v2_inputs(tmp_path)
+    out = tmp_path / "v2.json"
+    note = tmp_path / "v2_note.md"
+    args = [
+        "--spec",
+        "v2",
+        "--panel",
+        str(panel_path),
+        "--membership",
+        str(membership_path),
+        "--out",
+        str(out),
+        "--note",
+        str(note),
+    ]
+    assert script.main(args) == 0
+    first, first_note = out.read_bytes(), note.read_bytes()
+    assert script.main(args) == 0
+    assert out.read_bytes() == first and note.read_bytes() == first_note
+    assert json.loads(first)["schema"] == "copy_trade_capture_curve_v2"
+    assert b"Capture curve v2" in first_note
+
+
+def test_v2_defaults_never_use_v1_paths(script):
+    assert script.DEFAULT_OUT.name == "copy_trade_capture_curve.json"
+    assert script.DEFAULT_NOTE.name == "copy_trade_capture_curve_note.md"
+    assert script.SPEC_PATHS["v1"]["out"] == script.DEFAULT_OUT
+    assert script.SPEC_PATHS["v1"]["preregistration"] == script.PREREGISTRATION
+    assert script.SPEC_PATHS["v2"]["out"].name == "copy_trade_capture_curve_v2.json"
+    assert script.SPEC_PATHS["v2"]["note"].name == "copy_trade_capture_curve_v2_note.md"
+    assert script.SPEC_PATHS["v2"]["out"] != script.DEFAULT_OUT
+    assert script.SPEC_PATHS["v2"]["preregistration"] == script.PREREGISTRATION_V2
+
+
+def test_build_artifact_without_spec_is_v1(tmp_path, script):
+    panel_path, membership_path = _write_inputs(tmp_path)
+    default = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        preregistration_path=script.PREREGISTRATION,
+    )
+    explicit = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        preregistration_path=script.PREREGISTRATION,
+        spec="v1",
+    )
+    assert default == explicit
+    assert default["schema"] == "copy_trade_capture_curve_v1"
+    with pytest.raises(ValueError):
+        script.build_artifact(
+            panel_path=panel_path,
+            membership_path=membership_path,
+            preregistration_path=script.PREREGISTRATION,
+            spec="v3",
+        )

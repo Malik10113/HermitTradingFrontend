@@ -47,9 +47,29 @@ DEFAULT_NOTE = Path(config.FACTORS_DIR) / "copy_trade_capture_curve_note.md"
 PREREGISTRATION = (
     ROOT / "docs" / "COPY_TRADE_CAPTURE_CURVE_PREREGISTRATION_2026-12-09.md"
 )
+DEFAULT_OUT_V2 = Path(config.FACTORS_DIR) / "copy_trade_capture_curve_v2.json"
+DEFAULT_NOTE_V2 = Path(config.FACTORS_DIR) / "copy_trade_capture_curve_v2_note.md"
+PREREGISTRATION_V2 = (
+    ROOT / "docs" / "COPY_TRADE_CAPTURE_CURVE_PREREGISTRATION_V2_2026-12-11.md"
+)
 
 SCHEMA = "copy_trade_capture_curve_v1"
+SCHEMA_V2 = "copy_trade_capture_curve_v2"
 LABEL = "copy_trade_capture"
+
+#: Output and registration paths per ``--spec``.  v1 paths are never v2 paths.
+SPEC_PATHS: dict[str, dict[str, Path]] = {
+    "v1": {
+        "out": DEFAULT_OUT,
+        "note": DEFAULT_NOTE,
+        "preregistration": PREREGISTRATION,
+    },
+    "v2": {
+        "out": DEFAULT_OUT_V2,
+        "note": DEFAULT_NOTE_V2,
+        "preregistration": PREREGISTRATION_V2,
+    },
+}
 
 PANEL_COLUMNS: tuple[str, ...] = (
     "wallet",
@@ -258,6 +278,202 @@ def render_note(artifact: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Capture v2 (split-sample choice; registration V2, 2026-12-11)
+# ---------------------------------------------------------------------------
+
+V2_SECONDARY_NOTE = (
+    "maker fills show no measurable edge at 30 s; secondary table only, "
+    "same definitions as the primary line"
+)
+
+V2_LIMITATIONS: tuple[str, ...] = (
+    "Split sample: distinct UTC months are numbered 1, 2, 3, ... ascending; "
+    "even positions choose the execution delay and odd positions report it "
+    "(owner decision 2026-12-11).",
+    "The execution delay is chosen only among d = 5, 15 and 30 s on CHOOSE "
+    "months. d = 0 is the anchor of raw and is never a candidate.",
+    "The usable flag is the interval of the chosen delay on REPORT months. "
+    "The choose-table cells are the choice's inputs, not a result; the "
+    "CHOOSE-month interval is not reported as a result.",
+    "2025 signals have no order book, so fill(t+d) is the print walk "
+    "(taker execution) there; the 2026 book-backed VWAP is a separate "
+    "column and is not pooled with it.",
+    "The tape is whole-second: d = 0 includes fills from the same second as "
+    "the signal, and d = 5 is the first 'after x seconds' number.",
+    "raw is measured against the zero-delay walk, so a signal whose "
+    "zero-delay walk has no print is excluded from numerator and denominator "
+    "rather than imputed.",
+    "Cells with fewer than 200 usable signals are null, never estimated. "
+    "A cell whose mean raw move is not strictly positive is null.",
+    "A sample with fewer than two distinct months has no CHOOSE month, so no "
+    "delay is chosen and the report fields are null with a reason.",
+    "Cohort B is the hindsight wallet set and is not out-of-sample; it is "
+    "reported separately and never merged with cohort A.",
+    "The interval is a seeded stationary block bootstrap of the signal pairs "
+    "(2,000 resamples, block 20); it is a sampling interval for the measured "
+    "ratio, not a forecast.",
+    "The tape has no fee column; fees, rebates and realised PnL are out of "
+    "scope and no cost is added to either leg.",
+    "Results are historical simulation output only: not a profitability, "
+    "tradeability or significance claim.",
+)
+
+
+def _build_artifact_v2(
+    *,
+    panel_path: Path,
+    membership_path: Path,
+    preregistration_path: Path,
+) -> dict[str, Any]:
+    panel = load_panel(panel_path)
+    memberships = cohort_windows.load_cohort_a_memberships(membership_path)
+    cohort_a = cohort_windows.cohort_a_mask(panel, memberships)
+    cohort_b = {wallet.lower() for wallet in model.COHORT_B_WALLETS}
+
+    tagged = tag_cohorts(panel, cohort_a, cohort_b)
+    assignment = capture.month_assignment(tagged)
+    if not assignment:
+        raise ValueError("no usable signal for any cohort")
+    choose_months = capture.months_in_role(assignment, capture.V2_CHOOSE)
+    report_months = capture.months_in_role(assignment, capture.V2_REPORT)
+
+    choose_table = capture.ratio_table(
+        capture.restrict_to_months(tagged, choose_months)
+    )
+    report_table = capture.ratio_table(
+        capture.restrict_to_months(tagged, report_months)
+    )
+
+    choose_primary = capture.choose_delay_v2(choose_table, cohort="A", role="taker")
+    choose_secondary = capture.choose_delay_v2(
+        choose_table, cohort="A", role="maker"
+    )
+    report_primary = capture.report_delay_v2(
+        report_table,
+        cohort="A",
+        role="taker",
+        chosen_delay_s=choose_primary["chosen_delay_s"],
+    )
+    report_secondary = capture.report_delay_v2(
+        report_table,
+        cohort="A",
+        role="maker",
+        chosen_delay_s=choose_secondary["chosen_delay_s"],
+    )
+    report_secondary["note"] = V2_SECONDARY_NOTE
+    choose_secondary["note"] = V2_SECONDARY_NOTE
+
+    return {
+        "schema": SCHEMA_V2,
+        "spec": "v2",
+        "preregistration": {
+            "path": _relative(preregistration_path),
+            "sha256": _sha256_file(preregistration_path),
+        },
+        "panel": {
+            "path": _relative(panel_path),
+            "sha256_16": _sha256_file(panel_path)[:16],
+            "rows": int(panel.height),
+        },
+        "month_assignment": assignment,
+        "candidate_delays_s": list(capture.V2_CANDIDATE_DELAYS),
+        "excluded_delays_s": [0],
+        "choose": {
+            "sample": "even-position months",
+            "months": choose_months,
+            "cells": choose_table.to_dicts(),
+            "primary": choose_primary,
+            "secondary_maker": choose_secondary,
+        },
+        "report": {
+            "sample": "odd-position months",
+            "months": report_months,
+            "cells": report_table.to_dicts(),
+            "primary": report_primary,
+            "secondary_maker": report_secondary,
+        },
+        "limitations": list(V2_LIMITATIONS),
+    }
+
+
+def _v2_verdict(cell: dict[str, Any]) -> str:
+    if cell["delay_s"] is None:
+        return cell["reason"]
+    if cell["usable"] is None:
+        return cell["reason"]
+    if cell["usable"]:
+        return f"delay {cell['delay_s']} s usable on REPORT months"
+    return "no usable delay"
+
+
+def render_note_v2(artifact: dict[str, Any]) -> str:
+    """Render the v2 note from the artifact alone; no number is typed by hand."""
+
+    primary = artifact["report"]["primary"]
+    secondary = artifact["report"]["secondary_maker"]
+    lines: list[str] = [
+        "# Capture curve v2 — split-sample result (2026-12-11)",
+        "",
+        "> Generated by `scripts/copy_trade_capture.py --spec v2` from "
+        "`var/factors/copy_trade_capture_curve_v2.json`; every number below is "
+        "read from that artifact. Descriptive measurement of execution, not a "
+        "profitability or tradeability claim. No order was placed, no venue "
+        "credential was used and no fund moved.",
+        "",
+        "## Month split",
+        "",
+        "| month | position | role |",
+        "|---|---|---|",
+    ]
+    for row in artifact["month_assignment"]:
+        lines.append(f"| {row['month']} | {row['position']} | {row['role']} |")
+    lines += [
+        "",
+        "Candidate delays: "
+        + ", ".join(f"{d} s" for d in artifact["candidate_delays_s"])
+        + " (d = 0 is the anchor and is excluded from the choice).",
+        "",
+        "## Primary line — cohort A, taker fills",
+        "",
+        "Chosen on CHOOSE months: "
+        + (
+            f"{artifact['choose']['primary']['chosen_delay_s']} s"
+            if artifact["choose"]["primary"]["chosen_delay_s"] is not None
+            else "not available"
+        )
+        + ".",
+        "",
+        f"**{_v2_verdict(primary)}** at the 30 s horizon, REPORT months only: "
+        f"ratio {_fmt(primary['ratio'])} {_fmt_interval(primary)}.",
+        "",
+        "## Secondary table — maker fills",
+        "",
+        f"> {secondary['note']}",
+        "",
+        f"**{_v2_verdict(secondary)}** at the 30 s horizon, REPORT months only: "
+        f"ratio {_fmt(secondary['ratio'])} {_fmt_interval(secondary)}.",
+        "",
+        "## Limitations",
+        "",
+    ]
+    lines += [f"- {item}" for item in artifact["limitations"]]
+    lines += [
+        "",
+        "## Provenance",
+        "",
+        f"- pre-registration `{artifact['preregistration']['path']}` "
+        f"sha256 `{artifact['preregistration']['sha256']}`",
+        f"- panel `{artifact['panel']['path']}` "
+        f"sha256[:16] `{artifact['panel']['sha256_16']}` "
+        f"({artifact['panel']['rows']:,} rows)",
+        "",
+        f"Schema `{artifact['schema']}`.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -267,7 +483,16 @@ def build_artifact(
     panel_path: Path,
     membership_path: Path,
     preregistration_path: Path,
+    spec: str = "v1",
 ) -> dict[str, Any]:
+    if spec == "v2":
+        return _build_artifact_v2(
+            panel_path=panel_path,
+            membership_path=membership_path,
+            preregistration_path=preregistration_path,
+        )
+    if spec != "v1":
+        raise ValueError("spec must be 'v1' or 'v2'")
     panel = load_panel(panel_path)
     memberships = cohort_windows.load_cohort_a_memberships(membership_path)
     cohort_a = cohort_windows.cohort_a_mask(panel, memberships)
@@ -346,16 +571,28 @@ def build_artifact(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--spec",
+        choices=("v1", "v2"),
+        default="v1",
+        help="v1: all-months choice (default). v2: even-position months choose, "
+        "odd-position months report; d = 0 excluded from the choice.",
+    )
     parser.add_argument("--panel", type=Path, default=DEFAULT_PANEL)
     parser.add_argument("--membership", type=Path, default=DEFAULT_MEMBERSHIP)
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--note", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    paths = SPEC_PATHS[args.spec]
+    out_path = args.out if args.out is not None else paths["out"]
+    note_path = args.note if args.note is not None else paths["note"]
+    preregistration = paths["preregistration"]
 
     for path, label in (
         (args.panel, "panel"),
         (args.membership, "membership"),
-        (PREREGISTRATION, "preregistration"),
+        (preregistration, "preregistration"),
     ):
         if not path.is_file():
             return _fail(f"missing {label} input: {path}")
@@ -364,15 +601,29 @@ def main(argv: list[str] | None = None) -> int:
         artifact = build_artifact(
             panel_path=args.panel,
             membership_path=args.membership,
-            preregistration_path=PREREGISTRATION,
+            preregistration_path=preregistration,
+            spec=args.spec,
         )
     except (OSError, ValueError) as error:
         return _fail(f"cannot build artifact: {error}")
 
     payload = json.dumps(artifact, sort_keys=True, indent=2) + "\n"
-    _write_atomic(args.out, payload)
-    _write_atomic(args.note, render_note(artifact))
+    _write_atomic(out_path, payload)
+    if args.spec == "v2":
+        _write_atomic(note_path, render_note_v2(artifact))
+        choice = artifact["choose"]["primary"]
+        report = artifact["report"]["primary"]
+        print(
+            f"{LABEL}: spec=v2 cohort={report['cohort']} role={report['role']} "
+            f"choose_delay={choice['chosen_delay_s']} "
+            f"report_delay={report['delay_s']} ratio={report['ratio']} "
+            f"ci=[{report['ci_lo']}, {report['ci_hi']}] "
+            f"usable={report['usable']}"
+        )
+        print(f"{LABEL}: wrote {out_path} and {note_path}")
+        return 0
 
+    _write_atomic(note_path, render_note(artifact))
     primary = artifact["primary"]
     print(
         f"{LABEL}: cohort={primary['cohort']} role={primary['role']} "
@@ -380,7 +631,7 @@ def main(argv: list[str] | None = None) -> int:
         f"ci=[{primary['ci_lo']}, {primary['ci_hi']}] "
         f"usable={primary['usable']}"
     )
-    print(f"{LABEL}: wrote {args.out} and {args.note}")
+    print(f"{LABEL}: wrote {out_path} and {note_path}")
     return 0
 
 

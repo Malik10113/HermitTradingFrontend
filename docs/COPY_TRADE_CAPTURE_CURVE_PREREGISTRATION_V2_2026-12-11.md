@@ -26,7 +26,7 @@
    month is even. Every reported cell, interval and the usable flag for the chosen delay is computed on
    signals whose month is odd.
    
-   `MONTH PARITY: <to be fixed by owner before run>`
+   `MONTH PARITY: distinct UTC calendar months in the sample, ascending, numbered from 1; even positions choose the delay, odd positions report it (owner decision 2026-12-11).`
 
 Everything else is unchanged from v1 (see below).
 

@@ -138,6 +138,18 @@ def _require(frame: pl.DataFrame, columns: Collection[str], *, what: str) -> Non
         raise ValueError(f"{what} is missing columns: {missing}")
 
 
+def _require_mapped(frame: pl.DataFrame) -> pl.DataFrame:
+    """Refuse a BUY frame that holds a condition outside the token mapping.
+
+    ``add_token_ids`` maps an unmapped (or null) condition to code ``-1``; such
+    a row would otherwise carry a bogus ``token_id`` and be kept silently.
+    """
+
+    if frame.height and bool((frame["condition_code"] < 0).any()):
+        raise ValueError("a panel BUY fill has a condition outside the token mapping")
+    return frame
+
+
 def _masked_float(values: np.ndarray, valid: np.ndarray) -> pl.Series:
     """Float64 series where ``valid`` is false becomes ``null`` (never zero)."""
 
@@ -573,17 +585,17 @@ def build_panel(
         & (pl.col("exec_price") > 0)
         & (pl.col("exec_price") < 1)
     )
-    cohort = model.add_token_ids(cohort, condition_ids=conditions)
-    if cohort.height and bool((cohort["condition_code"] < 0).any()):
-        raise ValueError("a panel BUY fill has a condition outside the token mapping")
+    cohort = _require_mapped(model.add_token_ids(cohort, condition_ids=conditions))
     cohort = cohort.unique(subset=list(FILL_IDENTITY), keep="first", maintain_order=True)
 
     if cohort.height == 0:
         return _empty_panel()
 
     # Wallet state is built from the same fill identities as the cohort, so a
-    # repeated source row cannot inflate flow_*/fills_* for later fills.
-    deduped_buys = model.add_token_ids(buys, condition_ids=conditions).unique(
+    # repeated source row cannot inflate flow_*/fills_* for later fills.  The
+    # same unmapped-condition rule applies to every BUY row that feeds state.
+    deduped_buys = _require_mapped(model.add_token_ids(buys, condition_ids=conditions))
+    deduped_buys = deduped_buys.unique(
         subset=list(FILL_IDENTITY), keep="first", maintain_order=True
     )
     state = wallet_state_frame(deduped_buys)

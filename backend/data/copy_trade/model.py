@@ -736,6 +736,16 @@ def simulate_fills(
     are applied afterwards, so one fill simulation serves every profile.
     """
 
+    # The entry bound and the resolution bound come from these columns.  A
+    # missing column must not read as a null value (no bound at all), so the
+    # caller is refused.  A null value in a present column keeps its meaning.
+    missing_columns = [
+        name for name in ("window_end", "resolved_ts") if name not in signals.columns
+    ]
+    if missing_columns:
+        raise ValueError(
+            f"simulate_fills signals are missing required columns: {missing_columns}"
+        )
     if signals.height == 0:
         return []
     signal_keys = set(

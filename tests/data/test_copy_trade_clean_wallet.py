@@ -7,7 +7,6 @@ and C (sold with no buy at all).
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 from typing import Any
@@ -15,27 +14,16 @@ from typing import Any
 import polars as pl
 import pytest
 
-from backend import config
 from backend.data.copy_trade import clean_wallet
 from backend.data.factors import tape
+from tests.data._helpers import load_script as _load_script
 
 HORIZONS = ("5s", "15s", "30s", "300s")
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_clean_wallet.py"
-    spec = importlib.util.spec_from_file_location(
-        "htf_copy_trade_clean_wallet", path
-    )
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_clean_wallet")
 
 
 def _event(

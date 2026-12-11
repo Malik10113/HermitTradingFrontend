@@ -7,9 +7,7 @@ and the model is numpy-only, so the whole file runs in a few seconds.
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -18,23 +16,14 @@ import pytest
 
 from backend import config
 from backend.data.copy_trade import anticipate
+from tests.data._helpers import load_script as _load_script
 
 BASE_TS = 1_746_057_600  # 2025-05-01T00:00:00Z
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_anticipate.py"
-    spec = importlib.util.spec_from_file_location("htf_anticipate", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_anticipate")
 
 
 # ---------------------------------------------------------------------------

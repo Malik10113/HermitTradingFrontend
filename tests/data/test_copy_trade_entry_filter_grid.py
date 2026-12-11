@@ -9,10 +9,8 @@ exercised with the input loaders monkeypatched so the fast suite never reads
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import shutil
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -27,6 +25,7 @@ from backend.data.copy_trade.entry_filter_grid import (
     spec_tests,
     survivors,
 )
+from tests.data._helpers import load_script as _load_script
 
 VAR_ROOT = Path(config.ROOT) / "var"
 PYTEST_OUTPUT = VAR_ROOT / "factors" / "_pytest_grid"
@@ -50,19 +49,9 @@ SURVIVORS = (("A", 10, "price_band", "expanding", "p000_010"),
              ("A", 10, "price_band", "expanding", "p090_100"))
 
 
-def _load_script():
-    path = Path(config.ROOT) / "scripts" / "copy_trade_entry_filter_grid.py"
-    spec = importlib.util.spec_from_file_location("htf_entry_filter_grid", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
 @pytest.fixture(scope="module")
 def script():
-    return _load_script()
+    return _load_script("copy_trade_entry_filter_grid")
 
 
 @pytest.fixture(autouse=True)

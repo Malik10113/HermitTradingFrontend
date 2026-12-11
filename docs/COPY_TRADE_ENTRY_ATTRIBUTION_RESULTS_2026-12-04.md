@@ -1,8 +1,30 @@
 # Copy-trade entry attribution — results (2026-12-04)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same runner (`scripts/copy_trade_entry_attribution.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifacts (untracked): `var/rerun_1211/entry_attribution/copy_trade_entry_attribution.json`, SHA-256 `7698ba37eaf9ca64…`, and the trades parquet, SHA-256 `6cfa4f8f9e2ae956…`.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---:|
+| Cohort A 30 s, filled | 10,597 | 10,872 |
+| Cohort A 30 s, settlement exits, n | 6,893 | 7,061 |
+| Cohort A 30 s, settlement exits, net USD | −12,642.52 | −11,722.06 |
+| Cohort A 30 s, wallet-sell exits, n | 3,701 | 3,808 |
+| Cohort A 30 s, wallet-sell exits, net USD | +5,051.27 | +5,225.06 |
+| Cohort A 30 s, total net USD | −7,591.25 | −6,496.99 |
+| Cohort B, all delays | as published | unchanged (trade count 1,587 at 30 s) |
+
+**Superseded statements** (original sentence, then the re-run figure):
+
+- §2: "Cohort A at 30 s reproduces the prior wallet-only benchmark **exactly**: 10,597 filled, 6,893 settlement exits at −$12,642.52, 3,701 wallet-sell exits at +$5,051.27, total −$7,591.25" → no longer reproduces: 10,872 filled, 7,061 settlement exits at −$11,722.06, 3,808 wallet-sell exits at +$5,225.06, total −$6,496.99.
+- §3 table, the 30 s row: "| 30 s | 10,597 | 6,893 | −$12,642.52 | 3,701 | +$5,051.27 | −$7,591.25 |" → see the table above.
+- §3: "The primary-kind net totals (−$12,642.52 / +$5,051.27) remain the comparable benchmark figures." → −$11,722.06 / +$5,225.06.
+
+Not re-measured in this pass: the other delays in the §3 table, the leg decomposition, §4 to §7 (deciles, price buckets, wallet-ROI buckets, leagues), and the Cohort B detail in §8 beyond the trade count.
+
+Partial exits with unknown settlement: 0 (0.00 USD)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
 
 > Historical simulation output. This is **not evidence of profitability** and not a trading
 > recommendation. No order was placed, no venue credential was used and no fund moved. Fees are

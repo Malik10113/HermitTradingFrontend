@@ -1,8 +1,47 @@
 # Copy-trade portfolio results (2026-12-06)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A8 and the unresolved-remainder stake (cash), A15 (entry walk bound). The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same runner (`scripts/copy_trade_portfolio.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifact (untracked): `var/rerun_1211/portfolio/copy_trade_portfolio.json`, SHA-256 `57a907bf92bcf306…`. The values below are read from that artifact's `cells[*].summary` (the F3 comparison did not locate them by key). Covered: trades, final equity, total return, maximum drawdown, peak and time-weighted utilisation, and peak concurrent positions.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---:|
+| Cohort A, fixed stake, trades | 10,597 | 10,872 |
+| Cohort A, fixed stake, final equity USD | 92,962.22 | 94,072.39 |
+| Cohort A, fixed stake, total return | −7.04 % | −5.93 % |
+| Cohort A, fixed stake, max drawdown USD | 9,070.19 | 7,896.45 |
+| Cohort A, fixed stake, peak utilisation | 11.12 % | 5.65 % |
+| Cohort A, fixed stake, time-weighted mean utilisation | 0.90 % | 0.16 % |
+| Cohort A, fixed stake, peak concurrent positions | 100 | unchanged |
+| Cohort A, fixed fraction, trades | 10,597 | 10,872 |
+| Cohort A, fixed fraction, final equity USD | 92,944.56 | 94,004.75 |
+| Cohort A, fixed fraction, total return | −7.06 % | −6.00 % |
+| Cohort A, fixed fraction, max drawdown USD | 9,051.55 | 7,964.09 |
+| Cohort A, fixed fraction, peak utilisation | 11.08 % | 5.62 % |
+| Cohort A, fixed fraction, time-weighted mean utilisation | 0.90 % | 0.16 % |
+| Cohort A, fixed fraction, peak concurrent positions | 100 | unchanged |
+| Cohort B, fixed stake, trades | 1,587 | unchanged |
+| Cohort B, fixed stake, final equity USD | 100,910.75 | unchanged |
+| Cohort B, fixed stake, total return | 0.91 % | unchanged |
+| Cohort B, fixed stake, max drawdown USD | 5,837.86 | 6,245.16 |
+| Cohort B, fixed stake, peak utilisation | 15.11 % | 8.68 % |
+| Cohort B, fixed stake, time-weighted mean utilisation | 2.44 % | 0.11 % |
+| Cohort B, fixed stake, peak concurrent positions | 65 | 37 |
+| Cohort B, fixed fraction, trades | 1,587 | unchanged |
+| Cohort B, fixed fraction, final equity USD | 100,542.83 | 100,536.20 |
+| Cohort B, fixed fraction, total return | 0.54 % | unchanged |
+| Cohort B, fixed fraction, max drawdown USD | 5,884.66 | 6,300.59 |
+| Cohort B, fixed fraction, peak utilisation | 14.91 % | 8.54 % |
+| Cohort B, fixed fraction, time-weighted mean utilisation | 2.40 % | 0.11 % |
+| Cohort B, fixed fraction, peak concurrent positions | 65 | 37 |
+
+**Superseded statements** (original sentence, then the re-run figure):
+
+- §"Correction against the previous artifact": "peak utilisation therefore rises slightly in every cell (for example cohort A `fixed_stake` 11.10 % → 11.12 %)" → cohort A `fixed_stake` peak utilisation is 5.65 % in the re-run.
+
+Partial exits with unknown settlement: not available (artifact lacks remainder_kind)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
 
 Portfolio reporting for the frozen copy-trade matrix. Historical simulation
 output only: this document reports what the registered metrics measured, makes

@@ -188,21 +188,52 @@ def build_artifact(
         "feature selection, hyper-parameter search or second model was run.",
     ]
 
+    # Share of sampled rows whose 60 s cohort-fill count is non-zero, per class.
+    # Null fills_60s is excluded from the denominator; an empty class is None.
+    fills_60s_nonzero_share: dict[str, float | None] = {}
+    for label_value, class_name in ((1, "positive"), (0, "negative")):
+        values = (
+            dataset.filter(pl.col("label") == label_value)
+            .get_column("fills_60s")
+            .drop_nulls()
+        )
+        fills_60s_nonzero_share[class_name] = (
+            None if values.len() == 0 else float((values != 0).sum()) / values.len()
+        )
+
+    panel_sha256 = _sha256_file(panel_path)
     return {
         "schema": SCHEMA,
         "preregistration": {
             "path": _relative(preregistration_path),
             "sha256": _sha256_file(preregistration_path),
         },
+        "inputs": {
+            "panel": {
+                "path": _relative(panel_path),
+                "sha256": f"sha256:{panel_sha256}",
+            },
+            "membership": {
+                "path": _relative(membership_path),
+                "sha256": f"sha256:{_sha256_file(membership_path)}",
+            },
+            "events": {
+                "path": _relative(events_path),
+                "sha256": f"sha256:{_sha256_file(events_path)}",
+            },
+        },
         "panel": {
             "path": _relative(panel_path),
-            "sha256_16": _sha256_file(panel_path)[:16],
+            "sha256_16": panel_sha256[:16],
         },
         "dataset": {
             "positives": positives,
             "negatives": negatives,
             **counts,
             "features": list(anticipate.FEATURES),
+        },
+        "diagnostics": {
+            "fills_60s_nonzero_share": fills_60s_nonzero_share,
         },
         "summary": summary,
         "verdict": verdict,
@@ -301,13 +332,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--events", type=Path, default=DEFAULT_EVENTS)
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
+    parser.add_argument("--prereg", type=Path, default=PREREGISTRATION)
     args = parser.parse_args(argv)
 
     for path, label in (
         (args.panel, "panel"),
         (args.membership, "membership"),
         (args.events, "events"),
-        (PREREGISTRATION, "preregistration"),
+        (args.prereg, "preregistration"),
     ):
         if not path.is_file():
             return _fail(f"missing {label} input: {path}")
@@ -317,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
             panel_path=args.panel,
             membership_path=args.membership,
             events_path=args.events,
-            preregistration_path=PREREGISTRATION,
+            preregistration_path=args.prereg,
         )
     except (OSError, ValueError) as error:
         return _fail(f"cannot build artifact: {error}")

@@ -1,8 +1,45 @@
 # Volatility- and trend-aware copy-trade exits — results (2026-12-04)
 
-> **Not re-run after the second audit fix batch (2026-12-10).** Code paths behind these numbers
-> changed: A17 (an unmeasurable chase passed the gate as 0; now skipped and counted), A8/A15. The figures below may move and have not been re-measured; see
-> `docs/COPY_TRADE_AUDIT_2026-12-10.md` (fix status, batch 2). Kept unedited as the record of the original run.
+## Re-run 2026-12-11 (code 0cbd4c6)
+
+Method: the same registered runner (`scripts/copy_trade_volatility_trend.py`) on the same `var/factors` event frame (factor data version `sha256:73c737dd…`), with outputs under `var/rerun_1211/volatility_trend/` (`copy_trade_volatility_trend.json` sha256 `d6c46ba8…`, `copy_trade_volatility_trend_note.md` sha256 `9ef8a107…`); the §3 and §4 figures and the §7 fixed-grid comparison were compared, while §5, §6 and the §7 wallet-behaviour percentages were not re-compared and remain unverified against the re-run.
+
+| Figure | Published | Re-run 2026-12-11 |
+|---|---:|---:|
+| §3 Cohort A net excl fees (USD) | -9,198.32 | -3,994.00 |
+| §3 Cohort A gross (USD) | -8,329.37 | -3,157.84 |
+| §3 Cohort A slippage (USD) | 868.94 | 836.17 |
+| §3 Cohort A closed trades | 15,292 | 13,906 |
+| §3 Cohort A stop hit | 38.20% | 37.13% |
+| §3 Cohort A take hit | 16.86% | 15.68% |
+| §3 Cohort B net excl fees (USD) | 877.18 | 3,357.75 |
+| §3 Cohort B gross (USD) | 1,156.37 | 3,670.58 |
+| §3 Cohort B slippage (USD) | 279.19 | 312.83 |
+| §3 Cohort B closed trades | 1,393 | 1,192 |
+| §3 Cohort B stop hit | 34.60% | 34.56% |
+| §3 Cohort B take hit | 14.72% | 14.51% |
+| §4 Cohort A `wallet_only` net (USD) | -7,591.25 | -6,496.99 |
+| §4 Cohort A `fixed_grid` net (USD) | -1,778.76 | -1,664.85 |
+| §4 Cohort A `volatility_no_gates` net (USD) | -5,942.53 | -4,570.91 |
+| §4 Cohort A `volatility_chase` net (USD) | -7,041.71 | -1,368.99 |
+| §4 Cohort A `volatility_chase_trend_regime` `trigger_limit` net (USD) | -10,447.47 | -5,549.43 |
+| §4 Cohort A `position_policy_permanent` net (USD) | -5,773.14 | -3,424.75 |
+| §4 Cohort B `wallet_only` net (USD) | 618.73 | unchanged |
+| §4 Cohort B `fixed_grid` net (USD) | 1,088.32 | 3,340.75 |
+| §4 Cohort B `volatility_no_gates` net (USD) | 238.90 | 4,769.03 |
+| §4 Cohort B `volatility_chase` net (USD) | 242.77 | 2,987.56 |
+| §4 Cohort B `volatility_chase_trend_regime` `trigger_limit` net (USD) | -733.66 | 2,002.14 |
+| §4 Cohort B `position_policy_permanent` net (USD) | 1,280.87 | 1,544.94 |
+
+**Superseded statements (original body, quoted):**
+
+- §7, paragraph 3, sentence 1: "In this artifact's 30 s Conservative fixed-stake cell the representative fixed-grid ablation is -1,778.76 USD for Cohort A and 1,088.32 USD for Cohort B, while the adaptive full-gates ablation is -9,198.32 USD and 877.18 USD." Re-run: fixed-grid -1,664.85 USD (Cohort A) and 3,340.75 USD (Cohort B); adaptive full-gates -3,994.00 USD (Cohort A) and 3,357.75 USD (Cohort B).
+- §7, paragraph 3, sentence 2: "The adaptive cells are worse than that fixed-grid cell for both cohorts at 30 s, with fees excluded as in every net figure here." Re-run: adaptive -3,994.00 vs fixed-grid -1,664.85 (Cohort A); adaptive 3,357.75 vs fixed-grid 3,340.75 (Cohort B). The "worse for both cohorts" direction no longer holds.
+- §4, Cohort B table, row `volatility_chase_trend_regime` / `trigger_limit`: net excl fees "-733.66" becomes 2,002.14 (sign flip).
+
+Partial exits with unknown settlement: 0 (0.00 USD)
+
+> Figures below are the original publication; where the table above differs, the re-run supersedes them.
 
 > **Research comparison, not a verdict.** Not a profitability, significance, effectiveness or tradeability claim. Fees are **not available** in the tape and are never assumed zero; every net figure is `net_pnl_excl_fees_usd`. Cohort B is a **hindsight set, not a tradeable selector** and is never pooled with Cohort A. No monthly best-pair selection is used, and the fixed-grid ablation is a single representative cell, not a headline.
 

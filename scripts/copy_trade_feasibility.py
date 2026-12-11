@@ -15,12 +15,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import math
-import os
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -29,10 +25,7 @@ import polars as pl
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
-from backend.data import versions
 from backend.data.copy_trade import model
-from backend.data.copy_trade.research import cache
-from backend.data.factors.preregistration import preregistration_hash
 from backend.data.versions import factor_data_version
 from backend.data.copy_trade.research import runner_common
 from backend.data.copy_trade.research import fmt as research_fmt

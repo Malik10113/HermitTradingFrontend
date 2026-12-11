@@ -71,11 +71,11 @@ above 1 is reported as measured, not clipped.
 
 | Input | Path | sha256 |
 |---|---|---|
-| Copy-trade panel (rebuilt at the post-batch-4 code) | `PINNED BEFORE RUN: <scratch path, filled by the master>` | `PINNED BEFORE RUN: <filled by the master>` |
-| Trader tape events | `var/factors/trader_tape_events.parquet` | `PINNED BEFORE RUN: <filled by the master>` |
-| Cohort membership | `var/factors/walkforward_consistency.json` | `PINNED BEFORE RUN: <filled by the master>` |
+| Copy-trade panel (rebuilt at the post-batch-4 code) | `var/rerun_1211b/research/copy_trade_panel.parquet` (rebuilt at code `aa476b2553f0366c3ef325609396fe4112f3f7e4`; byte-identical to the published panel) | `sha256:64dfe90d066f33e4ee3c2b2d9d40f1aa8c2187254b8a446e96c5e85a85f6beaf` (1,361,013 rows) |
+| Trader tape events | `var/factors/trader_tape_events.parquet` | `sha256:9840adda6d0788dbeb78b6fb09f906936418450466e3e0825e300262eebff6c1` (15,582,910 rows; 496,159,439 bytes) |
+| Cohort membership | `var/factors/walkforward_consistency.json` | `sha256:b47d4999a305eeeff931380123a3bad76a52eaea6107cee1b80f9fd892322e63` (JSON, 121,549 bytes) |
 | Predecessor (v1) registration, for the record | `docs/COPY_TRADE_CAPTURE_CURVE_PREREGISTRATION_2026-12-09.md` | `dd7837b885c3c4ad2f6f4407acd0aab6ca55ef65` (git blob) |
-| This registration | `docs/COPY_TRADE_CAPTURE_CURVE_PREREGISTRATION_V2_2026-12-11.md` | `PINNED BEFORE RUN: <filled by the master>` |
+| This registration | `docs/COPY_TRADE_CAPTURE_CURVE_PREREGISTRATION_V2_2026-12-11.md` | not available: self-referential (a file cannot hash its own pinned value); identified by the commit that contains it |
 
 The panel is rebuilt by `scripts/build_copy_trade_panel.py` into a scratch path that the master records in the
 table above before the run. The published `var/research/copy_trade_panel.parquet` is not written by this

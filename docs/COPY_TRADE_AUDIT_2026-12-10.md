@@ -143,11 +143,47 @@ The remaining A items are closed in code, each with a regression test. User deci
 filter (+ grid), sizing model, sizing SL/TP, stop policy v1/v2, exit policy, volatility trend, role
 capture, feasibility, price band, portfolio, risk sizer (both), entry attribution, performance.
 
-B3–B8 and C1–C10 remain open.
+B3–B8 and C1–C10 remained open after batch 2 (closed in batch 3 below).
 
 Measured impact: `docs/COPY_TRADE_AUDIT_RERUN_2026-12-10.md`. A7 moves stop policy v1/v2, exit
 policy and sizing SL/TP materially. A6 alone moves nothing in those reports. Feasibility and price
 band do not move.
+
+### Batch 3 (2026-12-11, `/parallel` run `1211-0324`)
+
+Every speedup and refactor commit is preceded by a pin test written on the old code; the pin passes
+unchanged after the change. Timings are on synthetic inputs (no real-data before/after timing).
+
+| Item | Commit | Resolution |
+|---|---|---|
+| B3 | `6cce8d5`, `ae783a7`, `117dc7e`, `32e98e3`, `84a33b7`, `d841532`, `4d8585e`, `a931922`, `df2eac5`, `74ac77d`, `6a37d2e`, `ce575e3`, `3ba6f85` | New `backend/data/copy_trade/research/{io,fmt,columns,runner_common,policy_common}.py`. Only byte-identical copies were merged (output bytes unchanged; pinned against the `09f799e` originals). Variants that differ (JSON formatting, `sha256:` prefix, `_fmt` sentinels/digits, `_pct` scaling) stay local. The audit's counts were off: `load_panel` has 7 copies (4 identical), `load_cohort_wallets` does not exist, and the four bootstraps are four distinct RNG streams (not merged; merging changes numbers). `best()` in `bands.py`/`selection.py` are different rules. |
+| B4 | same | 15 scripts (not 5) load siblings. The shared symbols now live in backend; loaders remain only for script-only symbols (`join_signal_trades`, `load_wallet_set`, `sizing_specs`, `_filter_signals`, exit-policy event loaders). |
+| B5 | `e0524ec`, `0a97b7d`, `ef5f8b1` | 30 test modules use `tests/data/_helpers.load_script` (registers in `sys.modules`). Near-copy fixtures are distinct and were left. |
+| B6 | `765f18e`, `4168590`, `1f356f1` | Unreachable fee re-score branch and test-only net-exposure helpers removed; unused clean-wallet parameter dropped. `event_hedging.normalize_events(epsilon=…)` is public and kept. |
+| B7 | `ba4ff54` | Portfolio test asserts outputs, not private call counts. |
+| B8 | `01a0f10`, `db863e4`, `2747742` | One portfolio tick walk; SL/TP profile fold goes through `model.profile_values`. |
+| C1 | `4a61737` | `aggregate_panel` 2.6–2.8×. |
+| C2 | `65be459` (pin only) | No gain ≥ 1.3× (1.16× at 3 M events); not changed. |
+| C3 | `b7d1757`, `d6aec78` | Replay 1.4×, conversion plan 1.9×, reconcile 1.4× (30 k rows). A 120-case base-vs-head differential of `reconcile` found no mismatch. |
+| C4 | `94813b1`, `2821a44` | `audit_summary` 11×, `attach_markouts` 1.7–2×. |
+| C5 | `cee0aef` | Panel build ~2×. |
+| C6 | `434acd0` (pin only) | Not changed: re-filtering is ~2.5 % of capture runtime; the bootstrap is ~95 %. |
+| C7 | `dc8aa47` | `trailing_score` 12–19×, bootstrap 1.6× with identical draws. |
+| C8 | `29af5ca` | Sigma cache per (token, second, price), 2.6–3×. |
+| C9 | `389ed2b` | `SellIndex` 1.5×; `apply_profile` and the SL/TP grid no gain ≥ 1.3× (not changed). |
+| C10 | `7975988`, `51478d1` | Entry-filter settled priors one pass (1.9×); volatility percentile 2.2×. The exit-policy second scan sits in backend loaders, outside that atom; not changed. |
+
+Accepted minor review findings from batch 2 that changed behaviour (user decisions):
+`8cd8b13` a settled trade with a null net no longer counts toward `min_selection_trades`;
+`f71d32b` NaN monthly averages are left out of the weighted summary; `0c1a577` the simulator
+refuses input without `window_end`/`resolved_ts` columns; `7e74811` `build_lots` refuses sells
+without a `token_id` column; `0cbd4c6` `cohort_a_mask` refuses non-integer timestamps;
+`5acc168`, `de71d40` the panel refuses an unmapped condition on rows that feed wallet state.
+
+**Re-run (2026-12-11).** Results docs carry a "Re-run 2026-12-11 (code 0cbd4c6)" section with
+sourced figures. Feasibility and price band do move, contrary to the line above. Entry-filter grid,
+risk sizer (both) and sizing model stop at their frozen-input guard (upstream trade rows changed);
+re-measuring them needs an amended registration.
 
 ## Recommended order
 

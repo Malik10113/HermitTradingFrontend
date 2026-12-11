@@ -27,6 +27,7 @@ an outcome and are not independent observations.
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -388,31 +389,53 @@ def _month_start_s(month: str) -> int:
     )
 
 
-def _settled_prior(rows: Sequence[Mapping[str, Any]], month: str) -> tuple[int, float]:
-    """Resolved trade count and net from months strictly before ``month``.
+def _settled_priors(
+    rows: Sequence[Mapping[str, Any]], months: Sequence[str]
+) -> list[tuple[int, float]]:
+    """Resolved trade count and net from months strictly before each of ``months``.
 
-    A row counts only when its ``exit_ts`` is strictly before the start of
-    ``month`` and its net is resolved.  A row with a missing ``exit_ts`` is not
+    ``months`` must be strictly ascending.  For each month ``m`` the result is
+    the same as scanning every row: a row counts only when its ``decision_month``
+    is strictly before ``m``, its ``exit_ts`` is strictly before the start of
+    ``m`` and its net is resolved.  A row with a missing ``exit_ts`` is not
     settled, and a settled row with a null net is not resolved: neither counts
     toward the selection minimum, so their count and net are never invented.
+
+    One pass over the rows: each row is bucketed at the first month it can
+    count toward, and the buckets are accumulated in month order.  The net of a
+    prior is ``math.fsum`` over the same multiset of nets, which is exact and
+    independent of row order, so the values are identical to a per-month scan.
     """
 
-    start = _month_start_s(month)
-    count = 0
-    nets: list[float] = []
+    starts = [_month_start_s(month) for month in months]
+    buckets: list[list[float]] = [[] for _ in months]
     for row in rows:
         decided = row.get("decision_month")
-        if decided is None or str(decided) >= month:
+        if decided is None:
+            continue
+        decided_key = str(decided)
+        # The first month index strictly after the decision month.
+        after_decided = bisect.bisect_right(months, decided_key)
+        if after_decided >= len(months):
             continue
         exit_ts = row.get(EXIT_TS_COLUMN)
-        if exit_ts is None or int(exit_ts) >= start:
+        if exit_ts is None:
             continue
+        # The first month index whose start is strictly after the exit instant.
+        after_exit = bisect.bisect_right(starts, int(exit_ts))
         net = _finite_number(row.get(VALUE_COLUMN))
         if net is None:
             continue
-        count += 1
-        nets.append(net)
-    return count, (math.fsum(nets) if nets else 0.0)
+        first = max(after_decided, after_exit)
+        if first < len(months):
+            buckets[first].append(net)
+
+    priors: list[tuple[int, float]] = []
+    nets: list[float] = []
+    for index in range(len(months)):
+        nets.extend(buckets[index])
+        priors.append((len(nets), (math.fsum(nets) if nets else 0.0)))
+    return priors
 
 
 def select_specs(
@@ -475,8 +498,8 @@ def select_specs(
                     f"expanding selection requires the {EXIT_TS_COLUMN!r} column "
                     "on every row; a row is missing it"
                 )
-        for entry in monthly:
-            prior_n, prior_net = _settled_prior(rows, entry["month"])
+        priors = _settled_priors(rows, [entry["month"] for entry in monthly])
+        for entry, (prior_n, prior_net) in zip(monthly, priors):
             if prior_n >= min_selection_trades and prior_net > 0.0:
                 is_selected = True
                 reason = None

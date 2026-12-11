@@ -142,6 +142,7 @@ TRADE_COLUMNS: tuple[str, ...] = (
     "entry_ts",
     "exit_ts",
     "exit_kind",
+    "remainder_kind",
     "signal_price",
     "signal_cost_usd",
     "holding_seconds",
@@ -172,6 +173,7 @@ TRADE_SCHEMA: dict[str, pl.DataType] = {
     "entry_ts": pl.Int64,
     "exit_ts": pl.Int64,
     "exit_kind": pl.String,
+    "remainder_kind": pl.String,
     "signal_price": pl.Float64,
     "signal_cost_usd": pl.Float64,
     "holding_seconds": pl.Int64,
@@ -510,6 +512,11 @@ def build_trade_row(
         "entry_ts": int(trade["entry_ts"]),
         "exit_ts": int(trade["exit_ts"]),
         "exit_kind": _exit_kind(trade["exit_kind"]),
+        "remainder_kind": (
+            None
+            if trade.get("remainder_kind") is None
+            else str(trade["remainder_kind"])
+        ),
         "signal_price": float(signal["signal_price"]),
         "signal_cost_usd": float(signal["signal_cost_usd"]),
         "holding_seconds": int(trade["holding_seconds"]),

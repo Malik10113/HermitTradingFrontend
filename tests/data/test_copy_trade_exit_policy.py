@@ -78,6 +78,7 @@ def _row(**overrides) -> dict:
         "entry_ts": 1_001,
         "exit_ts": 1_601,
         "exit_kind": "wallet_sell",
+        "remainder_kind": None,
         "signal_price": 0.40,
         "signal_cost_usd": 10_000.0,
         "holding_seconds": 600,
@@ -663,6 +664,44 @@ def test_trade_rows_sort_and_columns(script) -> None:
     ]
     frame = script.trade_rows_frame(ordered)
     assert frame.columns == list(script.TRADE_COLUMNS)
+
+
+def test_build_trade_row_carries_remainder_kind(script) -> None:
+    policy = _policy("reduce_50_full")
+    signal = {
+        "condition_id": CONDITION,
+        "signal_price": 0.40,
+        "signal_cost_usd": 10_000.0,
+    }
+
+    def row_for(trade: dict) -> dict:
+        return script.build_trade_row(
+            cohort_id="A",
+            delay_seconds=0,
+            policy=policy,
+            signal=signal,
+            trade=trade,
+            pnl_row=None,
+        )
+
+    assert row_for(_row(remainder_kind="settlement"))["remainder_kind"] == (
+        "settlement"
+    )
+    assert row_for(_row(remainder_kind="unresolved"))["remainder_kind"] == (
+        "unresolved"
+    )
+    assert row_for(_row(remainder_kind=None))["remainder_kind"] is None
+    trade_without_key = _row()
+    trade_without_key.pop("remainder_kind")
+    assert row_for(trade_without_key)["remainder_kind"] is None
+
+    frame = script.trade_rows_frame([row_for(_row(remainder_kind="unresolved"))])
+    assert frame.columns == list(script.TRADE_COLUMNS)
+    assert frame.columns.index("remainder_kind") == (
+        frame.columns.index("exit_kind") + 1
+    )
+    assert frame.schema["remainder_kind"] == pl.String
+    assert frame["remainder_kind"].to_list() == ["unresolved"]
 
 
 # ---------------------------------------------------------------------------

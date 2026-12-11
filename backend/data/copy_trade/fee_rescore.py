@@ -270,19 +270,22 @@ def _price_readiness(
     settled: float | None,
     wallet_leg_gross_usd: Any,
     settlement_fee_rate: float,
-) -> tuple[bool, bool, bool, bool, bool, bool]:
-    """Return ``(price_valid, entry_invalid, entry_unpriced, exit_invalid,
-    exit_unpriced, has_exit)`` from the stored inputs only.
+) -> tuple[bool, bool, bool, bool, bool]:
+    """Return ``(price_valid, entry_invalid, entry_unpriced, exit_unpriced,
+    has_exit)`` from the stored inputs only.
 
     The result depends on the row's prices and shares, never on the regime's
     rate, so the same rows are price-valid under every regime.  A zero-rate
     regime still marks an unpriceable row as not price-valid even though its
     fee is zero by definition.
+
+    An out-of-range exit price is never reported here: :func:`_derive_exit_price`
+    returns ``None`` for anything outside ``(0, 1]``, so a derived exit price
+    is either unpriced (``None``) or already a probability.
     """
 
     entry_invalid = price is not None and not (0.0 <= price <= 1.0)
     entry_unpriced = price is None or shares is None
-    exit_invalid = False
     exit_unpriced = False
     has_exit = False
     if exit_kind == "unresolved":
@@ -297,21 +300,13 @@ def _price_readiness(
             derived = _derive_exit_price(price, wallet_leg_gross_usd, sold)
             if derived is None:
                 exit_unpriced = True
-            elif not (0.0 <= derived <= 1.0):
-                exit_invalid = True
         if settlement_fee_rate > 0.0 and (settled is None or settled < 0.0):
             exit_unpriced = True
-    price_valid = (
-        not entry_invalid
-        and not entry_unpriced
-        and not exit_invalid
-        and not exit_unpriced
-    )
+    price_valid = not entry_invalid and not entry_unpriced and not exit_unpriced
     return (
         price_valid,
         entry_invalid,
         entry_unpriced,
-        exit_invalid,
         exit_unpriced,
         has_exit,
     )
@@ -424,7 +419,6 @@ def rescore_trades(
             price_valid,
             entry_invalid,
             entry_unpriced,
-            exit_invalid,
             exit_unpriced,
             has_exit,
         ) = _price_readiness(
@@ -436,6 +430,9 @@ def rescore_trades(
             wallet_leg_gross_usd=wallet_leg_values[index],
             settlement_fee_rate=settlement_fee_rate,
         )
+        # A derived exit price is in (0, 1] by construction, so the readiness
+        # check never flags it; an out-of-range exit fee is caught below.
+        exit_invalid = False
 
         regime_ids.append(resolved.id)
         rates.append(rate)
@@ -1281,6 +1278,21 @@ def aggregate_panel(rescored: pl.DataFrame) -> pl.DataFrame:
     the fill's absolute notional (``abs(cost_usd)``, falling back to
     ``abs(shares * exec_price)``).  A fill with no weight or a null markout is
     counted in the null column and never imputed.
+
+    Two fill populations are deliberately different:
+
+    * ``fee_bps_entry`` averages every fill that carries a fee; the fills with
+      no fee are counted in ``n_null_fee_bps_entry``.
+    * ``net_markout_bp_<h>`` averages only the *paired* fills, those that carry
+      both a markout and a fee, so the markout mean and the fee mean it is
+      computed from cover the same rows.  ``n_paired_net_markout_bp_<h>`` is
+      the number of fills in that paired set.  Because the sets can differ,
+      ``net_markout_bp_<h>`` is not in general ``markout_bp_<h> -
+      fee_bps_entry``.
+
+    ``net_markout_roundtrip_bp_<h>`` is the labelled upper bound
+    ``markout - 2 * fee`` averaged over the fills where it is defined.  A zero
+    weight total yields ``None`` rather than ``0``.
     """
 
     _require_columns(rescored, ("regime", "role", "cost_usd"), "rescored panel")

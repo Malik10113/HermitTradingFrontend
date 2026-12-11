@@ -37,6 +37,10 @@ from typing import Any, Final
 import numpy as np
 import polars as pl
 
+from backend.data.copy_trade.research.columns import (
+    require_columns as _require_columns,
+)
+
 #: Frozen horizon ladder, in seconds.  The preregistration also names a 0 s
 #: row; a markout at 0 s is undefined by its own definition (``m(t)`` is the
 #: first print *strictly after* the fill, so no print at or before ``t`` can
@@ -68,12 +72,6 @@ REQUIRED_FILL_COLUMNS: Final[tuple[str, ...]] = (
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
-
-
-def _require_columns(frame: pl.DataFrame, columns: Sequence[str]) -> None:
-    missing = [name for name in columns if name not in frame.columns]
-    if missing:
-        raise ValueError(f"missing columns: {', '.join(sorted(missing))}")
 
 
 def _prepare(frame: pl.DataFrame) -> pl.DataFrame:

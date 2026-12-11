@@ -29,7 +29,6 @@ import hashlib
 import importlib.util
 import io
 import json
-import os
 import sys
 from collections import Counter
 from collections.abc import Mapping
@@ -43,6 +42,8 @@ sys.path.insert(0, str(ROOT))
 
 from backend import config
 from backend.data.copy_trade import duplicate_audit, model
+from backend.data.copy_trade.research import io as research_io
+from backend.data.copy_trade.research import runner_common
 
 SCHEMA = duplicate_audit.SCHEMA
 DEFAULT_PANEL = ROOT / "var" / "research" / "copy_trade_panel.parquet"
@@ -133,18 +134,9 @@ def parse_args(
 
 
 def _load_feasibility() -> Any:
-    path = ROOT / "scripts" / "copy_trade_feasibility.py"
-    spec = importlib.util.spec_from_file_location("htf_copy_trade_feasibility_audit", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot import the feasibility runner at {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    for attribute in ("load_events",):
-        if not hasattr(module, attribute):
-            raise ImportError(
-                f"the feasibility runner at {path} has no {attribute!r}"
-            )
-    return module
+    """The feasibility runner's ``load_events`` lives in backend's runner_common."""
+
+    return runner_common
 
 
 def _load_panel_builder() -> Any:
@@ -549,24 +541,12 @@ def _frame_sha256(frame: pl.DataFrame) -> str:
     return "sha256:" + hashlib.sha256(buffer.getvalue()).hexdigest()
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    _atomic_write_text(
-        path, json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n"
-    )
+_atomic_write_text = research_io.atomic_write_text
+_atomic_write_json = research_io.atomic_write_json_indent
 
 
 def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    frame.write_parquet(temporary)
-    os.replace(temporary, path)
+    research_io.atomic_write_parquet(frame, path)
 
 
 # ---------------------------------------------------------------------------

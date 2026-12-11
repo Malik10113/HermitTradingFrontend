@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import platform
@@ -54,6 +53,7 @@ import polars as pl
 
 from backend.data.copy_trade import model, portfolio
 from backend.data.copy_trade.exits import scan_exit
+from backend.data.copy_trade.research import runner_common
 from backend.data.copy_trade.sltp import PricePathIndex
 from backend.data.copy_trade.sltp_contracts import ExitSpec
 
@@ -86,21 +86,6 @@ ENTRY_NOTIONAL_USD = 1_000.0
 PROFILE_STOP_FRACTION = 0.2
 
 _POLARS_ERROR = getattr(pl, "exceptions", pl).PolarsError
-
-
-def _load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-#: Reuse the feasibility runner's event loader unchanged.
-FEASIBILITY = _load_module(
-    "htf_profile_feasibility", ROOT / "scripts" / "copy_trade_feasibility.py"
-)
 
 
 @contextmanager
@@ -195,7 +180,7 @@ def run_profile(*, events_path: Path, sample: int = DEFAULT_SAMPLE) -> dict[str,
         # ``load_events`` prepares the frames itself (``prepare_events`` plus
         # ``add_token_ids``); the profiler must not prepare them a second time.
         buys, sells, n_conditions, _unusable_buys, _unusable_sells = (
-            FEASIBILITY.load_events(event_frame=events_path, wallets=wallets)
+            runner_common.load_events(event_frame=events_path, wallets=wallets)
         )
 
     with _stage(stages, "print_index"):

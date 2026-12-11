@@ -21,10 +21,8 @@ from __future__ import annotations
 
 import argparse
 import bisect
-import importlib.util
 import json
 import math
-import os
 import statistics
 import sys
 from pathlib import Path
@@ -37,10 +35,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backend import config
 from backend.data.copy_trade import model, sltp
 from backend.data.copy_trade.sltp_contracts import ExitSpec, SizingSpec
+from backend.data.copy_trade.research import fmt as research_fmt
+from backend.data.copy_trade.research import io as research_io
+from backend.data.copy_trade.research import runner_common
 from backend.data.copy_trade.wallet_behavior import (
     WalletBehavior,
     classify_wallet_behavior,
 )
+from backend.data.versions import factor_data_version
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_EVENT_FRAME = Path(config.TRADER_TAPE_EVENTS_PATH)
@@ -57,20 +59,6 @@ CANONICAL_EXIT_KINDS: tuple[str, ...] = ("settlement", "wallet_sell", "unresolve
 REFERENCE_DELAY_SECONDS = 30
 REFERENCE_LABEL = "30 s Conservative reference"
 
-
-def _load_sltp():
-    """Load the fixed-grid runner so its cohort loader is reused verbatim."""
-
-    path = ROOT / "scripts" / "copy_trade_sizing_sltp.py"
-    spec = importlib.util.spec_from_file_location("htf_wallet_behavior_sltp", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
-
-
-SLTP = _load_sltp()
-BASE = SLTP.BASE
 
 BASELINE_EXIT = ExitSpec(stop_bps=None, take_bps=None, fill_model="wallet_only")
 BASELINE_SIZING = SizingSpec(mode="fixed_stake")
@@ -408,10 +396,7 @@ def assemble_artifact(
 # ---------------------------------------------------------------------------
 
 
-def _pct(value: Any) -> str:
-    if value is None:
-        return "n/a"
-    return f"{100.0 * float(value):.2f}%"
+_pct = research_fmt.pct_feasibility
 
 
 def _money(value: Any) -> str:
@@ -533,18 +518,8 @@ def render_note(artifact: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    _atomic_write_text(
-        path,
-        json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n",
-    )
+_atomic_write_text = research_io.atomic_write_text
+_atomic_write_json = research_io.atomic_write_json_indent
 
 
 # ---------------------------------------------------------------------------
@@ -638,13 +613,14 @@ def _display_path(path: Path) -> str:
 
 
 def run(args: argparse.Namespace) -> int:
-    spec, _digest = BASE.load_preregistration(BASE_REGISTRATION)
-    versions = BASE.validate_versions(
+    spec, _digest = runner_common.load_preregistration(BASE_REGISTRATION)
+    versions = runner_common.validate_versions(
         spec=spec,
         event_frame=args.event_frame,
         membership_path=args.membership,
         panel_path=args.panel,
         tape_path=Path(config.FOOTBALL_TAPE),
+        current_factor=factor_data_version(),
     )
     for key in (
         "event_frame_path",
@@ -653,7 +629,7 @@ def run(args: argparse.Namespace) -> int:
         "settlement_path",
     ):
         versions[key] = _display_path(Path(versions[key]))
-    cohorts, data_counts = SLTP.load_cohorts(
+    cohorts, data_counts = runner_common.load_cohorts(
         event_frame=args.event_frame,
         membership_path=args.membership,
     )

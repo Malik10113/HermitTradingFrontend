@@ -25,7 +25,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import random
 import sys
 from pathlib import Path
@@ -41,6 +40,7 @@ from backend.data.copy_trade.event_hedging import (
     roll_up,
 )
 from backend.data.copy_trade.model import COHORT_B_WALLETS
+from backend.data.copy_trade.research import io as research_io
 from backend.data.factors.preregistration import preregistration_hash
 from backend.data.versions import cached_version
 
@@ -811,11 +811,7 @@ def _missing_counts(
 # ---------------------------------------------------------------------------
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
+_atomic_write_text = research_io.atomic_write_text
 
 
 def _clean(value: Any) -> Any:
@@ -853,10 +849,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    frame.write_parquet(temporary)
-    os.replace(temporary, path)
+    research_io.atomic_write_parquet(frame, path)
 
 
 def _display_path(path: Path) -> str:

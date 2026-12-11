@@ -213,8 +213,11 @@ def _load_module(name: str, path: Path):
     return module
 
 
-# ``SLTP._Cohort`` is kept only as the attribute the existing tests address.
-SLTP = SimpleNamespace(_Cohort=runner_common.Cohort)
+# ``SLTP`` is kept only as the attribute the existing tests and the stop-policy
+# runners (``EXIT.SLTP.load_cohorts``) address.
+SLTP = SimpleNamespace(
+    _Cohort=runner_common.Cohort, load_cohorts=runner_common.load_cohorts
+)
 ENTRY = _load_module(
     "htf_exit_policy_entry", ROOT / "scripts" / "copy_trade_entry_attribution.py"
 )

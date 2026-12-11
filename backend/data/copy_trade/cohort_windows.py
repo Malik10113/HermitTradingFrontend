@@ -73,7 +73,20 @@ def cohort_a_mask(
     wallet_column: str = "wallet",
     timestamp_column: str = "timestamp",
 ) -> pl.Series:
-    """Boolean mask over ``frame`` rows: Cohort A under the decision windows."""
+    """Boolean mask over ``frame`` rows: Cohort A under the decision windows.
+
+    The timestamp column must hold integer UTC epoch seconds (an all-null
+    column is allowed and tags nothing).  Any other dtype, such as Datetime,
+    float or string, raises ``ValueError``: a cast would misread it silently.
+    """
+
+    if timestamp_column not in frame.columns:
+        raise ValueError(f"cohort frame has no '{timestamp_column}' column")
+    timestamp_dtype = frame.schema[timestamp_column]
+    if not (timestamp_dtype.is_integer() or timestamp_dtype == pl.Null):
+        raise ValueError(
+            f"'{timestamp_column}' must be integer epoch seconds, got {timestamp_dtype}"
+        )
 
     windows = model.decision_windows(sorted(memberships))
     pairs = [

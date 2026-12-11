@@ -141,3 +141,42 @@ def test_loader_rejects_missing_or_empty_primary(tmp_path: Path, document):
 
     with pytest.raises(ValueError):
         cohort_windows.load_cohort_a_memberships(path)
+
+
+@pytest.mark.parametrize(
+    "timestamps, dtype",
+    [
+        ([datetime(2025, 5, 15, tzinfo=timezone.utc)], pl.Datetime("us", "UTC")),
+        ([1747267200.0], pl.Float64),
+        (["2025-05-15T00:00:00Z"], pl.String),
+    ],
+)
+def test_non_integer_timestamp_dtype_is_refused(timestamps, dtype):
+    # A Datetime/float/string column must not be cast to Int64 and misread.
+    memberships = _memberships({"2025-05": [WALLET]})
+    panel = pl.DataFrame(
+        {"wallet": [WALLET], "timestamp": timestamps},
+        schema={"wallet": pl.String, "timestamp": dtype},
+    )
+
+    with pytest.raises(ValueError, match="integer epoch seconds"):
+        cohort_windows.cohort_a_mask(panel, memberships)
+
+
+def test_integer_epoch_timestamp_of_any_integer_width_is_accepted():
+    memberships = _memberships({"2025-05": [WALLET]})
+    panel = pl.DataFrame(
+        {"wallet": [WALLET, WALLET], "timestamp": [_epoch(2025, 5, 15), _epoch(2025, 8, 15)]},
+        schema={"wallet": pl.String, "timestamp": pl.Int32},
+    )
+
+    # The 2025-05 list tags the gap-override window (2025-08), not May itself,
+    # as test_wallet_listed_only_for_2025_05_... pins.
+    assert cohort_windows.cohort_a_mask(panel, memberships).to_list() == [False, True]
+
+
+def test_all_null_timestamp_column_tags_nothing_and_is_not_refused():
+    memberships = _memberships({"2025-05": [WALLET]})
+    panel = pl.DataFrame({"wallet": [WALLET], "timestamp": [None]})
+
+    assert cohort_windows.cohort_a_mask(panel, memberships).to_list() == [False]

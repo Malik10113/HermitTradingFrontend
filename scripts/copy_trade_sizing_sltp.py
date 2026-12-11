@@ -50,6 +50,9 @@ from backend.data.copy_trade.sltp_contracts import (
     registration_hash,
 )
 from backend.data.copy_trade import selection as pair_selection
+from backend.data.copy_trade.research import runner_common
+from backend.data.copy_trade.research import fmt as research_fmt
+from backend.data.copy_trade.research import io as research_io
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REGISTRATION = (
@@ -66,7 +69,9 @@ BASE_REGISTRATION = ROOT / "docs" / "copy_trade_feasibility_preregistration_v2_2
 ARTIFACT_SCHEMA = "copy_trade_sizing_sltp_v1"
 DELAYS = model.BAND_DELAYS
 FULL_SAMPLE_LABEL = "in_sample_upper_bound_only"
-COHORT_B_LABEL = "hindsight set, not a tradeable selector"
+COHORT_B_LABEL = runner_common.COHORT_B_LABEL
+_Cohort = runner_common.Cohort
+load_cohorts = runner_common.load_cohorts
 WORKERS = max(1, min(4, os.cpu_count() or 1))
 
 
@@ -157,101 +162,6 @@ def exit_configs() -> list[ExitSpec]:
 # ---------------------------------------------------------------------------
 
 
-class _Cohort:
-    """Everything one cohort's configs share; forked into the workers."""
-
-    def __init__(
-        self,
-        *,
-        cohort_id: str,
-        label: str,
-        hindsight: bool,
-        signals: pl.DataFrame,
-        buys: pl.DataFrame,
-        sells: pl.DataFrame,
-        wallets: Sequence[str],
-    ):
-        self.cohort_id = cohort_id
-        self.label = label
-        self.hindsight = hindsight
-        self.signals = signals
-        self.wallets = list(wallets)
-        self.signal_frame = sltp.build_signal_frame(signals)
-        self.prints = model.PrintIndex(buys)
-        self.paths = sltp.PricePathIndex(self.prints)
-        self.sells = model.SellIndex(sells)
-
-    def by_month(self) -> dict[str, int]:
-        if self.signals.height == 0:
-            return {}
-        counts = (
-            self.signals.group_by("decision_month")
-            .len(name="signals")
-            .sort("decision_month")
-        )
-        return {
-            str(row["decision_month"]): int(row["signals"])
-            for row in counts.iter_rows(named=True)
-        }
-
-
-def load_cohorts(
-    *,
-    event_frame: Path,
-    membership_path: Path,
-) -> tuple[dict[str, _Cohort], dict[str, Any]]:
-    membership = json.loads(membership_path.read_text(encoding="utf-8"))
-    memberships = membership["memberships"]["consistency_primary"]
-    windows = model.decision_windows(memberships)
-    wallets = sorted(
-        {wallet for group in memberships.values() for wallet in group}
-        | set(model.COHORT_B_WALLETS)
-    )
-    buys, sells, _conditions, _unusable_buys, _unusable_sells = BASE.load_events(
-        event_frame=event_frame, wallets=wallets
-    )
-    cohort_a = model.build_cohort_a_signals(
-        buys, memberships=memberships, windows=windows
-    )
-    cohort_b = model.build_cohort_b_signals(buys)
-    cohort_a_wallets = sorted(
-        {wallet for group in memberships.values() for wallet in group}
-    )
-    cohort_b_wallets = list(model.COHORT_B_WALLETS)
-
-    cohorts: dict[str, _Cohort] = {}
-    for cohort_id, signals, cohort_wallets, label, hindsight in (
-        (
-            "A",
-            cohort_a,
-            cohort_a_wallets,
-            "Experiment C consistency cohort (point-in-time)",
-            False,
-        ),
-        ("B", cohort_b, cohort_b_wallets, COHORT_B_LABEL, True),
-    ):
-        token_ids = sorted(set(int(value) for value in signals["token_id"].to_list()))
-        buys_subset = buys.filter(pl.col("token_id").is_in(token_ids))
-        sells_subset = sells.filter(
-            pl.col("wallet").is_in(cohort_wallets)
-            & pl.col("token_id").is_in(token_ids)
-        )
-        cohorts[cohort_id] = _Cohort(
-            cohort_id=cohort_id,
-            label=label,
-            hindsight=hindsight,
-            signals=signals,
-            buys=buys_subset,
-            sells=sells_subset,
-            wallets=cohort_wallets,
-        )
-    return cohorts, {
-        "event_rows_used": int(buys.height + sells.height),
-        "buy_prints": int(buys.height),
-        "copied_wallet_sells": int(sells.height),
-        "cohort_a_tokens": len(cohorts["A"].paths.token_ids()),
-        "cohort_b_tokens": len(cohorts["B"].paths.token_ids()),
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -1204,16 +1114,10 @@ def _find_selection(
     return None
 
 
-def _money(value: Any) -> str:
-    if value is None:
-        return "n/a"
-    return f"{float(value):,.2f}"
+_money = research_fmt.usd_or_na
 
 
-def _pct(value: Any) -> str:
-    if value is None:
-        return "n/a"
-    return f"{100.0 * float(value):.2f}%"
+_pct = research_fmt.pct_feasibility
 
 
 # ---------------------------------------------------------------------------
@@ -1221,18 +1125,8 @@ def _pct(value: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    _atomic_write_text(
-        path,
-        json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n",
-    )
+_atomic_write_text = research_io.atomic_write_text
+_atomic_write_json = research_io.atomic_write_json_indent
 
 
 def build_parser() -> argparse.ArgumentParser:

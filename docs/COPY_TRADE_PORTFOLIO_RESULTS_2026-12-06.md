@@ -2,7 +2,9 @@
 
 ## Re-run 2026-12-11 (code 0cbd4c6)
 
-Method: the same runner (`scripts/copy_trade_portfolio.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifact (untracked): `var/rerun_1211/portfolio/copy_trade_portfolio.json`, SHA-256 `57a907bf92bcf306…`. The values below are read from that artifact's `cells[*].summary` (the F3 comparison did not locate them by key). Covered: trades, final equity, total return, maximum drawdown, peak and time-weighted utilisation, and peak concurrent positions.
+Method: the same runner (`scripts/copy_trade_portfolio.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifact (untracked): `var/rerun_1211/portfolio/copy_trade_portfolio.json`, SHA-256 `57a907bf92bcf306…`. The values below are read from that artifact's `cells[*].summary`. Covered: trades, final equity, total return, maximum drawdown, peak and time-weighted utilisation, and peak concurrent positions.
+
+Audit context: docs/COPY_TRADE_AUDIT_2026-12-10.md (fix status, batch 2).
 
 | Figure | Published | Re-run 2026-12-11 |
 |---|---:|---:|

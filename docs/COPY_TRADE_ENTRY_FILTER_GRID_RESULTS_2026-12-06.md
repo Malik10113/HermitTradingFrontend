@@ -1,6 +1,6 @@
 # Copy-trade entry-filter grid-wide multiplicity and holdout results (2026-12-06)
 
-> **Not re-measured (2026-12-11).** The re-run on code 0cbd4c6 stopped at the runner's frozen-input guard: the upstream entry-filter output changed after the audit fixes (Stage 3 artifact SHA-256 `62cd2159…` vs pinned `6080bf48…`; F3-compare §11). The figures below predate the audit fixes and may move. Re-measuring needs an amended registration with the new input hash (owner decision).
+> **Re-measured 2026-12-12 under the amended v2 registration:** see [Re-measured 2026-12-12 (v2 registration)](#re-measured-2026-12-12-v2-registration) at the end of this document. The body below is the 2026-12-06 record and is kept unchanged.
 
 Follow-up to the Stage 3 entry-filter study. Historical simulation output only:
 this document reports what the registered correction and replication measured,
@@ -134,3 +134,151 @@ The runner pins the registration, the Stage 3 artifact bytes, the trade-row
 file and the factor data version; it fails closed on any mismatch. The note is
 rendered from the artifact only; `--note-only` rejects a foreign registration
 digest or an incomplete artifact.
+
+## Re-measured 2026-12-12 (v2 registration)
+
+> Historical simulation output only. This section records what the amended
+> registered correction and replication measured on the post-fix inputs. It
+> makes no claim of gain and is not a recommendation. No order was placed, no
+> venue credential was used and no fund moved.
+
+### Why and what changed
+
+The 2026-12-11 re-run stopped at the frozen-input guard because the Stage 3
+artifact had changed after the audit fixes. The amended registration
+`docs/copy_trade_entry_filter_grid_preregistration_v2_2026-12-11.json` re-pins
+the inputs and supersedes the 2026-12-06 registration. Hypotheses, correction
+method and survivor rule are unchanged. On 2026-12-12 the owner fixed the
+expected Stage 3 survivor set to the output of the unchanged rule (expanding,
+`p_adj` < 0.05) on the rebuilt artifact: 16 cells, where the 2026-12-06 text
+named 2 (`survivor_rule.expected`, `amendment_note.expected_count`).
+
+### Inputs (checked before any number)
+
+| Input | Value | Key |
+| --- | --- | --- |
+| Registration (v2), file | SHA-256 `24be1370d13a4557c27ff1333b6714ae16951fe5d63971f3555ce302685a21d0` | file `sha256sum` |
+| Registration, canonical identity | `sha256:a85a754007a56726b8181182387d28eccc211a2b42e4e1369945c022688ed52a` | `registration_sha256` |
+| Stage 3 artifact | `sha256:880399a63c73790eb5ca2ca2ce1a040b6b3fb71c0509a159323fd110871498f0` | `inputs.stage3_artifact_sha256` |
+| Stage 1 trade rows | `sha256:6cfa4f8f9e2ae956924fb7dab83190e3d3d058506ba280848872bcd024ec5e19`, 87,404 rows | `inputs.trades_sha256`, `inputs.trades_rows` |
+| Factor data version | `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2` | `inputs.factor_data_version` |
+| Code version | `b0708df2069296ac90ed4f50f0986ced5046a77e` | `generated_from.code_version` |
+| Grid artifact | `var/rerun_1211b/entry_filter_grid/copy_trade_entry_filter_grid.json`, SHA-256 `1328386278c1976a514fa2cf5698fcfc7eaf52cbaf8812d50588ec80f738daed` | file `sha256sum` |
+| Grid note | `var/rerun_1211b/entry_filter_grid/copy_trade_entry_filter_grid_note.md`, SHA-256 `459b8ed593fc08575737ab936b0920fb0b73abc109580185591a78d7a6b6646b` | file `sha256sum` |
+
+The artifact's `inputs.stage3_artifact` and `inputs.trades` record the strings
+`var/factors/copy_trade_entry_filters.json` and
+`var/factors/copy_trade_entry_attribution_trades.parquet`. These are the
+runner's default path constants, not the files read. The files read were
+`var/rerun_1211b/entry_filters/copy_trade_entry_filters.json` and
+`var/rerun_1211b/entry_attribution/copy_trade_entry_attribution_trades.parquet`.
+Their SHA-256 values equal the recorded `inputs.*_sha256` values above, so the
+pins match the bytes read.
+
+### Grid-wide correction
+
+| Family | Method | Listed | Evaluable (null) | Rejections | Key |
+| --- | --- | --- | --- | --- | --- |
+| All spec tests (primary) | Holm, alpha 0.05 | 231 | 147 (84) | 3 | `grid.primary.n_reject`, `grid.primary.family_size` |
+| Cell minima (secondary) | Holm, alpha 0.05 | 42 | 28 (14) | 12 | `grid.secondary_cell_minima.n_reject`, `.family_size` |
+| All spec tests (descriptive) | Benjamini–Hochberg, q 0.05 | 231 | 147 (84) | 15 | `grid.descriptive_fdr.n_reject`, `.family_size` |
+
+The 231 listed tests cover 42 cells. Of the 84 tests with no p-value, 7 are
+cohort A and 77 are cohort B (`grid.primary.tests[*].p_raw` null). Nulls are
+excluded from every family, never counted as non-rejections or as zero
+p-values.
+
+Against the 2026-12-06 record (body above, line 42 and line 44):
+
+| Figure | 2026-12-06 | Re-measured 2026-12-12 | Key |
+| --- | --- | --- | --- |
+| Holm primary rejections | 0 of 154 | 3 of 147 | `grid.primary.n_reject` |
+| Holm cell-minima rejections | 0 of 28 | 12 of 28 | `grid.secondary_cell_minima.n_reject` |
+| BH rejections | 0 of 154 | 15 of 147 | `grid.descriptive_fdr.n_reject` |
+| Stage 3 survivor cells | 2 | 16 | `grid.stage3_survivors` (length) |
+
+Survivors remaining after each correction: primary Holm 3
+(`grid.survivors_after_primary`), BH 13 (`grid.survivors_after_fdr`), cell
+minima 10 (`grid.survivors_after_secondary`).
+
+The three Holm rejections are all cohort A, 10 s, `price_band`, expanding:
+
+| Band | Raw p | Within-cell p (`p_adj`) | Grid Holm p | Grid BH q | Key |
+| --- | --- | --- | --- | --- | --- |
+| `p000_010` | 0.0001996595 | 0.0011979569 | 0.0293499465 | 0.0123512445 | `grid.survivors_after_primary[0]` |
+| `p075_090` | 0.0003012269 | 0.0012049078 | 0.0436779005 | 0.0123512445 | `grid.survivors_after_primary[1]` |
+| `p090_100` | 0.0002214865 | 0.0011979569 | 0.0323370290 | 0.0123512445 | `grid.survivors_after_primary[2]` |
+
+### Stage 3 survivor set (16 cells, `grid.stage3_survivors`)
+
+All use the expanding mode. Holm and BH columns are the grid-wide flags.
+
+| Cohort | Delay (s) | Family | Band | Raw p | Within-cell p | Grid Holm p | Holm reject | BH reject |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 0 | price_band | `p010_025` | 0.0005881545 | 0.0035289269 | 0.083517939 | no | yes |
+| A | 0 | wallet_roi | `roi_gt_050` | 0.0023380307 | 0.0093521228 | 0.3132961138 | no | yes |
+| A | 1 | price_band | `p010_025` | 0.0005881545 | 0.0035289269 | 0.083517939 | no | yes |
+| A | 1 | wallet_roi | `roi_gt_050` | 0.0023380307 | 0.0093521228 | 0.3132961138 | no | yes |
+| A | 5 | price_band | `p000_010` | 0.0012077245 | 0.0065899714 | 0.1654582565 | no | yes |
+| A | 5 | price_band | `p090_100` | 0.0010983286 | 0.0065899714 | 0.1515693468 | no | yes |
+| A | 5 | wallet_roi | `roi_020_050` | 0.0129327085 | 0.0387981255 | 1.0 | no | no |
+| A | 5 | wallet_roi | `roi_gt_050` | 0.0066800776 | 0.0267203104 | 0.8750901656 | no | no |
+| A | 10 | price_band | `p000_010` | 0.0001996595 | 0.0011979569 | 0.0293499465 | yes | yes |
+| A | 10 | price_band | `p075_090` | 0.0003012269 | 0.0012049078 | 0.0436779005 | yes | yes |
+| A | 10 | price_band | `p090_100` | 0.0002214865 | 0.0011979569 | 0.032337029 | yes | yes |
+| A | 10 | wallet_roi | `roi_020_050` | 0.0069717677 | 0.020915303 | 0.906329801 | no | no |
+| A | 10 | wallet_roi | `roi_gt_050` | 0.0003558974 | 0.0014235894 | 0.0512492256 | no | yes |
+| A | 15 | price_band | `p010_025` | 0.0004321166 | 0.0025926998 | 0.0617926738 | no | yes |
+| A | 20 | price_band | `p010_025` | 0.0006791768 | 0.0040750605 | 0.095084752 | no | yes |
+| A | 30 | price_band | `p010_025` | 0.0016782267 | 0.0100693600 | 0.2265606045 | no | yes |
+
+The 16 cells match the `survivor_rule.expected` list in the v2 registration
+one for one. Delays 0 s and 1 s carry identical p-values for the same band;
+this is recorded as observed and was not investigated.
+
+### Holdout replication (cohort A, 10 s, `price_band`, expanding)
+
+The split is by `condition_id` (`sha256(condition_id)[0:2]`; first byte below
+128 is selection). Selection: 45,026 trade rows, 2,009 conditions. Holdout:
+42,378 trade rows, 2,003 conditions (`replication.split`). Only the two bands
+named in `replication.cells[0].labels` were replicated.
+
+| Band | Full-sample paired mean, USD/month (months) | Full-sample raw p | Selection mean (months) | Holdout mean (months) | Holdout raw p | Holdout within-cell p | Outcome |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `p000_010` | 1,299.35 (5) | 0.0001996595 | 1,456.74 (3) | 208.31 (6) | 0.6907118799 | 1.0 | `sign_only` |
+| `p090_100` | 1,152.91 (11) | 0.0002214865 | 818.76 (7) | 207.98 (11) | 0.4795487968 | 1.0 | `sign_only` |
+
+Keys: `replication.cells[0].outcomes[i].full_sample.paired.mean` (`.n`,
+`.p_raw`); selection `replication.cells[0].halves.selection.specs[i].paired.mean`
+(`.n`); holdout `replication.cells[0].outcomes[i].holdout.paired.mean` (`.n`,
+`.p_raw`, `.p_adj`); outcome `replication.cells[0].outcomes[i].outcome`.
+
+Absolute evaluated means, USD per trade, are small and mixed in sign. Full
+sample: −0.448188 (`p000_010`) and +0.099933 (`p090_100`), at
+`outcomes[i].full_sample.evaluated.mean_pnl_usd`. Holdout: −0.625967 and
++0.33655, at `outcomes[i].holdout.evaluated.mean_pnl_usd`. A paired difference
+is not an absolute return.
+
+Both bands keep a positive paired mean in the holdout half, but neither reaches
+significance there, and the registered rule classes both as `sign_only`, not
+`replicated`.
+
+### Multiple-testing caveat
+
+147 tests are evaluable out of 231 listed, across 42 cells. Holm is the
+registered primary correction and rejects 3 of them, all at 10 s. BH rejects
+15 but is descriptive only. The 16-cell survivor set was enlarged on
+2026-12-12 from data, under an unchanged rule; it is a post-selection set, not
+a new prospective test. Only 2 of the 16 cells have any holdout check
+(`p000_010` and `p090_100`, both `sign_only`); 14 have none. The earlier
+limitations still apply: post-selection holdout, cohort membership leakage,
+relative (paired) test, and no fee data (`fees` = `null_not_available`).
+
+These are statements about this historical matrix. They do not say any band
+works, is profitable or should be traded.
+
+### Reproduce
+
+```bash
+uv run python scripts/copy_trade_entry_filter_grid.py --registration docs/copy_trade_entry_filter_grid_preregistration_v2_2026-12-11.json --stage3-artifact var/rerun_1211b/entry_filters/copy_trade_entry_filters.json --trades var/rerun_1211b/entry_attribution/copy_trade_entry_attribution_trades.parquet --output var/rerun_1211b/entry_filter_grid/copy_trade_entry_filter_grid.json --note var/rerun_1211b/entry_filter_grid/copy_trade_entry_filter_grid_note.md
+```

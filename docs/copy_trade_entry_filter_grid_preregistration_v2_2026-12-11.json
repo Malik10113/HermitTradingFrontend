@@ -46,6 +46,62 @@
     "expected": [
       {
         "cohort": "A",
+        "delay_s": 0,
+        "family": "price_band",
+        "mode": "expanding",
+        "label": "p010_025"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 0,
+        "family": "wallet_roi",
+        "mode": "expanding",
+        "label": "roi_gt_050"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 1,
+        "family": "price_band",
+        "mode": "expanding",
+        "label": "p010_025"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 1,
+        "family": "wallet_roi",
+        "mode": "expanding",
+        "label": "roi_gt_050"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 5,
+        "family": "price_band",
+        "mode": "expanding",
+        "label": "p000_010"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 5,
+        "family": "price_band",
+        "mode": "expanding",
+        "label": "p090_100"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 5,
+        "family": "wallet_roi",
+        "mode": "expanding",
+        "label": "roi_020_050"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 5,
+        "family": "wallet_roi",
+        "mode": "expanding",
+        "label": "roi_gt_050"
+      },
+      {
+        "cohort": "A",
         "delay_s": 10,
         "family": "price_band",
         "mode": "expanding",
@@ -56,7 +112,49 @@
         "delay_s": 10,
         "family": "price_band",
         "mode": "expanding",
+        "label": "p075_090"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 10,
+        "family": "price_band",
+        "mode": "expanding",
         "label": "p090_100"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 10,
+        "family": "wallet_roi",
+        "mode": "expanding",
+        "label": "roi_020_050"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 10,
+        "family": "wallet_roi",
+        "mode": "expanding",
+        "label": "roi_gt_050"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 15,
+        "family": "price_band",
+        "mode": "expanding",
+        "label": "p010_025"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 20,
+        "family": "price_band",
+        "mode": "expanding",
+        "label": "p010_025"
+      },
+      {
+        "cohort": "A",
+        "delay_s": 30,
+        "family": "price_band",
+        "mode": "expanding",
+        "label": "p010_025"
       }
     ]
   },
@@ -112,5 +210,30 @@
     "id": "copy-trade-entry-filter-grid-2026-12-06",
     "hash": "sha256:0256dce270030db9512864cd5a2cd9823305c8a9dce1d42be5ab9f307fc18768",
     "reason": "Stage 3 entry-filter matrix re-derived from the audit batch-3 stage-1 trades (85,057 -> 87,404 rows). The stage-3 artifact sha256 and the stage-1 trades sha256/rows are re-pinned to the rerun_1211b outputs; the stage-3 registration hash and factor data version are unchanged; every hypothesis, correction and survivor rule is unchanged."
+  },
+  "amendment_note": {
+    "date": "2026-12-12",
+    "decided_by": "owner",
+    "kind": "data_driven_survivor_set",
+    "summary": "The expected survivor set is the output of the unchanged Stage 3 survivor rule (expanding, p_adj < 0.05) on the rebuilt Stage 3 artifact. It is not a new hypothesis. The set was fixed before any v2 grid run. No hypothesis, parameter, correction or verdict rule changed.",
+    "stage3_artifact_sha256": "sha256:880399a63c73790eb5ca2ca2ce1a040b6b3fb71c0509a159323fd110871498f0",
+    "p075_090": {
+      "cohort": "A",
+      "delay_s": 10,
+      "family": "price_band",
+      "mode": "expanding",
+      "label": "p075_090",
+      "status": "newly_surviving",
+      "artifact_key_path": "cells[6].specs[4].p_adj",
+      "p_adj": 0.0012049078,
+      "p_raw_key_path": "cells[6].specs[4].p_raw",
+      "p_raw": 0.0003012269
+    },
+    "other_survivors_added": {
+      "count": 13,
+      "note": "Cells the v1 expected list did not name. Each is a survivor of the same unchanged rule on the rebuilt artifact. They are pinned to satisfy the guard, and they are not replicated: the replication cells (replication.cells) are unchanged."
+    },
+    "replication_cells": "unchanged: A, 10 s, price_band, p000_010 and p090_100",
+    "expected_count": 16
   }
 }

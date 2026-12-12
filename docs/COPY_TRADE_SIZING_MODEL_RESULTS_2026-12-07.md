@@ -1,6 +1,6 @@
 # Expanding-window ridge sizing model — results (2026-12-07)
 
-> **Not re-measured (2026-12-11).** The re-run on code 0cbd4c6 stopped at the runner's frozen-input guard: the upstream entry-filter trade rows changed after the audit fixes (SHA-256 `6cfa4f8f…` vs pinned `d6802c45…`, 87,404 vs 85,057 published rows; F3-compare §9, §14). The figures below predate the audit fixes and may move; the "negative OOS R²" statement remains unverified. Re-measuring needs an amended registration with the new input hash (owner decision).
+> **Re-measured 2026-12-12 under the v2 registration:** see [Re-measured 2026-12-12 (v2 registration)](#re-measured-2026-12-12-v2-registration) at the end of this document. The body below is the 2026-12-07 record and is kept unchanged.
 
 > Historical simulation output. **Not evidence of profitability** and not a
 > trading recommendation. No order was placed, no venue credential was used and
@@ -121,3 +121,106 @@ scripts/test_domains.sh --group sizing-model
 The runner pins the registration hash, the Stage 1 trade-row file, the
 membership data version and the factor data version, and fails closed on a
 mismatch. The note is rendered from the artifact only.
+
+## Re-measured 2026-12-12 (v2 registration)
+
+> Historical simulation output. **Not evidence of profitability** and not a
+> trading recommendation. No order was placed, no venue credential was used and
+> no fund moved. Fees are not available (`fees` = `null_not_available`) and
+> every figure is before fees.
+
+Registration: `docs/copy_trade_sizing_model_preregistration_v2_2026-12-11.json`,
+file SHA-256 `sha256:364be6de…` (artifact `registration_sha256`
+`sha256:e8a0dc16…`). Amended on 2026-12-11 under the owner's decision to
+re-measure on the post-fix inputs. Run at code `b0708df`
+(`generated_from.code_version`).
+
+Inputs, from the artifact `inputs` block:
+
+- Stage-1 trades `inputs.trades_sha256` `sha256:6cfa4f8f…` (checked against
+  the v2 pin before the run; 87,404 rows, per the RUN-B log)
+- Event frame `inputs.event_frame_sha256` `sha256:9840adda…`
+- Membership `inputs.membership_sha256` `sha256:b47d4999…`
+- Factor data version `inputs.factor_data_version` `sha256:73c737dd…`
+
+Artifact: `var/rerun_1211b/sizing_model/copy_trade_sizing_model.json`, SHA-256
+`0731c112…`; note SHA-256 `dfb5ece4…`. Command:
+
+```bash
+uv run python scripts/copy_trade_sizing_model.py \
+  --registration docs/copy_trade_sizing_model_preregistration_v2_2026-12-11.json \
+  --trades var/rerun_1211b/entry_attribution/copy_trade_entry_attribution_trades.parquet \
+  --event-frame var/factors/trader_tape_events.parquet \
+  --membership var/factors/walkforward_consistency.json \
+  --output var/rerun_1211b/sizing_model/copy_trade_sizing_model.json \
+  --note var/rerun_1211b/sizing_model/copy_trade_sizing_model_note.md
+```
+
+### Model diagnostics (v2)
+
+Out-of-sample months (`delays[*].oos_months`): 2026-02, 2026-03, 2026-04,
+2026-05 and 2026-08. That is five months; the 2026-12-07 run replayed six and
+included 2026-01. The artifact does not record why 2026-01 is not replayed.
+
+| Delay | Out-of-sample R² | MAE (per USD) | Test rows | Signals | 2026-12-07 R² / MAE |
+|---:|---:|---:|---:|---:|---:|
+| 10 s | `delays[0].model.oos_r2` **−0.008393** | `oos_mae` 0.836627 | `n_test` 3,175 | `delays[0].signals` 3,801 | −0.0090 / 0.788309 |
+| 30 s | `delays[1].model.oos_r2` **−0.010473** | `oos_mae` 0.836593 | `n_test` 3,171 | `delays[1].signals` 3,794 | −0.0115 / 0.793903 |
+
+R² stays negative at both delays, so the headline in the 2026-12-07 section
+still holds on this run: the model does not beat the training mean out of
+sample.
+
+### Trading result (v2)
+
+Keys: `delays[d].arms[arm].summary.{n, net_pnl_excl_fees_usd, roi,
+max_drawdown_usd, turnover}`, where `arm` is the arm id. `roi` is the summed
+net over summed entry cost (`backend/data/copy_trade/stop_policy.py:334`), not
+a share of the 100,000 USD bankroll. The 2026-12-07 `Return` column is net over
+the 100,000 USD base, so the `roi` values below are not comparable to it.
+
+#### 10 s
+
+| Arm | n | Net USD | Net USD 2026-12-07 | `roi` (raw) | Max DD USD | Turnover |
+|---|---:|---:|---:|---:|---:|---:|
+| `fixed_stake_1000` | 3,052 | −16,317.91 | 14,709.70 | −0.014454 | 41,897.37 | 11.289809 |
+| `fixed_fraction_2pct` | 2,933 | −23,157.89 | 12,145.31 | −0.016461 | 64,570.88 | 14.068305 |
+| `vol_only` | 2,956 | −36,147.52 | 353.58 | −0.026384 | 68,232.13 | 13.700413 |
+| `ridge_model` | 2,809 | −7,854.40 | 8,884.37 | −0.005201 | 59,464.33 | 15.102338 |
+
+#### 30 s
+
+| Arm | n | Net USD | Net USD 2026-12-07 | `roi` (raw) | Max DD USD | Turnover |
+|---|---:|---:|---:|---:|---:|---:|
+| `fixed_stake_1000` | 3,052 | +8,066.35 | 27,926.01 | 0.006975 | 32,506.46 | 11.564224 |
+| `fixed_fraction_2pct` | 2,865 | −14,171.89 | 9,421.36 | −0.009645 | 67,766.80 | 14.693516 |
+| `vol_only` | 2,888 | −17,972.33 | 6,188.98 | −0.012334 | 67,212.36 | 14.571265 |
+| `ridge_model` | 2,732 | −10,917.03 | −2,359.89 | −0.007041 | 72,210.27 | 15.505519 |
+
+What changed from 2026-12-07:
+
+- At 10 s all four arms are negative in v2. The ridge arm (−7,854.40 USD) is
+  above fixed stake (−16,317.91 USD), which reverses the ordering in the
+  2026-12-07 table. The 2026-12-07 statement that the fixed-stake arm finished
+  positive at 10 s does not hold in v2.
+- At 30 s only `fixed_stake_1000` is positive (+8,066.35 USD). The ridge arm
+  (−10,917.03 USD) is below it.
+- These are one five-month replay on one tape, before fees. They are not
+  evidence that any arm is better or worse, and the negative R² still applies.
+
+### Sigma exclusion
+
+`inputs.sigma_reasons.insufficient_history` = 3,618 sigma values are set to
+`None` and left out of the sigma map because the trailing history is
+insufficient. `inputs.sigma_reasons.missing_tau` = 281,320 is a separate reason
+key. The artifact has no signal-level key for these exclusions, so the number
+of signals or trades affected is not available.
+
+### Open owner question (design not changed)
+
+Rows with a missing sigma are median-imputed as model features, with the
+`sigma_missing` flag set to 1 (`backend/data/copy_trade/sizing_model.py:145`;
+imputation in `_matrix` and `_medians`, lines 165-188). The volatility-only
+control instead gives such rows `base_fraction` (`sizing_model.py:396-397`).
+This design was not changed in this re-measurement. The owner has not yet
+decided whether it needs to change.

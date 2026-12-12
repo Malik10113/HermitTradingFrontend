@@ -1,5 +1,35 @@
 # Copy-trade exit-policy comparison — Stage 4 results (2026-12-05)
 
+> Latest re-run (2026-12-12, `remainder_kind`): partial exits with unknown settlement = 0 (0.00 USD) per config. See [Re-run 2026-12-12 (remainder_kind)](#re-run-2026-12-12-remainder_kind).
+
+## Re-run 2026-12-12 (remainder_kind)
+
+Method: the same runner (`scripts/copy_trade_exit_policy.py`) and the same frozen inputs, re-executed at code `b0708df` (master). This is not a new registration. The runner now writes the `remainder_kind` column (commits `8d9ec49`, `b6032b7`), so the partial-exit settlement count below is measured for the first time. Registration `docs/copy_trade_exit_policy_preregistration_2026-12-05.json` (`sha256:e03767e0dc1e413b6423ff29bba54e40686c0fc8f42bebe0a6fc51b4e177ee35`). Data version `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`. Artifacts (untracked): `var/rerun_1211b/exit_policy/copy_trade_exit_policy.json` (SHA-256 `c175e8fcc7e77f580adee0e0841c74c0ac63c203a9e52fc2b79b51a738ee4280`) and `copy_trade_exit_policy_trades.parquet` (SHA-256 `03106c0db606e69f5fa7c2e1b044b2569ee619ffa10a56b207636cee32485fc2`, 416,012 rows).
+
+The headline figures equal the 2026-12-11 re-run. Cohort A, 30 s. Key paths: common entries `cohorts.A.delays[delay_seconds=30].common_entry.policies[policy=…].total_net_usd` (n: `common_entry.common_n`); all entries `cohorts.A.delays[delay_seconds=30].policy_summary[policy=…].total_net_usd`.
+
+| Figure | 2026-12-11 re-run | 2026-12-12 re-run |
+|---|---:|---:|
+| Common entries, n | 9,153 | 9,153 |
+| Common, `any_sell_full`, net USD | −5,393.47 | −5,393.47 |
+| Common, `reduce_50_full`, net USD | −3,634.75 | −3,634.75 |
+| Common, `reduce_50_proportional`, net USD | −3,494.71 | −3,494.71 |
+| Common, `reduce_100_full`, net USD | −4,542.46 | −4,542.46 |
+| Common, `hold_to_settlement`, net USD | −1,860.36 | −1,860.36 |
+| All entries, `any_sell_full`, net USD | −6,496.99 | −6,496.99 |
+| All entries, `reduce_50_full`, net USD | −4,059.75 | −4,059.75 |
+| All entries, `reduce_50_proportional`, net USD | −5,065.34 | −5,065.34 |
+| All entries, `reduce_100_full`, net USD | −4,855.96 | −4,855.96 |
+| All entries, `hold_to_settlement`, net USD | −695.70 | −695.70 |
+
+**Partial exits with unknown settlement, per config**
+
+- Rule: rows with `remainder_kind = 'unresolved'` and `exit_kind != 'unresolved'`; stake = `signal_cost_usd`.
+- Result: **0 rows, 0.00 USD** in every policy, cohort and delay (416,012 rows scanned). `remainder_kind` takes only `null` (407,178 rows) and `settlement` (8,834 rows) in this artifact; no row carries `unresolved`.
+- Not a partial exit: 105 rows have `exit_kind = unresolved` (`signal_cost_usd` sum 22,804.95 USD), all with `policy_partial = False`. These are unresolved primary exits.
+
+Only the figures in this section were checked against the artifact for this run; the other rows of the 2026-12-11 section were not re-checked here.
+
 ## Re-run 2026-12-11 (code 0cbd4c6)
 
 Method: the same runner (`scripts/copy_trade_exit_policy.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifacts (untracked): `var/rerun_1211/exit_policy/copy_trade_exit_policy.json`, SHA-256 `6427bd557f82bbae…`, and the trades parquet.
@@ -27,9 +57,9 @@ Audit context: docs/COPY_TRADE_AUDIT_2026-12-10.md (fix status, batch 2).
 - §6 table, Cohort A 30 s rows: the all-entry net values → see the table above.
 - §7: "the policy total is negative (−$729.49)" → −$3,634.75 for `reduce_50_full`.
 
-Not re-measured in this pass: §4 rows other than 30 s, all of §5 (Cohort B), the Cohort B line of §6, the §7 trigger buckets, and holding-time means. The §8 ordering claims were checked at 30 s, Cohort A only.
+Not re-measured in this pass: §4 rows other than 30 s, all of §5 (Cohort B), the Cohort B line of §6, the §7 trigger buckets, and holding-time means. The §8 ordering claims were checked at 30 s, Cohort A only. The 2026-12-12 re-run (above) covers the 30 s Cohort A figures and the partial-exit count only.
 
-Partial exits with unknown settlement: not available (artifact lacks remainder_kind)
+Partial exits with unknown settlement: 0 rows, 0.00 USD per config on the 2026-12-12 run; see `## Re-run 2026-12-12 (remainder_kind)`.
 
 > Figures below are the original publication; where the table above differs, the re-run supersedes them.
 

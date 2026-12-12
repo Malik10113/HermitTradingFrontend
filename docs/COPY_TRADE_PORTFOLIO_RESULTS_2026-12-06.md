@@ -1,5 +1,30 @@
 # Copy-trade portfolio results (2026-12-06)
 
+> Latest re-run (2026-12-12, `remainder_kind`): partial exits with unknown settlement = 0 (0.00 USD). See [Re-run 2026-12-12 (remainder_kind)](#re-run-2026-12-12-remainder_kind).
+
+## Re-run 2026-12-12 (remainder_kind)
+
+Method: the same runner (`scripts/copy_trade_portfolio.py`) and the same frozen inputs, re-executed at code `b0708df` (master). This is not a new registration. The runner now writes the `remainder_kind` column (commits `8d9ec49`, `b6032b7`), so the partial-exit settlement count below is measured for the first time. Registration `sha256:7bb227c61090661c9dc8453a562bc7c5117f9a170f8266253df99db844531c2d`. Data version `sha256:73c737dd9b7085dce03ecc7c25d60422c5eb81f302554fe8324653e13d1ba3c2`. Membership `b47d4999…` (`membership_stale` false). Artifacts (untracked): `var/rerun_1211b/portfolio/copy_trade_portfolio.json` (SHA-256 `9f182622cfc06136a8faf2b716199bc585d82ca951770a4ff90bf7d51eadaad1`) and `copy_trade_portfolio_trades.parquet` (SHA-256 `67d98c3b405547783b533c706139429de249645e6c4b2dc8815b77bcf96d0c99`, 24,918 rows).
+
+The headline figures equal the 2026-12-11 re-run. Key paths: `cells[cohort=…,sizing_mode=…].summary.<metric>`.
+
+| Figure | 2026-12-11 re-run | 2026-12-12 re-run |
+|---|---:|---:|
+| Cohort A, fixed stake, trades | 10,872 | 10,872 |
+| Cohort A, fixed stake, final equity USD | 94,072.39 | 94,072.39 |
+| Cohort A, fixed stake, total return | −5.93 % | −5.93 % |
+| Cohort A, fixed fraction, final equity USD | 94,004.75 | 94,004.75 |
+| Cohort B, fixed stake, final equity USD | 100,910.75 | 100,910.75 |
+| Cohort B, fixed fraction, final equity USD | 100,536.20 | 100,536.20 |
+
+**Partial exits with unknown settlement, per config**
+
+- Rule: rows with `remainder_kind = 'unresolved'` and `exit_kind != 'unresolved'`; stake = `entry_cost_usd`.
+- Result: **0 rows, 0.00 USD** in every cohort, sizing mode and delay (24,918 rows scanned). `remainder_kind` takes only `null` (24,620 rows) and `settlement` (298 rows); no row carries `unresolved`.
+- Not a partial exit: 6 rows have `exit_kind = unresolved` (`entry_cost_usd` sum 65.16 USD), all in Cohort A (fixed stake and fixed fraction). These are unresolved primary exits and book zero net.
+
+Only the figures in this section were checked against the artifact for this run; the other rows of the 2026-12-11 section were not re-checked here.
+
 ## Re-run 2026-12-11 (code 0cbd4c6)
 
 Method: the same runner (`scripts/copy_trade_portfolio.py`) and the same frozen inputs, re-executed on code `0cbd4c6` with factor data version `sha256:73c737dd…`. Artifact (untracked): `var/rerun_1211/portfolio/copy_trade_portfolio.json`, SHA-256 `57a907bf92bcf306…`. The values below are read from that artifact's `cells[*].summary`. Covered: trades, final equity, total return, maximum drawdown, peak and time-weighted utilisation, and peak concurrent positions.
@@ -41,7 +66,7 @@ Audit context: docs/COPY_TRADE_AUDIT_2026-12-10.md (fix status, batch 2).
 
 - §"Correction against the previous artifact": "peak utilisation therefore rises slightly in every cell (for example cohort A `fixed_stake` 11.10 % → 11.12 %)" → cohort A `fixed_stake` peak utilisation is 5.65 % in the re-run.
 
-Partial exits with unknown settlement: not available (artifact lacks remainder_kind)
+Partial exits with unknown settlement: 0 rows, 0.00 USD per config on the 2026-12-12 run; see `## Re-run 2026-12-12 (remainder_kind)`.
 
 > Figures below are the original publication; where the table above differs, the re-run supersedes them.
 

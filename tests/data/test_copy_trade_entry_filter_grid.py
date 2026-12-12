@@ -46,8 +46,31 @@ WALLET_LABELS = (
     "roi_020_050",
     "roi_gt_050",
 )
-SURVIVORS = (("A", 10, "price_band", "expanding", "p000_010"),
-             ("A", 10, "price_band", "expanding", "p090_100"))
+# Post-fix Stage 3 survivor set (v2 pin, amendment_note): the unchanged rule
+# (expanding, p_adj < 0.05) over all 231 specs of the rebuilt artifact.
+SURVIVORS = (
+    ("A", 0, "price_band", "expanding", "p010_025"),
+    ("A", 0, "wallet_roi", "expanding", "roi_gt_050"),
+    ("A", 1, "price_band", "expanding", "p010_025"),
+    ("A", 1, "wallet_roi", "expanding", "roi_gt_050"),
+    ("A", 5, "price_band", "expanding", "p000_010"),
+    ("A", 5, "price_band", "expanding", "p090_100"),
+    ("A", 5, "wallet_roi", "expanding", "roi_020_050"),
+    ("A", 5, "wallet_roi", "expanding", "roi_gt_050"),
+    ("A", 10, "price_band", "expanding", "p000_010"),
+    ("A", 10, "price_band", "expanding", "p075_090"),
+    ("A", 10, "price_band", "expanding", "p090_100"),
+    ("A", 10, "wallet_roi", "expanding", "roi_020_050"),
+    ("A", 10, "wallet_roi", "expanding", "roi_gt_050"),
+    ("A", 15, "price_band", "expanding", "p010_025"),
+    ("A", 20, "price_band", "expanding", "p010_025"),
+    ("A", 30, "price_band", "expanding", "p010_025"),
+)
+#: The survivor set the v1 registration named (refused under v2 by construction).
+V1_SURVIVORS = (
+    ("A", 10, "price_band", "expanding", "p000_010"),
+    ("A", 10, "price_band", "expanding", "p090_100"),
+)
 
 
 @pytest.fixture(scope="module")
@@ -242,11 +265,73 @@ def test_spec_tests_flattens_all_cells_and_cell_minima():
     assert sum(1 for cell in minima if cell["p_raw"] is None) == 14
 
 
-def test_survivors_are_the_two_registered_cells():
+def test_survivors_are_the_registered_v2_set(script):
     tests = spec_tests(_stage3_artifact())
     found = survivors(tests, mode="expanding", threshold=0.05)
     assert [(t["cohort"], t["delay_s"], t["family"], t["mode"], t["label"])
             for t in found] == list(SURVIVORS)
+    registration, _ = script.load_registration(script.DEFAULT_REGISTRATION)
+    assert script._expected_survivors(registration) == set(SURVIVORS)
+    assert ("A", 10, "price_band", "expanding", "p075_090") in set(SURVIVORS)
+
+
+def _stage3_with_survivors(keys) -> dict:
+    artifact = _stage3_artifact()
+    for cell in artifact["cells"]:
+        if cell["cohort"] == "B":
+            continue
+        for spec in cell["specs"]:
+            key = (cell["cohort"], cell["delay_s"], cell["family"], cell["mode"], spec["label"])
+            spec["p_adj"] = 0.01 if key in keys else 0.9
+    return artifact
+
+
+def test_v2_guard_accepts_a_stage3_fixture_with_the_new_survivor_set(script):
+    registration, digest = script.load_registration(script.DEFAULT_REGISTRATION)
+    rows = _rows()
+    artifact = script.build_artifact(
+        registration=registration,
+        registration_sha256=digest,
+        stage3_artifact_sha256=registration["inputs"]["stage3_artifact_sha256"],
+        rows_sha256="sha256:" + "22" * 32,
+        rows_count=len(rows),
+        factor_version=registration["inputs"]["factor_data_version"],
+        stage3=_stage3_with_survivors(set(SURVIVORS)),
+        rows=rows,
+    )
+    assert len(artifact["grid"]["stage3_survivors"]) == len(SURVIVORS)
+
+
+def test_v2_guard_refuses_a_stage3_fixture_with_the_old_survivor_set(script):
+    registration, digest = script.load_registration(script.DEFAULT_REGISTRATION)
+    rows = _rows()
+    with pytest.raises(script.RunnerError, match="survivor set differs"):
+        script.build_artifact(
+            registration=registration,
+            registration_sha256=digest,
+            stage3_artifact_sha256=registration["inputs"]["stage3_artifact_sha256"],
+            rows_sha256="sha256:" + "22" * 32,
+            rows_count=len(rows),
+            factor_version=registration["inputs"]["factor_data_version"],
+            stage3=_stage3_with_survivors(set(V1_SURVIVORS)),
+            rows=rows,
+        )
+
+
+def test_v2_survivor_pin_matches_the_rebuilt_stage3_artifact(script):
+    from backend.data.copy_trade.entry_filter_grid import spec_tests as _spec_tests
+
+    artifact = Path(
+        os.environ.get("HTF_RERUN_1211B", "/root/HermitTradingFrontend/var/rerun_1211b")
+    ) / "entry_filters" / "copy_trade_entry_filters.json"
+    if not artifact.is_file():
+        pytest.skip(f"rebuilt Stage 3 artifact not present at {artifact}")
+    registration, _ = script.load_registration(script.DEFAULT_REGISTRATION)
+    stage3 = script.load_stage3_artifact(artifact, registration=registration)
+    found = survivors(_spec_tests(stage3), mode="expanding", threshold=0.05)
+    observed = {(t["cohort"], t["delay_s"], t["family"], t["mode"], t["label"]) for t in found}
+    assert observed == script._expected_survivors(registration)
+    assert len(observed) == len(SURVIVORS)
 
 
 def test_split_of_condition_is_deterministic_and_partitions():

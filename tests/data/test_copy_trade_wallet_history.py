@@ -604,3 +604,43 @@ def test_build_lots_empty_sequences_return_empty_results() -> None:
 
     assert lots == []
     assert sells == []
+
+
+def test_pandas_buys_frame_yields_one_lot_per_row() -> None:
+    # A pandas DataFrame is converted row by row; it must not be iterated by
+    # column name (which would silently yield zero lots).
+    pd = pytest.importorskip("pandas")
+    buys = pd.DataFrame([buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000)])
+    sells = pd.DataFrame([sell_row(wallet="w", condition_id="c1", token_id=1, timestamp=150)], columns=SELL_COLUMNS)
+
+    lots, observations = build_lots(buys=buys, sells=sells)
+
+    assert len(lots) == 1
+    assert lots[0].wallet == "w"
+    assert lots[0].holding_seconds == 50
+    assert len(observations) == 1
+
+
+def test_pandas_empty_frames_yield_no_lots() -> None:
+    pd = pytest.importorskip("pandas")
+    lots, sells = build_lots(
+        buys=pd.DataFrame(columns=BUY_COLUMNS),
+        sells=pd.DataFrame(columns=SELL_COLUMNS),
+    )
+
+    assert lots == []
+    assert sells == []
+
+
+@pytest.mark.parametrize("bad", [42, "buys", object()])
+def test_unsupported_frame_type_raises_value_error(bad: object) -> None:
+    # Anything that is not a Polars/pandas frame or a row sequence is refused,
+    # never read as an empty result.
+    with pytest.raises(ValueError, match="unsupported frame type"):
+        build_lots(buys=bad, sells=[])
+
+
+def test_generator_rows_are_refused_as_unsupported() -> None:
+    rows = (buy_row(wallet="w", token_id=1, condition_id="c1", timestamp=100, resolved_ts=1000) for _ in range(1))
+    with pytest.raises(ValueError, match="unsupported frame type"):
+        build_lots(buys=rows, sells=[])

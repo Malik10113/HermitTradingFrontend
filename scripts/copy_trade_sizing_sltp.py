@@ -403,7 +403,9 @@ def _summarise_months(rows: Sequence[dict[str, Any]], *, profile: str) -> dict[s
         "holding_seconds_avg": _round(holding),
         "exit_kinds": exit_kinds,
         "max_drawdown_usd": drawdown,
-        "max_drawdown_pct_bankroll": _round(drawdown / sltp.BASE_BANKROLL_USD),
+        "max_drawdown_pct_bankroll": (
+            None if drawdown is None else _round(drawdown / sltp.BASE_BANKROLL_USD)
+        ),
     }
 
 
@@ -427,12 +429,20 @@ def _trade_weighted_mean(pairs: Iterable[tuple[Any, Any]]) -> float | None:
     return math.fsum(count * avg for count, avg in eligible) / total
 
 
-def _monthly_drawdown(values: Sequence[float]) -> float:
+def _monthly_drawdown(values: Sequence[float]) -> float | None:
+    """Worst peak-to-trough drop of the cumulative monthly net.
+
+    Returns ``None`` when any input is non-finite: a NaN or infinite month has no
+    defined cumulative path, so no drawdown is reported (never 0).
+    """
     cumulative = 0.0
     peak = 0.0
     worst = 0.0
     for value in values:
-        cumulative += float(value)
+        number = float(value)
+        if not math.isfinite(number):
+            return None
+        cumulative += number
         peak = max(peak, cumulative)
         worst = min(worst, cumulative - peak)
     return _round(worst) or 0.0

@@ -1,6 +1,6 @@
 # Copy-trade entry-filter grid-wide multiplicity and holdout results (2026-12-06)
 
-> **Re-measured 2026-12-12 under the amended v2 registration:** see [Re-measured 2026-12-12 (v2 registration)](#re-measured-2026-12-12-v2-registration) at the end of this document. The body below is the 2026-12-06 record and is kept unchanged.
+> **Re-measured 2026-12-12 under the amended v2 registration:** see [Re-measured 2026-12-12 (v2 registration)](#re-measured-2026-12-12-v2-registration) at the end of this document. The body below is the 2026-12-06 record and is kept unchanged. The 16-cell survivor set in that section is post-selection, and its holdout half is not independent of it; the reveal count and caveats are at the start of the section.
 
 Follow-up to the Stage 3 entry-filter study. Historical simulation output only:
 this document reports what the registered correction and replication measured,
@@ -33,6 +33,8 @@ the Stage 3 artifact; no test is recomputed for it.
 
 ## Grid-wide correction
 
+> Superseded for the v2 registration by [the 2026-12-12 section](#re-measured-2026-12-12-v2-registration); the figures here are the 2026-12-06 record.
+
 The 42 cells list 231 spec tests. Of those, the 77 cohort-B tests carry no
 stored p-value (no evaluable paired months), so the step procedure sees **154**
 values. The 42 cell minima include 28 non-null values.
@@ -56,6 +58,8 @@ across 154 evaluable tests; the Benjamini–Hochberg q-value is 0.1945. The
 cell-minima sensitivity also rejects nothing.
 
 ## Holdout replication
+
+> Superseded for the v2 registration by [the 2026-12-12 section](#re-measured-2026-12-12-v2-registration); this is the 2026-12-06 reveal, the first of two recorded reveals of this holdout half.
 
 Markets were split by `sha256(condition_id)[0:2]`: first byte below 128 is the
 selection half, the rest the holdout half. The split uses no outcome.
@@ -87,6 +91,8 @@ USD per trade; holdout −0.61 and +0.33), so even a replicated paired
 difference would not have implied a positive absolute return.
 
 ## What this answers
+
+> Superseded for the v2 registration by [the 2026-12-12 section](#re-measured-2026-12-12-v2-registration); the statements below describe the 2026-12-06 record.
 
 1. **Grid-wide multiplicity.** The two 10 s `price_band` values that survived
    the within-cell correction do not survive the 42-cell family. The earlier
@@ -141,6 +147,12 @@ digest or an incomplete artifact.
 > registered correction and replication measured on the post-fix inputs. It
 > makes no claim of gain and is not a recommendation. No order was placed, no
 > venue credential was used and no fund moved.
+
+### Caveats (read first)
+
+- **Post-selection survivor set.** The expected Stage 3 survivor set was changed from 2 cells (2026-12-06 text) to 16 on 2026-12-12, after the rebuilt Stage 3 artifact existed. The 16 cells are the output of the unchanged survivor rule (expanding, `p_adj` < 0.05) on that artifact (`survivor_rule.expected`; `amendment_note.date` 2026-12-12, `amendment_note.expected_count` 16). The survivor check therefore confirms the rule's output on this data; it is not an independent prediction. The holdout half below was part of the data that produced those 16 cells, so the replication is not independent of that selection. The Holm and BH counts are computed on this data-derived family.
+- **Holdout reveal count: 2 recorded; the 2026-12-12 reveal is a repeat.** Holdout figures for the condition-hash split were reported in two results sections: 2026-12-06 (`Holdout replication`) and this section. The 2026-12-11 run was stopped by the frozen-input guard and wrote no results section, so it is not counted. The second reveal for the same universe, strategy and split warns (AGENTS.md §8).
+- **No ledger entry.** No copy-trade holdout ledger exists. The reveal ledger (`record_reveal`, table `holdout_ledger`, `backend/jobs/state.py:376`) covers backtest runs only. Neither `scripts/copy_trade_entry_filter_grid.py` nor `backend/data/copy_trade/entry_filter_grid.py` writes a reveal record. These reveals are therefore recorded only here. The 2026-12-13 rerun recomputed the same holdout figures; it is not counted above, and the count would be 3 if it were.
 
 ### Why and what changed
 
@@ -248,8 +260,9 @@ named in `replication.cells[0].labels` were replicated.
 | `p000_010` | 1,299.35 (5) | 0.0001996595 | 1,456.74 (3) | 208.31 (6) | 0.6907118799 | 1.0 | `sign_only` |
 | `p090_100` | 1,152.91 (11) | 0.0002214865 | 818.76 (7) | 207.98 (11) | 0.4795487968 | 1.0 | `sign_only` |
 
-Keys: `replication.cells[0].outcomes[i].full_sample.paired.mean` (`.n`,
-`.p_raw`); selection `replication.cells[0].halves.selection.specs[i].paired.mean`
+Keys: `replication.cells[0].outcomes[i].full_sample.paired.mean` (`.n`); the
+full-sample raw p-value is `replication.cells[0].outcomes[i].full_sample.p_raw`
+(not under `.paired`; 0.0001996595 for `p000_010`); selection `replication.cells[0].halves.selection.specs[i].paired.mean`
 (`.n`); holdout `replication.cells[0].outcomes[i].holdout.paired.mean` (`.n`,
 `.p_raw`, `.p_adj`); outcome `replication.cells[0].outcomes[i].outcome`.
 
@@ -282,3 +295,7 @@ works, is profitable or should be traded.
 ```bash
 uv run python scripts/copy_trade_entry_filter_grid.py --registration docs/copy_trade_entry_filter_grid_preregistration_v2_2026-12-11.json --stage3-artifact var/rerun_1211b/entry_filters/copy_trade_entry_filters.json --trades var/rerun_1211b/entry_attribution/copy_trade_entry_attribution_trades.parquet --output var/rerun_1211b/entry_filter_grid/copy_trade_entry_filter_grid.json --note var/rerun_1211b/entry_filter_grid/copy_trade_entry_filter_grid_note.md
 ```
+
+### Reproduction check (2026-12-13)
+
+The rerun at code `aaa8205279d795c120af9dd7bf3e0b27df773656` (`var/rerun_1213/entry_filter_grid/copy_trade_entry_filter_grid.json`, SHA-256 `96df4b735d70aa1d95c07e040d5a737c35c87e1d373589ba6e9f514206060a45`) reproduced every headline figure in this section; of 19,066 leaves, only `generated_from.code_version` and the two input-path strings (`inputs.stage3_artifact`, `inputs.trades`) differ.

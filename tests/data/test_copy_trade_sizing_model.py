@@ -209,6 +209,94 @@ def test_trades_without_an_exit_are_never_training_rows():
     assert train_rows == {"2025-03": 4, "2025-04": 8}
 
 
+def _settlement_month_rows(*, late_exit_rows: int) -> list[dict]:
+    """Six 1,000-row months; the first ``late_exit_rows`` of May and of June
+    exit after July starts, so they are not settled when July is fitted."""
+
+    rows = []
+    for month_index, month in enumerate(
+        ["2025-01", "2025-02", "2025-03", "2025-04", "2025-05", "2025-06"]
+    ):
+        for index in range(1000):
+            exit_ts = _month_start(month) + 86_400
+            if month in ("2025-05", "2025-06") and index < late_exit_rows:
+                exit_ts = _month_start("2025-07") + 100
+            rows.append(
+                {
+                    "month": month,
+                    "key": ("w", month_index, index),
+                    "target": 0.01 * ((index % 7) + 1),
+                    "exit_ts": exit_ts,
+                    "features": _features(0.1 * ((index % 10) + 1)),
+                }
+            )
+    rows.append(
+        {
+            "month": "2025-07",
+            "key": ("w", 7, 0),
+            "target": 0.02,
+            "exit_ts": _month_start("2025-07") + 86_400,
+            "features": _features(0.5),
+        }
+    )
+    return rows
+
+
+def test_month_needs_min_settled_training_rows_not_just_prior_rows():
+    # Six prior months and 5,000 training rows are both required. July has
+    # 6,000 rows in its prior months; training counts only rows settled before
+    # July starts (sizing_model.py:78-87, 299-302).
+    kwargs = _fit_kwargs(min_training_months=6, min_training_rows=5000)
+    # 500 late rows in May and June: 5,500 settled, July is evaluated.
+    settled = monthly_fractions(_settlement_month_rows(late_exit_rows=250), **kwargs)
+    assert settled["oos_months"] == ["2025-07"]
+    assert settled["diagnostics"][0]["train_rows"] == 5500
+    # 1,002 late rows: 4,998 settled, below the minimum, so July is warm-up.
+    below = monthly_fractions(_settlement_month_rows(late_exit_rows=501), **kwargs)
+    assert below["oos_months"] == []
+    assert below["n_test"] == 0
+    # No late exits: all 6,000 prior rows are settled and July is evaluated.
+    ungated = monthly_fractions(_settlement_month_rows(late_exit_rows=0), **kwargs)
+    assert ungated["oos_months"] == ["2025-07"]
+    assert ungated["diagnostics"][0]["train_rows"] == 6000
+
+
+def test_input_paths_record_resolved_cli_path_and_sha256(script, tmp_path):
+    import hashlib
+
+    trades = tmp_path / "trades.parquet"
+    trades.write_bytes(b"trade-bytes")
+    frame = tmp_path / "frame.parquet"
+    frame.write_bytes(b"frame-bytes")
+    membership = tmp_path / "membership.json"
+    membership.write_bytes(b"{}")
+    recorded = script._input_paths(
+        trades=trades, event_frame=frame, membership=membership
+    )
+    assert recorded["trades_path"] == str(trades.resolve())
+    assert Path(recorded["trades_path"]).is_absolute()
+    assert recorded["trades_sha256"] == (
+        "sha256:" + hashlib.sha256(b"trade-bytes").hexdigest()
+    )
+    assert recorded["event_frame_path"] == str(frame.resolve())
+    assert recorded["event_frame_sha256"] == (
+        "sha256:" + hashlib.sha256(b"frame-bytes").hexdigest()
+    )
+    assert recorded["membership_path"] == str(membership.resolve())
+    assert recorded["membership_sha256"] == (
+        "sha256:" + hashlib.sha256(b"{}").hexdigest()
+    )
+    # Outside the repo the display name is the bare file name, so the resolved
+    # path is the only field that identifies the file that was read.
+    assert recorded["trades"] == "trades.parquet"
+
+
+def test_default_trades_is_the_registration_pinned_v2_rows(script):
+    spec, _ = script._load_registration(script.DEFAULT_REGISTRATION)
+    pinned = Path(config.ROOT) / spec["inputs"]["stage1_trades"]
+    assert script.DEFAULT_TRADES == pinned
+
+
 def test_build_rows_rejects_a_row_without_an_exit_column():
     row = _row("2025-01")
     del row["exit_ts"]

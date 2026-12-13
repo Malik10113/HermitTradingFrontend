@@ -941,13 +941,16 @@ def render_note(artifact: dict[str, Any], *, artifact_bytes: int | None = None) 
                         f"{label}:{count}"
                         for label, count in selection["pair_counts"].items()
                     ) or "none"
+                    net = totals.get("net_pnl_excl_fees_usd")
+                    drawdown = totals.get("max_drawdown_usd")
                     lines.append(
-                        "| {} | {} | {:,.2f} | {:,} | {:,.2f} | {} |".format(
+                        "| {} | {} | {} | {:,} | {} | {} |".format(
                             selection["method"],
                             counts,
-                            totals.get("net_pnl_excl_fees_usd") or 0.0,
+                            "not available" if net is None else f"{net:,.2f}",
                             totals.get("trades_closed") or 0,
-                            abs(totals.get("max_drawdown_usd") or 0.0),
+                            # A missing drawdown is not a zero drawdown.
+                            "not available" if drawdown is None else f"{abs(drawdown):,.2f}",
                             selection.get("label") or "",
                         )
                     )

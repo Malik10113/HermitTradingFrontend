@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -396,12 +397,232 @@ def test_sigma_by_signal_insufficient_history_carries_no_sigma(script, monkeypat
     assert values[("w3", 9, 1500)] == {"logit": None, "price": None}
 
 
-def test_insufficient_signal_is_not_sized_and_is_counted(script):
-    fractions = {("w1", 7, 2000): 0.03, ("w3", 9, 1500): 0.02}
-    hit = script._suppress_insufficient(
-        fractions, {("w3", 9, 1500), ("w9", 1, 1)}
+# --- build_artifact: the registered missing-sigma rule, per delay --------------
+# The engine and the volatility estimator are stubbed at their seams; the
+# per-arm wiring under test (overrides, n, counters, recorded inputs) is real.
+
+
+def _artifact_spec() -> dict:
+    return {
+        "inputs": {},
+        "stage1_baseline": {
+            "name": "stub",
+            "smoothing": {"k": 20.0, "alpha": 10.0},
+            "fractional_kelly": 0.25,
+        },
+        "stage2_risk_overlay": {"horizon_minutes": 60},
+        "execution": {
+            "delays_seconds": [10],
+            "profile": "conservative",
+            "fill_model": "wallet_only",
+            "exit_policy": "first_sell",
+            "base_capital_usd": 100000.0,
+            "caps": {"signal_notional_fraction": None},
+        },
+        "evaluation": {"months": ["2025-02"]},
+    }
+
+
+class _NoPrints:
+    def reset(self) -> None:
+        return None
+
+
+def _stub_simulate(calls: list[dict]):
+    """Stand-in engine: sizes every row whose override is absent or positive."""
+
+    def simulate(
+        *,
+        signals,
+        prints,
+        sells,
+        price_paths,
+        sizing,
+        exit_spec,
+        delay_s,
+        profiles,
+        collect_trades,
+        position_policy,
+        wallet_positions,
+        fraction_overrides,
+    ):
+        calls.append(
+            {
+                "mode": sizing.mode,
+                "overrides": None if fraction_overrides is None else list(fraction_overrides),
+            }
+        )
+        trades: list[dict] = []
+        pnl: dict[int, dict] = {}
+        for index, row in enumerate(signals.iter_rows(named=True)):
+            size = 1.0 if fraction_overrides is None else float(fraction_overrides[index] or 0.0)
+            if size <= 0.0:
+                continue
+            pnl[len(trades)] = {"closed": True, "net": 1.0, "gross": 1.0, "slip": 0.0}
+            trades.append(
+                {
+                    "wallet": str(row["wallet"]),
+                    "token_id": int(row["token_id"]),
+                    "signal_ts": int(row["timestamp"]),
+                    "entry_ts": int(row["timestamp"]),
+                    "exit_ts": 200,
+                    "exit_kind": "settlement",
+                    "entry_cost_usd": 100.0,
+                    "stop_price": None,
+                    "raw_entry": 0.5,
+                    "shares": 200.0,
+                    "holding_seconds": 100,
+                    "bankroll_at_entry": 100000.0,
+                    "risk_usd": None,
+                    "size_reason": None,
+                    "capacity_capped": False,
+                    "mfe_price": None,
+                    "mae_price": None,
+                    "signal_month": "2025-02",
+                    "condition_code": 1,
+                }
+            )
+        return {
+            "trades": trades,
+            "counters": {},
+            "profiles": {"conservative": {"_trade_rows": pnl}},
+        }
+
+    return simulate
+
+
+def _run_insufficient_case(script, monkeypatch, tmp_path, *, duplicate: bool):
+    # p (2025-01, prior month): measured sigma 0.1, one winning exit at 20 s.
+    # u (2025-02): no measured sigma (insufficient history).
+    # m (2025-02): measured sigma 0.3.
+    rows = [
+        _row(wallet="p", token=1, signal_ts=10, exit_ts=20, price=0.5, net=1.0,
+             month="2025-01", volume=1000.0),
+        _row(wallet="u", token=2, signal_ts=100, exit_ts=200, price=0.5, net=1.0,
+             month="2025-02", volume=1000.0),
+        _row(wallet="m", token=1, signal_ts=100, exit_ts=200, price=0.5, net=-1.0,
+             month="2025-02", volume=1000.0),
+    ]
+    cohort_keys = [("u", 2, 100), ("m", 1, 100)]
+    if duplicate:
+        cohort_keys.insert(1, ("u", 2, 100))
+    signals = pl.DataFrame(
+        {
+            "wallet": [k[0] for k in cohort_keys],
+            "token_id": [k[1] for k in cohort_keys],
+            "timestamp": [k[2] for k in cohort_keys],
+            "signal_price": [0.5 for _ in cohort_keys],
+        }
     )
-    # Only the listed key present in the map is suppressed, and it is counted.
-    assert hit == 1
-    assert fractions == {("w1", 7, 2000): 0.03, ("w3", 9, 1500): 0.0}
+    cohort = SimpleNamespace(
+        signals=signals, prints=_NoPrints(), sells=None, paths=None, wallets=["u", "m"]
+    )
+    sigma = {
+        ("p", 1, 10): {"logit": 0.1, "price": 0.1},
+        ("u", 2, 100): {"logit": None, "price": None},
+        ("m", 1, 100): {"logit": 0.3, "price": 0.3},
+    }
+    trades = tmp_path / "trades.parquet"
+    trades.write_bytes(b"trades-stub")
+    event = tmp_path / "events.parquet"
+    event.write_bytes(b"events-stub")
+    membership = tmp_path / "membership.json"
+    membership.write_text("{}", encoding="utf-8")
+    calls: list[dict] = []
+    monkeypatch.setattr(script, "_load_rows", lambda path, spec: rows)
+    monkeypatch.setattr(script, "_sigma_by_signal", lambda cohort: (sigma, {"insufficient_history": 1}))
+    monkeypatch.setattr(script, "_membership_version", lambda path: "sha256:stub")
+    monkeypatch.setattr(script, "factor_data_version", lambda: "sha256:stub")
+    monkeypatch.setattr(script.sltp, "build_signal_frame", lambda frame: frame)
+    monkeypatch.setattr(script.sltp, "simulate", _stub_simulate(calls))
+    monkeypatch.setattr(script.EXIT, "load_inventory_events", lambda **kw: ({}, {}))
+    monkeypatch.setattr(
+        script.EXIT,
+        "wallet_position_list",
+        lambda signals, events: [0.0] * signals.height,
+    )
+    artifact = script.build_artifact(
+        spec=_artifact_spec(),
+        digest="sha256:stub",
+        trades_path=trades,
+        event_frame=event,
+        membership=membership,
+        cohort=cohort,
+        data_counts={},
+    )
+    return artifact, calls, (trades, event, membership)
+
+
+def test_build_artifact_sizes_insufficient_sigma_by_the_registered_rule(
+    script, monkeypatch, tmp_path
+):
+    artifact, calls, _paths = _run_insufficient_case(
+        script, monkeypatch, tmp_path, duplicate=False
+    )
+    block = artifact["delays"][0]
+    arms = {arm["arm"]: arm for arm in block["arms"]}
+    # Every arm sizes the insufficient signal (u) and the measured one (m).
+    for name, arm in arms.items():
+        assert arm["summary"]["n"] == 2, name
+        assert arm["skipped_no_edge"] == 0, name
+    # One distinct key with no measured sigma, counted, not skipped.
+    assert block["sigma_missing_overlay_defaulted"] == 1
+    assert "skip_reasons" not in block
+    by_arm = dict(zip(script.ARMS, calls))
+    assert by_arm["fixed_stake_1000"]["overrides"] is None
+    assert by_arm["fixed_fraction_2pct"]["overrides"] is None
+    # Stage 1: q = pooled rate (6/11) for both; fraction = 0.25 * (q - p) / (1 - p).
+    stage1 = 0.25 * (6.0 / 11.0 - 0.5) / 0.5
+    kelly = by_arm["kelly_only"]["overrides"]
+    assert kelly == pytest.approx([stage1, stage1])
+    # Missing sigma: overlay 1.0, so combined == stage 1 for u.
+    combined = by_arm["kelly_risk_overlay"]["overrides"]
+    assert combined[0] == pytest.approx(stage1)
+    # Measured m: vol = median prior move / move = 0.1 / 0.3; liquidity 1.0.
+    assert combined[1] == pytest.approx(stage1 * (0.1 / 0.3))
+    # vol_only: missing sigma takes the base 0.02 (overlay 1.0); m is scaled.
+    vol = by_arm["vol_only"]["overrides"]
+    assert vol[0] == pytest.approx(0.02)
+    assert vol[1] == pytest.approx(0.02 * 0.1 / 0.3)
+
+
+def test_build_artifact_counts_missing_sigma_in_key_units(script, monkeypatch, tmp_path):
+    artifact, calls, _paths = _run_insufficient_case(
+        script, monkeypatch, tmp_path, duplicate=True
+    )
+    block = artifact["delays"][0]
+    # Two cohort rows share the insufficient key: the counter stays 1, the
+    # same key unit as skipped_no_edge; each arm still sizes both rows.
+    assert block["sigma_missing_overlay_defaulted"] == 1
+    for arm in block["arms"]:
+        assert arm["summary"]["n"] == 3, arm["arm"]
+        assert arm["skipped_no_edge"] == 0, arm["arm"]
+
+
+def test_note_reports_the_missing_sigma_counter_not_a_skip(script, monkeypatch, tmp_path):
+    artifact, _calls, _paths = _run_insufficient_case(
+        script, monkeypatch, tmp_path, duplicate=False
+    )
+    note = script.render_note(artifact)
+    assert (
+        "Out-of-sample signals with missing sigma (overlay 1.0): 1 (distinct keys)."
+        in note
+    )
+    assert "insufficient_history" not in note
+
+
+def test_build_artifact_records_the_cli_input_paths(script, monkeypatch, tmp_path):
+    artifact, _calls, (trades, event, membership) = _run_insufficient_case(
+        script, monkeypatch, tmp_path, duplicate=False
+    )
+    inputs = artifact["inputs"]
+    assert inputs["trades"] == str(trades)
+    assert inputs["event_frame"] == str(event)
+    assert inputs["membership"] == str(membership)
+    assert inputs["trades_sha256"] == "sha256:" + hashlib.sha256(
+        trades.read_bytes()
+    ).hexdigest()
+    assert inputs["event_frame_sha256"] == "sha256:" + hashlib.sha256(
+        event.read_bytes()
+    ).hexdigest()
 

@@ -6,6 +6,7 @@ Hand-built frames and ``tmp_path`` parquet fixtures only: no real panel, no
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -638,6 +639,23 @@ def test_month_assignment_starts_in_an_even_calendar_month():
     ]
 
 
+def test_gap_months_take_no_number_and_partial_month_counts():
+    sep_01 = AUG_01 + 31 * 86_400  # 2025-09-01T00:00:00Z (no rows: a gap)
+    oct_01 = sep_01 + 30 * 86_400  # 2025-10-01T00:00:00Z
+    oct_15 = oct_01 + 14 * 86_400  # a partial October with one signal
+    panel = _frame(
+        _month_rows(start=MAY_01, vwaps=REPORT_VW, count=1)
+        + _month_rows(start=AUG_01, vwaps=CHOOSE_VW, count=1)
+        + _month_rows(start=oct_15, vwaps=REPORT_VW, count=1)
+    )
+    # June and July (no rows) and September take no number; August is 2nd.
+    assert _assignment_triples(panel) == [
+        ("2025-05", 1, "report"),
+        ("2025-08", 2, "choose"),
+        ("2025-10", 3, "report"),
+    ]
+
+
 def test_month_boundary_is_utc_midnight():
     panel = _frame(
         [_row(timestamp=JUN_01 - 1), _row(timestamp=JUN_01)]
@@ -654,8 +672,56 @@ def test_v2_never_chooses_the_zero_delay_anchor():
     assert capture.choose_delay(table, cohort="A")["chosen_delay_s"] == 0
     choice = capture.choose_delay_v2(table, cohort="A", role="taker")
     assert choice["chosen_delay_s"] == 5  # tie between 5 and 15 -> smaller
-    assert choice["candidate_delays_s"] == [5, 15, 30]
+    # The synthetic (30 s, 30 s) row is not a cell ratio_table can produce;
+    # 30 s is never a candidate at the 30 s horizon because h > d.
+    assert choice["candidate_delays_s"] == [5, 15]
     assert choice["excluded_delays_s"] == [0]
+
+
+def test_candidate_set_excludes_30_with_taker_rows_at_all_delays():
+    panel = _frame(
+        _month_rows(start=MAY_01, vwaps=REPORT_VW)  # report
+        + _month_rows(start=JUN_01, vwaps=CHOOSE_VW)  # choose: taker rows at 5, 15, 30
+    )
+    assignment = capture.month_assignment(panel)
+    choose_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_CHOOSE)
+        )
+    )
+    # Taker rows exist at every delay, yet no (30 s, 30 s) cell is produced.
+    assert choose_table.filter(
+        (pl.col("delay") == 30) & (pl.col("horizon") == 30)
+    ).height == 0
+    choice = capture.choose_delay_v2(choose_table, cohort="A", role="taker")
+    assert choice["candidate_delays_s"] == [5, 15]
+    assert {
+        "delay_s": 30,
+        "reason": capture.V2_REASON_NOT_BELOW_HORIZON,
+    } in choice["not_evaluable_delays"]
+    assert choice["chosen_delay_s"] == 15
+
+
+def test_registered_delay_without_reportable_choose_cell_is_listed_not_dropped():
+    panel = _frame(
+        _month_rows(start=JUN_01, vwaps=CHOOSE_VW, count=199)  # below 200 signals
+        + _month_rows(start=MAY_01, vwaps=REPORT_VW)
+    )
+    assignment = capture.month_assignment(panel)
+    choose_table = capture.ratio_table(
+        capture.restrict_to_months(
+            panel, capture.months_in_role(assignment, capture.V2_CHOOSE)
+        )
+    )
+    choice = capture.choose_delay_v2(choose_table, cohort="A", role="taker")
+    assert choice["candidate_delays_s"] == []
+    assert choice["chosen_delay_s"] is None
+    assert choice["reason"] == capture.V2_REASON_NO_CHOICE
+    assert [item["delay_s"] for item in choice["not_evaluable_delays"]] == [5, 15, 30]
+    assert {
+        "delay_s": 5,
+        "reason": capture.V2_REASON_NO_CHOOSE_CELL,
+    } in choice["not_evaluable_delays"]
 
 
 def test_choice_and_report_use_only_their_own_months():
@@ -828,7 +894,11 @@ def test_v2_artifact_splits_choice_and_report_by_month(tmp_path, script):
         {"month": "2025-05", "position": 1, "role": "report"},
         {"month": "2025-06", "position": 2, "role": "choose"},
     ]
-    assert artifact["candidate_delays_s"] == [5, 15, 30]
+    assert artifact["registered_delays_s"] == [5, 15, 30]
+    assert artifact["candidate_delays_s"] == [5, 15]
+    assert {"delay_s": 30, "reason": capture.V2_REASON_NOT_BELOW_HORIZON} in (
+        artifact["not_evaluable_delays"]
+    )
     assert artifact["excluded_delays_s"] == [0]
     assert artifact["choose"]["months"] == ["2025-06"]
     assert artifact["report"]["months"] == ["2025-05"]
@@ -846,6 +916,57 @@ def test_v2_artifact_splits_choice_and_report_by_month(tmp_path, script):
     assert report["n"] == 210
     assert report["ratio"] == pytest.approx(0.5)
     assert report["usable"] is False
+
+
+def test_artifact_inputs_carry_full_sha256_of_fixture_files(tmp_path, script):
+    panel_path, membership_path = _write_v2_inputs(tmp_path)
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        preregistration_path=script.PREREGISTRATION_V2,
+        spec="v2",
+    )
+    inputs = artifact["inputs"]
+    assert inputs["panel"]["sha256"] == hashlib.sha256(panel_path.read_bytes()).hexdigest()
+    assert inputs["membership"]["sha256"] == hashlib.sha256(
+        membership_path.read_bytes()
+    ).hexdigest()
+    assert inputs["preregistration"]["sha256"] == hashlib.sha256(
+        script.PREREGISTRATION_V2.read_bytes()
+    ).hexdigest()
+    assert len(inputs["panel"]["sha256"]) == 64
+    # Existing fields keep their meaning: the 16-character prefix is the same digest.
+    assert artifact["panel"]["sha256_16"] == inputs["panel"]["sha256"][:16]
+    assert artifact["preregistration"]["sha256"] == inputs["preregistration"]["sha256"]
+
+
+def test_v2_note_without_a_choose_cell_states_status_not_none(tmp_path, script):
+    rows = _month_rows(start=MAY_01, vwaps=REPORT_VW)
+    rows += _month_rows(start=MAY_01, vwaps=REPORT_VW, role="maker")
+    panel_path = tmp_path / "panel.parquet"
+    _frame(rows).write_parquet(panel_path)
+    membership_path = tmp_path / "membership.json"
+    membership_path.write_text(
+        json.dumps(
+            {"memberships": {"consistency_primary": {"2025-03": [WALLET_A]}}}
+        ),
+        encoding="utf-8",
+    )
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        preregistration_path=script.PREREGISTRATION_V2,
+        spec="v2",
+    )
+    assert artifact["choose"]["months"] == []
+    assert artifact["choose"]["primary"]["chosen_delay_s"] is None
+    note = script.render_note_v2(artifact)
+    assert "None" not in note
+    assert (
+        "No delay could be chosen: no CHOOSE-month cell is reportable "
+        "for a candidate delay."
+    ) in note
+    assert "No usable verdict" not in note
 
 
 def test_v2_main_writes_v2_paths_reproducibly(tmp_path, script):

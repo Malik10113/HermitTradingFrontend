@@ -430,9 +430,15 @@ def choose_delay(
 # the candidate set excludes d = 0, the delay is chosen on CHOOSE-role months
 # and every reported figure is computed on REPORT-role months.
 
-#: v2 candidate execution delays.  ``d = 0`` is the anchor of ``raw`` and is
-#: never a candidate (registration V2, change 1).
-V2_CANDIDATE_DELAYS: Final[tuple[int, ...]] = (5, 15, 30)
+#: v2 registered execution-delay candidates.  ``d = 0`` is the anchor of ``raw``
+#: and is never a candidate (registration V2, change 1).  Which of these have an
+#: evaluable cell is decided per run by :func:`evaluable_delays_v2`.
+V2_REGISTERED_DELAYS: Final[tuple[int, ...]] = (5, 15, 30)
+
+#: The report horizon of the choice.  ``h > d`` is enforced, so a delay at or
+#: above it has no ``(d, 30 s)`` cell and is not a candidate (registration V2,
+#: decision 2026-12-13).
+V2_CHOICE_HORIZON: Final[int] = 30
 
 #: v2 month roles.  Distinct UTC months are numbered 1, 2, 3, ... ascending;
 #: even positions choose, odd positions report (owner decision 2026-12-11).
@@ -453,6 +459,12 @@ V2_REASON_NO_REPORT_CELL: Final[str] = (
 )
 V2_REASON_NOT_REPORTABLE: Final[str] = (
     "not available: REPORT-month cell below 200 signals or non-positive mean raw move"
+)
+V2_REASON_NOT_BELOW_HORIZON: Final[str] = (
+    "a (delay, 30 s) cell needs h > d, so a delay at or above 30 s has no cell"
+)
+V2_REASON_NO_CHOOSE_CELL: Final[str] = (
+    "no CHOOSE-month cell has at least 200 signals and a positive mean raw move"
 )
 
 
@@ -498,27 +510,77 @@ def restrict_to_months(panel: pl.DataFrame, months: Sequence[str]) -> pl.DataFra
     return prepared.filter(pl.col("month").is_in(list(months)))
 
 
+def evaluable_delays_v2(
+    choose_table: pl.DataFrame,
+    *,
+    cohort: str,
+    role: str,
+    horizon: int = V2_CHOICE_HORIZON,
+) -> dict[str, Any]:
+    """Split the registered candidates into evaluated and not-evaluable delays.
+
+    A registered delay is *evaluated* when its pooled CHOOSE-month cell at
+    ``horizon`` has a ratio and an interval.  Every other registered delay is
+    listed under ``not_evaluable_delays`` with the reason, never dropped
+    silently.  A delay at or above ``horizon`` has no cell because ``h > d``.
+    """
+
+    _require_columns(
+        choose_table,
+        ["cohort", "role", "delay", "horizon", "month", "league", "price_band"],
+    )
+    evaluated: list[int] = []
+    not_evaluable: list[dict[str, Any]] = []
+    for delay in V2_REGISTERED_DELAYS:
+        if delay >= horizon:
+            not_evaluable.append(
+                {"delay_s": delay, "reason": V2_REASON_NOT_BELOW_HORIZON}
+            )
+            continue
+        cell = choose_table.filter(
+            (pl.col("cohort") == cohort)
+            & (pl.col("role") == role)
+            & (pl.col("delay") == delay)
+            & (pl.col("horizon") == int(horizon))
+            & (pl.col("month") == ALL)
+            & (pl.col("league") == ALL)
+            & (pl.col("price_band") == ALL)
+            & pl.col("ratio").is_not_null()
+            & pl.col("ci_lo").is_not_null()
+        )
+        if cell.height == 0:
+            not_evaluable.append({"delay_s": delay, "reason": V2_REASON_NO_CHOOSE_CELL})
+            continue
+        evaluated.append(delay)
+    return {"evaluated_delays_s": evaluated, "not_evaluable_delays": not_evaluable}
+
+
 def choose_delay_v2(
     choose_table: pl.DataFrame,
     *,
     cohort: str,
     role: str,
-    horizon: int = 30,
+    horizon: int = V2_CHOICE_HORIZON,
 ) -> dict[str, Any]:
     """The v2 execution delay for one cohort/role, from CHOOSE-month cells only.
 
     ``choose_table`` is :func:`ratio_table` over the CHOOSE-role months.  The
-    candidate set is :data:`V2_CANDIDATE_DELAYS`, so ``d = 0`` cannot be
-    chosen.  The v1 rule (:func:`choose_delay`) picks the highest lower bound,
-    ties to the smaller delay.  The interval of the chosen delay is a choice
-    input, not a result, so only the delay is returned.
+    candidates are the registered delays that have an evaluable cell
+    (:func:`evaluable_delays_v2`), so ``d = 0`` and any delay at or above the
+    horizon cannot be chosen.  The v1 rule (:func:`choose_delay`) picks the
+    highest lower bound, ties to the smaller delay.  The interval of the chosen
+    delay is a choice input, not a result, so only the delay is returned.
     """
 
     _require_columns(
         choose_table, ["cohort", "role", "delay", "horizon", "ratio", "ci_lo"]
     )
+    split = evaluable_delays_v2(
+        choose_table, cohort=cohort, role=role, horizon=horizon
+    )
     candidates = choose_table.filter(
-        (pl.col("role") == role) & pl.col("delay").is_in(list(V2_CANDIDATE_DELAYS))
+        (pl.col("role") == role)
+        & pl.col("delay").is_in(split["evaluated_delays_s"])
     )
     choice = choose_delay(candidates, cohort=cohort, horizon=horizon)
     chosen = choice["chosen_delay_s"]
@@ -526,7 +588,8 @@ def choose_delay_v2(
         "cohort": cohort,
         "role": role,
         "horizon_s": int(horizon),
-        "candidate_delays_s": list(V2_CANDIDATE_DELAYS),
+        "candidate_delays_s": split["evaluated_delays_s"],
+        "not_evaluable_delays": split["not_evaluable_delays"],
         "excluded_delays_s": [0],
         "chosen_delay_s": chosen,
         "reason": None if chosen is not None else V2_REASON_NO_CHOICE,

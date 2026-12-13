@@ -225,14 +225,16 @@ insufficient. `inputs.sigma_reasons.missing_tau` = 281,320 is a separate reason
 key. The artifact has no signal-level key for these exclusions, so the number
 of signals or trades affected is not available.
 
-### Open owner question (design not changed)
+### Missing-sigma handling (owner decision 2026-12-13: unchanged)
 
 Rows with a missing sigma are median-imputed as model features, with the
 `sigma_missing` flag set to 1 (`backend/data/copy_trade/sizing_model.py:145`;
 imputation in `_matrix` and `_medians`, lines 165-188). The volatility-only
 control instead gives such rows `base_fraction` (`sizing_model.py:396-397`).
-This design was not changed in this re-measurement. The owner has not yet
-decided whether it needs to change.
+This is the registered model design. The owner decided on 2026-12-13 to keep
+it; changing it would need a new registration and a re-run. The median is
+taken from training months only, and the flag lets the model treat these rows
+separately, so the imputed value is a model input, not a reported figure.
 
 ### Evaluation months and comparability (2026-12-13)
 

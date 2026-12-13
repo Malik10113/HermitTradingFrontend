@@ -110,4 +110,34 @@ Learnings saved:
 - `2026-12-13-anticipation-design-artifact-uniform-negatives-make`;
 - `2026-12-13-copy-trade-re-registration-run-1211`.
 
+## Follow-up in the same session (2026-12-13, after the owner said "implement")
+
+- **Inputs promoted.** `var/factors/copy_trade_entry_attribution*` and `copy_trade_entry_filters*` now hold the post-fix
+  files from `var/rerun_1211b/` (trades `6cfa4f8f…`, 87,404 rows; Stage-3 `880399a6…`). The previous files are in
+  `var/factors_archive_2026-12-13/`. Default-path guard checks for the grid, risk sizer and sizing model pass. This
+  resolves open item 3 above and the stale-default findings (RV-FIX-001/002).
+- **Sizing model.** Owner kept the median imputation with the `sigma_missing` flag (`654e0c0`). Medians come from the
+  training rows only. Edge case: `_medians` returns 0.0 when a feature has no training values at all (not reached).
+- **Anticipation v5 registered and run.**
+  - Owner choices:
+    - negatives phase-matched to their positive;
+    - no time-to-kickoff band;
+    - same token;
+    - `phase_code` and `time_to_kickoff_s` dropped;
+    - secondary result excluding the top 3 wallets per test month;
+    - fewer than 4 negatives allowed.
+  - Registration: `docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_2026-12-13.md` (`93a4fbe`).
+  - Run: `var/factors/copy_trade_anticipation_v5.json`; results in
+    `docs/COPY_TRADE_ANTICIPATION_V5_RESULTS_2026-12-13.md` (`e2fa1ed`).
+  - Verdict `not_predictable`: pooled AUC 0.5675 < 0.60; Brier skill 0.0148 > 0; 4 of 6 months ≥ 0.55.
+  - Secondary pooled AUC 0.5566 (not part of the verdict).
+  - Positives 4,921; negatives 17,133.
+  - Negatives per positive: 4 for 3,382 positives, 3 for 854, 2 for 425, 1 for 193, 0 for 67.
+- **Open from this follow-up:**
+  - the runner's default registration is still v4, so pass `--prereg` for v5;
+  - the v5 artifact has no code-SHA field, although its registration says it records one;
+  - the v5 note rounds 2026-03's AUC 0.5497 to 0.550, which reads as passing the 0.55 month threshold (the results
+    doc states the unrounded value).
+  - Gate: `--all` green at `93a4fbe`.
+
 Start a fresh session for the next objective.

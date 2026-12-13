@@ -7,6 +7,7 @@ and the model is numpy-only, so the whole file runs in a few seconds.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from pathlib import Path
@@ -20,6 +21,10 @@ from backend.data.copy_trade import anticipate
 from tests.data._helpers import load_script as _load_script
 
 BASE_TS = 1_746_057_600  # 2025-05-01T00:00:00Z
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 @pytest.fixture(scope="module")
@@ -313,6 +318,19 @@ def test_logistic_l2_shrinks_as_c_falls_and_is_deterministic() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_fold_training_includes_a_month_below_the_floor() -> None:
+    # 2026-01 has 1 positive (below a floor of 2): it is not a test month, but
+    # the test month 2026-02 trains on it, as the registered rule states.
+    dataset = pl.DataFrame(
+        {
+            "month": ["2026-01", "2026-02", "2026-02", "2026-02", "2026-02", "2026-02"],
+            "label": [1, 1, 1, 0, 0, 0],
+        }
+    )
+    specs = anticipate._fold_specs(dataset, months=1, min_positives=2)
+    assert specs == [("2026-02", ["2026-01"])]
+
+
 def test_fold_specs_respect_ordering_and_skip_a_low_month() -> None:
     dataset = pl.DataFrame(
         {
@@ -412,6 +430,47 @@ def test_verdict_acceptance_combinations(
     auc: float, skill: float, good_months: int, expected: str
 ) -> None:
     assert anticipate.verdict(_summary(auc, skill, good_months)) == expected
+
+
+def _monthly_summary(aucs: list[float | None]) -> dict[str, object]:
+    summary = _summary(0.61, 0.10, 6)
+    summary["monthly"] = [
+        {"month": f"2026-{index + 1:02d}", "auc": auc, "n": 10, "positives": 5}
+        for index, auc in enumerate(aucs)
+    ]
+    return summary
+
+
+def test_verdict_zero_test_months_is_insufficient_data() -> None:
+    summary = _monthly_summary([])
+    summary["pooled_auc"] = None
+    summary["brier_skill"] = None
+    assert anticipate.verdict(summary) == "insufficient_data"
+    assert anticipate.verdict_reason(summary) == (
+        "0 evaluated test months; 6 are required for a predictability verdict"
+    )
+
+
+@pytest.mark.parametrize("months", [1, 5])
+def test_verdict_fewer_than_six_test_months_is_insufficient_data(months: int) -> None:
+    # Would be predictable under the acceptance rule if six months existed.
+    summary = _monthly_summary([0.60] * months)
+    assert anticipate.verdict(summary) == "insufficient_data"
+    assert anticipate.verdict_reason(summary) == (
+        f"{months} evaluated test months; 6 are required for a predictability verdict"
+    )
+
+
+def test_verdict_month_without_an_auc_does_not_count_as_evaluated() -> None:
+    summary = _monthly_summary([0.60, 0.60, 0.60, 0.60, 0.60, None])
+    assert anticipate.evaluated_test_months(summary) == 5
+    assert anticipate.verdict(summary) == "insufficient_data"
+
+
+def test_verdict_six_evaluated_months_applies_the_existing_rule() -> None:
+    assert anticipate.verdict_reason(_monthly_summary([0.60] * 6)) is None
+    assert anticipate.verdict(_monthly_summary([0.60] * 6)) == "predictable"
+    assert anticipate.verdict(_monthly_summary([0.50] * 6)) == "not_predictable"
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +578,8 @@ def test_runner_artifact_is_byte_deterministic(tmp_path: Path, script) -> None:
         str(membership_path),
         "--events",
         str(events_path),
+        "--prereg",
+        str(preregistration),
     ]
     assert script.main([*argv, "--out", str(out_a), "--note", str(note_a)]) == 0
     assert script.main([*argv, "--out", str(out_b), "--note", str(note_b)]) == 0
@@ -529,7 +590,9 @@ def test_runner_artifact_is_byte_deterministic(tmp_path: Path, script) -> None:
     assert artifact["schema"] == "copy_trade_anticipation_v2"
     counts = artifact["dataset"]
     assert counts["taker_fills"] == counts["matched_positives"] + counts["dropped_by_matching"]
-    assert artifact["verdict"] in {"predictable", "not_predictable"}
+    # One month of fixture data cannot clear any floor: no test month exists.
+    assert artifact["verdict"] == "insufficient_data"
+    assert artifact["verdict_reason"].startswith("0 evaluated test months")
     assert artifact["dataset"]["features"] == list(anticipate.FEATURES)
     assert artifact["preregistration"]["sha256"]
 
@@ -643,35 +706,122 @@ def test_runner_records_full_input_provenance_hashes(tmp_path: Path, script) -> 
     ).hexdigest()
 
 
-def test_runner_prereg_flag_records_the_given_file(tmp_path: Path, script) -> None:
-    panel_path, membership_path, events_path = _write_inputs(tmp_path)
-    prereg_path = tmp_path / "prereg_alt.md"
-    prereg_path.write_text("alternative registration fixture\n", encoding="utf-8")
-    out = tmp_path / "out.json"
-    note = tmp_path / "note.md"
-    argv = [
+def _runner_argv(panel_path: Path, membership_path: Path, events_path: Path, *extra: str) -> list[str]:
+    return [
         "--panel",
         str(panel_path),
         "--membership",
         str(membership_path),
         "--events",
         str(events_path),
+        *extra,
+    ]
+
+
+def test_runner_refuses_an_unregistered_prereg_file(tmp_path: Path, script, capsys) -> None:
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    prereg_path = tmp_path / "prereg_alt.md"
+    prereg_path.write_text("alternative registration fixture\n", encoding="utf-8")
+    out = tmp_path / "out.json"
+    code = script.main(
+        _runner_argv(
+            panel_path,
+            membership_path,
+            events_path,
+            "--prereg",
+            str(prereg_path),
+            "--out",
+            str(out),
+        )
+    )
+    assert code == 2
+    assert "is not a pinned preregistration" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_runner_refuses_a_registration_whose_bytes_changed(
+    tmp_path: Path, script, monkeypatch, capsys
+) -> None:
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    registered = tmp_path / "registered.md"
+    registered.write_bytes(b"pinned registration fixture\n")
+    pin = hashlib.sha256(registered.read_bytes()).hexdigest()
+    entry = dataclasses.replace(script.REGISTRY[-1], path=registered, sha256=pin)
+    monkeypatch.setattr(script, "REGISTRY", (entry,))
+    out = tmp_path / "out.json"
+    argv = _runner_argv(
+        panel_path,
+        membership_path,
+        events_path,
         "--prereg",
-        str(prereg_path),
+        str(registered),
         "--out",
         str(out),
         "--note",
-        str(note),
-    ]
+        str(tmp_path / "note.md"),
+    )
+    # The pinned bytes are accepted.
     assert script.main(argv) == 0
-    artifact = json.loads(out.read_text(encoding="utf-8"))
-    assert artifact["preregistration"]["path"] == script._relative(prereg_path)
-    assert artifact["preregistration"]["sha256"] == hashlib.sha256(
-        prereg_path.read_bytes()
-    ).hexdigest()
-    assert artifact["preregistration"]["sha256"] != hashlib.sha256(
-        script.PREREGISTRATION.read_bytes()
-    ).hexdigest()
+    assert out.exists()
+
+    registered.write_bytes(b"pinned registration fixture, edited\n")
+    out.unlink()
+    assert script.main(argv) == 2
+    assert "does not match the pinned sha256" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_registry_pins_match_the_committed_registration_files(script) -> None:
+    assert [entry.schema for entry in script.REGISTRY] == [
+        "copy_trade_anticipation_v2",
+        "copy_trade_anticipation_v3",
+        "copy_trade_anticipation_v4",
+    ]
+    for entry in script.REGISTRY:
+        assert _sha256(entry.path) == entry.sha256, entry.path.name
+
+
+def test_registry_v4_is_the_default_with_floor_200(script) -> None:
+    assert script.PREREGISTRATION.name == "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md"
+    entry = script.resolve_registration(script.PREREGISTRATION)
+    assert entry.schema == "copy_trade_anticipation_v4"
+    assert entry.min_positives == 200
+    assert entry.default_out.name == "copy_trade_anticipation_v4.json"
+    assert entry.default_note.name == "copy_trade_anticipation_v4_note.md"
+
+
+def test_registry_v2_and_v3_keep_the_2000_floor(script) -> None:
+    for name in (
+        "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V2_2026-12-10.md",
+        "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V3_2026-12-11.md",
+    ):
+        entry = script.resolve_registration(Path(config.ROOT) / "docs" / name)
+        assert entry.min_positives == 2_000
+
+
+def test_runner_passes_the_registry_floor_to_the_walk_forward(
+    tmp_path: Path, script, monkeypatch
+) -> None:
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    floors: list[int] = []
+    real_walk_forward = script.anticipate.walk_forward
+
+    def record(dataset, **kwargs):
+        floors.append(kwargs["min_positives"])
+        return real_walk_forward(dataset, **kwargs)
+
+    monkeypatch.setattr(script.anticipate, "walk_forward", record)
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        events_path=events_path,
+        preregistration_path=script.PREREGISTRATION,
+    )
+    assert floors == [200]
+    assert artifact["schema"] == "copy_trade_anticipation_v4"
+    assert artifact["preregistration"]["sha256"] == script.resolve_registration(
+        script.PREREGISTRATION
+    ).sha256
 
 
 def test_runner_missing_prereg_exits_two(tmp_path: Path, script, capsys) -> None:

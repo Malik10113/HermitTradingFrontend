@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Run the anticipation model and write its artifact.
 
-Implements ``docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_V2_2026-12-10.md``: is
-a cohort A taker fill predictable from public state strictly before the
-prediction instant?  The runner reads the frozen event panel and the tape's
-print series read-only, samples the pre-registered case-control buckets, runs
-the monthly walk-forward and writes a deterministic artifact whose case-control
-probabilities are **not** calibrated and imply no profitability.
+Runs the anticipation model: is a cohort A taker fill predictable from public
+state strictly before the prediction instant?  The runner reads the frozen event
+panel and the tape's print series read-only, samples the case-control buckets,
+runs the monthly walk-forward and writes a deterministic artifact whose
+case-control probabilities are **not** calibrated and imply no profitability.
+
+Which pre-registration governs a run is decided by :data:`REGISTRY`, the pinned
+set of registrations (V2 2026-12-10, V3 2026-12-11, V4 2026-12-13).  Each entry
+pins the file's sha256 and carries its schema, positives floor and default
+``--out``/``--note``.  ``--prereg`` accepts only a registered file whose bytes
+match its pin, and defaults to V4.  The thresholds come from the registry, not
+from a flag.
 
 Research only: no orders, no venue credentials, no fund movement.  The panel
 and tape are never written to; the artifact and its note are written atomically
@@ -15,7 +21,7 @@ and the note is rendered from the artifact alone.
 Usage:
     uv run python scripts/copy_trade_anticipate.py
     uv run python scripts/copy_trade_anticipate.py --panel … --membership … \
-        --events … --out … --note …
+        --events … [--prereg <V2|V3|V4 registration>] [--out …] [--note …]
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -43,14 +50,53 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PANEL = Path(config.VAR_DIR) / "research" / "copy_trade_panel.parquet"
 DEFAULT_MEMBERSHIP = Path(config.FACTORS_DIR) / "walkforward_consistency.json"
 DEFAULT_EVENTS = Path(config.FACTORS_DIR) / "trader_tape_events.parquet"
-DEFAULT_OUT = Path(config.FACTORS_DIR) / "copy_trade_anticipation.json"
-DEFAULT_NOTE = Path(config.FACTORS_DIR) / "copy_trade_anticipation_note.md"
-PREREGISTRATION = (
-    ROOT / "docs" / "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V2_2026-12-10.md"
+LABEL = "copy_trade_anticipation"
+
+
+@dataclass(frozen=True)
+class Registration:
+    """One pinned pre-registration and everything a run takes from it."""
+
+    path: Path
+    sha256: str
+    schema: str
+    min_positives: int
+    default_out: Path
+    default_note: Path
+
+
+#: The only registrations a run may cite.  ``sha256`` is the digest of the
+#: file's bytes as committed (git-independent); an edited registration no longer
+#: matches its pin and is refused.
+REGISTRY: tuple[Registration, ...] = (
+    Registration(
+        path=ROOT / "docs" / "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V2_2026-12-10.md",
+        sha256="56a3ac1ef57b5e742ca1215253ed53776ac2cc8e31cb73dac70e46d9ab939f2d",
+        schema="copy_trade_anticipation_v2",
+        min_positives=2_000,
+        default_out=Path(config.FACTORS_DIR) / "copy_trade_anticipation.json",
+        default_note=Path(config.FACTORS_DIR) / "copy_trade_anticipation_note.md",
+    ),
+    Registration(
+        path=ROOT / "docs" / "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V3_2026-12-11.md",
+        sha256="d9e746d43904f2495ee59c35af6c150ed6da8a45accd720e28abab452aee43b6",
+        schema="copy_trade_anticipation_v3",
+        min_positives=2_000,
+        default_out=Path(config.FACTORS_DIR) / "copy_trade_anticipation_v3.json",
+        default_note=Path(config.FACTORS_DIR) / "copy_trade_anticipation_v3_note.md",
+    ),
+    Registration(
+        path=ROOT / "docs" / "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md",
+        sha256="bd50ab6e7e55dcf2bfc184ded90a6e3dcd03130192587c462775c27992f4f940",
+        schema="copy_trade_anticipation_v4",
+        min_positives=200,
+        default_out=Path(config.FACTORS_DIR) / "copy_trade_anticipation_v4.json",
+        default_note=Path(config.FACTORS_DIR) / "copy_trade_anticipation_v4_note.md",
+    ),
 )
 
-SCHEMA = "copy_trade_anticipation_v2"
-LABEL = "copy_trade_anticipation"
+#: The default registration: V4.
+PREREGISTRATION = REGISTRY[-1].path
 
 PANEL_COLUMNS: tuple[str, ...] = (
     "wallet",
@@ -73,6 +119,39 @@ PANEL_COLUMNS: tuple[str, ...] = (
 def _fail(message: str) -> int:
     print(f"{LABEL}: {message}", file=sys.stderr)
     return 2
+
+
+def registration_for(path: Path) -> Registration | None:
+    """The registry entry for ``path``, matched by resolved location."""
+
+    wanted = path.resolve()
+    for entry in REGISTRY:
+        if entry.path.resolve() == wanted:
+            return entry
+    return None
+
+
+def resolve_registration(path: Path) -> Registration:
+    """Return the pinned entry for ``path`` or raise ``ValueError``.
+
+    A file that is not registered, or whose bytes no longer match its pin, is
+    refused: the artifact must not cite a registration that did not govern it.
+    """
+
+    entry = registration_for(path)
+    if entry is None:
+        allowed = ", ".join(_relative(item.path) for item in REGISTRY)
+        raise ValueError(
+            f"{_relative(path)} is not a pinned preregistration; "
+            f"--prereg must be one of: {allowed}"
+        )
+    actual = _sha256_file(path)
+    if actual != entry.sha256:
+        raise ValueError(
+            f"preregistration {_relative(path)} sha256 {actual} does not match "
+            f"the pinned sha256 {entry.sha256}; the file changed after it was pinned"
+        )
+    return entry
 
 
 def load_panel(path: Path) -> pl.DataFrame:
@@ -134,6 +213,7 @@ def build_artifact(
     events_path: Path,
     preregistration_path: Path,
 ) -> dict[str, Any]:
+    registration = resolve_registration(preregistration_path)
     panel = load_panel(panel_path)
     memberships = cohort_windows.load_cohort_a_memberships(membership_path)
     cohort = panel.filter(cohort_windows.cohort_a_mask(panel, memberships))
@@ -150,7 +230,9 @@ def build_artifact(
         raise ValueError("no print for any cohort token")
 
     dataset = anticipate.sample_buckets(cohort, prices)
-    summary = anticipate.walk_forward(dataset)
+    summary = anticipate.walk_forward(
+        dataset, min_positives=registration.min_positives
+    )
     verdict = anticipate.verdict(summary)
 
     positives = int(dataset.filter(pl.col("label") == 1).height)
@@ -202,8 +284,8 @@ def build_artifact(
         )
 
     panel_sha256 = _sha256_file(panel_path)
-    return {
-        "schema": SCHEMA,
+    artifact: dict[str, Any] = {
+        "schema": registration.schema,
         "preregistration": {
             "path": _relative(preregistration_path),
             "sha256": _sha256_file(preregistration_path),
@@ -239,6 +321,12 @@ def build_artifact(
         "verdict": verdict,
         "limitations": limitations,
     }
+    # Present only when the label is not a predictability verdict; it states
+    # the evaluated-month count that made it so.
+    reason = anticipate.verdict_reason(summary)
+    if reason is not None:
+        artifact["verdict_reason"] = reason
+    return artifact
 
 
 # ---------------------------------------------------------------------------
@@ -253,11 +341,11 @@ def render_note(artifact: dict[str, Any]) -> str:
     dataset = artifact["dataset"]
     monthly = summary["monthly"]
     lines: list[str] = [
-        "# Anticipation model — result (pre-registration v2, 2026-12-10)",
+        f"# Anticipation model — result (`{artifact['schema']}`)",
         "",
-        "> Generated by `scripts/copy_trade_anticipate.py` from "
-        "`var/factors/copy_trade_anticipation.json`; every number below is "
-        "read from that artifact. Rank evidence only: the case-control "
+        "> Generated by `scripts/copy_trade_anticipate.py` from the artifact "
+        "alone; every number below is read from that artifact. Rank evidence "
+        "only: the case-control "
         "probabilities are not calibrated and nothing here says a strategy is "
         "profitable. No order was placed and no fund moved.",
         "",
@@ -275,6 +363,11 @@ def render_note(artifact: dict[str, Any]) -> str:
         f"{_fmt(summary['top_decile_lift'])} over {summary['pooled_n']:,} "
         "scored rows.",
         "",
+        *(
+            [f"Verdict reason: {artifact['verdict_reason']}.", ""]
+            if "verdict_reason" in artifact
+            else []
+        ),
         "## Dataset",
         "",
         f"- positives {dataset['positives']:,}; negatives "
@@ -330,9 +423,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--panel", type=Path, default=DEFAULT_PANEL)
     parser.add_argument("--membership", type=Path, default=DEFAULT_MEMBERSHIP)
     parser.add_argument("--events", type=Path, default=DEFAULT_EVENTS)
-    parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    parser.add_argument("--note", type=Path, default=DEFAULT_NOTE)
-    parser.add_argument("--prereg", type=Path, default=PREREGISTRATION)
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="artifact path (default: the registration's default_out)",
+    )
+    parser.add_argument(
+        "--note",
+        type=Path,
+        default=None,
+        help="note path (default: the registration's default_note)",
+    )
+    parser.add_argument(
+        "--prereg",
+        type=Path,
+        default=PREREGISTRATION,
+        help="a pinned registration: one of the REGISTRY files (default: V4)",
+    )
     args = parser.parse_args(argv)
 
     for path, label in (
@@ -345,6 +453,13 @@ def main(argv: list[str] | None = None) -> int:
             return _fail(f"missing {label} input: {path}")
 
     try:
+        registration = resolve_registration(args.prereg)
+    except ValueError as error:
+        return _fail(str(error))
+    out = args.out if args.out is not None else registration.default_out
+    note = args.note if args.note is not None else registration.default_note
+
+    try:
         artifact = build_artifact(
             panel_path=args.panel,
             membership_path=args.membership,
@@ -355,8 +470,8 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(f"cannot build artifact: {error}")
 
     payload = json.dumps(artifact, sort_keys=True, indent=2) + "\n"
-    _write_atomic(args.out, payload)
-    _write_atomic(args.note, render_note(artifact))
+    _write_atomic(out, payload)
+    _write_atomic(note, render_note(artifact))
 
     summary = artifact["summary"]
     print(
@@ -364,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
         f"auc={summary['pooled_auc']} brier_skill={summary['brier_skill']} "
         f"months={len(summary['monthly'])} pooled_n={summary['pooled_n']}"
     )
-    print(f"{LABEL}: wrote {args.out} and {args.note}")
+    print(f"{LABEL}: wrote {out} and {note}")
     return 0
 
 

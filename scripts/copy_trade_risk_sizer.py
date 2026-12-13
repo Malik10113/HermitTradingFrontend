@@ -217,8 +217,9 @@ def _sigma_by_signal(cohort: Any) -> tuple[dict[tuple[str, int, int], dict[str, 
         # counts describe the cohort rather than its unique keys.
         reason = str(estimate.reason or "none")
         reasons[reason] = reasons.get(reason, 0) + 1
-        # ``None`` for insufficient history: no sigma was measured, so the signal
-        # is not sized (see ``_suppress_insufficient``). Never a substitute 0.
+        # ``None`` for insufficient history: no sigma was measured. The registered
+        # missing-sigma rule then applies in build_artifact (overlay 1.0, counted).
+        # Never a substitute 0.
         values[(str(signal["wallet"]), token_id, signal_ts)] = {
             "logit": None if estimate.sigma_logit is None else float(estimate.sigma_logit),
             "price": None if estimate.sigma_price is None else float(estimate.sigma_price),
@@ -226,24 +227,19 @@ def _sigma_by_signal(cohort: Any) -> tuple[dict[tuple[str, int, int], dict[str, 
     return values, reasons
 
 
-INSUFFICIENT_HISTORY = "insufficient_history"
+def _input_path(path: Path) -> str:
+    """The input path as passed on the CLI.
 
-
-def _suppress_insufficient(
-    fractions: dict[tuple[str, int, int], float],
-    insufficient: set[tuple[str, int, int]],
-) -> int:
-    """Set an unmeasured-sigma signal to a zero fraction (not sized) in place.
-
-    Returns how many of the signals in ``insufficient`` this map contains.
+    Inside the repository it is recorded repo-relative; outside it is recorded
+    exactly as given. The bare file name is never used, so a recorded path
+    always names the file that was read.
     """
 
-    hit = 0
-    for key in insufficient:
-        if key in fractions:
-            fractions[key] = 0.0
-            hit += 1
-    return hit
+    candidate = Path(path)
+    try:
+        return candidate.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(candidate)
 
 
 def _override_list(
@@ -328,8 +324,10 @@ def build_artifact(
             q_by_key,
             fractional=float(stage1["fractional_kelly"]),
         )
-        # Only measured sigmas reach the overlay; an unmeasured one is absent
-        # from the map and is then suppressed explicitly below.
+        # Only measured sigmas reach the overlay. An unmeasured one is absent from
+        # the map and takes the registered missing-sigma rule: risk_overlay gives
+        # it overlay 1.0 and vol_only_fractions its base fraction (0.02, i.e.
+        # overlay 1.0). kelly_only has no sigma term and is unchanged.
         sigma_map = {
             key: value["price"] for key, value in sigma.items() if value["price"] is not None
         }
@@ -347,23 +345,21 @@ def build_artifact(
             min_fraction=0.005,
             max_fraction=0.05,
         )
-        insufficient_in_delay = {
-            (str(row["wallet"]), int(row["token_id"]), int(row["signal_ts"]))
-            for row in delay_rows
-        } & insufficient
-        for fraction_map in (kelly, combined, vol):
-            _suppress_insufficient(fraction_map, insufficient_in_delay)
         universe = {
             (str(row["wallet"]), int(row["token_id"]), int(row["signal_ts"]))
             for row in delay_rows
             if str(row["decision_month"]) in oos_months
         }
         filtered = SM._filter_signals(cohort.signals, universe)
-        insufficient_skips = sum(
-            1
-            for row in filtered.iter_rows(named=True)
-            if (str(row["wallet"]), int(row["token_id"]), int(row["timestamp"]))
-            in insufficient_in_delay
+        # Unit: distinct (wallet, token, second) keys in the out-of-sample
+        # filtered cohort with no measured sigma, the same unit as
+        # skipped_no_edge. Duplicate cohort rows for one key count once.
+        sigma_missing_overlay_defaulted = len(
+            {
+                (str(row["wallet"]), int(row["token_id"]), int(row["timestamp"]))
+                for row in filtered.iter_rows(named=True)
+            }
+            & insufficient
         )
         frame = sltp.build_signal_frame(filtered)
         events, inventory = EXIT.load_inventory_events(
@@ -376,13 +372,13 @@ def build_artifact(
             "vol_only": vol,
         }
         arms: list[dict[str, Any]] = []
+        # Distinct keys in the universe with no edge (fraction <= 0). Signals with
+        # no measured sigma are sized by the registered rule, not excluded here.
         skipped = {
             key: sum(
                 1
                 for signal_key, value in values.items()
-                if signal_key in universe
-                and value <= 0.0
-                and signal_key not in insufficient_in_delay
+                if signal_key in universe and value <= 0.0
             )
             for key, values in fractions.items()
         }
@@ -469,22 +465,28 @@ def build_artifact(
                 "signals": int(filtered.height),
                 "arms": arms,
                 "q_diagnostics": q_diag,
+                # Per delay, all months of the delay's rows (not the out-of-sample
+                # keys counted below).
                 "overlay_diagnostics": overlay_diag,
                 "sigma_reasons": sigma_reasons,
-                # Signals not sized because no sigma was measured; counted here
-                # rather than as ``skipped_no_edge``. Identical for every arm.
-                "skip_reasons": {INSUFFICIENT_HISTORY: insufficient_skips},
+                # Out-of-sample signals with no measured sigma: the registered
+                # missing-sigma rule (overlay 1.0, counted) sizes them in every
+                # overlay arm. Identical for every arm; not a skip.
+                "sigma_missing_overlay_defaulted": int(sigma_missing_overlay_defaulted),
+                "sigma_missing_overlay_defaulted_unit": (
+                    "distinct (wallet, token, second) keys"
+                ),
             }
         )
     return {
         "schema": ARTIFACT_SCHEMA,
         "registration_sha256": digest,
         "inputs": {
-            "trades": _display_path(trades_path),
+            "trades": _input_path(trades_path),
             "trades_sha256": _sha256_file(trades_path),
-            "event_frame": _display_path(event_frame),
+            "event_frame": _input_path(event_frame),
             "event_frame_sha256": _sha256_file(event_frame),
-            "membership": _display_path(membership),
+            "membership": _input_path(membership),
             "membership_sha256": _sha256_file(membership),
             "membership_data_version": _membership_version(membership),
             "factor_data_version": factor_data_version(),
@@ -560,8 +562,8 @@ def render_note(artifact: Mapping[str, Any]) -> str:
         "",
         "Stage 2: volatility × liquidity overlay at a fixed 60-minute horizon,",
         "using prior-month medians; the Stage 1 rows have no scheduled-end",
-        "source, so no time-to-end is invented. Missing sigma uses overlay 1.0; a signal with no measured sigma (insufficient history) is not sized and is counted as insufficient_history.",
-        "and is counted.",
+        "source, so no time-to-end is invented. A missing sigma uses overlay 1.0",
+        "and is counted; the signal is still sized (no skip).",
         "",
     ]
     for block in artifact["delays"]:
@@ -595,8 +597,10 @@ def render_note(artifact: Mapping[str, Any]) -> str:
                 f"share with no wallet history `{_pct(q['share_no_wallet_history'])}`, "
                 f"mean wallet n `{_num(q['mean_wallet_n'], 1)}`.",
                 f"Overlay diagnostics: missing sigma "
-                f"{int(block['overlay_diagnostics']['missing_sigma'])}, "
-                f"horizon {_num(block['overlay_diagnostics']['horizon_minutes'], 0)} min.",
+                f"{int(block['overlay_diagnostics']['missing_sigma'])} (rows, all months), "
+                f"horizon {_num(block['overlay_diagnostics']['horizon_minutes'], 0)} min. "
+                f"Out-of-sample signals with missing sigma (overlay 1.0): "
+                f"{int(block['sigma_missing_overlay_defaulted'])} (distinct keys).",
                 "",
             ]
         )

@@ -35,3 +35,23 @@ null_not_available`.
 Out-of-sample replay only. This is historical simulation output. It makes no
 profitability, significance, effectiveness, tradeability or "should be traded"
 claim.
+
+## Erratum 2026-12-13
+
+- The `supersedes.reason` text in
+  `docs/copy_trade_risk_sizer_full_delays_preregistration_v2_2026-12-11.json`,
+  and Reason (2) above, say such signals are skipped under
+  `insufficient_history`. That description was wrong. The registered
+  missing-sigma rule governs: `stage2_risk_overlay.missing` reads "a missing
+  sigma uses overlay 1.0 and is counted". A signal with no measured sigma is
+  sized by every arm: Stage 2 overlay 1.0 for `kelly_risk_overlay`, base
+  fraction 0.02 (overlay 1.0) for `vol_only`, and no sigma term for `kelly_only`.
+- The count is `sigma_missing_overlay_defaulted` per delay: distinct
+  `(wallet, token, second)` keys in the out-of-sample universe with no measured
+  sigma, the same unit as `skipped_no_edge`.
+- The 2026-12-12 run used the skip and is superseded by the 2026-12-13 run.
+  Figures from the 2026-12-12 run must not be cited.
+- The JSON registration is not edited; its digest stays pinned. Delays, the
+  stage definitions, controls, execution, months and metrics are unchanged.
+- Artifact `inputs` record the input paths passed on the CLI (repo-relative
+  inside the repository, as given outside it), with their SHA-256.

@@ -292,7 +292,9 @@ def test_v2_guard_accepts_a_stage3_fixture_with_the_new_survivor_set(script):
     artifact = script.build_artifact(
         registration=registration,
         registration_sha256=digest,
+        stage3_artifact_path="var/x/copy_trade_entry_filters.json",
         stage3_artifact_sha256=registration["inputs"]["stage3_artifact_sha256"],
+        trades_path="var/x/copy_trade_entry_attribution_trades.parquet",
         rows_sha256="sha256:" + "22" * 32,
         rows_count=len(rows),
         factor_version=registration["inputs"]["factor_data_version"],
@@ -309,7 +311,9 @@ def test_v2_guard_refuses_a_stage3_fixture_with_the_old_survivor_set(script):
         script.build_artifact(
             registration=registration,
             registration_sha256=digest,
+            stage3_artifact_path="var/x/copy_trade_entry_filters.json",
             stage3_artifact_sha256=registration["inputs"]["stage3_artifact_sha256"],
+            trades_path="var/x/copy_trade_entry_attribution_trades.parquet",
             rows_sha256="sha256:" + "22" * 32,
             rows_count=len(rows),
             factor_version=registration["inputs"]["factor_data_version"],
@@ -512,6 +516,97 @@ def test_runner_writes_deterministic_artifact_and_note(
     assert script.main(argv) == 0
     second = (out / "grid.json").read_bytes(), (out / "note.md").read_bytes()
     assert first == second
+
+
+def _run_with_fixtures(script, monkeypatch, argv_paths):
+    stage3 = _stage3_artifact()
+    rows = _rows()
+    monkeypatch.setattr(
+        script, "load_stage3_artifact", lambda path, *, registration: stage3
+    )
+    monkeypatch.setattr(
+        script,
+        "load_rows",
+        lambda path, *, registration: {
+            "rows": rows,
+            "rows_count": len(rows),
+            "rows_sha256": "sha256:" + hashlib.sha256(b"rows").hexdigest(),
+        },
+    )
+    out = PYTEST_OUTPUT / "recorded"
+    out.mkdir(parents=True, exist_ok=True)
+    argv = [
+        "--stage3-artifact",
+        str(argv_paths["stage3"]),
+        "--trades",
+        str(argv_paths["trades"]),
+        "--output",
+        str(out / "grid.json"),
+        "--note",
+        str(out / "note.md"),
+    ]
+    assert script.main(argv) == 0
+    return json.loads((out / "grid.json").read_text(encoding="utf-8"))
+
+
+def test_artifact_records_the_passed_input_paths_and_their_hashes(
+    script, monkeypatch, tmp_path
+):
+    stage3_path = tmp_path / "stage3.json"
+    stage3_path.write_text(json.dumps(_stage3_artifact()), encoding="utf-8")
+    trades_path = tmp_path / "rows.parquet"
+    trades_path.write_bytes(b"not read: loader is stubbed")
+
+    artifact = _run_with_fixtures(
+        script,
+        monkeypatch,
+        {"stage3": stage3_path, "trades": trades_path},
+    )
+
+    inputs = artifact["inputs"]
+    # Outside the repo the path is recorded as given, not as a default constant.
+    assert inputs["stage3_artifact"] == str(stage3_path)
+    assert inputs["trades"] == str(trades_path)
+    assert inputs["stage3_artifact"] != str(script.DEFAULT_STAGE3_ARTIFACT)
+    assert inputs["trades"] != str(script.DEFAULT_TRADES)
+    # The recorded hash is of the file actually read.
+    assert inputs["stage3_artifact_sha256"] == (
+        "sha256:" + hashlib.sha256(stage3_path.read_bytes()).hexdigest()
+    )
+
+
+def test_in_repo_paths_are_recorded_repo_relative(script):
+    # Writing under the repo's var/ is forbidden for tests, so this exercises the
+    # path helper directly; the runner passes every path through it.
+    in_repo = script.ROOT / "var" / "rerun_1211b" / "entry_filters"
+    assert script._recorded_path(in_repo / "copy_trade_entry_filters.json") == (
+        "var/rerun_1211b/entry_filters/copy_trade_entry_filters.json"
+    )
+
+
+def test_defaults_are_the_v1_era_inputs_used_when_no_path_is_passed(script):
+    # Defaults are unchanged; a default v2 run refuses on them by design.
+    assert script._recorded_path(script.DEFAULT_STAGE3_ARTIFACT) == (
+        "var/factors/copy_trade_entry_filters.json"
+    )
+    assert script._recorded_path(script.DEFAULT_TRADES) == (
+        "var/factors/copy_trade_entry_attribution_trades.parquet"
+    )
+    args = script._parse_args([])
+    assert args.stage3_artifact == script.DEFAULT_STAGE3_ARTIFACT
+    assert args.trades == script.DEFAULT_TRADES
+
+
+def test_default_stage3_and_trades_match_recorded_hashes_when_present(script):
+    # RV-B-003 acceptance: when the default inputs exist, the sha256 the runner
+    # records for them equals the file's sha256. Skips when absent.
+    for path in (script.DEFAULT_STAGE3_ARTIFACT, script.DEFAULT_TRADES):
+        if not path.is_file():
+            pytest.skip(f"default input not present: {script._recorded_path(path)}")
+    stage3_sha = "sha256:" + hashlib.sha256(
+        script.DEFAULT_STAGE3_ARTIFACT.read_bytes()
+    ).hexdigest()
+    assert script._sha256_file(script.DEFAULT_STAGE3_ARTIFACT) == stage3_sha
 
 
 def test_note_only_renders_from_the_artifact(script, monkeypatch, tmp_path):

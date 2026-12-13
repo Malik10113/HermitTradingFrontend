@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -671,7 +672,7 @@ def test_runner_feeds_only_decision_window_fills_to_the_sampler(
         panel_path=panel_path,
         membership_path=membership_path,
         events_path=events_path,
-        preregistration_path=script.PREREGISTRATION,
+        preregistration_path=script.REGISTRY[-1].path,
     )
 
     cohort = received[0]
@@ -689,7 +690,7 @@ def test_runner_records_full_input_provenance_hashes(tmp_path: Path, script) -> 
         panel_path=panel_path,
         membership_path=membership_path,
         events_path=events_path,
-        preregistration_path=script.PREREGISTRATION,
+        preregistration_path=script.REGISTRY[-1].path,
     )
 
     def digest(path: Path) -> str:
@@ -702,7 +703,7 @@ def test_runner_records_full_input_provenance_hashes(tmp_path: Path, script) -> 
     # The short panel hash stays as it was; it is a prefix of the full one.
     assert artifact["panel"]["sha256_16"] == inputs["panel"]["sha256"][len("sha256:") :][:16]
     assert artifact["preregistration"]["sha256"] == hashlib.sha256(
-        script.PREREGISTRATION.read_bytes()
+        script.REGISTRY[-1].path.read_bytes()
     ).hexdigest()
 
 
@@ -781,9 +782,17 @@ def test_registry_pins_match_the_committed_registration_files(script) -> None:
         assert _sha256(entry.path) == entry.sha256, entry.path.name
 
 
-def test_registry_v4_is_the_default_with_floor_200(script) -> None:
-    assert script.PREREGISTRATION.name == "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md"
+def test_default_registration_is_v5(script) -> None:
+    assert script.PREREGISTRATION == script.REGISTRY_V5[-1].path
+    assert script.PREREGISTRATION.name == "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_2026-12-13.md"
     entry = script.resolve_registration(script.PREREGISTRATION)
+    assert entry.schema == "copy_trade_anticipation_v5"
+    assert entry.phase_matched
+
+
+def test_registry_v4_is_still_selectable_with_floor_200(script) -> None:
+    assert script.REGISTRY[-1].path.name == "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md"
+    entry = script.resolve_registration(script.REGISTRY[-1].path)
     assert entry.schema == "copy_trade_anticipation_v4"
     assert entry.min_positives == 200
     assert entry.default_out.name == "copy_trade_anticipation_v4.json"
@@ -815,12 +824,12 @@ def test_runner_passes_the_registry_floor_to_the_walk_forward(
         panel_path=panel_path,
         membership_path=membership_path,
         events_path=events_path,
-        preregistration_path=script.PREREGISTRATION,
+        preregistration_path=script.REGISTRY[-1].path,
     )
     assert floors == [200]
     assert artifact["schema"] == "copy_trade_anticipation_v4"
     assert artifact["preregistration"]["sha256"] == script.resolve_registration(
-        script.PREREGISTRATION
+        script.REGISTRY[-1].path
     ).sha256
 
 
@@ -886,7 +895,7 @@ def test_fills_60s_nonzero_share_is_recorded_per_class(
         panel_path=panel_path,
         membership_path=membership_path,
         events_path=events_path,
-        preregistration_path=script.PREREGISTRATION,
+        preregistration_path=script.REGISTRY[-1].path,
     )
     share = artifact["diagnostics"]["fills_60s_nonzero_share"]
     assert share == pytest.approx({"positive": 0.5, "negative": 0.2})
@@ -902,7 +911,7 @@ def test_fills_60s_nonzero_share_is_none_for_an_empty_class(
         panel_path=panel_path,
         membership_path=membership_path,
         events_path=events_path,
-        preregistration_path=script.PREREGISTRATION,
+        preregistration_path=script.REGISTRY[-1].path,
     )
     share = artifact["diagnostics"]["fills_60s_nonzero_share"]
     assert share["positive"] is None
@@ -1018,7 +1027,7 @@ def test_v2_and_v3_notes_are_unchanged_by_the_v4_sections(script, schema: str) -
 
 def test_v4_pin_is_the_sha256_of_the_registration_file(script) -> None:
     assert script.REGISTRY[-1].schema == V4_SCHEMA
-    assert script.REGISTRY[-1].sha256 == _sha256(script.PREREGISTRATION)
+    assert script.REGISTRY[-1].sha256 == _sha256(script.REGISTRY[-1].path)
 
 
 # ---------------------------------------------------------------------------
@@ -1314,7 +1323,7 @@ def test_v5_registration_pin_is_the_sha256_of_the_document(script) -> None:
         "copy_trade_anticipation_v3",
         "copy_trade_anticipation_v4",
     ]
-    assert script.PREREGISTRATION.name == "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md"
+    assert script.PREREGISTRATION == script.REGISTRY_V5[-1].path
 
 
 def test_v5_note_carries_the_disclosure_and_the_sampling_and_secondary_tables(script) -> None:
@@ -1361,7 +1370,7 @@ def test_v5_note_carries_the_disclosure_and_the_sampling_and_secondary_tables(sc
     assert "negatives per positive (number of positives): 4: 4, 3: 1, 2: 0, 1: 0, 0: 1" in note
     assert "- phase mismatch between a negative and its positive: 0 (required to be 0)" in note
     assert "## Secondary: top wallets excluded from each test month" in note
-    assert "| 2025-12 | `0xabc` (2) | 10 | 2 | 0.600 |" in note
+    assert "| 2025-12 | `0xabc` (2) | 10 | 2 | 0.6000 |" in note
 
 
 def test_v4_note_has_no_v5_tables(script) -> None:
@@ -1371,3 +1380,116 @@ def test_v4_note_has_no_v5_tables(script) -> None:
     assert "## Negatives and phase" not in note
     assert "## Secondary" not in note
     assert "## Disclosure" in note
+
+
+# ---------------------------------------------------------------------------
+# Code provenance (code_sha / code_dirty)
+# ---------------------------------------------------------------------------
+
+
+def _fake_git(sha_stdout: str, status_stdout: str, calls: list):
+    def run(args, **kwargs):
+        calls.append((args, kwargs))
+        if args[1:] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(args, 0, stdout=sha_stdout, stderr="")
+        if args[1:] == ["status", "--porcelain"]:
+            return subprocess.CompletedProcess(args, 0, stdout=status_stdout, stderr="")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    return run
+
+
+def test_code_provenance_records_sha_and_clean_tree(script, monkeypatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(script.subprocess, "run", _fake_git("a" * 40 + "\n", "", calls))
+    assert script.code_provenance() == {"code_sha": "a" * 40, "code_dirty": False}
+    for args, kwargs in calls:
+        assert isinstance(args, list) and args[0] == "git"
+        assert kwargs.get("shell") is not True
+        assert kwargs["cwd"] == script.ROOT
+
+
+def test_code_provenance_marks_a_dirty_tree(script, monkeypatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(
+        script.subprocess, "run", _fake_git("b" * 40 + "\n", " M scripts/x.py\n", calls)
+    )
+    assert script.code_provenance() == {"code_sha": "b" * 40, "code_dirty": True}
+
+
+def test_code_provenance_is_null_when_git_is_unavailable(script, monkeypatch) -> None:
+    def missing(args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(script.subprocess, "run", missing)
+    assert script.code_provenance() == {"code_sha": None, "code_dirty": None}
+
+
+def test_code_provenance_is_null_when_git_fails(script, monkeypatch) -> None:
+    def failing(args, **kwargs):
+        raise subprocess.CalledProcessError(128, args)
+
+    monkeypatch.setattr(script.subprocess, "run", failing)
+    assert script.code_provenance() == {"code_sha": None, "code_dirty": None}
+
+
+def test_code_provenance_is_null_when_status_fails(script, monkeypatch) -> None:
+    def half_failing(args, **kwargs):
+        if args[1:] == ["rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(args, 0, stdout="c" * 40 + "\n", stderr="")
+        raise subprocess.CalledProcessError(128, args)
+
+    monkeypatch.setattr(script.subprocess, "run", half_failing)
+    assert script.code_provenance() == {"code_sha": None, "code_dirty": None}
+
+
+def test_artifact_carries_code_sha_and_dirty_flag(tmp_path: Path, script, monkeypatch) -> None:
+    monkeypatch.setattr(
+        script, "code_provenance", lambda: {"code_sha": "d" * 40, "code_dirty": True}
+    )
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        events_path=events_path,
+        preregistration_path=script.REGISTRY[-1].path,
+    )
+    assert artifact["code_sha"] == "d" * 40
+    assert artifact["code_dirty"] is True
+
+
+def test_artifact_records_null_code_fields_when_git_is_unavailable(
+    tmp_path: Path, script, monkeypatch
+) -> None:
+    monkeypatch.setattr(script, "code_provenance", lambda: {"code_sha": None, "code_dirty": None})
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        events_path=events_path,
+        preregistration_path=script.REGISTRY[-1].path,
+    )
+    assert artifact["code_sha"] is None
+    assert artifact["code_dirty"] is None
+
+
+# ---------------------------------------------------------------------------
+# AUC precision in the note
+# ---------------------------------------------------------------------------
+
+
+def test_monthly_auc_renders_to_four_decimals_and_not_as_meeting_the_threshold(script) -> None:
+    # 2026-03 is 0.5497: three decimals printed "0.550", which reads as meeting 0.55.
+    monthly = [(month, 0.6) for month in V4_EXPECTED]
+    monthly[3] = ("2026-03", 0.5497)
+    note = script.render_note(_note_artifact(V4_SCHEMA, monthly))
+    assert "| 2026-03 | 0.5497 |" in note
+    assert "0.550" not in note
+
+
+def test_pooled_auc_in_the_verdict_uses_four_decimals(script) -> None:
+    artifact = _note_artifact(V4_SCHEMA, [(month, 0.6) for month in V4_EXPECTED])
+    artifact["summary"]["pooled_auc"] = 0.5497
+    note = script.render_note(artifact)
+    assert "pooled out-of-fold AUC 0.5497," in note
+    assert "0.550" not in note

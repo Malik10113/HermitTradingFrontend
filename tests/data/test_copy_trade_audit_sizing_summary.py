@@ -90,3 +90,39 @@ def test_all_nan_averages_yield_none(script):
     summary = script._summarise_months(rows, profile="none")
     assert summary["position_usd_avg"] is None
     assert summary["holding_seconds_avg"] is None
+
+
+def test_monthly_drawdown_is_none_when_any_net_is_non_finite(script):
+    nan = float("nan")
+    inf = float("inf")
+    assert script._monthly_drawdown([1.0, nan, -5.0]) is None
+    assert script._monthly_drawdown([1.0, inf]) is None
+    assert script._monthly_drawdown([1.0, -inf]) is None
+
+
+def test_monthly_drawdown_finite_path_is_unchanged(script):
+    assert script._monthly_drawdown([1.0, -2.0, 3.0]) == -2.0
+    assert script._monthly_drawdown([1.0, 2.0]) == 0.0
+
+
+def test_nan_month_yields_missing_drawdown_not_zero(script):
+    rows = [
+        _month(1, 1.0, 1.0),
+        {**_month(1, 1.0, 1.0), "net_pnl_excl_fees_usd": float("nan")},
+    ]
+    summary = script._summarise_months(rows, profile="none")
+    assert summary["max_drawdown_usd"] is None
+    assert summary["max_drawdown_pct_bankroll"] is None
+
+
+def test_finite_months_report_a_real_drawdown(script):
+    rows = [
+        {**_month(1, 1.0, 1.0), "net_pnl_excl_fees_usd": 5.0},
+        {**_month(1, 1.0, 1.0), "net_pnl_excl_fees_usd": -8.0},
+    ]
+    summary = script._summarise_months(rows, profile="none")
+    # cumulative 5 (peak 5) then -3: peak-to-trough drop is -8
+    assert summary["max_drawdown_usd"] == -8.0
+    assert summary["max_drawdown_pct_bankroll"] == pytest.approx(
+        -8.0 / script.sltp.BASE_BANKROLL_USD, abs=1e-6
+    )

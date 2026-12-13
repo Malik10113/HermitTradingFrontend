@@ -23,6 +23,7 @@ Research only: no orders, no venue credentials, no profitability claim.
 
 from __future__ import annotations
 
+import collections.abc
 import math
 from bisect import bisect_right
 from dataclasses import dataclass
@@ -87,17 +88,43 @@ class WalletHistory:
     insufficient_history: bool
 
 
+def _is_pandas_frame(frame: object) -> bool:
+    """True for a pandas ``DataFrame``; duck-typed when pandas is not importable."""
+
+    try:
+        import pandas as pd  # type: ignore[import-untyped]
+    except ImportError:
+        pd = None
+    if pd is not None:
+        return isinstance(frame, pd.DataFrame)
+    return (
+        callable(getattr(frame, "to_dict", None))
+        and getattr(frame, "columns", None) is not None
+    )
+
+
 def _rows(frame: object) -> list[object]:
     """Return frame rows as mapping/attribute objects.
 
-    Accepts a Polars ``DataFrame`` (``iter_rows(named=True)``) as well as any
-    sequence of mapping-like rows.
+    Accepts a Polars ``DataFrame`` (``iter_rows(named=True)``), a pandas
+    ``DataFrame`` (converted with ``to_dict('records')``) and any sequence of
+    mapping-like rows.  Any other type raises ``ValueError`` rather than being
+    read as an empty or partial frame.
     """
 
     iter_rows = getattr(frame, "iter_rows", None)
     if callable(iter_rows):
         return list(iter_rows(named=True))
-    return list(frame)  # type: ignore[arg-type]
+    if _is_pandas_frame(frame):
+        return list(frame.to_dict("records"))  # type: ignore[attr-defined]
+    if isinstance(frame, collections.abc.Sequence) and not isinstance(
+        frame, (str, bytes, bytearray)
+    ):
+        return list(frame)
+    raise ValueError(
+        f"unsupported frame type {type(frame).__name__}: expected a Polars or "
+        "pandas DataFrame or a sequence of row mappings"
+    )
 
 
 def _field(row: object, name: str) -> object:

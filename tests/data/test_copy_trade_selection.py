@@ -718,3 +718,39 @@ def test_select_specs_outputs_are_pinned_before_optimisation() -> None:
     # the canonical JSON; any drift in one of them changes the digest.
     canonical = json.dumps(_pin_outputs(), allow_nan=False)
     assert hashlib.sha256(canonical.encode("utf-8")).hexdigest() == _PIN_SHA256
+
+
+def test_negative_infinite_net_row_is_unresolved_and_excluded() -> None:
+    # Pair A nets 10.0 over 10 trades; its -inf row (0 trades) must not turn A's
+    # net into -inf.  Pair B nets 9.0, so A has to win.
+    inf = float("inf")
+    results = [
+        row(1000, 1000, "2025-01", 10.0, 10),
+        row(1000, 1000, "2025-01", -inf, 0),
+        row(2000, 2000, "2025-01", 9.0, 10),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(1000, 1000)
+
+
+def test_positive_infinite_net_row_does_not_win_or_count() -> None:
+    # Pair B's +inf row carries 10 trades; if it counted, B would reach the
+    # minimum with an infinite net and beat A.  It is unresolved, so A wins.
+    inf = float("inf")
+    results = [
+        row(1000, 1000, "2025-01", 10.0, 10),
+        row(2000, 2000, "2025-01", 9.0, 10),
+        row(2000, 2000, "2025-01", inf, 10),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(1000, 1000)
+
+
+def test_infinite_net_row_alone_leaves_pair_ineligible() -> None:
+    inf = float("inf")
+    results = [
+        row(1000, 1000, "2025-01", inf, 10),
+        row(2000, 2000, "2025-01", 1.0, 10),
+    ]
+    chosen = select_pairs(months=MONTHS, results=results, method="rolling_1m")
+    assert chosen["2025-02"] == Pair(2000, 2000)

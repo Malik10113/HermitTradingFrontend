@@ -93,12 +93,15 @@ def _selection(pair: Pair) -> Pair | None:
 
 
 def _is_unresolved_net(value: object) -> bool:
-    """A null or NaN net is unresolved: it adds to neither the sum nor the count.
+    """A null, NaN or infinite net is unresolved: it adds to neither sum nor count.
 
-    Owner decision 2026-12-11: NaN is treated exactly like None.
+    Owner decision 2026-12-11: NaN is treated exactly like None; ±inf is handled
+    the same way so one non-finite row cannot dominate a pair's net.
     """
 
-    return value is None or (isinstance(value, float) and math.isnan(value))
+    if value is None:
+        return True
+    return isinstance(value, float) and not math.isfinite(value)
 
 
 def _aggregate(

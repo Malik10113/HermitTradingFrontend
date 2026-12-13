@@ -87,7 +87,7 @@ REGISTRY: tuple[Registration, ...] = (
     ),
     Registration(
         path=ROOT / "docs" / "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md",
-        sha256="bd50ab6e7e55dcf2bfc184ded90a6e3dcd03130192587c462775c27992f4f940",
+        sha256="ecc3f3d2a7e6dababcbd2906466f685eb648df8ace479dc623da3378910a838b",
         schema="copy_trade_anticipation_v4",
         min_positives=200,
         default_out=Path(config.FACTORS_DIR) / "copy_trade_anticipation_v4.json",
@@ -334,6 +334,78 @@ def build_artifact(
 # ---------------------------------------------------------------------------
 
 
+#: Test months the v4 registration expects (its "Expected consequence" section).
+V4_EXPECTED_TEST_MONTHS: tuple[str, ...] = (
+    "2025-12",
+    "2026-01",
+    "2026-02",
+    "2026-03",
+    "2026-04",
+    "2026-05",
+)
+
+
+def _registered_floor(schema: str) -> int | None:
+    """The positives floor the registry pins for ``schema``; ``None`` if absent."""
+
+    return next(
+        (entry.min_positives for entry in REGISTRY if entry.schema == schema), None
+    )
+
+
+def _v4_sections(artifact: dict[str, Any]) -> list[str]:
+    """The v4 note's disclosure and expected-consequence check.
+
+    Empty for every other schema, so the v2 and v3 notes are unchanged.  The
+    floor and the evaluated months come from the registry and the artifact.
+    """
+
+    if artifact["schema"] != REGISTRY[-1].schema:
+        return []
+    v3_floor = _registered_floor("copy_trade_anticipation_v3")
+    expected = list(V4_EXPECTED_TEST_MONTHS)
+    evaluated = [
+        cell["month"]
+        for cell in artifact["summary"]["monthly"]
+        if cell["auc"] is not None
+    ]
+    missing = [month for month in expected if month not in evaluated]
+    unexpected = [month for month in evaluated if month not in expected]
+    if evaluated == expected:
+        check = (
+            "**Match.** The evaluated test months are the expected test months."
+        )
+    else:
+        check = (
+            "**Mismatch.** The run is not read as a v4 result until the difference "
+            "is explained in this note. "
+            f"Missing from the evaluated set: {', '.join(missing) or 'none'}. "
+            f"Evaluated but not expected: {', '.join(unexpected) or 'none'}."
+        )
+    return [
+        "## Disclosure",
+        "",
+        "The earlier measurements were not run on the pre-registered design. "
+        "v2 (`copy_trade_anticipation.json`) is superseded and its verdict is not "
+        "a result: commit `2572ac6` tagged Cohort A from the union of every "
+        "variant and every month, which used future information, and replaced it "
+        "with tagging inside each decision month's window. v3 is superseded: its "
+        f"floor of {_fmt(v3_floor, 0)} positives per month was met by no test month, so "
+        "its `not_predictable` verdict rests on zero test months and is vacuous. "
+        "Neither earlier artifact is cited here as evidence for or against "
+        "predictability.",
+        "",
+        "## Expected consequence",
+        "",
+        f"- expected test months (registration): {', '.join(expected)}",
+        "- evaluated test months (artifact): "
+        f"{', '.join(evaluated) if evaluated else 'none'}",
+        "",
+        check,
+        "",
+    ]
+
+
 def render_note(artifact: dict[str, Any]) -> str:
     """Render the note from the artifact alone; no number is typed by hand."""
 
@@ -368,6 +440,7 @@ def render_note(artifact: dict[str, Any]) -> str:
             if "verdict_reason" in artifact
             else []
         ),
+        *_v4_sections(artifact),
         "## Dataset",
         "",
         f"- positives {dataset['positives']:,}; negatives "

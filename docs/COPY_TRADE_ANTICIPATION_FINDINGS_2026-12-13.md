@@ -160,3 +160,11 @@ rule. It **likely** shares this timing artifact. It was not ablated, so this is 
   anticipation run in RUN-C).
 - `docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md`.
 - `docs/DATA_REGISTER.md` (lifecycle and fixture-spine rows; see the v5 draft).
+
+## v5 result (2026-12-13)
+
+- Registered run of `copy_trade_anticipation_v5` (`docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_2026-12-13.md`).
+  Verdict `not_predictable`: pooled AUC 0.5675 (below 0.60), Brier skill 0.0148, six test months.
+- Full results, acceptance rule applied item by item, and the top-three-wallet secondary:
+  `docs/COPY_TRADE_ANTICIPATION_V5_RESULTS_2026-12-13.md`.
+- Historical simulation output only. Not a profitability or tradeability claim.

@@ -139,5 +139,8 @@ Learnings saved:
   - the v5 note rounds 2026-03's AUC 0.5497 to 0.550, which reads as passing the 0.55 month threshold (the results
     doc states the unrounded value).
   - Gate: `--all` green at `93a4fbe`.
+  - `trail check` flagged `scripts/copy_trade_anticipate.py:359` (`_cohort_and_prices`) as bringing back the dropped
+    `fills_60s` cohort features. False positive: it is a shared loader for v4 and v5; v5 keeps `fills_60s`,
+    `trail_flow_60s` and `secs_since_cohort_fill` and drops only `phase_code` and `time_to_kickoff_s`.
 
 Start a fresh session for the next objective.

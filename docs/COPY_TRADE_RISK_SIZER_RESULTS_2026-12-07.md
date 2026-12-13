@@ -1,6 +1,6 @@
 # Two-stage risk sizer — results (2026-12-07)
 
-> **Re-measured 2026-12-12 under the v2 registration:** the figures differ from the sections below. See [Re-measured 2026-12-12 (v2 registration)](#re-measured-2026-12-12-v2-registration) at the end of this document. The sections above are the 2026-12-07 record.
+> **Current record: [Re-measured 2026-12-13 (v2 registration, registered missing-sigma rule)](#re-measured-2026-12-13-v2-registration-registered-missing-sigma-rule)** at the end of this document. The 2026-12-12 section and the 2026-12-07 sections above differ from it; see the notes in each section.
 
 > Historical simulation output. **Not evidence of profitability** and not a
 > trading recommendation. No order was placed, no venue credential was used and
@@ -130,6 +130,8 @@ every delay. No delay is selected as best.
 
 ## Re-measured 2026-12-12 (v2 registration)
 
+> **Superseded by [Re-measured 2026-12-13](#re-measured-2026-12-13-v2-registration-registered-missing-sigma-rule).** This run skipped insufficient-history signals in the Kelly, overlay and vol arms. The registration does not allow that (Erratum 2026-12-13). Do not cite these figures.
+
 Run on code `b0708df2069296ac90ed4f50f0986ced5046a77e` under
 `docs/copy_trade_risk_sizer_preregistration_v2_2026-12-11.json` (file SHA-256
 `e4032409fadabbf17df84ae0e59424ae336f6c709f92d821200ccc3b5cd32062`; artifact
@@ -201,3 +203,73 @@ The 2026-12-07 statements in the sections above are not reproduced by this run.
 They stay as the record. This is one six-month out-of-sample window, before
 fees. No profitability, significance, effectiveness or tradeability claim is
 made, and no delay is selected as best.
+
+## Re-measured 2026-12-13 (v2 registration, registered missing-sigma rule)
+
+> Historical simulation output. Not evidence of profitability and not a trading recommendation. This section is the current record. It replaces the 2026-12-12 section, which used a skip rule the registration does not allow (Erratum 2026-12-13 in `docs/COPY_TRADE_RISK_SIZER_PREREGISTRATION_V2_2026-12-11.md`).
+
+Run on code `aaa8205279d795c120af9dd7bf3e0b27df773656` (`generated_from.code_version`) under the v2 registration. `registration_sha256` is `sha256:4b8263864d100043a972f2ca43a3eba6f36c6f5c5789fb28a7c8ae41d1041bbd`, the same as 2026-12-12.
+
+Artifact: `var/rerun_1213/risk_sizer/copy_trade_risk_sizer.json` (SHA-256 `019b60bb05ab652ebd783ca63aacfd35fcc5c7e998a30a69b4ea056d752feb3f`); note `var/rerun_1213/risk_sizer/copy_trade_risk_sizer_note.md` (SHA-256 `aea095aef9dbc8769dace79187d11a31b65f8c616a03ff6167c01a07c109eb2a`).
+
+Inputs, checked against the v2 pins (`inputs.*`): stage-1 trades `inputs.trades_sha256` `sha256:6cfa4f8f…` (the same file as 2026-12-12); event frame `inputs.event_frame_sha256` `sha256:9840adda…`; membership `inputs.membership_sha256` `sha256:b47d4999…`; factor data version `inputs.factor_data_version` `sha256:73c737dd…`.
+
+**Missing sigma.** A signal with no measured sigma is not skipped. It is sized by every arm: overlay 1.0 for `kelly_risk_overlay`, base fraction 0.02 (overlay 1.0) for `vol_only`, no sigma term for `kelly_only`. `delays[d].skip_reasons` is absent from this artifact, so no signal is counted as `insufficient_history`. The count per delay is `delays[d].sigma_missing_overlay_defaulted`, in distinct `(wallet, token, second)` keys (`delays[d].sigma_missing_overlay_defaulted_unit`). `delays[d].overlay_diagnostics.missing_sigma` (rows) is unchanged from 2026-12-12.
+
+| Delay | `sigma_missing_overlay_defaulted` (distinct keys) | `overlay_diagnostics.missing_sigma` (rows) | `signals` | `q_diagnostics.mean_q` | `skip_reasons` |
+|---:|---:|---:|---:|---:|---|
+| 10 s | 132 | 1,973 | 5,104 | 0.522761 | absent |
+| 30 s | 128 | 1,955 | 5,095 | 0.519838 | absent |
+
+**Headline table, six out-of-sample months.** Source: `delays[d].arms[*].summary` (`n` = `n_trades` = `counters.filled`; `net_pnl_excl_fees_usd`; `total_return_pct`; `roi`; `max_drawdown_usd`; `turnover`). `Skipped no-edge` is `delays[d].arms[*].skipped_no_edge`. The 2026-12-12 column is `total_return_pct` from `var/rerun_1211b/risk_sizer/copy_trade_risk_sizer.json`, shown only to record the change. The published column is `total_return_pct` from `var/factors/copy_trade_risk_sizer.json` (2026-12-07, code `1a0fd8f`).
+
+| Delay | Arm | n | Net USD | Return % | ROI % | Max DD USD | Turnover | Skipped no-edge | 12-12 Return % (superseded) | Published 12-07 Return % |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 s | `fixed_stake_1000` | 3,949 | -465.34 | -0.47 | -0.030 | 41,897.37 | 15.26x | 0 | -0.47 | +14.71 |
+| 10 s | `fixed_fraction_2pct` | 3,609 | 2,593.05 | 2.59 | 0.132 | 65,660.21 | 19.62x | 0 | 2.59 | +12.15 |
+| 10 s | `kelly_only` | 1,950 | -2,150.36 | -2.15 | -0.310 | 35,693.95 | 6.93x | 2,279 | -0.10 | -1.29 |
+| 10 s | `kelly_risk_overlay` | 1,950 | -15,543.63 | -15.54 | -2.368 | 39,066.73 | 6.56x | 2,279 | -13.17 | -15.14 |
+| 10 s | `vol_only` | 3,665 | 3,285.02 | 3.29 | 0.169 | 69,541.73 | 19.40x | 0 | -12.58 | +11.70 |
+| 30 s | `fixed_stake_1000` | 3,952 | 25,421.66 | 25.42 | 1.651 | 32,506.46 | 15.40x | 0 | 25.42 | +27.93 |
+| 30 s | `fixed_fraction_2pct` | 3,574 | 4,555.03 | 4.56 | 0.229 | 70,146.35 | 19.85x | 0 | 4.56 | +9.42 |
+| 30 s | `kelly_only` | 1,906 | 1,128.32 | 1.13 | 0.159 | 46,668.24 | 7.08x | 2,318 | 2.41 | -2.80 |
+| 30 s | `kelly_risk_overlay` | 1,906 | -25,908.87 | -25.91 | -3.934 | 58,766.26 | 6.59x | 2,318 | -24.48 | -30.75 |
+| 30 s | `vol_only` | 3,631 | 1,034.88 | 1.03 | 0.053 | 69,656.57 | 19.49x | 0 | -6.48 | +16.16 |
+
+**Return % and ROI %.** `Return %` is `total_return_pct` (net ÷ base 100,000 USD), the same definition as the 2026-12-07 tables. `ROI %` is `roi` × 100. Its denominator is not base capital, so `ROI %` is not comparable with `Return %`. `median_fraction`, `average_position_usd` and `turnover` are in the artifact per arm; they are not repeated here. `median_fraction` is `None` for the fixed arms (shown as not available).
+
+**Change from 2026-12-12** (same keys; fixed arms are unchanged at both delays):
+
+- 10 s `kelly_only`: net −101.75 → −2,150.36 USD. `kelly_risk_overlay`: −13,169.58 → −15,543.63 USD.
+- 10 s `vol_only`: −12,580.40 → +3,285.02 USD (sign change).
+- 30 s `kelly_only`: +2,411.36 → +1,128.32 USD (same sign). `kelly_risk_overlay`: −24,476.10 → −25,908.87 USD.
+- 30 s `vol_only`: −6,482.56 → +1,034.88 USD (sign change).
+
+**Why `n` changed (trade count).** The 2026-12-07 published `n` (1,983 at 10 s, fixed stake) is not comparable with the 2026-12-12 and 2026-12-13 `n` (3,949). Per arm, `summary.n` equals `summary.n_trades` and `counters.filled` in all three runs. The counts differ because the inputs and the code differ. At 10 s, `fixed_stake_1000`:
+
+| Quantity | 2026-12-07 (published) | 2026-12-12 | 2026-12-13 |
+|---|---:|---:|---:|
+| `delays[0].arms[0].summary.n` = `counters.filled` | 1,983 | 3,949 | 3,949 |
+| `delays[0].signals` | 5,000 | 5,104 | 5,104 |
+| `delays[0].arms[0].counters.missed_close` | 6,843 | 732 | 732 |
+| `delays[0].arms[0].counters.max_positions` | 2,180 | 323 | 323 |
+| `delays[0].arms[0].counters.total_exposure_cap` | 470 | 0 | 0 |
+| `delays[0].arms[0].counters.duplicate_position` | 366 | 831 | 831 |
+| `delays[0].arms[0].counters.capacity_capped` | 1,564 | 3,201 | 3,201 |
+| `delays[0].arms[0].summary.average_holding_seconds` | 460,776.26 | 35,045.71 | 35,045.71 |
+| `inputs.trades_sha256` | `sha256:d6802c45…` | `sha256:6cfa4f8f…` | `sha256:6cfa4f8f…` |
+| `generated_from.code_version` | `1a0fd8f` | `b0708df` | `aaa8205` |
+
+The stage-1 trade file changed between 2026-12-07 and 2026-12-12 (`inputs.trades_sha256` `sha256:d6802c45…` → `sha256:6cfa4f8f…`; the row counts 85,057 and 87,404 are from the run notes, not artifact keys). The blocking counters and holding times moved with it. The code also changed (`1a0fd8f` → `b0708df` → `aaa8205`). The artifacts cannot separate the input change from the code change, and the registration pin refuses a control run on old inputs. So the 2026-12-07 → 2026-12-12 movement in `n` is recorded as a joint change, not attributed to either cause.
+
+The 2026-12-12 → 2026-12-13 step keeps the trade file (same `trades_sha256`) and changes the code and the missing-sigma rule. The fixed-arm `n` stays unchanged (3,949 fixed stake and 3,609 fixed 2 % at 10 s), because fixed sizing does not use sigma. The Kelly and vol arms move (for example `kelly_only` at 10 s: 1,881 → 1,950; `vol_only` 3,595 → 3,665), because the rule now counts the signals with no sigma.
+
+**Reading.** This is one six-month out-of-sample window, before fees.
+
+- At 10 s, fixed stake (−0.47 %), Kelly-only (−2.15 %) and the overlay (−15.54 %) are negative. Fixed 2 % (+2.59 %) and vol-only (+3.29 %) are positive.
+- At 30 s, fixed stake (+25.42 %), fixed 2 % (+4.56 %), Kelly-only (+1.13 %) and vol-only (+1.03 %) are positive. The overlay (−25.91 %) is negative.
+- The overlay is the lowest return arm at both delays. Its `max_drawdown_usd` is 58,766.26 at 30 s.
+- The 2026-12-07 statements are not reproduced at 10 s. Vol-only (+3.29 %) is above fixed stake (−0.47 %), not below it. Kelly-only (`max_drawdown_usd` 35,693.95) has a smaller drawdown than fixed stake (41,897.37). At 30 s, vol-only (+1.03 %) is below fixed stake (+25.42 %), and fixed stake has the smallest drawdown (32,506.46). The 2026-12-07 record stays as it was.
+- No delay is selected as best.
+
+No profitability, significance, effectiveness or tradeability claim is made. Fees are unavailable; every figure is before fees.

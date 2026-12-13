@@ -1,6 +1,6 @@
 # Full-delay two-stage risk sizer — results (2026-12-07)
 
-> **Re-measured 2026-12-12 under the v2 registration:** the figures differ from the sections below. See [Re-measured 2026-12-12 (v2 registration)](#re-measured-2026-12-12-v2-registration) at the end of this document. The sections above are the 2026-12-07 record.
+> **Current record: [Re-measured 2026-12-13 (v2 registration, registered missing-sigma rule)](#re-measured-2026-12-13-v2-registration-registered-missing-sigma-rule)** at the end of this document. The 2026-12-12 section and the 2026-12-07 sections above differ from it; see the notes in each section.
 
 > Historical simulation output. **Not evidence of profitability** and not a
 > trading recommendation. No order was placed, no venue credential was used and
@@ -95,6 +95,8 @@ scripts/test_domains.sh --group risk-sizer
 
 ## Re-measured 2026-12-12 (v2 registration)
 
+> **Superseded by [Re-measured 2026-12-13](#re-measured-2026-12-13-v2-registration-registered-missing-sigma-rule).** This run skipped insufficient-history signals in the Kelly, overlay and vol arms. The registration does not allow that (Erratum 2026-12-13). Do not cite these figures.
+
 Run on code `b0708df2069296ac90ed4f50f0986ced5046a77e` under
 `docs/copy_trade_risk_sizer_full_delays_preregistration_v2_2026-12-11.json`
 (file SHA-256
@@ -185,3 +187,85 @@ delay; the sign pattern of Kelly-only; the overlay negative at four delays) are
 not reproduced by this run. They stay as the record. This is one six-month
 out-of-sample window, before fees. No profitability, significance,
 effectiveness or tradeability claim is made, and no delay is selected as best.
+
+## Re-measured 2026-12-13 (v2 registration, registered missing-sigma rule)
+
+> Historical simulation output. Not evidence of profitability and not a trading recommendation. This section is the current record. It replaces the 2026-12-12 section, which used a skip rule the registration does not allow (Erratum 2026-12-13 in `docs/COPY_TRADE_RISK_SIZER_FULL_DELAYS_PREREGISTRATION_V2_2026-12-11.md`).
+
+Run on code `aaa8205279d795c120af9dd7bf3e0b27df773656` (`generated_from.code_version`) under the full-delay v2 registration. `registration_sha256` is `sha256:8ea2bf2da47f956dc6a5fb23bfc24770059e8d91aa6e9521812112f3f1e9ba1f`, the same as 2026-12-12.
+
+Artifact: `var/rerun_1213/risk_sizer_full_delays/copy_trade_risk_sizer_full_delays.json` (SHA-256 `96e373e503b62d3ec7c5eeac1298013810a8d5cc855cb0aa969eb7ccaae42982`); note `var/rerun_1213/risk_sizer_full_delays/copy_trade_risk_sizer_full_delays_note.md` (SHA-256 `73453aa4c25217141afb71b09b4d8021ffef0eaf189109fa08007ba01de1c899`).
+
+Inputs, checked against the v2 pins (`inputs.*`): stage-1 trades `inputs.trades_sha256` `sha256:6cfa4f8f…` (the same file as 2026-12-12); event frame `sha256:9840adda…`; membership `sha256:b47d4999…`; factor data version `sha256:73c737dd…`.
+
+**Missing sigma.** A signal with no measured sigma is not skipped. Every arm sizes it: overlay 1.0 for `kelly_risk_overlay`, base fraction 0.02 (overlay 1.0) for `vol_only`, no sigma term for `kelly_only`. `skip_reasons` is absent from every delay in this artifact. The count per delay is `delays[d].sigma_missing_overlay_defaulted` (distinct `(wallet, token, second)` keys). `delays[d].overlay_diagnostics.missing_sigma` is the row count.
+
+| Delay | `sigma_missing_overlay_defaulted` (distinct keys) | `overlay_diagnostics.missing_sigma` (rows) | `signals` | `q_diagnostics.mean_q` | `skip_reasons` |
+|---:|---:|---:|---:|---:|---|
+| 0 s | 135 | 1,978 | 5,103 | 0.526683 | absent |
+| 1 s | 135 | 1,978 | 5,103 | 0.526683 | absent |
+| 5 s | 133 | 1,978 | 5,103 | 0.524852 | absent |
+| 10 s | 132 | 1,973 | 5,104 | 0.522761 | absent |
+| 15 s | 129 | 1,964 | 5,096 | 0.521527 | absent |
+| 20 s | 129 | 1,961 | 5,094 | 0.520454 | absent |
+| 30 s | 128 | 1,955 | 5,095 | 0.519838 | absent |
+
+**Headline table, six out-of-sample months, all seven delays.** Source: `delays[d].arms[*].summary` (`n` = `n_trades` = `counters.filled`; `net_pnl_excl_fees_usd`; `total_return_pct`; `roi`; `max_drawdown_usd`; `turnover`). `Skipped no-edge` is `delays[d].arms[*].skipped_no_edge`. The 2026-12-12 column is `total_return_pct` from `var/rerun_1211b/risk_sizer_full_delays/copy_trade_risk_sizer_full_delays.json`, shown only to record the change. The published column is `total_return_pct` from `var/factors/copy_trade_risk_sizer_full_delays.json` (2026-12-07).
+
+`Return %` is `total_return_pct` (net ÷ base 100,000 USD), the same definition as the 2026-12-07 tables. `ROI %` is `roi` × 100 and is not comparable with `Return %`: its denominator is not base capital. `median_fraction` is `None` for the fixed arms (shown as not available in the artifact).
+
+| Delay | Arm | n | Net USD | Return % | ROI % | Max DD USD | Turnover | Skipped no-edge | 12-12 Return % (superseded) | Published 12-07 Return % |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 0 s | `fixed_stake_1000` | 3,967 | 7,750.24 | 7.75 | 0.512 | 48,618.77 | 15.15x | 0 | 7.75 | +28.69 |
+| 0 s | `fixed_fraction_2pct` | 3,580 | 17,891.47 | 17.89 | 0.909 | 76,395.92 | 19.68x | 0 | 17.89 | +23.34 |
+| 0 s | `kelly_only` | 1,965 | 5,284.51 | 5.28 | 0.752 | 53,579.26 | 7.03x | 2,266 | 13.19 | +6.84 |
+| 0 s | `kelly_risk_overlay` | 1,965 | -12,809.44 | -12.81 | -1.908 | 60,695.29 | 6.71x | 2,266 | -4.58 | -14.82 |
+| 0 s | `vol_only` | 3,667 | 6,613.66 | 6.61 | 0.340 | 75,722.30 | 19.43x | 0 | -2.67 | +7.26 |
+| 1 s | `fixed_stake_1000` | 3,967 | 7,750.24 | 7.75 | 0.512 | 48,618.77 | 15.15x | 0 | 7.75 | +28.69 |
+| 1 s | `fixed_fraction_2pct` | 3,580 | 17,891.47 | 17.89 | 0.909 | 76,395.92 | 19.68x | 0 | 17.89 | +23.34 |
+| 1 s | `kelly_only` | 1,965 | 5,284.51 | 5.28 | 0.752 | 53,579.26 | 7.03x | 2,266 | 13.19 | +6.84 |
+| 1 s | `kelly_risk_overlay` | 1,965 | -12,809.44 | -12.81 | -1.908 | 60,695.29 | 6.71x | 2,266 | -4.58 | -14.82 |
+| 1 s | `vol_only` | 3,667 | 6,613.66 | 6.61 | 0.340 | 75,722.30 | 19.43x | 0 | -2.67 | +7.26 |
+| 5 s | `fixed_stake_1000` | 3,964 | 4,020.57 | 4.02 | 0.264 | 40,062.32 | 15.21x | 0 | 4.02 | +17.37 |
+| 5 s | `fixed_fraction_2pct` | 3,598 | 1,304.64 | 1.30 | 0.067 | 76,162.06 | 19.58x | 0 | 1.30 | +3.13 |
+| 5 s | `kelly_only` | 1,974 | -28,453.43 | -28.45 | -4.347 | 50,443.15 | 6.55x | 2,257 | -24.79 | -17.67 |
+| 5 s | `kelly_risk_overlay` | 1,974 | -34,270.05 | -34.27 | -5.448 | 54,630.52 | 6.29x | 2,257 | -31.60 | -30.89 |
+| 5 s | `vol_only` | 3,655 | 4,995.99 | 5.00 | 0.256 | 77,501.42 | 19.48x | 0 | -8.04 | +1.07 |
+| 10 s | `fixed_stake_1000` | 3,949 | -465.34 | -0.47 | -0.030 | 41,897.37 | 15.26x | 0 | -0.47 | +14.71 |
+| 10 s | `fixed_fraction_2pct` | 3,609 | 2,593.05 | 2.59 | 0.132 | 65,660.21 | 19.62x | 0 | 2.59 | +12.15 |
+| 10 s | `kelly_only` | 1,950 | -2,150.36 | -2.15 | -0.310 | 35,693.95 | 6.93x | 2,279 | -0.10 | -1.29 |
+| 10 s | `kelly_risk_overlay` | 1,950 | -15,543.63 | -15.54 | -2.368 | 39,066.73 | 6.56x | 2,279 | -13.17 | -15.14 |
+| 10 s | `vol_only` | 3,665 | 3,285.02 | 3.29 | 0.169 | 69,541.73 | 19.40x | 0 | -12.58 | +11.70 |
+| 15 s | `fixed_stake_1000` | 3,952 | 8,600.66 | 8.60 | 0.564 | 37,475.46 | 15.24x | 0 | 8.60 | +19.20 |
+| 15 s | `fixed_fraction_2pct` | 3,577 | 7,365.37 | 7.37 | 0.376 | 56,495.97 | 19.57x | 0 | 7.37 | +29.89 |
+| 15 s | `kelly_only` | 1,919 | 13,721.40 | 13.72 | 1.937 | 32,728.35 | 7.08x | 2,305 | 14.78 | +24.71 |
+| 15 s | `kelly_risk_overlay` | 1,919 | -1,433.63 | -1.43 | -0.212 | 37,723.14 | 6.75x | 2,305 | -0.44 | +3.96 |
+| 15 s | `vol_only` | 3,624 | 17,188.63 | 17.19 | 0.881 | 56,565.50 | 19.52x | 0 | 11.74 | +19.71 |
+| 20 s | `fixed_stake_1000` | 3,954 | 7,375.57 | 7.38 | 0.484 | 38,828.32 | 15.24x | 0 | 7.38 | +28.56 |
+| 20 s | `fixed_fraction_2pct` | 3,643 | -9,389.53 | -9.39 | -0.486 | 80,864.50 | 19.33x | 0 | -9.39 | +29.54 |
+| 20 s | `kelly_only` | 1,911 | 24,319.92 | 24.32 | 3.432 | 37,160.18 | 7.09x | 2,312 | 25.25 | +25.73 |
+| 20 s | `kelly_risk_overlay` | 1,911 | 3,035.26 | 3.04 | 0.450 | 44,502.58 | 6.74x | 2,312 | 3.73 | +14.86 |
+| 20 s | `vol_only` | 3,687 | -17,001.88 | -17.00 | -0.890 | 83,151.07 | 19.09x | 0 | -15.91 | +20.78 |
+| 30 s | `fixed_stake_1000` | 3,952 | 25,421.66 | 25.42 | 1.651 | 32,506.46 | 15.40x | 0 | 25.42 | +27.93 |
+| 30 s | `fixed_fraction_2pct` | 3,574 | 4,555.03 | 4.56 | 0.229 | 70,146.35 | 19.85x | 0 | 4.56 | +9.42 |
+| 30 s | `kelly_only` | 1,906 | 1,128.32 | 1.13 | 0.159 | 46,668.24 | 7.08x | 2,318 | 2.41 | -2.80 |
+| 30 s | `kelly_risk_overlay` | 1,906 | -25,908.87 | -25.91 | -3.934 | 58,766.26 | 6.59x | 2,318 | -24.48 | -30.75 |
+| 30 s | `vol_only` | 3,631 | 1,034.88 | 1.03 | 0.053 | 69,656.57 | 19.49x | 0 | -6.48 | +16.16 |
+
+**Change from 2026-12-12** (same keys). The fixed arms are unchanged at every delay: they do not use sigma, and their `n` and net USD match 2026-12-12 at all seven delays. The sigma-dependent arms change:
+
+- `kelly_only` and `kelly_risk_overlay` `n` rise at every delay (for example 1,881 → 1,950 at 10 s; 1,840 → 1,906 at 30 s), because the signals with no sigma are now sized.
+- `vol_only` `n` rises at every delay (for example 3,595 → 3,665 at 10 s).
+- Sign change against 2026-12-12: `vol_only` only, at 0 s (−2.67 % → +6.61 %), 1 s, 5 s (−8.04 % → +5.00 %), 10 s (−12.58 % → +3.29 %) and 30 s (−6.48 % → +1.03 %). No other arm changes sign at any delay. `vol_only` at 20 s stays negative (−15.91 % → −17.00 %).
+
+**Trade count `n`.** The trade-count explanation in the 2026-12-13 two-delay section above applies here. `summary.n` equals `counters.filled` for every arm at every delay in this run. The 2026-12-07 `n` values are not comparable with these. The fixed-arm `n` values (for example 3,949 fixed stake at 10 s) match the two-delay run, which uses the same stage-1 trade file.
+
+**Sign pattern in the 2026-12-13 figures** (`Return %`):
+
+- `fixed_stake_1000` is negative at 10 s (−0.47 %) and positive at the other six delays.
+- `fixed_fraction_2pct` is negative at 20 s (−9.39 %) and positive at the other six.
+- `kelly_only` is negative at 5 s (−28.45 %) and 10 s (−2.15 %) and positive at 0, 1, 15, 20 and 30 s.
+- `kelly_risk_overlay` is positive only at 20 s (+3.04 %).
+- `vol_only` is negative only at 20 s (−17.00 %) and positive at the other six.
+
+The 2026-12-07 statements (fixed sizing positive at every delay; the vol-only control below fixed stake at every delay; the overlay negative at four delays) and the 2026-12-12 sign pattern are not reproduced by this run. They stay as the record. This is one six-month out-of-sample window, before fees. No profitability, significance, effectiveness or tradeability claim is made, and no delay is selected as best.

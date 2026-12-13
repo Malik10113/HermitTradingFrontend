@@ -50,8 +50,10 @@ DEFAULT_REGISTRATION = (
 )
 DEFAULT_OUTPUT = ROOT / "var" / "factors" / "copy_trade_sizing_model.json"
 DEFAULT_NOTE = ROOT / "var" / "factors" / "copy_trade_sizing_model_note.md"
+#: The v2 registration pins the amended 87,404-row trades (inputs.stage1_trades).
 DEFAULT_TRADES = (
-    ROOT / "var" / "factors" / "copy_trade_entry_attribution_trades.parquet"
+    ROOT / "var" / "rerun_1211b" / "entry_attribution"
+    / "copy_trade_entry_attribution_trades.parquet"
 )
 
 REGISTRATION_SCHEMA = "copy_trade_sizing_model_preregistration_v1"
@@ -319,6 +321,30 @@ def _filter_signals(signals: Any, keys: set[tuple[str, int, int]]) -> Any:
     return signals.filter(pl.Series("keep", mask))
 
 
+def _input_paths(
+    *,
+    trades: Path,
+    event_frame: Path,
+    membership: Path,
+) -> dict[str, Any]:
+    """Per input: the repo-relative name, the resolved CLI path and its SHA-256.
+
+    ``display_path`` alone reduces a path outside the repo to its file name,
+    which cannot identify which file was read; the resolved path can.
+    """
+
+    out: dict[str, Any] = {}
+    for key, path in (
+        ("trades", trades),
+        ("event_frame", event_frame),
+        ("membership", membership),
+    ):
+        out[key] = _display_path(path)
+        out[f"{key}_path"] = str(Path(path).resolve())
+        out[f"{key}_sha256"] = _sha256_file(path)
+    return out
+
+
 def build_artifact(
     *,
     spec: Mapping[str, Any],
@@ -461,12 +487,11 @@ def build_artifact(
         "schema": ARTIFACT_SCHEMA,
         "registration_sha256": digest,
         "inputs": {
-            "trades": _display_path(trades_path),
-            "trades_sha256": _sha256_file(trades_path),
-            "event_frame": _display_path(event_frame),
-            "event_frame_sha256": _sha256_file(event_frame),
-            "membership": _display_path(membership),
-            "membership_sha256": _sha256_file(membership),
+            **_input_paths(
+                trades=trades_path,
+                event_frame=event_frame,
+                membership=membership,
+            ),
             "membership_data_version": _membership_version(membership),
             "factor_data_version": factor_data_version(),
             "stage1_registration_sha256": STAGE1_REGISTRATION_SHA256,

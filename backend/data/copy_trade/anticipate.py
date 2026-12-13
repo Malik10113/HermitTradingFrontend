@@ -1,8 +1,13 @@
 """Anticipation model: is a cohort taker fill predictable before it happens?
 
-Implements ``docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_2026-12-09.md``
-exactly.  The question is narrow: given only public state that existed *before*
-the prediction instant, can a model rank a cohort A taker fill above a
+Holds the shared rules of the anticipation pre-registrations V2 (2026-12-10),
+V3 (2026-12-11) and V4 (2026-12-13).  Which registration governs a run, and its
+positives floor, schema and default outputs, is decided by the pinned registry
+in ``scripts/copy_trade_anticipate.py``; this module takes the floor as an
+argument and never reads a registration file.
+
+The question is narrow: given only public state that existed *before* the
+prediction instant, can a model rank a cohort A taker fill above a
 same-token bucket where no cohort fill occurred?  A positive answer is a
 ranking result, **not** a profitability claim: case-control sampling makes the
 absolute probabilities meaningless, and no cost is modelled here.
@@ -90,6 +95,8 @@ PRICE_COLUMNS: Final[tuple[str, ...]] = ("token_id", "timestamp", "price")
 HORIZON_COLUMNS: Final[tuple[int, ...]] = (60, 300, 1_800)
 
 MONTHS_DEFAULT: Final[int] = 6
+#: Positives floor of V2 and V3.  V4 sets 200 through its registry entry, and
+#: the runner always passes ``min_positives`` explicitly.
 MIN_POSITIVES_DEFAULT: Final[int] = 2_000
 SEED_DEFAULT: Final[int] = 20261209
 NEGATIVES_DEFAULT: Final[int] = 4
@@ -754,11 +761,13 @@ def _fold_specs(
     months: int,
     min_positives: int,
 ) -> list[tuple[str, list[str]]]:
-    """Last ``months`` calendar months that clear ``min_positives``.
+    """Test months: the last ``months`` calendar months that clear ``min_positives``.
 
-    Each test month trains on every month strictly before it, never on the test
-    month or a later one.  A month below the floor is skipped, not trained on
-    and not tested.
+    Training rule (as coded, and as registered in V4): each test month trains on
+    every month present in the data that is strictly before it, including months
+    below the floor.  It never trains on the test month or a later one.  A month
+    below the floor is not a test month; it is still a training month for every
+    later test month.
     """
 
     present = sorted(str(value) for value in dataset["month"].unique().to_list())
@@ -774,8 +783,8 @@ def _fold_specs(
         for month in present
         if int(counts.get(month, 0)) >= min_positives
     ]
-    # "The last six months with at least 2,000 positives": filter first, then
-    # take the most recent six qualifying months, so a low-volume month is
+    # "The last six months with at least min_positives positives": filter first,
+    # then take the most recent six qualifying months, so a low-volume month is
     # skipped and does not shorten the test window.
     candidates = qualifying[-months:] if months > 0 else []
     return [
@@ -938,14 +947,42 @@ def walk_forward(
     }
 
 
+def evaluated_test_months(summary: Mapping[str, Any]) -> int:
+    """Test months that produced an out-of-fold AUC."""
+
+    return sum(
+        1 for cell in (summary.get("monthly") or []) if cell.get("auc") is not None
+    )
+
+
+def verdict_reason(summary: Mapping[str, Any]) -> str | None:
+    """Why no predictability verdict can be issued, or ``None`` if one can.
+
+    Fewer than :data:`MONTHS_DEFAULT` evaluated test months (zero included) means
+    the "at least four of six months" clause cannot be evaluated as registered.
+    """
+
+    evaluated = evaluated_test_months(summary)
+    if evaluated < MONTHS_DEFAULT:
+        return (
+            f"{evaluated} evaluated test months; {MONTHS_DEFAULT} are required "
+            "for a predictability verdict"
+        )
+    return None
+
+
 def verdict(summary: Mapping[str, Any]) -> str:
     """Apply the frozen acceptance rule, verbatim.
 
-    Predictable when the pooled out-of-fold AUC is at least 0.60, the Brier
-    skill against the training base rate is positive, and at least four of the
-    six test months reach AUC 0.55.  Otherwise the line is not predictable.
+    ``insufficient_data`` when fewer than six test months were evaluated (owner
+    decision, 2026-12-13).  Otherwise predictable when the pooled out-of-fold AUC
+    is at least 0.60, the Brier skill against the training base rate is positive,
+    and at least four of the six test months reach AUC 0.55.  Otherwise the line
+    is not predictable.
     """
 
+    if verdict_reason(summary) is not None:
+        return "insufficient_data"
     pooled = summary.get("pooled_auc")
     skill = summary.get("brier_skill")
     monthly = list(summary.get("monthly") or [])

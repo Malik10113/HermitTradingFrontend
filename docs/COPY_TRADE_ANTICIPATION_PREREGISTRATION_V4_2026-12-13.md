@@ -168,15 +168,21 @@ here with their sha256 and row counts; not re-hashed for this document.
 - The v3 artifact carries the string `copy_trade_anticipation_v2` in its `schema` field: the script
   hard-codes it. v4 must not inherit it (see Open items).
 
-## Open items for the master before the run
+## Resolved before the run (2026-12-13)
 
-1. `scripts/copy_trade_anticipate.py` hard-codes the v2 schema (`SCHEMA = "copy_trade_anticipation_v2"`), the
-   v2 registration path (`PREREGISTRATION`) and the v2 default `--out`/`--note`. A v4 run needs a code change
-   to those constants or an explicit override. This registration does not change code.
-2. `MIN_POSITIVES_DEFAULT` (`anticipate.py:93`) is 2,000; the v4 run passes `min_positives=200` explicitly or the
-   default is changed in a code commit. The registration is 200.
-3. The zero-qualifying-months path must emit `insufficient_data`; the current code emits `not_predictable`.
-4. The `_fold_specs` docstring (`anticipate.py:757-761`) must be corrected to match the code's training rule
-   (below-floor months are trained on).
-5. Owner decision needed: the "≥ 4 of 6" clause when fewer than 6 test months exist (see Analysis).
-6. The rebuilt panel's git SHA and the run's code SHA are recorded in the artifact at run time, not here.
+1. **Hard-coded v2 constants.** Resolved in code. `scripts/copy_trade_anticipate.py` holds a registry of the
+   pinned registrations (v2, v3, v4). Each entry carries the file's sha256, its schema, its positives floor and
+   its default `--out` and `--note`. `--prereg` accepts only a registered file whose bytes match the pin;
+   otherwise the runner exits 2. The default registration is v4. The schema and the floor come from the
+   registry entry, not from a flag. The note header is rendered from the artifact, not typed as v2.
+2. **`MIN_POSITIVES_DEFAULT` (`anticipate.py:93`).** Left at 2,000, the v2 and v3 floor. The v4 registry entry
+   carries 200, and the runner passes it explicitly.
+3. **Zero qualifying months.** Now `insufficient_data`, not `not_predictable`. See item 5.
+4. **`_fold_specs` docstring.** Corrected to the coded rule: a month below the floor is not tested, but every
+   later test month trains on it.
+5. **Owner decision (2026-12-13): fewer than 6 test months.** An artifact with fewer than 6 evaluated test
+   months, zero included, has verdict `insufficient_data`, and the count is stated in the artifact's
+   `verdict_reason`. The "≥ 4 of 6" clause is therefore never evaluated on fewer than 6 months, and no
+   predictability verdict is issued without all 6 test months. Every other rule is unchanged.
+6. **Git SHAs.** The panel's rebuild SHA and the run's code SHA are recorded in the artifact at run time.
+   No code change is needed for this item.

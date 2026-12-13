@@ -1,0 +1,16 @@
+# Copy-trade anticipation — version status index
+
+> Historical simulation research only. No claim is made that any strategy is profitable, tradeable or should be traded.
+
+The registration files below are frozen and hash-pinned: `scripts/copy_trade_anticipate.py` checks each one's sha256 before a run and refuses an edited file. Their own text therefore cannot record that a later version replaced them, so the status lives here. A run selects a registration with `--prereg <file>`; the runner's default is v5 (since `79d004a`); v2–v4 need `--prereg` explicitly. Runs from `79d004a` on record `code_sha` and `code_dirty` in the artifact; the published v5 artifact predates this and has no such field (its code is `93a4fbe`, per the results doc). The four pinned digests (v2, v3, v4, v5) were checked against the files in this checkout and match.
+
+The v3 and v4 files still open with a "DRAFT … not yet registered" banner. That line is stale: v3 was registered and run, and v4 was registered (pinned) but not run. The table below is authoritative.
+
+| Version | Registration file | Status | Results / findings | Reason |
+|---|---|---|---|---|
+| v1 | [COPY_TRADE_ANTICIPATION_PREREGISTRATION_2026-12-09.md](COPY_TRADE_ANTICIPATION_PREREGISTRATION_2026-12-09.md) | Run; superseded by v2 | [Role-capture results §6](COPY_TRADE_ROLE_CAPTURE_RESULTS_2026-12-09.md) | Negatives were kept 60 s clear of cohort fills but positives were not, which leaks label information (audit item A3, as cited in v2). |
+| v2 | [COPY_TRADE_ANTICIPATION_PREREGISTRATION_V2_2026-12-10.md](COPY_TRADE_ANTICIPATION_PREREGISTRATION_V2_2026-12-10.md) | Superseded; verdict is not a result | [Findings §1](COPY_TRADE_ANTICIPATION_FINDINGS_2026-12-13.md) | Cohort A was a hindsight union over every variant and month, fixed at commit `2572ac6`. Its `predictable` label (pooled AUC 0.9033) is not a result. |
+| v3 | [COPY_TRADE_ANTICIPATION_PREREGISTRATION_V3_2026-12-11.md](COPY_TRADE_ANTICIPATION_PREREGISTRATION_V3_2026-12-11.md) | Superseded by v4; ran with no test month | [Findings §2](COPY_TRADE_ANTICIPATION_FINDINGS_2026-12-13.md) | The 2,000-positives-per-month floor was never reached on the windowed cohort (4,921 positives in total). The `not_predictable` verdict rests on zero test months and is vacuous. |
+| v4 | [COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md](COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md) | Registered, not run; superseded by v5 | [Findings §§3–4](COPY_TRADE_ANTICIPATION_FINDINGS_2026-12-13.md) | Owner decided on 2026-12-13 not to run it. Uniform negatives let the match phase separate the classes. Its probe figures are diagnostic, not results. |
+| v5 draft | [COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_DRAFT_2026-12-13.md](COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_DRAFT_2026-12-13.md) | Superseded by registered v5; never registered or run | none | Design draft that fixed no input and produced no number. Its owner choices were carried into v5. |
+| v5 | [COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_2026-12-13.md](COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_2026-12-13.md) | Current; run; verdict `not_predictable` | [V5 results](COPY_TRADE_ANTICIPATION_V5_RESULTS_2026-12-13.md) | Pooled out-of-fold AUC 0.5675 is below the 0.60 bar. Brier skill and the monthly condition were met, but the verdict rule needs all three. |

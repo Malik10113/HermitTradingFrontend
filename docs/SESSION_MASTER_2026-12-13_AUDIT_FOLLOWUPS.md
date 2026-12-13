@@ -143,4 +143,17 @@ Learnings saved:
     `fills_60s` cohort features. False positive: it is a shared loader for v4 and v5; v5 keeps `fills_60s`,
     `trail_flow_60s` and `secs_since_cohort_fill` and drops only `phase_code` and `time_to_kickoff_s`.
 
+## Quick fixes (2026-12-14)
+
+The first three "open from this follow-up" items, plus the superseded-marking gap from open item 1, are resolved:
+- The runner defaults to v5 (`79d004a`). v2–v4 still need `--prereg`.
+- Artifacts now carry `code_sha` and `code_dirty`, which are `null` when git is unavailable (`79d004a`). The published v5
+  artifact was not re-run, so it still has no such field.
+- The note prints AUCs to 4 dp, so 0.5497 no longer renders as 0.550 (`79d004a`). The published v5 note keeps
+  the old rounding until a re-run.
+- Version status lives in `docs/COPY_TRADE_ANTICIPATION_STATUS.md`. The registration files are hash-pinned and were
+  not edited; their stale "DRAFT … not yet registered" banners (v3, v4) are noted there.
+- Correction to open item 4: `no_no_balance` at `conversions.py:118` is not a typo. It means "no NO-token
+  balance", matching `ambiguous_no_balance` and `insufficient_no_balance`.
+
 Start a fresh session for the next objective.

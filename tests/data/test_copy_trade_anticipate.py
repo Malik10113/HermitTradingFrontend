@@ -907,3 +907,115 @@ def test_fills_60s_nonzero_share_is_none_for_an_empty_class(
     share = artifact["diagnostics"]["fills_60s_nonzero_share"]
     assert share["positive"] is None
     assert share["negative"] == pytest.approx(1 / 4)
+
+
+# ---------------------------------------------------------------------------
+# Note
+# ---------------------------------------------------------------------------
+
+V4_SCHEMA = "copy_trade_anticipation_v4"
+V4_EXPECTED = [
+    "2025-12",
+    "2026-01",
+    "2026-02",
+    "2026-03",
+    "2026-04",
+    "2026-05",
+]
+
+
+def _note_artifact(schema: str, monthly: list[tuple[str, float | None]]) -> dict:
+    """A hand-built artifact: the note is rendered from it alone."""
+
+    return {
+        "schema": schema,
+        "verdict": "insufficient_data",
+        "verdict_reason": (
+            f"{sum(1 for _, auc in monthly if auc is not None)} evaluated test "
+            "months; 6 are required for a predictability verdict"
+        ),
+        "summary": {
+            "pooled_auc": None,
+            "brier_skill": None,
+            "calibration_slope": None,
+            "calibration_intercept": None,
+            "top_decile_lift": None,
+            "pooled_n": 0,
+            "monthly": [
+                {"month": month, "auc": auc, "n": 10, "positives": 5}
+                for month, auc in monthly
+            ],
+        },
+        "dataset": {
+            "positives": 0,
+            "negatives": 0,
+            "taker_fills": 0,
+            "matched_positives": 0,
+            "dropped_by_matching": 0,
+            "features": list(anticipate.FEATURES),
+        },
+        "limitations": ["fixture limitation"],
+        "preregistration": {"path": "docs/fixture.md", "sha256": "f" * 64},
+        "panel": {"path": "var/fixture.parquet", "sha256_16": "f" * 16},
+    }
+
+
+def test_v4_note_carries_the_registered_disclosure(script) -> None:
+    note = script.render_note(
+        _note_artifact(V4_SCHEMA, [(month, 0.6) for month in V4_EXPECTED])
+    )
+    assert "## Disclosure" in note
+    assert "commit `2572ac6`" in note
+    assert "v2 (`copy_trade_anticipation.json`) is superseded" in note
+    assert "its `not_predictable` verdict rests on zero test months and is vacuous" in note
+    assert "floor of 2,000 positives per month was met by no test month" in note
+
+
+def test_v4_note_expected_months_match_the_evaluated_months(script) -> None:
+    note = script.render_note(
+        _note_artifact(V4_SCHEMA, [(month, 0.6) for month in V4_EXPECTED])
+    )
+    assert "- expected test months (registration): 2025-12, 2026-01, 2026-02, 2026-03, 2026-04, 2026-05" in note
+    assert "- evaluated test months (artifact): 2025-12, 2026-01, 2026-02, 2026-03, 2026-04, 2026-05" in note
+    assert "**Match.** The evaluated test months are the expected test months." in note
+    assert "**Mismatch.**" not in note
+
+
+def test_v4_note_flags_a_mismatch_and_names_the_difference(script) -> None:
+    # 2026-05 has no AUC, so it is not evaluated; 2026-08 is evaluated but not expected.
+    monthly = [(month, 0.6) for month in V4_EXPECTED[:-1]]
+    monthly += [("2026-05", None), ("2026-08", 0.6)]
+    note = script.render_note(_note_artifact(V4_SCHEMA, monthly))
+    assert "- evaluated test months (artifact): 2025-12, 2026-01, 2026-02, 2026-03, 2026-04, 2026-08" in note
+    assert "**Mismatch.** The run is not read as a v4 result" in note
+    assert "Missing from the evaluated set: 2026-05." in note
+    assert "Evaluated but not expected: 2026-08." in note
+    assert "**Match.**" not in note
+
+
+def test_v4_note_with_no_evaluated_month_reports_none(script) -> None:
+    note = script.render_note(_note_artifact(V4_SCHEMA, []))
+    assert "- evaluated test months (artifact): none" in note
+    assert "**Mismatch.**" in note
+    assert "Missing from the evaluated set: 2025-12, 2026-01, 2026-02, 2026-03, 2026-04, 2026-05." in note
+
+
+@pytest.mark.parametrize(
+    "schema",
+    ["copy_trade_anticipation_v2", "copy_trade_anticipation_v3"],
+)
+def test_v2_and_v3_notes_are_unchanged_by_the_v4_sections(script, schema: str) -> None:
+    note = script.render_note(
+        _note_artifact(schema, [(month, 0.6) for month in V4_EXPECTED])
+    )
+    assert "## Disclosure" not in note
+    assert "## Expected consequence" not in note
+    assert "**Match.**" not in note and "**Mismatch.**" not in note
+    # The verdict section still runs straight into the dataset section.
+    between = note[note.index("## Verdict") : note.index("## Dataset")]
+    assert "Verdict" in between and "expected" not in between
+
+
+def test_v4_pin_is_the_sha256_of_the_registration_file(script) -> None:
+    assert script.REGISTRY[-1].schema == V4_SCHEMA
+    assert script.REGISTRY[-1].sha256 == _sha256(script.PREREGISTRATION)

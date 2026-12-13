@@ -46,11 +46,11 @@
    how the code already behaves: `_fold_specs` builds the training list from every present month
    strictly before the test month (`backend/data/copy_trade/anticipate.py:780-782`). Its docstring
    (`anticipate.py:757-761`) says "a month below the floor is skipped, not trained on"; that sentence is
-   wrong about the code and will be corrected in a later code commit (see Open items). The registered
+   wrong about the code and was corrected before the run (see "Resolved before the run (2026-12-13)", item 4). The registered
    behaviour is the code's behaviour.
 4. **Zero qualifying months reports `insufficient_data`**, not a predictability verdict. An artifact
    with no test months must not emit `predictable` or `not_predictable`. (Current code emits
-   `not_predictable` in this case; a code change is needed, see Open items.)
+   `not_predictable` in this case; a code change was needed, see "Resolved before the run (2026-12-13)", item 3.)
 5. **Disclosure** above is recorded in every v4 artifact note.
 
 Nothing else changes. Prediction instant, feature list, model, matching rule, negative rule, seed,
@@ -166,7 +166,7 @@ here with their sha256 and row counts; not re-hashed for this document.
 - Fills inside a burst remain out of scope, as in v2 and v3.
 - The tape is whole-second; "5 s before" is one to five seconds before.
 - The v3 artifact carries the string `copy_trade_anticipation_v2` in its `schema` field: the script
-  hard-codes it. v4 must not inherit it (see Open items).
+  hard-codes it. v4 must not inherit it (see "Resolved before the run (2026-12-13)", item 1).
 
 ## Resolved before the run (2026-12-13)
 

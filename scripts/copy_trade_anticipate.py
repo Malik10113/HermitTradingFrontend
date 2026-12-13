@@ -7,12 +7,14 @@ panel and the tape's print series read-only, samples the case-control buckets,
 runs the monthly walk-forward and writes a deterministic artifact whose
 case-control probabilities are **not** calibrated and imply no profitability.
 
-Which pre-registration governs a run is decided by :data:`REGISTRY`, the pinned
-set of registrations (V2 2026-12-10, V3 2026-12-11, V4 2026-12-13).  Each entry
-pins the file's sha256 and carries its schema, positives floor and default
-``--out``/``--note``.  ``--prereg`` accepts only a registered file whose bytes
-match its pin, and defaults to V4.  The thresholds come from the registry, not
-from a flag.
+Which pre-registration governs a run is decided by :data:`REGISTRY` and
+:data:`REGISTRY_V5`, the pinned set of registrations (V2 2026-12-10, V3
+2026-12-11, V4 2026-12-13, V5 2026-12-13).  Each entry pins the file's sha256
+and carries its schema, positives floor and default ``--out``/``--note``.
+``--prereg`` accepts only a registered file whose bytes match its pin, and
+defaults to V5.  The thresholds come from the registry, not from a flag.  Each
+artifact records the code commit (``code_sha``) and whether the working tree
+was dirty (``code_dirty``); both are ``null`` when git is unavailable.
 
 Research only: no orders, no venue credentials, no fund movement.  The panel
 and tape are never written to; the artifact and its note are written atomically
@@ -21,13 +23,14 @@ and the note is rendered from the artifact alone.
 Usage:
     uv run python scripts/copy_trade_anticipate.py
     uv run python scripts/copy_trade_anticipate.py --panel … --membership … \
-        --events … [--prereg <V2|V3|V4 registration>] [--out …] [--note …]
+        --events … [--prereg <V2|V3|V4|V5 registration>] [--out …] [--note …]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,8 +124,13 @@ REGISTRY_V5: tuple[Registration, ...] = (
     ),
 )
 
-#: The default registration: V4 (unchanged; V5 is selected explicitly).
-PREREGISTRATION = REGISTRY[-1].path
+#: The default registration: V5 (2026-12-13).  V2-V4 remain selectable with
+#: ``--prereg`` and keep their own tests, which pin ``REGISTRY[-1]`` explicitly.
+PREREGISTRATION = REGISTRY_V5[-1].path
+
+#: Digits for every AUC shown in a note.  Three digits rounded 0.5497 to "0.550",
+#: which reads as meeting the 0.55 month threshold; four keep it honest.
+AUC_DIGITS = 4
 
 PANEL_COLUMNS: tuple[str, ...] = (
     "wallet",
@@ -145,6 +153,36 @@ PANEL_COLUMNS: tuple[str, ...] = (
 def _fail(message: str) -> int:
     print(f"{LABEL}: {message}", file=sys.stderr)
     return 2
+
+
+def _git_stdout(*args: str) -> str | None:
+    """Stdout of ``git <args>`` run in the repo root; ``None`` on any failure."""
+
+    try:
+        completed = subprocess.run(
+            ["git", *args],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return completed.stdout
+
+
+def code_provenance() -> dict[str, Any]:
+    """The code commit and whether its working tree is dirty.
+
+    Both are ``None`` when git cannot be run or fails; no value is invented.
+    """
+
+    sha = _git_stdout("rev-parse", "HEAD")
+    status = _git_stdout("status", "--porcelain")
+    if sha is None or status is None or not sha.strip():
+        return {"code_sha": None, "code_dirty": None}
+    return {"code_sha": sha.strip(), "code_dirty": bool(status.strip())}
 
 
 def _registrations() -> tuple[Registration, ...]:
@@ -313,6 +351,7 @@ def build_artifact(
     panel_sha256 = _sha256_file(panel_path)
     artifact: dict[str, Any] = {
         "schema": registration.schema,
+        **code_provenance(),
         "preregistration": {
             "path": _relative(preregistration_path),
             "sha256": _sha256_file(preregistration_path),
@@ -523,6 +562,7 @@ def _build_artifact_v5(
     panel_sha256 = _sha256_file(panel_path)
     artifact: dict[str, Any] = {
         "schema": registration.schema,
+        **code_provenance(),
         "preregistration": {
             "path": _relative(preregistration_path),
             "sha256": _sha256_file(preregistration_path),
@@ -737,11 +777,12 @@ def _v5_tables(artifact: dict[str, Any]) -> list[str]:
         ) or "none"
         lines.append(
             f"| {cell['month']} | {wallets} | {cell['n']:,} | "
-            f"{cell['positives']:,} | {_fmt(cell['auc'])} |"
+            f"{cell['positives']:,} | {_fmt(cell['auc'], AUC_DIGITS)} |"
         )
     lines += [
         "",
-        f"- secondary pooled AUC over the remaining test rows {_fmt(secondary['pooled_auc'])} "
+        f"- secondary pooled AUC over the remaining test rows "
+        f"{_fmt(secondary['pooled_auc'], AUC_DIGITS)} "
         f"over {secondary['pooled_n']:,} scored rows",
         "",
     ]
@@ -772,7 +813,7 @@ def render_note(artifact: dict[str, Any]) -> str:
         "## Verdict",
         "",
         f"**{artifact['verdict'].replace('_', ' ')}** — pooled out-of-fold "
-        f"AUC {_fmt(summary['pooled_auc'])}, Brier skill "
+        f"AUC {_fmt(summary['pooled_auc'], AUC_DIGITS)}, Brier skill "
         f"{_fmt(summary['brier_skill'])}, top-decile lift "
         f"{_fmt(summary['top_decile_lift'])} over {summary['pooled_n']:,} "
         "scored rows.",
@@ -800,7 +841,7 @@ def render_note(artifact: dict[str, Any]) -> str:
     ]
     for cell in monthly:
         lines.append(
-            f"| {cell['month']} | {_fmt(cell['auc'])} | "
+            f"| {cell['month']} | {_fmt(cell['auc'], AUC_DIGITS)} | "
             f"{cell['n']:,} | {cell['positives']:,} |"
         )
     lines += [
@@ -856,7 +897,7 @@ def main(argv: list[str] | None = None) -> int:
         "--prereg",
         type=Path,
         default=PREREGISTRATION,
-        help="a pinned registration: one of the REGISTRY files (default: V4)",
+        help="a pinned registration: one of the REGISTRY or REGISTRY_V5 files (default: V5)",
     )
     args = parser.parse_args(argv)
 

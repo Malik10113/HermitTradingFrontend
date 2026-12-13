@@ -1019,3 +1019,355 @@ def test_v2_and_v3_notes_are_unchanged_by_the_v4_sections(script, schema: str) -
 def test_v4_pin_is_the_sha256_of_the_registration_file(script) -> None:
     assert script.REGISTRY[-1].schema == V4_SCHEMA
     assert script.REGISTRY[-1].sha256 == _sha256(script.PREREGISTRATION)
+
+
+# ---------------------------------------------------------------------------
+# V5: phase-matched sampler, reduced features, secondary result (2026-12-13)
+# ---------------------------------------------------------------------------
+
+V5_DROPPED = ("phase_code", "time_to_kickoff_s")
+V5_WALLETS = ["0x" + f"{index:02x}" * 20 for index in (1, 2, 3, 4, 5, 6)]
+
+
+def _fills_v5(rows: list[tuple[int, int, str, float, str]]) -> pl.DataFrame:
+    """Fills with a wallet column: (token_id, timestamp, role, cost_usd, wallet)."""
+
+    return pl.DataFrame(
+        {
+            "token_id": [row[0] for row in rows],
+            "timestamp": [row[1] for row in rows],
+            "role": [row[2] for row in rows],
+            "cost_usd": [row[3] for row in rows],
+            "wallet": [row[4] for row in rows],
+            "phase": ["pre_match"] * len(rows),
+            "time_to_kickoff_s": [None] * len(rows),
+        },
+        schema_overrides={"time_to_kickoff_s": pl.Int64},
+    )
+
+
+def _phase_prices(
+    token_id: int,
+    *,
+    kickoff: int | None,
+    end: int | None,
+    start: int = 0,
+    stop: int = 300_000,
+    step: int = 1_000,
+) -> pl.DataFrame:
+    stamps = list(range(start, stop + 1, step))
+    return pl.DataFrame(
+        {
+            "token_id": [token_id] * len(stamps),
+            "timestamp": [BASE_TS + value for value in stamps],
+            "price": [0.40 + 0.05 * (index % 5) for index in range(len(stamps))],
+            "kickoff_ts": [kickoff] * len(stamps),
+            "end_ts": [end] * len(stamps),
+        },
+        schema_overrides={"kickoff_ts": pl.Int64, "end_ts": pl.Int64},
+    )
+
+
+KICKOFF = BASE_TS + 100_000
+END = BASE_TS + 200_000
+
+
+def _three_phase_inputs() -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Token 1: one positive in each of pre, in-play and post. Token 3: unknown phase."""
+
+    fills = _fills_v5(
+        [
+            (1, BASE_TS + 50_000, "taker", 10.0, V5_WALLETS[0]),
+            (1, BASE_TS + 150_000, "taker", 11.0, V5_WALLETS[1]),
+            (1, BASE_TS + 250_000, "taker", 12.0, V5_WALLETS[2]),
+            (3, BASE_TS + 20_000, "taker", 13.0, V5_WALLETS[3]),
+        ]
+    )
+    prices = pl.concat(
+        [
+            _phase_prices(1, kickoff=KICKOFF, end=END),
+            _phase_prices(3, kickoff=None, end=None, stop=50_000),
+        ]
+    )
+    return fills, prices
+
+
+def test_v5_negatives_share_their_positives_phase_and_token() -> None:
+    fills, prices = _three_phase_inputs()
+    dataset, stats = anticipate.sample_buckets_phase_matched(
+        fills, prices, negatives_per_positive=4
+    )
+    positives = dataset.filter(pl.col("label") == 1).select(
+        ["pair_id", "token_id", "timestamp", pl.col("phase_code").alias("positive_phase")]
+    )
+    negatives = dataset.filter(pl.col("label") == 0)
+    paired = negatives.join(positives, on="pair_id", how="left", suffix="_pos")
+    assert paired.height == negatives.height > 0
+    assert (paired["phase_code"] == paired["positive_phase"]).all()
+    assert (paired["token_id"] == paired["token_id_pos"]).all()
+    assert stats["phase_mismatch_negatives"] == 0
+    assert set(positives["positive_phase"].to_list()) == {0, 1, 2, 3}
+
+    # Realised-window checks, independent of the phase_code column: a negative
+    # paired with the in-play positive has instant t - 5 inside [kickoff, end].
+    in_play = paired.filter(pl.col("positive_phase") == 2)
+    instants = in_play["timestamp"] - 5
+    assert in_play.height > 0
+    assert ((instants >= KICKOFF) & (instants <= END)).all()
+    pre = paired.filter(pl.col("positive_phase") == 1)
+    assert pre.height > 0 and ((pre["timestamp"] - 5) < KICKOFF).all()
+    post = paired.filter(pl.col("positive_phase") == 3)
+    assert post.height > 0 and ((post["timestamp"] - 5) > END).all()
+    unknown = paired.filter(pl.col("positive_phase") == 0)
+    assert unknown.height > 0 and (unknown["token_id"] == 3).all()
+
+
+def test_v5_negatives_are_seeded_and_deterministic() -> None:
+    fills, prices = _three_phase_inputs()
+    first, first_stats = anticipate.sample_buckets_phase_matched(
+        fills, prices, seed=20261209, negatives_per_positive=4
+    )
+    second, second_stats = anticipate.sample_buckets_phase_matched(
+        fills, prices, seed=20261209, negatives_per_positive=4
+    )
+    assert first.equals(second)
+    assert first_stats == second_stats
+    other, _ = anticipate.sample_buckets_phase_matched(
+        fills, prices, seed=7, negatives_per_positive=4
+    )
+    assert not first.equals(other)
+
+
+def test_v5_positive_with_no_print_series_is_kept_with_zero_negatives() -> None:
+    fills = _fills_v5(
+        [
+            (1, BASE_TS + 50_000, "taker", 10.0, V5_WALLETS[0]),
+            (2, BASE_TS + 1_000, "taker", 10.0, V5_WALLETS[1]),  # token 2 has no prints
+        ]
+    )
+    prices = _phase_prices(1, kickoff=KICKOFF, end=END)
+    dataset, stats = anticipate.sample_buckets_phase_matched(fills, prices)
+    positives = dataset.filter(pl.col("label") == 1)
+    assert positives.height == 2
+    assert set(positives["token_id"].to_list()) == {1, 2}
+    zero_pair = positives.filter(pl.col("token_id") == 2)["pair_id"].item()
+    assert dataset.filter((pl.col("label") == 0) & (pl.col("pair_id") == zero_pair)).height == 0
+    assert stats["negatives_per_positive"]["0"] == 1
+    assert stats["positives_with_zero_negatives"] == 1
+    assert stats["positives_kept"] == 2
+
+
+def _contaminated_inputs(tokens: int) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """One in-play positive per token, placed so about half of its window is contaminated."""
+
+    fill_rows = []
+    price_frames = []
+    kickoff = BASE_TS + 200_000
+    end = kickoff + 199
+    for index in range(tokens):
+        token = 100 + index
+        fill_rows.append((token, kickoff + 50, "taker", 10.0, V5_WALLETS[index % 6]))
+        price_frames.append(
+            _phase_prices(token, kickoff=kickoff, end=end, stop=400_000)
+        )
+    return _fills_v5(fill_rows), pl.concat(price_frames)
+
+
+def test_v5_fewer_than_four_negatives_are_kept_and_counted() -> None:
+    fills, prices = _contaminated_inputs(tokens=200)
+    dataset, stats = anticipate.sample_buckets_phase_matched(
+        fills, prices, negatives_per_positive=4
+    )
+    distribution = stats["negatives_per_positive"]
+    assert sum(distribution.values()) == stats["positives_kept"] == 200
+    assert set(distribution) == {"4", "3", "2", "1", "0"}
+    assert sum(int(key) * count for key, count in distribution.items()) == stats["negatives_kept"]
+    assert stats["negatives_kept"] == dataset.filter(pl.col("label") == 0).height
+    fewer = sum(count for key, count in distribution.items() if int(key) < 4)
+    assert fewer > 0
+    assert dataset.filter(pl.col("label") == 1).height == 200
+
+
+def test_v5_fewer_than_target_positives_are_dropped_when_the_flag_is_off() -> None:
+    fills, prices = _contaminated_inputs(tokens=200)
+    dataset, stats = anticipate.sample_buckets_phase_matched(
+        fills, prices, negatives_per_positive=4, allow_fewer_negatives=False
+    )
+    distribution = stats["negatives_per_positive"]
+    assert set(k for k, v in distribution.items() if v) <= {"4"}
+    assert dataset.filter(pl.col("label") == 1).height == distribution["4"] == stats["positives_kept"]
+    assert stats["positives_dropped_fewer_negatives"] == 200 - stats["positives_kept"] > 0
+
+
+def test_v5_dropped_features_are_absent_from_the_model_and_the_artifact(
+    tmp_path: Path, script, monkeypatch
+) -> None:
+    panel_path, membership_path, events_path = _write_inputs(tmp_path)
+    seen: list[list[str]] = []
+    real_walk_forward = script.anticipate.walk_forward
+
+    def record(dataset, **kwargs):
+        seen.append(list(kwargs["features"]))
+        return real_walk_forward(dataset, **kwargs)
+
+    monkeypatch.setattr(script.anticipate, "walk_forward", record)
+    v5 = script.REGISTRY_V5[0].path
+    artifact = script.build_artifact(
+        panel_path=panel_path,
+        membership_path=membership_path,
+        events_path=events_path,
+        preregistration_path=v5,
+    )
+    assert seen and all(features == artifact["dataset"]["features"] for features in seen)
+    for features in seen:
+        assert not set(V5_DROPPED) & set(features)
+        assert set(features) == set(anticipate.FEATURES) - set(V5_DROPPED)
+    assert artifact["schema"] == "copy_trade_anticipation_v5"
+    assert artifact["dataset"]["features"] == [
+        name for name in anticipate.FEATURES if name not in V5_DROPPED
+    ]
+    assert set(artifact["sampling"]["negatives_per_positive"]) == {"4", "3", "2", "1", "0"}
+    assert set(artifact["sampling"]["phase_counts"]) == {"positive", "negative"}
+    assert "secondary_excluding_top3" in artifact
+
+
+def test_top_positive_wallets_are_ranked_by_count_then_address() -> None:
+    rows = [
+        {"label": 1, "month": "2026-02", "pair_wallet": V5_WALLETS[2]},
+        {"label": 1, "month": "2026-02", "pair_wallet": V5_WALLETS[0]},
+        {"label": 1, "month": "2026-02", "pair_wallet": V5_WALLETS[1]},
+        {"label": 1, "month": "2026-02", "pair_wallet": V5_WALLETS[1]},
+        {"label": 0, "month": "2026-02", "pair_wallet": V5_WALLETS[5]},
+        {"label": 1, "month": "2026-03", "pair_wallet": V5_WALLETS[5]},
+    ]
+    dataset = pl.DataFrame(rows)
+    ranked = anticipate.top_positive_wallets(dataset, "2026-02", 3)
+    assert ranked == [(V5_WALLETS[1], 2), (V5_WALLETS[0], 1), (V5_WALLETS[2], 1)]
+    assert anticipate.top_positive_wallets(dataset, "2026-02", 0) == []
+
+
+def _secondary_dataset() -> pl.DataFrame:
+    rng = np.random.default_rng(20261213)
+    counts = [6, 5, 4, 2, 1, 1]  # per wallet, per test month
+    rows: list[dict[str, object]] = []
+    pair = 0
+    for month in ("2026-01", "2026-02", "2026-03"):
+        for wallet_index, count in enumerate(counts):
+            for _ in range(count):
+                for label in (1, 0, 0):
+                    row: dict[str, object] = {
+                        "label": label,
+                        "month": month,
+                        "token_id": 1,
+                        "timestamp": BASE_TS + pair,
+                        "pair_id": pair,
+                        "pair_wallet": V5_WALLETS[wallet_index],
+                    }
+                    row.update({name: float(rng.normal()) for name in anticipate.FEATURES})
+                    rows.append(row)
+                pair += 1
+    return pl.DataFrame(rows)
+
+
+def test_secondary_excludes_the_top_three_wallets_from_each_test_month(script) -> None:
+    dataset = _secondary_dataset()
+    features = list(anticipate.FEATURES)
+    primary = anticipate.walk_forward(dataset, min_positives=1, features=features)
+    secondary = script._secondary_block(
+        dataset, min_positives=1, features=features, top_n=3
+    )
+    assert secondary is not None and secondary["top_n"] == 3
+    primary_n = {cell["month"]: cell["n"] for cell in primary["monthly"]}
+    checked = 0
+    for cell in secondary["monthly"]:
+        month = cell["month"]
+        top = [item["wallet"] for item in cell["excluded_wallets"]]
+        assert top == V5_WALLETS[:3]  # counts 6, 5, 4 are the three largest
+        assert [item["positives"] for item in cell["excluded_wallets"]] == [6, 5, 4]
+        in_month = dataset.filter(pl.col("month") == month)
+        removed = in_month.filter(pl.col("pair_wallet").is_in(top)).height
+        assert cell["n"] == primary_n[month] - removed
+        assert removed == (6 + 5 + 4) * 3  # each positive with its two negatives
+        checked += 1
+    assert checked == len(secondary["monthly"]) > 0
+
+
+def test_secondary_block_is_none_without_a_top_n(script) -> None:
+    assert script._secondary_block(
+        _secondary_dataset(), min_positives=1, features=list(anticipate.FEATURES), top_n=0
+    ) is None
+
+
+def test_v5_registration_pin_is_the_sha256_of_the_document(script) -> None:
+    entry = script.REGISTRY_V5[0]
+    assert entry.path.name == "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_2026-12-13.md"
+    assert entry.sha256 == _sha256(entry.path)
+    assert entry.schema == "copy_trade_anticipation_v5"
+    assert entry.min_positives == 200
+    assert entry.default_out.name == "copy_trade_anticipation_v5.json"
+    assert entry.default_note.name == "copy_trade_anticipation_v5_note.md"
+    assert entry.phase_matched and entry.secondary_top_n == 3
+    assert entry.drop_features == V5_DROPPED
+    # The v2-v4 tuple is unchanged and v4 stays the default.
+    assert [item.schema for item in script.REGISTRY] == [
+        "copy_trade_anticipation_v2",
+        "copy_trade_anticipation_v3",
+        "copy_trade_anticipation_v4",
+    ]
+    assert script.PREREGISTRATION.name == "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V4_2026-12-13.md"
+
+
+def test_v5_note_carries_the_disclosure_and_the_sampling_and_secondary_tables(script) -> None:
+    artifact = _note_artifact(
+        "copy_trade_anticipation_v5", [(month, 0.6) for month in V4_EXPECTED]
+    )
+    artifact["sampling"] = {
+        "negatives_target_per_positive": 4,
+        "positives_matched": 6,
+        "positives_kept": 6,
+        "positives_dropped_fewer_negatives": 0,
+        "negatives_per_positive": {"4": 4, "3": 1, "2": 0, "1": 0, "0": 1},
+        "positives_with_zero_negatives": 1,
+        "draws": 24,
+        "draws_without_phase_window": 0,
+        "draws_removed_by_exclusion": 3,
+        "negatives_kept": 19,
+        "phase_counts": {
+            "positive": {"unknown": 1, "pre_match": 2, "in_play": 2, "post_match": 1},
+            "negative": {"unknown": 4, "pre_match": 6, "in_play": 5, "post_match": 4},
+        },
+        "phase_mismatch_negatives": 0,
+    }
+    artifact["secondary_excluding_top3"] = {
+        "top_n": 3,
+        "monthly": [
+            {
+                "month": month,
+                "excluded_wallets": [{"wallet": "0xabc", "positives": 2}],
+                "n": 10,
+                "positives": 2,
+                "auc": 0.6,
+            }
+            for month in V4_EXPECTED
+        ],
+        "pooled_auc": 0.6,
+        "pooled_n": 60,
+    }
+    note = script.render_note(artifact)
+    assert "## Disclosure" in note
+    assert "v4 was not run as a registered study" in note
+    assert "**Match.** The evaluated test months are the expected test months." in note
+    assert "## Negatives and phase" in note
+    assert "negatives per positive (number of positives): 4: 4, 3: 1, 2: 0, 1: 0, 0: 1" in note
+    assert "- phase mismatch between a negative and its positive: 0 (required to be 0)" in note
+    assert "## Secondary: top wallets excluded from each test month" in note
+    assert "| 2025-12 | `0xabc` (2) | 10 | 2 | 0.600 |" in note
+
+
+def test_v4_note_has_no_v5_tables(script) -> None:
+    note = script.render_note(
+        _note_artifact("copy_trade_anticipation_v4", [(month, 0.6) for month in V4_EXPECTED])
+    )
+    assert "## Negatives and phase" not in note
+    assert "## Secondary" not in note
+    assert "## Disclosure" in note

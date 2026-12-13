@@ -1,3 +1,4 @@
+Superseded by the registered v5: docs/COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_2026-12-13.md
 # Anticipation model — pre-registration v5 (DRAFT)
 
 > **DRAFT — not registered; no run; owner must fix every open choice.** This file is a design draft. It

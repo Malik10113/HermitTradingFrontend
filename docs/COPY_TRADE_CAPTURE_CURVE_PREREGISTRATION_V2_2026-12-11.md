@@ -1,7 +1,8 @@
 # Capture curve — pre-registration v2 (2026-12-11)
 
-> **DRAFT — written before any v2 number is produced; not yet registered.** The master fills the
-> `PINNED BEFORE RUN` lines, fixes the month-parity rule and commits the registration before the run.
+> **Registered 2026-12-13.** Finalized text; the owner's decisions of 2026-12-13 are recorded in
+> [Decisions recorded](#decisions-recorded-2026-12-13). A run on the earlier text of 2026-12-12
+> (artifact `var/rerun_1211b/capture_v2/`) is superseded by the run on this finalized text.
 > Descriptive execution measurement, not a strategy test. Results will be historical simulation output
 > only. Not a profitability, tradeability or significance claim.
 
@@ -17,7 +18,8 @@
 
 ## The change (only this)
 
-1. **Candidate set excludes `d = 0`.** The execution delay is chosen only among `d ∈ {5, 15, 30}` s.
+1. **Candidate set excludes `d = 0`.** The execution delay is chosen only among `d ∈ {5, 15}` s (see
+   Acceptance and stop rule for the precise set).
    `d = 0` stays in the measurement: it is the anchor of `raw(t, h) = m(t + h) − fill(t + 0)` and is still
    reported as a row of the table. It is not a candidate for the execution delay.
    (Context: the batch-2 audit recorded that v1 defines `d = 0` as same-second inclusive, which was judged
@@ -26,7 +28,7 @@
    month is even. Every reported cell, interval and the usable flag for the chosen delay is computed on
    signals whose month is odd.
    
-   `MONTH PARITY: distinct UTC calendar months in the sample, ascending, numbered from 1; even positions choose the delay, odd positions report it (owner decision 2026-12-11).`
+   `MONTH PARITY: distinct UTC months present in the tagged sample (cohort A or cohort B rows), ascending, numbered from 1; a calendar month with no tagged rows takes no number and a partial month counts as a month; even positions choose the delay, odd positions report it (owner decision 2026-12-11; numbering rule confirmed 2026-12-13).`
 
 Everything else is unchanged from v1 (see below).
 
@@ -58,12 +60,18 @@ above 1 is reported as measured, not clipped.
 
 ## Acceptance and stop rule (unchanged wording, applied to the split above)
 
-- The **execution delay** is the `d ∈ {5, 15, 30}` with the highest lower bound of the 5% bootstrap interval
+- The **candidate set** is the delays strictly below the 30 s report horizon among the v1 delays
+  `{0, 5, 15, 30}` excluding `0`, so **`{5, 15}`**. `30` is not a candidate: `h > d` is enforced and no
+  `(30 s, 30 s)` cell exists. The artifact lists the evaluated candidates and, separately, every registered
+  delay that was not evaluable with its reason. This states the rule of 2026-12-11 precisely; it is not a new
+  parameter (decision 2026-12-13).
+- The **execution delay** is the candidate with the highest lower bound of the 5% bootstrap interval
   for `ratio(d, 30 s)` within the primary cohort, **computed on even-month signals**. Ties resolve to the
   smaller `d`.
 - A delay is **usable** only if its ratio interval is entirely above 0.5, i.e. at least half the information
   survives; otherwise the capture curve reports "no usable delay" and no portfolio work follows. The usable
-  test is evaluated on the **odd-month** interval of the chosen delay.
+  test is evaluated on the **odd-month** (REPORT-month) interval of the delay chosen on CHOOSE months
+  (decision 2026-12-13).
 - Cells with fewer than 200 signals are `null`, never estimated.
 - No delay or horizon outside the frozen sets may be added after seeing results.
 
@@ -99,15 +107,13 @@ registration. The runner records the sha256 of each input and of this file in it
   selection-biased by that choice. The even-month interval is not reported as a result.
 - Results are historical simulation output only.
 
-## Open items for the master before the run
+## Decisions recorded 2026-12-13
 
-1. Fill `MONTH PARITY` (the rule that maps a signal to even or odd month, and what happens to the month
-   boundary). Until it is filled the registration is not runnable.
-2. Confirm that the usable test (interval above 0.5) is read on the odd-month interval of the even-month-chosen
-   delay. This is the drafter's reading of "report on odd months"; the owner's decision did not state it.
-3. `scripts/copy_trade_capture.py` hard-codes the v1 schema (`SCHEMA = "copy_trade_capture_curve_v1"`), the
-   v1 default `--out`/`--note`, and the all-months choice in `pick_delay`/`capture.choose_delay`. A v2 run
-   needs code changes for the candidate set, the month split and the schema, or the run would not match this
-   registration. This registration does not change code.
-   (Note: `pick_delay` in `scripts/copy_trade_capture.py` calls `capture.choose_delay` on the table; the v2
-   choice/report split is not implemented there.)
+1. **Usable test (confirmed).** The usable test (interval lower bound strictly above 0.5) is read on the
+   REPORT-month (odd-position) interval of the delay chosen on CHOOSE-month (even-position) signals.
+2. **Month numbering (decided).** Months are numbered over the distinct UTC months present in the tagged
+   sample, ascending from 1. Calendar gaps take no number, so the parity of later months does not depend on
+   them; a partial month counts as a month. Example: a sample with 2025-05, 2025-08 and a partial 2026-10 is
+   numbered 1 (report), 2 (choose), 3 (report).
+3. **Superseded draft.** A run on the earlier text of 2026-12-12 (artifact `var/rerun_1211b/capture_v2/`) is
+   superseded by the run on this finalized text. Its output is not reported as a v2 result.

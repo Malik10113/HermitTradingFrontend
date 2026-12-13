@@ -290,8 +290,9 @@ V2_LIMITATIONS: tuple[str, ...] = (
     "Split sample: distinct UTC months are numbered 1, 2, 3, ... ascending; "
     "even positions choose the execution delay and odd positions report it "
     "(owner decision 2026-12-11).",
-    "The execution delay is chosen only among d = 5, 15 and 30 s on CHOOSE "
-    "months. d = 0 is the anchor of raw and is never a candidate.",
+    "The execution delay is chosen only among the registered candidates d = 5 "
+    "and 15 s on CHOOSE months (d = 30 s has no cell at the 30 s horizon, since "
+    "h > d). d = 0 is the anchor of raw and is never a candidate.",
     "The usable flag is the interval of the chosen delay on REPORT months. "
     "The choose-table cells are the choice's inputs, not a result; the "
     "CHOOSE-month interval is not reported as a result.",
@@ -348,6 +349,9 @@ def _build_artifact_v2(
     choose_secondary = capture.choose_delay_v2(
         choose_table, cohort="A", role="maker"
     )
+    membership_sha256 = _sha256_file(membership_path)
+    panel_sha256 = _sha256_file(panel_path)
+    preregistration_sha256 = _sha256_file(preregistration_path)
     report_primary = capture.report_delay_v2(
         report_table,
         cohort="A",
@@ -368,15 +372,37 @@ def _build_artifact_v2(
         "spec": "v2",
         "preregistration": {
             "path": _relative(preregistration_path),
-            "sha256": _sha256_file(preregistration_path),
+            "sha256": preregistration_sha256,
         },
         "panel": {
             "path": _relative(panel_path),
-            "sha256_16": _sha256_file(panel_path)[:16],
+            "sha256": panel_sha256,
+            "sha256_16": panel_sha256[:16],
             "rows": int(panel.height),
         },
+        # Every input the runner read, with its full sha256 (registration V2,
+        # "The runner records the sha256 of each input").
+        "inputs": {
+            "panel": {
+                "path": _relative(panel_path),
+                "sha256": panel_sha256,
+                "rows": int(panel.height),
+            },
+            "membership": {
+                "path": _relative(membership_path),
+                "sha256": membership_sha256,
+            },
+            "preregistration": {
+                "path": _relative(preregistration_path),
+                "sha256": preregistration_sha256,
+            },
+        },
         "month_assignment": assignment,
-        "candidate_delays_s": list(capture.V2_CANDIDATE_DELAYS),
+        "registered_delays_s": list(capture.V2_REGISTERED_DELAYS),
+        # Evaluated candidates of the primary (cohort A, taker) choice, and the
+        # registered delays that were not evaluable, each with its reason.
+        "candidate_delays_s": choose_primary["candidate_delays_s"],
+        "not_evaluable_delays": choose_primary["not_evaluable_delays"],
         "excluded_delays_s": [0],
         "choose": {
             "sample": "even-position months",
@@ -396,14 +422,40 @@ def _build_artifact_v2(
     }
 
 
-def _v2_verdict(cell: dict[str, Any]) -> str:
-    if cell["delay_s"] is None:
-        return cell["reason"]
+def _status_text(reason: str) -> str:
+    """A stored reason as a sentence fragment: 'not available: x' becomes 'x.'."""
+
+    prefix = "not available: "
+    body = reason[len(prefix) :] if reason.startswith(prefix) else reason
+    return body + "."
+
+
+def _v2_verdict(choice: dict[str, Any], cell: dict[str, Any]) -> str:
+    """A status sentence for one line: the verdict, or why there is none."""
+
+    if choice["chosen_delay_s"] is None:
+        return f"No delay could be chosen: {_status_text(choice['reason'])}"
+    delay = choice["chosen_delay_s"]
     if cell["usable"] is None:
-        return cell["reason"]
+        return (
+            f"No usable verdict for delay {delay} s: "
+            f"{_status_text(cell['reason'])}"
+        )
     if cell["usable"]:
-        return f"delay {cell['delay_s']} s usable on REPORT months"
-    return "no usable delay"
+        return f"delay {delay} s usable on REPORT months"
+    return f"no usable delay: delay {delay} s is not above 0.5 on REPORT months"
+
+
+def _v2_line(choice: dict[str, Any], cell: dict[str, Any]) -> str:
+    """One bold verdict line; the ratio clause is shown only when a delay exists."""
+
+    verdict = _v2_verdict(choice, cell)
+    if choice["chosen_delay_s"] is None:
+        return f"**{verdict}**"
+    return (
+        f"**{verdict}** at the 30 s horizon, REPORT months only: "
+        f"ratio {_fmt(cell['ratio'])} {_fmt_interval(cell)}."
+    )
 
 
 def render_note_v2(artifact: dict[str, Any]) -> str:
@@ -411,6 +463,8 @@ def render_note_v2(artifact: dict[str, Any]) -> str:
 
     primary = artifact["report"]["primary"]
     secondary = artifact["report"]["secondary_maker"]
+    primary_choice = artifact["choose"]["primary"]
+    secondary_choice = artifact["choose"]["secondary_maker"]
     lines: list[str] = [
         "# Capture curve v2 — split-sample result (2026-12-11)",
         "",
@@ -429,29 +483,38 @@ def render_note_v2(artifact: dict[str, Any]) -> str:
         lines.append(f"| {row['month']} | {row['position']} | {row['role']} |")
     lines += [
         "",
-        "Candidate delays: "
-        + ", ".join(f"{d} s" for d in artifact["candidate_delays_s"])
+        "Candidate delays evaluated on CHOOSE months (primary): "
+        + (
+            ", ".join(f"{d} s" for d in artifact["candidate_delays_s"])
+            if artifact["candidate_delays_s"]
+            else "none evaluable"
+        )
         + " (d = 0 is the anchor and is excluded from the choice).",
+    ]
+    for item in artifact["not_evaluable_delays"]:
+        lines.append(
+            f"Registered but not evaluable: {item['delay_s']} s, because "
+            f"{item['reason']}."
+        )
+    lines += [
         "",
         "## Primary line — cohort A, taker fills",
         "",
         "Chosen on CHOOSE months: "
         + (
-            f"{artifact['choose']['primary']['chosen_delay_s']} s"
-            if artifact["choose"]["primary"]["chosen_delay_s"] is not None
+            f"{primary_choice['chosen_delay_s']} s"
+            if primary_choice["chosen_delay_s"] is not None
             else "not available"
         )
         + ".",
         "",
-        f"**{_v2_verdict(primary)}** at the 30 s horizon, REPORT months only: "
-        f"ratio {_fmt(primary['ratio'])} {_fmt_interval(primary)}.",
+        _v2_line(primary_choice, primary),
         "",
         "## Secondary table — maker fills",
         "",
         f"> {secondary['note']}",
         "",
-        f"**{_v2_verdict(secondary)}** at the 30 s horizon, REPORT months only: "
-        f"ratio {_fmt(secondary['ratio'])} {_fmt_interval(secondary)}.",
+        _v2_line(secondary_choice, secondary),
         "",
         "## Limitations",
         "",
@@ -463,9 +526,11 @@ def render_note_v2(artifact: dict[str, Any]) -> str:
         "",
         f"- pre-registration `{artifact['preregistration']['path']}` "
         f"sha256 `{artifact['preregistration']['sha256']}`",
-        f"- panel `{artifact['panel']['path']}` "
-        f"sha256[:16] `{artifact['panel']['sha256_16']}` "
-        f"({artifact['panel']['rows']:,} rows)",
+        f"- panel `{artifact['inputs']['panel']['path']}` "
+        f"sha256 `{artifact['inputs']['panel']['sha256']}` "
+        f"({artifact['inputs']['panel']['rows']:,} rows)",
+        f"- cohort membership `{artifact['inputs']['membership']['path']}` "
+        f"sha256 `{artifact['inputs']['membership']['sha256']}`",
         "",
         f"Schema `{artifact['schema']}`.",
         "",

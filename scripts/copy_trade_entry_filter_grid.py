@@ -57,6 +57,10 @@ DEFAULT_REGISTRATION = (
 V1_REGISTRATION = (
     ROOT / "docs" / "copy_trade_entry_filter_grid_preregistration_2026-12-06.json"
 )
+# Defaults are the v1-era inputs. A default v2 run refuses loudly on them (the
+# v2 registration pins the amended inputs), which is intended: pass
+# --stage3-artifact / --trades for the amended rerun. The artifact records the
+# paths actually read, so the defaults never appear as provenance by accident.
 DEFAULT_STAGE3_ARTIFACT = ROOT / "var" / "factors" / "copy_trade_entry_filters.json"
 DEFAULT_TRADES = (
     ROOT / "var" / "factors" / "copy_trade_entry_attribution_trades.parquet"
@@ -340,7 +344,9 @@ def build_artifact(
     *,
     registration: Mapping[str, Any],
     registration_sha256: str,
+    stage3_artifact_path: str,
     stage3_artifact_sha256: str,
+    trades_path: str,
     rows_sha256: str,
     rows_count: int,
     factor_version: str,
@@ -512,9 +518,10 @@ def build_artifact(
         "schema": ARTIFACT_SCHEMA,
         "registration_sha256": registration_sha256,
         "inputs": {
-            "stage3_artifact": _display_path(DEFAULT_STAGE3_ARTIFACT),
+            # The paths the run actually read (CLI-passed), not the defaults.
+            "stage3_artifact": stage3_artifact_path,
             "stage3_artifact_sha256": stage3_artifact_sha256,
-            "trades": _display_path(DEFAULT_TRADES),
+            "trades": trades_path,
             "trades_sha256": rows_sha256,
             "trades_rows": rows_count,
             "factor_data_version": factor_version,
@@ -713,6 +720,16 @@ def _resolve_output(path: Path, *, label: str) -> Path:
     return resolved
 
 
+def _recorded_path(path: Path) -> str:
+    """Path recorded in the artifact: repo-relative under the repo, else as given."""
+
+    candidate = Path(path)
+    try:
+        return candidate.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registration", type=Path, default=DEFAULT_REGISTRATION)
@@ -740,7 +757,9 @@ def run(args: argparse.Namespace) -> int:
     artifact = build_artifact(
         registration=registration,
         registration_sha256=digest,
+        stage3_artifact_path=_recorded_path(args.stage3_artifact),
         stage3_artifact_sha256=stage3_sha,
+        trades_path=_recorded_path(args.trades),
         rows_sha256=loaded["rows_sha256"],
         rows_count=loaded["rows_count"],
         factor_version=str(registration["inputs"]["factor_data_version"]),

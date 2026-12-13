@@ -63,6 +63,14 @@ class Registration:
     min_positives: int
     default_out: Path
     default_note: Path
+    #: V5 only: negatives are drawn from their positive's realised phase window.
+    phase_matched: bool = False
+    #: V5 only: model features removed from the frozen list.
+    drop_features: tuple[str, ...] = ()
+    #: V5 only: wallets excluded from each test month in the secondary result.
+    secondary_top_n: int = 0
+    #: V5 only: keep a positive with fewer negatives than the target.
+    allow_fewer_negatives: bool = False
 
 
 #: The only registrations a run may cite.  ``sha256`` is the digest of the
@@ -95,7 +103,25 @@ REGISTRY: tuple[Registration, ...] = (
     ),
 )
 
-#: The default registration: V4.
+#: The V5 registration (2026-12-13).  Kept apart from :data:`REGISTRY`, which
+#: pins exactly the v2-v4 files, so v2-v4 behaviour and their tests are untouched.
+#: Selected only by ``--prereg`` pointing at this file.
+REGISTRY_V5: tuple[Registration, ...] = (
+    Registration(
+        path=ROOT / "docs" / "COPY_TRADE_ANTICIPATION_PREREGISTRATION_V5_2026-12-13.md",
+        sha256="c964129f48d975c261dec784276c12d76f0de7f695d8abbf0a680d7f7d98ad77",
+        schema="copy_trade_anticipation_v5",
+        min_positives=200,
+        default_out=Path(config.FACTORS_DIR) / "copy_trade_anticipation_v5.json",
+        default_note=Path(config.FACTORS_DIR) / "copy_trade_anticipation_v5_note.md",
+        phase_matched=True,
+        drop_features=("phase_code", "time_to_kickoff_s"),
+        secondary_top_n=3,
+        allow_fewer_negatives=True,
+    ),
+)
+
+#: The default registration: V4 (unchanged; V5 is selected explicitly).
 PREREGISTRATION = REGISTRY[-1].path
 
 PANEL_COLUMNS: tuple[str, ...] = (
@@ -121,11 +147,17 @@ def _fail(message: str) -> int:
     return 2
 
 
+def _registrations() -> tuple[Registration, ...]:
+    """Every pinned registration: the v2-v4 tuple, then V5."""
+
+    return (*REGISTRY, *REGISTRY_V5)
+
+
 def registration_for(path: Path) -> Registration | None:
     """The registry entry for ``path``, matched by resolved location."""
 
     wanted = path.resolve()
-    for entry in REGISTRY:
+    for entry in _registrations():
         if entry.path.resolve() == wanted:
             return entry
     return None
@@ -140,7 +172,7 @@ def resolve_registration(path: Path) -> Registration:
 
     entry = registration_for(path)
     if entry is None:
-        allowed = ", ".join(_relative(item.path) for item in REGISTRY)
+        allowed = ", ".join(_relative(item.path) for item in _registrations())
         raise ValueError(
             f"{_relative(path)} is not a pinned preregistration; "
             f"--prereg must be one of: {allowed}"
@@ -214,20 +246,15 @@ def build_artifact(
     preregistration_path: Path,
 ) -> dict[str, Any]:
     registration = resolve_registration(preregistration_path)
-    panel = load_panel(panel_path)
-    memberships = cohort_windows.load_cohort_a_memberships(membership_path)
-    cohort = panel.filter(cohort_windows.cohort_a_mask(panel, memberships))
-    if cohort.height == 0:
-        raise ValueError("no cohort A wallet appears in the panel")
-
-    mapping = (
-        cohort.select(["condition_id", "token_symbol", "token_id"])
-        .unique()
-        .sort(["condition_id", "token_symbol"])
-    )
-    prices = build_prices(events_path, mapping)
-    if prices.height == 0:
-        raise ValueError("no print for any cohort token")
+    if registration.phase_matched:
+        return _build_artifact_v5(
+            panel_path=panel_path,
+            membership_path=membership_path,
+            events_path=events_path,
+            preregistration_path=preregistration_path,
+            registration=registration,
+        )
+    cohort, prices = _cohort_and_prices(panel_path, membership_path, events_path)
 
     dataset = anticipate.sample_buckets(cohort, prices)
     summary = anticipate.walk_forward(
@@ -329,6 +356,217 @@ def build_artifact(
     return artifact
 
 
+def _cohort_and_prices(
+    panel_path: Path, membership_path: Path, events_path: Path
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """The cohort A panel subset and its print series (shared by V4 and V5)."""
+
+    panel = load_panel(panel_path)
+    memberships = cohort_windows.load_cohort_a_memberships(membership_path)
+    cohort = panel.filter(cohort_windows.cohort_a_mask(panel, memberships))
+    if cohort.height == 0:
+        raise ValueError("no cohort A wallet appears in the panel")
+
+    mapping = (
+        cohort.select(["condition_id", "token_symbol", "token_id"])
+        .unique()
+        .sort(["condition_id", "token_symbol"])
+    )
+    prices = build_prices(events_path, mapping)
+    if prices.height == 0:
+        raise ValueError("no print for any cohort token")
+    return cohort, prices
+
+
+def _fills_60s_nonzero_share(dataset: pl.DataFrame) -> dict[str, float | None]:
+    """Share of rows whose 60 s cohort-fill count is non-zero, per class."""
+
+    shares: dict[str, float | None] = {}
+    for label_value, class_name in ((1, "positive"), (0, "negative")):
+        values = (
+            dataset.filter(pl.col("label") == label_value)
+            .get_column("fills_60s")
+            .drop_nulls()
+        )
+        shares[class_name] = (
+            None if values.len() == 0 else float((values != 0).sum()) / values.len()
+        )
+    return shares
+
+
+def _secondary_block(
+    dataset: pl.DataFrame,
+    *,
+    min_positives: int,
+    features: list[str],
+    top_n: int,
+) -> dict[str, Any] | None:
+    """Walk-forward with the top wallets of each test month excluded from its test rows.
+
+    Training is unchanged.  The excluded rows are those wallets' positives and
+    the negatives paired with them (``pair_wallet``).  Not part of the verdict.
+    """
+
+    if top_n <= 0:
+        return None
+    excluded: dict[str, list[tuple[str, int]]] = {}
+
+    def exclude(month: str, test: pl.DataFrame) -> pl.DataFrame:
+        wallets = anticipate.top_positive_wallets(dataset, month, top_n)
+        excluded[month] = wallets
+        addresses = pl.Series([wallet for wallet, _ in wallets], dtype=pl.String)
+        listed = pl.col("pair_wallet").is_in(addresses.implode()).fill_null(False)
+        return test.filter(~listed)
+
+    result = anticipate.walk_forward(
+        dataset,
+        min_positives=min_positives,
+        features=features,
+        test_filter=exclude,
+    )
+    return {
+        "top_n": top_n,
+        "rule": (
+            f"per test month, the {top_n} wallets with the most positives in that "
+            "month (ties: ascending address) are excluded from that month's test "
+            "rows, with the negatives paired with their positives; training is "
+            "unchanged; not part of the verdict"
+        ),
+        "monthly": [
+            {
+                "month": cell["month"],
+                "excluded_wallets": [
+                    {"wallet": wallet, "positives": count}
+                    for wallet, count in excluded.get(cell["month"], [])
+                ],
+                "n": cell["n"],
+                "positives": cell["positives"],
+                "auc": cell["auc"],
+            }
+            for cell in result["monthly"]
+        ],
+        "pooled_auc": result["pooled_auc"],
+        "pooled_n": result["pooled_n"],
+    }
+
+
+#: Limitations stated in every V5 artifact.  Items unchanged from V4 keep V4's text.
+_V5_LIMITATIONS: tuple[str, ...] = (
+    "Case-control sampling is not the population base rate: the reported "
+    "probabilities and Brier skill describe the sampled set and are not "
+    "calibrated probabilities. AUC and lift are the primary statistics.",
+    "The tape is whole-second, so '5 s before' is one to five seconds before "
+    "the fill, not a sub-second instant.",
+    "A missing feature is set to the training fold's median before "
+    "standardisation; every row is scored, the median is a training-fold "
+    "statistic applied unchanged to the test fold, and no test-fold information "
+    "is used. A null is never replaced by a fabricated zero.",
+    "A positive result says the fill is predictable in rank, not that acting on "
+    "it is profitable; the costed evaluation is a later, separately registered "
+    "measurement. No fee, slippage or impact is modelled here.",
+    "Only cohort A (the consistency memberships) is used. The cohort was selected "
+    "with hindsight over the same tape, so the wallet set is not an out-of-sample "
+    "population even though the monthly split is.",
+    "Negatives are phase-matched (pre-registration V5): each negative is drawn from "
+    "the realised lifecycle phase of its positive, on the same token, over the "
+    "token's print span. A bucket within 60 s of any cohort fill, or inside its "
+    "own 5 s prediction window, is dropped rather than replaced.",
+    "Phase is used only to choose where negatives are drawn. It is not a model "
+    "feature. Because the phase windows use realised kickoff and end times, the "
+    "result is conditional on realised phase; it does not show that phase is known "
+    "in advance.",
+    "Positives are cohort taker fills with no other cohort fill on the token in the "
+    "preceding 60 s (pre-registration v2 matching); fills inside a burst are out of "
+    "scope.",
+    "Phase and time-to-kickoff come from the observed ESPN lifecycle schedule only; "
+    "a missing kickoff row yields phase unknown, never a nominal duration.",
+    "The model is a fixed L2 logistic on the eight V5 features (phase_code and "
+    "time_to_kickoff_s dropped); no feature selection, hyper-parameter search or "
+    "second model was run.",
+    "The secondary result excludes the top wallets per test month from the test "
+    "rows only; it does not enter the verdict.",
+)
+
+
+def _build_artifact_v5(
+    *,
+    panel_path: Path,
+    membership_path: Path,
+    events_path: Path,
+    preregistration_path: Path,
+    registration: Registration,
+) -> dict[str, Any]:
+    """The V5 artifact: phase-matched negatives, reduced features, secondary block."""
+
+    cohort, prices = _cohort_and_prices(panel_path, membership_path, events_path)
+    features = [
+        name for name in anticipate.FEATURES if name not in registration.drop_features
+    ]
+    dataset, sampling = anticipate.sample_buckets_phase_matched(
+        cohort,
+        prices,
+        allow_fewer_negatives=registration.allow_fewer_negatives,
+    )
+    summary = anticipate.walk_forward(
+        dataset,
+        min_positives=registration.min_positives,
+        features=features,
+    )
+    verdict = anticipate.verdict(summary)
+    secondary = _secondary_block(
+        dataset,
+        min_positives=registration.min_positives,
+        features=features,
+        top_n=registration.secondary_top_n,
+    )
+
+    panel_sha256 = _sha256_file(panel_path)
+    artifact: dict[str, Any] = {
+        "schema": registration.schema,
+        "preregistration": {
+            "path": _relative(preregistration_path),
+            "sha256": _sha256_file(preregistration_path),
+        },
+        "inputs": {
+            "panel": {
+                "path": _relative(panel_path),
+                "sha256": f"sha256:{panel_sha256}",
+            },
+            "membership": {
+                "path": _relative(membership_path),
+                "sha256": f"sha256:{_sha256_file(membership_path)}",
+            },
+            "events": {
+                "path": _relative(events_path),
+                "sha256": f"sha256:{_sha256_file(events_path)}",
+            },
+        },
+        "panel": {
+            "path": _relative(panel_path),
+            "sha256_16": panel_sha256[:16],
+        },
+        "dataset": {
+            "positives": int(dataset.filter(pl.col("label") == 1).height),
+            "negatives": int(dataset.filter(pl.col("label") == 0).height),
+            **anticipate.positive_counts(cohort),
+            "features": features,
+        },
+        "sampling": sampling,
+        "diagnostics": {
+            "fills_60s_nonzero_share": _fills_60s_nonzero_share(dataset),
+        },
+        "summary": summary,
+        "verdict": verdict,
+        "limitations": list(_V5_LIMITATIONS),
+    }
+    if secondary is not None:
+        artifact["secondary_excluding_top3"] = secondary
+    reason = anticipate.verdict_reason(summary)
+    if reason is not None:
+        artifact["verdict_reason"] = reason
+    return artifact
+
+
 # ---------------------------------------------------------------------------
 # Note
 # ---------------------------------------------------------------------------
@@ -349,7 +587,8 @@ def _registered_floor(schema: str) -> int | None:
     """The positives floor the registry pins for ``schema``; ``None`` if absent."""
 
     return next(
-        (entry.min_positives for entry in REGISTRY if entry.schema == schema), None
+        (entry.min_positives for entry in _registrations() if entry.schema == schema),
+        None,
     )
 
 
@@ -406,6 +645,109 @@ def _v4_sections(artifact: dict[str, Any]) -> list[str]:
     ]
 
 
+def _v5_sections(artifact: dict[str, Any]) -> list[str]:
+    """The V5 note's disclosure and expected-consequence check.
+
+    Empty for every other schema, so the v2-v4 notes are unchanged.
+    """
+
+    if artifact["schema"] != "copy_trade_anticipation_v5":
+        return []
+    expected = list(V4_EXPECTED_TEST_MONTHS)
+    evaluated = [
+        cell["month"]
+        for cell in artifact["summary"]["monthly"]
+        if cell["auc"] is not None
+    ]
+    missing = [month for month in expected if month not in evaluated]
+    unexpected = [month for month in evaluated if month not in expected]
+    if evaluated == expected:
+        check = "**Match.** The evaluated test months are the expected test months."
+    else:
+        check = (
+            "**Mismatch.** The run is not read as a v5 result until the difference "
+            "is explained in this note. "
+            f"Missing from the evaluated set: {', '.join(missing) or 'none'}. "
+            f"Evaluated but not expected: {', '.join(unexpected) or 'none'}."
+        )
+    return [
+        "## Disclosure",
+        "",
+        "v4 was not run as a registered study: its uniform negative sampling over the "
+        "whole print span is superseded (see the findings record of 2026-12-13). "
+        "Diagnostic probes of the v4 design are not registered results and are not "
+        "cited here. v2 and v3 are superseded as in v4; neither is evidence for or "
+        "against predictability. Phase is used only to choose where negatives are "
+        "drawn, and it is not a model feature.",
+        "",
+        "## Expected consequence",
+        "",
+        f"- expected test months (registration): {', '.join(expected)}",
+        "- evaluated test months (artifact): "
+        f"{', '.join(evaluated) if evaluated else 'none'}",
+        "",
+        check,
+        "",
+    ]
+
+
+def _v5_tables(artifact: dict[str, Any]) -> list[str]:
+    """Negatives, phase counts and the secondary result (V5 only; else empty)."""
+
+    secondary = artifact.get("secondary_excluding_top3")
+    if secondary is None:
+        return []
+    sampling = artifact["sampling"]
+    distribution = sampling["negatives_per_positive"]
+    phases = sampling["phase_counts"]
+
+    def _phase_line(label: str) -> str:
+        parts = ", ".join(f"{name} {count:,}" for name, count in phases[label].items())
+        return f"- phase counts, {label}s: {parts}"
+
+    lines = [
+        "## Negatives and phase",
+        "",
+        "- negatives per positive (number of positives): "
+        + ", ".join(f"{key}: {distribution[key]:,}" for key in distribution),
+        f"- positives kept {sampling['positives_kept']:,} of matched "
+        f"{sampling['positives_matched']:,}; with zero negatives "
+        f"{sampling['positives_with_zero_negatives']:,} (kept as positives and counted)",
+        f"- draws {sampling['draws']:,}; without a phase window "
+        f"{sampling['draws_without_phase_window']:,}; removed by the 60 s and 5 s "
+        f"rules {sampling['draws_removed_by_exclusion']:,}; negatives kept "
+        f"{sampling['negatives_kept']:,}",
+        _phase_line("positive"),
+        _phase_line("negative"),
+        f"- phase mismatch between a negative and its positive: "
+        f"{sampling['phase_mismatch_negatives']:,} (required to be 0)",
+        "",
+        "## Secondary: top wallets excluded from each test month",
+        "",
+        "Not part of the verdict. Excluded rows are the top wallets' positives and the "
+        "negatives paired with them, removed from that month's test rows only.",
+        "",
+        "| month | excluded wallets (positives) | n | positives | AUC |",
+        "|---|---|---|---|---|",
+    ]
+    for cell in secondary["monthly"]:
+        wallets = ", ".join(
+            f"`{item['wallet']}` ({item['positives']:,})"
+            for item in cell["excluded_wallets"]
+        ) or "none"
+        lines.append(
+            f"| {cell['month']} | {wallets} | {cell['n']:,} | "
+            f"{cell['positives']:,} | {_fmt(cell['auc'])} |"
+        )
+    lines += [
+        "",
+        f"- secondary pooled AUC over the remaining test rows {_fmt(secondary['pooled_auc'])} "
+        f"over {secondary['pooled_n']:,} scored rows",
+        "",
+    ]
+    return lines
+
+
 def render_note(artifact: dict[str, Any]) -> str:
     """Render the note from the artifact alone; no number is typed by hand."""
 
@@ -441,6 +783,7 @@ def render_note(artifact: dict[str, Any]) -> str:
             else []
         ),
         *_v4_sections(artifact),
+        *_v5_sections(artifact),
         "## Dataset",
         "",
         f"- positives {dataset['positives']:,}; negatives "
@@ -467,6 +810,7 @@ def render_note(artifact: dict[str, Any]) -> str:
         f"- slope {_fmt(summary['calibration_slope'])}",
         f"- intercept {_fmt(summary['calibration_intercept'])}",
         "",
+        *_v5_tables(artifact),
         "## Limits",
         "",
     ]

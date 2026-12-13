@@ -47,7 +47,7 @@ or fill counts only when its timestamp is ``<= instant - 1``.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 
 import numpy as np
@@ -170,18 +170,21 @@ def _month_expr(column: str = "timestamp") -> pl.Expr:
     return pl.from_epoch(pl.col(column), time_unit="s").dt.strftime("%Y-%m")
 
 
-def _normalise_fills(fills: pl.DataFrame) -> pl.DataFrame:
+def _normalise_fills(fills: pl.DataFrame, *, keep_wallet: bool = False) -> pl.DataFrame:
     missing = [
         name
         for name in ("token_id", "timestamp", "role")
         if name not in fills.columns
     ]
+    if keep_wallet and "wallet" not in fills.columns:
+        missing.append("wallet")
     if missing:
         raise ValueError(f"fills is missing required column(s): {', '.join(missing)}")
 
     # A null ``cost_usd`` stays null: it is excluded from the flow sums and is
     # never summed as zero.  A missing column is likewise null, not zero.
     frame = fills.select(
+        *([pl.col("wallet").cast(pl.String)] if keep_wallet else []),
         pl.col("token_id").cast(pl.Int64),
         pl.col("timestamp").cast(pl.Int64),
         pl.col("role").cast(pl.String).alias("role"),
@@ -202,8 +205,12 @@ def _normalise_fills(fills: pl.DataFrame) -> pl.DataFrame:
         ).alias("time_to_kickoff_s"),
     )
     # A deterministic order makes the cumulative sums and the as-of tie break
-    # reproducible when several fills share a whole second.
-    return frame.sort(["token_id", "timestamp", "role", "cost_usd"])
+    # reproducible when several fills share a whole second.  The wallet is a
+    # final key only when it is kept (v5), so the v2-v4 order is unchanged.
+    keys = ["token_id", "timestamp", "role", "cost_usd"]
+    if keep_wallet:
+        keys.append("wallet")
+    return frame.sort(keys)
 
 
 def _normalise_prices(prices: pl.DataFrame) -> pl.DataFrame:
@@ -286,6 +293,22 @@ def _negative_buckets(
     if candidates.height == 0:
         return candidates
 
+    return _exclude_contaminated(candidates, cohort, lead_s=lead_s).select(
+        ["token_id", "timestamp"]
+    )
+
+
+def _exclude_contaminated(
+    candidates: pl.DataFrame, cohort: pl.DataFrame, *, lead_s: int
+) -> pl.DataFrame:
+    """Keep the candidate buckets that no cohort fill contaminates (v2-v5 rule).
+
+    A bucket survives only if it is at least :data:`EXCLUSION_SECONDS` from the
+    nearest cohort fill on its token before *and* after it, and no cohort fill
+    lies inside its own ``lead_s`` window.  Returns the surviving rows with all
+    of the candidate columns (the sort is by ``token_id, timestamp``).
+    """
+
     candidates = candidates.sort(["token_id", "timestamp"])
 
     previous = _asof(
@@ -314,7 +337,7 @@ def _negative_buckets(
         # while lead_s < 60, but kept explicit as the pre-registration states).
         & (distance_back > lead_s)
     )
-    return following.filter(clean).select(["token_id", "timestamp"])
+    return following.filter(clean)
 
 
 def _asof(
@@ -586,6 +609,36 @@ def positive_counts(fills: pl.DataFrame) -> dict[str, int]:
     }
 
 
+def _schedule(prints: pl.DataFrame, cohort: pl.DataFrame) -> pl.DataFrame:
+    """Per-token ``kickoff_ts`` and ``end_ts`` from the print series.
+
+    The kickoff falls back to the fills' own ``time_to_kickoff_s`` when the print
+    series carries none.  Shared by the v2-v4 and the v5 samplers.
+    """
+
+    schedule = prints.group_by("token_id").agg(
+        pl.col("kickoff_ts").max().alias("kickoff_ts"),
+        pl.col("end_ts").max().alias("end_ts"),
+    )
+
+    derived = (
+        cohort.filter(pl.col("time_to_kickoff_s").is_not_null())
+        .select(
+            "token_id",
+            (pl.col("timestamp") + pl.col("time_to_kickoff_s")).alias("kickoff_ts"),
+        )
+        .group_by("token_id")
+        .agg(pl.col("kickoff_ts").min().alias("kickoff_ts"))
+    )
+    return (
+        schedule.join(derived, on="token_id", how="full", suffix="_derived")
+        .with_columns(
+            pl.coalesce(["kickoff_ts", "kickoff_ts_derived"]).alias("kickoff_ts")
+        )
+        .select(["token_id", "kickoff_ts", "end_ts"])
+    )
+
+
 def sample_buckets(
     fills: pl.DataFrame,
     prices: pl.DataFrame,
@@ -647,33 +700,355 @@ def sample_buckets(
         how="vertical",
     ).sort(["token_id", "timestamp", "label"])
 
-    schedule = prints.group_by("token_id").agg(
-        pl.col("kickoff_ts").max().alias("kickoff_ts"),
-        pl.col("end_ts").max().alias("end_ts"),
-    )
-
-    derived = (
-        cohort.filter(pl.col("time_to_kickoff_s").is_not_null())
-        .select(
-            "token_id",
-            (pl.col("timestamp") + pl.col("time_to_kickoff_s")).alias("kickoff_ts"),
-        )
-        .group_by("token_id")
-        .agg(pl.col("kickoff_ts").min().alias("kickoff_ts"))
-    )
-    schedule = (
-        schedule.join(derived, on="token_id", how="full", suffix="_derived")
-        .with_columns(
-            pl.coalesce(["kickoff_ts", "kickoff_ts_derived"]).alias("kickoff_ts")
-        )
-        .select(["token_id", "kickoff_ts", "end_ts"])
-    )
+    schedule = _schedule(prints, cohort)
 
     last = _attach_features(rows, cohort, prints, schedule, lead_s=lead_s)
     dataset = last.with_columns(_month_expr("timestamp").alias("month")).select(
         ["label", "month", "token_id", "timestamp", *FEATURES]
     )
     return dataset.sort(["token_id", "timestamp", "label"])
+
+
+# ---------------------------------------------------------------------------
+# Phase-matched sampler (pre-registration V5, 2026-12-13)
+# ---------------------------------------------------------------------------
+
+#: Phase names by code, for the v5 phase counts.
+PHASE_NAMES: Final[dict[int, str]] = {
+    code: name for name, code in PHASE_CODES.items() if name != "settled"
+}
+
+_OPEN_LOW: Final[int] = -(1 << 62)
+_OPEN_HIGH: Final[int] = 1 << 62
+
+
+def _phase_at(instant: int, kickoff: int | None, end: int | None) -> int:
+    """Phase code at ``instant``, by the rule :func:`_attach_features` applies."""
+
+    if kickoff is None:
+        return PHASE_CODES["unknown"]
+    if instant < kickoff:
+        return PHASE_CODES["pre_match"]
+    if end is not None and instant > end:
+        return PHASE_CODES["post_match"]
+    return PHASE_CODES["in_play"]
+
+
+def _phase_window(
+    code: int,
+    kickoff: int | None,
+    end: int | None,
+    *,
+    lead_s: int,
+    low: int,
+    high: int,
+) -> tuple[int, int]:
+    """Whole-second bucket window ``[a, b]`` inside ``[low, high]`` with phase ``code``.
+
+    A bucket ``t`` has instant ``t - lead_s``.  The instants of one phase form a
+    single interval (see :func:`_phase_at`), so the candidate seconds are one
+    interval.  An empty window is returned as ``(1, 0)``.
+    """
+
+    empty = (1, 0)
+    if kickoff is None:
+        if code != PHASE_CODES["unknown"]:
+            return empty
+        lo, hi = _OPEN_LOW, _OPEN_HIGH
+    else:
+        if code == PHASE_CODES["unknown"]:
+            return empty
+        if code == PHASE_CODES["pre_match"]:
+            lo, hi = _OPEN_LOW, kickoff - 1
+        elif code == PHASE_CODES["post_match"]:
+            if end is None:
+                return empty
+            lo, hi = max(kickoff, end + 1), _OPEN_HIGH
+        else:  # in_play: kickoff <= instant, not after the end
+            lo = kickoff
+            hi = _OPEN_HIGH if end is None else end
+    first = max(low, lo + lead_s)
+    last = min(high, hi + lead_s)
+    return (first, last) if first <= last else empty
+
+
+def _empty_dataset_v5() -> pl.DataFrame:
+    frame = _empty_dataset()
+    return frame.with_columns(
+        pl.lit(None, dtype=pl.Int64).alias("pair_id"),
+        pl.lit(None, dtype=pl.String).alias("pair_wallet"),
+        pl.lit(None, dtype=pl.Int64).alias("phase_code"),
+    ).head(0)
+
+
+def sample_buckets_phase_matched(
+    fills: pl.DataFrame,
+    prices: pl.DataFrame,
+    *,
+    seed: int = SEED_DEFAULT,
+    negatives_per_positive: int = NEGATIVES_DEFAULT,
+    lead_s: int = LEAD_SECONDS_DEFAULT,
+    allow_fewer_negatives: bool = True,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Pre-registration V5 sampler: each negative takes its positive's phase.
+
+    Positives are exactly those of :func:`sample_buckets` (v2 matching).  For a
+    positive on token ``τ`` with phase ``p`` (computed at ``fill_ts - lead_s`` from
+    the observed kickoff and end), each draw is uniform over the whole seconds on
+    ``τ`` whose instant has phase ``p``; that set is one interval
+    (:func:`_phase_window`).  Draws are then screened by the unchanged v2-v4 rules
+    (:func:`_exclude_contaminated`) and dropped, never replaced.  The seeded
+    ``numpy`` generator draws a ``(positives × k)`` array in the order of the
+    positives sorted by ``(token_id, timestamp, wallet)``.
+
+    Phase is used only to choose where negatives are drawn.  The returned rows
+    carry ``pair_id`` (the positive a row belongs to), ``pair_wallet`` (that
+    positive's wallet, on its negatives too) and the realised ``phase_code``, which
+    is audit data and is not a model feature unless a caller lists it.
+
+    With ``allow_fewer_negatives=False`` a positive that keeps fewer than
+    ``negatives_per_positive`` negatives is removed with its negatives.  The
+    default keeps it with as many as survive, possibly none.
+
+    Returns ``(dataset, stats)``; ``stats`` holds the counts the artifact reports.
+    """
+
+    if lead_s < 1:
+        raise ValueError("lead_s must be at least one second")
+    if negatives_per_positive < 0:
+        raise ValueError("negatives_per_positive must not be negative")
+
+    cohort = _normalise_fills(fills, keep_wallet=True)
+    prints = _normalise_prices(prices)
+    if prints.height == 0:
+        raise ValueError("no print series: no phase-matched dataset can be built")
+    positives = _matched_positives(cohort).sort(["token_id", "timestamp", "wallet"])
+    if positives.height == 0:
+        return _empty_dataset_v5(), _v5_stats(
+            positives_total=0,
+            positives_kept=0,
+            k=negatives_per_positive,
+            kept_counts=np.zeros(0, dtype=np.int64),
+            draws=0,
+            no_window=0,
+            excluded=0,
+            negatives=0,
+            phase_counts={},
+            mismatch=0,
+        )
+
+    k = negatives_per_positive
+    count = positives.height
+    positives = positives.with_columns(
+        pl.Series("pair_id", np.arange(count, dtype=np.int64))
+    )
+
+    schedule = _schedule(prints, cohort)
+    schedule_map = {
+        int(row["token_id"]): (row["kickoff_ts"], row["end_ts"])
+        for row in schedule.iter_rows(named=True)
+    }
+    span_map = {
+        int(row["token_id"]): (int(row["min_ts"]), int(row["max_ts"]))
+        for row in prints.group_by("token_id")
+        .agg(
+            pl.col("timestamp").min().alias("min_ts"),
+            pl.col("timestamp").max().alias("max_ts"),
+        )
+        .iter_rows(named=True)
+    }
+
+    tokens = positives["token_id"].to_numpy().astype(np.int64)
+    windows_first = np.ones(count, dtype=np.int64)
+    windows_last = np.zeros(count, dtype=np.int64)
+    for index, (token, stamp) in enumerate(
+        zip(tokens.tolist(), positives["timestamp"].to_list())
+    ):
+        kickoff, end = schedule_map.get(token, (None, None))
+        code = _phase_at(int(stamp) - lead_s, kickoff, end)
+        if token not in span_map:
+            continue
+        low_span, high_span = span_map[token]
+        first, last = _phase_window(
+            code,
+            kickoff,
+            end,
+            lead_s=lead_s,
+            low=low_span + lead_s + 1,
+            high=high_span,
+        )
+        windows_first[index] = first
+        windows_last[index] = last
+
+    sizes = np.maximum(windows_last - windows_first + 1, 0)
+    valid = sizes > 0
+
+    rng = np.random.default_rng(seed)
+    uniforms = rng.random((count, k))
+    offsets = np.floor(uniforms * sizes[:, None].astype(np.float64)).astype(np.int64)
+    buckets = windows_first[:, None] + offsets
+
+    pair_ids = np.repeat(np.arange(count, dtype=np.int64), k)
+    keep_draw = np.repeat(valid, k)
+    candidates = pl.DataFrame(
+        {
+            "token_id": np.repeat(tokens, k)[keep_draw],
+            "timestamp": buckets.reshape(-1)[keep_draw],
+            "pair_id": pair_ids[keep_draw],
+        }
+    )
+    if candidates.height:
+        kept = _exclude_contaminated(candidates, cohort, lead_s=lead_s).select(
+            ["token_id", "timestamp", "pair_id"]
+        )
+    else:
+        kept = candidates
+    survived_exclusion = int(kept.height)
+
+    kept_counts = np.bincount(
+        kept["pair_id"].to_numpy().astype(np.int64), minlength=count
+    ).astype(np.int64)
+    if allow_fewer_negatives or k == 0:
+        positive_keep = np.ones(count, dtype=bool)
+    else:
+        positive_keep = kept_counts == k
+    kept_positives = positives.filter(pl.Series(positive_keep))
+    kept = kept.filter(pl.Series(positive_keep[kept["pair_id"].to_numpy()]))
+
+    pair_frame = kept_positives.select(
+        pl.col("pair_id"), pl.col("wallet").alias("pair_wallet")
+    )
+    positive_rows = kept_positives.select(
+        ["token_id", "timestamp", "pair_id", pl.col("wallet").alias("pair_wallet")]
+    ).with_columns(pl.lit(1, dtype=pl.Int8).alias("label"))
+    negative_rows = (
+        kept.join(pair_frame, on="pair_id", how="left")
+        .select(["token_id", "timestamp", "pair_id", "pair_wallet"])
+        .with_columns(pl.lit(0, dtype=pl.Int8).alias("label"))
+    )
+    rows = pl.concat([positive_rows, negative_rows], how="vertical")
+
+    last = _attach_features(rows, cohort, prints, schedule, lead_s=lead_s)
+    dataset = (
+        last.with_columns(_month_expr("timestamp").alias("month"))
+        .select(
+            [
+                "label",
+                "month",
+                "token_id",
+                "timestamp",
+                "pair_id",
+                "pair_wallet",
+                *FEATURES,
+            ]
+        )
+        .sort(["token_id", "timestamp", "label", "pair_id"])
+    )
+
+    # The phase-matching invariant: every negative's realised phase equals its
+    # positive's.  A violation is a bug, so it stops the run.
+    positive_phase = dataset.filter(pl.col("label") == 1).select(
+        ["pair_id", pl.col("phase_code").alias("positive_phase")]
+    )
+    negative_phase = dataset.filter(pl.col("label") == 0).join(
+        positive_phase, on="pair_id", how="left"
+    )
+    mismatch = int(
+        negative_phase.filter(
+            pl.col("positive_phase").is_null()
+            | (pl.col("phase_code") != pl.col("positive_phase"))
+        ).height
+    )
+    if mismatch:
+        raise ValueError(f"phase matching violated for {mismatch} negative(s)")
+
+    phase_counts = {
+        "positive": _phase_histogram(dataset, label=1),
+        "negative": _phase_histogram(dataset, label=0),
+    }
+    stats = _v5_stats(
+        positives_total=count,
+        positives_kept=kept_positives.height,
+        k=k,
+        kept_counts=kept_counts[positive_keep],
+        draws=int(count * k),
+        no_window=int((~valid).sum()) * k,
+        excluded=int(candidates.height - survived_exclusion),
+        negatives=int(dataset.filter(pl.col("label") == 0).height),
+        phase_counts=phase_counts,
+        mismatch=mismatch,
+    )
+    stats["allow_fewer_negatives"] = bool(allow_fewer_negatives)
+    return dataset, stats
+
+
+def _phase_histogram(dataset: pl.DataFrame, *, label: int) -> dict[str, int]:
+    counted = dataset.filter(pl.col("label") == label).group_by("phase_code").agg(
+        pl.len().alias("rows")
+    )
+    histogram = {name: 0 for name in PHASE_NAMES.values()}
+    for row in counted.iter_rows(named=True):
+        code = int(row["phase_code"])
+        if code in PHASE_NAMES:
+            histogram[PHASE_NAMES[code]] += int(row["rows"])
+    return histogram
+
+
+def _v5_stats(
+    *,
+    positives_total: int,
+    positives_kept: int,
+    k: int,
+    kept_counts: np.ndarray,
+    draws: int,
+    no_window: int,
+    excluded: int,
+    negatives: int,
+    phase_counts: dict[str, dict[str, int]],
+    mismatch: int,
+) -> dict[str, Any]:
+    distribution = {
+        str(value): int(np.sum(kept_counts == value)) for value in range(k, -1, -1)
+    }
+    return {
+        "negatives_target_per_positive": int(k),
+        "positives_matched": int(positives_total),
+        "positives_kept": int(positives_kept),
+        "positives_dropped_fewer_negatives": int(positives_total - positives_kept),
+        "negatives_per_positive": distribution,
+        "positives_with_zero_negatives": int(distribution.get("0", 0)),
+        "draws": int(draws),
+        "draws_without_phase_window": int(no_window),
+        "draws_removed_by_exclusion": int(excluded),
+        "negatives_kept": int(negatives),
+        "phase_counts": phase_counts,
+        "phase_mismatch_negatives": int(mismatch),
+    }
+
+
+def top_positive_wallets(
+    dataset: pl.DataFrame, month: str, count: int
+) -> list[tuple[str, int]]:
+    """The ``count`` wallets with the most positives in ``month``.
+
+    Ranked by positive count, then by ascending wallet address, so ties resolve
+    the same way on every run.  Returns ``(wallet, positives)`` pairs.
+    """
+
+    if count <= 0:
+        return []
+    ranked = (
+        dataset.filter(
+            (pl.col("label") == 1)
+            & (pl.col("month") == month)
+            & pl.col("pair_wallet").is_not_null()
+        )
+        .group_by("pair_wallet")
+        .agg(pl.len().alias("positives"))
+        .sort(["positives", "pair_wallet"], descending=[True, False])
+        .head(count)
+    )
+    return [(str(row["pair_wallet"]), int(row["positives"])) for row in ranked.iter_rows(named=True)]
 
 
 # ---------------------------------------------------------------------------
@@ -793,16 +1168,18 @@ def _fold_specs(
     ]
 
 
-def _design(frame: pl.DataFrame) -> np.ndarray:
+def _design(frame: pl.DataFrame, features: Sequence[str] = FEATURES) -> np.ndarray:
     """Feature matrix with nulls as ``nan`` (never as a fabricated zero)."""
 
     return frame.select(
-        [pl.col(feature).fill_null(float("nan")) for feature in FEATURES]
+        [pl.col(feature).fill_null(float("nan")) for feature in features]
     ).to_numpy().astype(float)
 
 
 def _fit_fold(
-    train: pl.DataFrame, test: pl.DataFrame
+    train: pl.DataFrame,
+    test: pl.DataFrame,
+    features: Sequence[str] = FEATURES,
 ) -> tuple[np.ndarray, float] | None:
     """Fit on ``train`` and score ``test`` with training-fold statistics only.
 
@@ -813,7 +1190,7 @@ def _fit_fold(
 
     if train.height == 0 or test.height == 0:
         return None
-    x_train = _design(train)
+    x_train = _design(train, features)
     y_train = train["label"].to_numpy().astype(float)
     if y_train.min() == y_train.max():
         return None
@@ -826,7 +1203,7 @@ def _fit_fold(
     std = np.where(std > 0, std, 1.0)
 
     weights = fit_logistic((x_train - mean) / std, y_train, c=1.0, iterations=200)
-    x_test = _design(test)
+    x_test = _design(test, features)
     x_test = np.where(np.isnan(x_test), medians, x_test)
     x_test = (x_test - mean) / std
     score = _sigmoid(np.column_stack([np.ones(x_test.shape[0]), x_test]) @ weights)
@@ -838,6 +1215,8 @@ def walk_forward(
     *,
     months: int = MONTHS_DEFAULT,
     min_positives: int = MIN_POSITIVES_DEFAULT,
+    features: Sequence[str] = FEATURES,
+    test_filter: Callable[[str, pl.DataFrame], pl.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Rolling-origin evaluation with pooled out-of-fold predictions.
 
@@ -847,6 +1226,10 @@ def walk_forward(
     training fold's mean and standard deviation only, after missing features
     are set to the training-fold median.  Every row is scored; no null is
     turned into a fabricated zero and no test-fold statistic is used.
+
+    ``features`` selects the model's columns (default: all of :data:`FEATURES`).
+    ``test_filter``, when given, is applied to each test month's rows before
+    scoring (training is never filtered); the V5 secondary result uses it.
     """
 
     if dataset.height == 0:
@@ -870,7 +1253,9 @@ def walk_forward(
     for month, train_months in specs:
         train = dataset.filter(pl.col("month").is_in(train_months))
         test = dataset.filter(pl.col("month") == month)
-        fitted = _fit_fold(train, test)
+        if test_filter is not None:
+            test = test_filter(month, test)
+        fitted = _fit_fold(train, test, features)
         if fitted is None:
             monthly.append(
                 {

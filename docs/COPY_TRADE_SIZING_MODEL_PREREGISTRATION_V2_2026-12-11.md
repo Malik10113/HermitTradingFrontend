@@ -37,3 +37,22 @@ Out-of-sample replay only. The removal of the signal-notional cap is a
 capacity assumption, not a performance result. This is historical simulation
 output. It makes no profitability, significance, effectiveness, tradeability or
 "should be traded" claim.
+
+## Erratum 2026-12-13 — evaluation months
+
+This registration says the evaluation months are unchanged from v1. On the post-fix inputs that cannot hold
+without look-ahead, so v2 evaluates 2026-02 to 2026-08, not 2026-01 to 2026-08.
+
+- Rule as run (`backend/data/copy_trade/sizing_model.py:290-302`, `monthly_fractions`): a month is skipped when it
+  has fewer than 6 prior months or fewer than 5,000 training rows. Training rows are prior-month trades that had
+  settled before the test month starts (`_settled_before`, `sizing_model.py:78-87`). That settlement filter was
+  added by commit `ba84c6a` (2026-12-10) to stop the model training on trades whose outcome was not yet known.
+- Cohort A, 10 s: 2026-01 has 6,668 prior-month rows but only 4,065 settled before 2026-01 starts, so it is
+  skipped. 2025-12 is skipped under both counts (4,763 and 3,185).
+- The v1 artifact (2026-12-07, before `ba84c6a`) evaluated 2026-01 with 6,418 training rows, which included trades
+  that had not settled by the start of the month.
+- Neither the sigma change (`a0f2628`) nor the larger input (87,404 rows) causes the change: on the v1 input the
+  settled count for 2026-01 is 4,039.
+- Owner decision 2026-12-13: keep the settlement filter. The JSON registration is unchanged (its digest is pinned);
+  this erratum records the difference. v2 results cover 2026-02 to 2026-08 and are not directly comparable with
+  v1's 2026-01 to 2026-08 replay.

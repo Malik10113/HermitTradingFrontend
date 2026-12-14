@@ -5,25 +5,26 @@ copied trades onto ``ATTRIBUTION_SCHEMA``; then decomposes edge, splits costs
 and summarises markouts with match-cluster (and wallet-cluster) bootstrap CIs.
 
 Facts about the artifact (``var/factors/copy_trade_entry_attribution_trades.parquet``,
-probed 2026-12-15; 87,404 rows, 49 columns, no match_key, no token symbol, no
-phase, no fee, no markout columns):
+87,404 rows, probed 2026-12-15):
 
-* ``token_key`` = ``condition_id:token_id``.  ``token_id`` is the artifact's own
-  integer id; the artifact carries no YES/NO symbol, so the contract's
-  ``{condition_id}:{YES|NO}`` key is not reproduced here (reported).
-* ``match_key`` is joined from the trader tape (``condition_id -> match_key``,
-  unique and complete for all 4,012 conditions); an unmapped condition fails
-  closed.
-* ``phase`` is not in the artifact and is left null (no per-row join was
-  established); ``anticipated`` is null for copied rows (contract).
-* ``cost_delay = copy_entry_raw_vwap - signal_price`` (executable ask minus the
-  price at decision time).  ``cost_spread_impact = copy_entry_vwap -
-  copy_entry_raw_vwap`` (the Conservative profile slippage, 10 bps with a 0.001
-  floor).  ``cost_fee`` is null: the tape has no fee column.
-* ``edge_settle = gross_pnl_usd / shares`` on rows that were held to settlement
-  with no wallet sell and no unresolved shares (i.e. settlement payoff minus the
-  paid price, fee excluded).  Other rows are null (unfilled for this measure).
-* Markouts are not in the artifact; they are null.
+* ``token_symbol`` is recovered from ``token_id`` parity.  ``model.add_token_ids``
+  defines ``token_id = condition_code * 2 + (token_symbol == "NO")``, so odd is NO
+  and even is YES.  Probe: 5,000 sampled rows joined to the trader tape on
+  (wallet, condition_id, signal_ts) with side BUY; every matched row agrees with its
+  parity symbol (100 %).  ``token_key = contracts.token_key(condition_id, symbol)``.
+* ``match_key`` comes from the trader tape per ``condition_id``; a condition with no
+  tape match fails closed.
+* ``y`` (token settlement) and the tape league fallback come from ``trader_tape_events``
+  per ``(condition_id, token_symbol)``.  Unresolved ``y`` keeps the row with a null edge.
+* ``edge_settle = y - copy_entry_vwap - fee``; ``fee = target.fee_per_share(copy_entry_vwap,
+  fee_regime.historical_sports_rate(entry_ts, league))``.  Held to settlement: policy exits
+  are not netted out.
+* ``phase`` is read from ``match_lifecycle`` at ``signal_ts``.
+* ``cost_delay = copy_entry_vwap - signal_price``.  ``cost_spread_impact = copy_entry_vwap -
+  copy_entry_raw_vwap``.  The artifact's ``copy_entry_vwap`` already contains the Conservative
+  slippage (vwap - raw is the 0.001 floor on most rows), so the two cost columns overlap by
+  that slippage; this is the registered B3F definition and is recorded in the report.
+* Markouts are not in the artifact; they stay null.  ``anticipated`` is null for copied rows.
 
 Inference: all intervals are cluster bootstraps.  ``decompose`` is a registered
 numpy stand-in for the plan's random-effects model: plain OLS with fixed effects,
@@ -39,25 +40,45 @@ from typing import Any, Sequence
 import numpy as np
 import polars as pl
 
-from backend.config import VAR_DIR
+from backend import config
 from backend.data.copy_trade.edge import contracts as C
+from backend.data.copy_trade.edge import target as T
 
 BUILDER_VERSION = "edge.attribution.v1"
 
 ARTIFACT_NAME = "copy_trade_entry_attribution_trades.parquet"
 MANIFEST_SUFFIX = "_trades.parquet"
-TAPE_PATH = VAR_DIR / "factors" / "trader_tape_events.parquet"
+TAPE_NAME = "trader_tape_events.parquet"
 MARKOUT_HORIZONS = (30, 60, 300, 900)
 
 _ARTIFACT_COLUMNS = [
-    "cohort", "delay_seconds", "condition_id", "token_id", "wallet", "league", "entry_ts",
-    "signal_price", "copy_entry_vwap", "copy_entry_raw_vwap", "shares", "shares_sold",
-    "shares_unresolved", "gross_pnl_usd", "net_pnl_excl_fees_usd", "slippage_cost_usd",
+    "cohort", "delay_seconds", "condition_id", "token_id", "wallet", "league", "signal_ts", "entry_ts",
+    "signal_price", "copy_entry_vwap", "copy_entry_raw_vwap", "gross_pnl_usd", "slippage_cost_usd",
+    "net_pnl_excl_fees_usd",
 ]
+_LIFECYCLE_COLUMNS = ["match_key", "actual_kickoff_utc", "actual_end_utc"]
 
 
 def _default_artifact() -> Path:
-    return VAR_DIR / "factors" / ARTIFACT_NAME
+    """Resolved at call time so ``config.VAR_DIR`` can be redirected (tests, probes)."""
+
+    return Path(config.VAR_DIR) / "factors" / ARTIFACT_NAME
+
+
+def _tape_path() -> Path:
+    return Path(config.VAR_DIR) / "factors" / TAPE_NAME
+
+
+def _lifecycle_path() -> Path:
+    return Path(config.LIFECYCLE_PATH)
+
+
+def _require(path: Path, dataset: str) -> Path:
+    """Fail with a message naming the dataset (AGENTS §4: no silent fallback)."""
+
+    if not path.exists():
+        raise FileNotFoundError(f"{dataset} missing: {path}")
+    return path
 
 
 def _read_manifest(artifact: Path) -> dict[str, Any]:
@@ -70,19 +91,77 @@ def _read_manifest(artifact: Path) -> dict[str, Any]:
     return json.loads(manifest.read_text())
 
 
-def _condition_match_map(tape: Path) -> pl.DataFrame:
-    """``condition_id -> match_key`` from the trader tape (two projected columns)."""
+def _tape_tokens(tape: Path) -> pl.DataFrame:
+    """[condition_id, token_symbol, match_key, league, y] per token, from one streaming projection.
 
-    mapping = (
-        pl.scan_parquet(tape).select(["condition_id", "match_key"]).drop_nulls().unique().collect()
+    ``y`` is the token settlement where ``settlement_known`` and null otherwise.  A token
+    whose tape rows disagree on match, league or settlement raises ``ValueError``; so does a
+    condition that maps to several matches.
+    """
+
+    _require(tape, "trader_tape_events")
+    known = pl.col("settlement_known").fill_null(False)
+    grouped = (
+        pl.scan_parquet(tape)
+        .select(["condition_id", "token_symbol", "match_key", "league", "token_settlement", "settlement_known"])
+        .filter(pl.col("condition_id").is_not_null() & pl.col("token_symbol").is_not_null())
+        .group_by(["condition_id", "token_symbol"])
+        .agg(
+            pl.col("match_key").drop_nulls().n_unique().alias("_n_match"),
+            pl.col("match_key").drop_nulls().first().alias("match_key"),
+            pl.col("league").drop_nulls().n_unique().alias("_n_league"),
+            pl.col("league").drop_nulls().first().alias("league"),
+            pl.col("token_settlement").filter(known).drop_nulls().n_unique().alias("_n_y"),
+            pl.col("token_settlement").filter(known).drop_nulls().first().alias("y"),
+        )
+        .collect(engine="streaming")
     )
-    dup = (
-        mapping.group_by("condition_id").agg(pl.len().alias("n"))
+    bad = grouped.filter((pl.col("_n_match") > 1) | (pl.col("_n_league") > 1) | (pl.col("_n_y") > 1))
+    if bad.height:
+        raise ValueError(
+            f"trader_tape_events has conflicting match/league/settlement for {bad.height} tokens in {tape}"
+        )
+    multi = (
+        grouped.filter(pl.col("match_key").is_not_null())
+        .group_by("condition_id")
+        .agg(pl.col("match_key").n_unique().alias("n"))
         .filter(pl.col("n") > 1)
     )
-    if dup.height:
-        raise ValueError(f"condition_id maps to several match_keys in {tape}: {dup.height} conditions")
-    return mapping.unique(subset=["condition_id"], keep="any", maintain_order=True)
+    if multi.height:
+        raise ValueError(f"condition_id maps to several match_keys in {tape}: {multi.height} conditions")
+    return grouped.select(["condition_id", "token_symbol", "match_key", "league", "y"]).with_columns(
+        pl.col("y").cast(pl.Float64)
+    )
+
+
+def _condition_match(tokens: pl.DataFrame) -> pl.DataFrame:
+    """``condition_id -> match_key`` from the per-token tape projection (unique by condition)."""
+
+    return (
+        tokens.filter(pl.col("match_key").is_not_null())
+        .select(["condition_id", "match_key"])
+        .unique(subset=["condition_id"], keep="any", maintain_order=True)
+    )
+
+
+def _lifecycle_bounds(path: Path) -> pl.DataFrame:
+    """match_lifecycle read directly -> [match_key, kickoff_s, end_s] (UTC epoch seconds)."""
+
+    _require(path, "match_lifecycle")
+    raw = pl.read_parquet(path, columns=_LIFECYCLE_COLUMNS)
+    for col in ("actual_kickoff_utc", "actual_end_utc"):
+        dtype = raw.schema[col]
+        if not isinstance(dtype, pl.Datetime) or dtype.time_zone != "UTC":
+            raise ValueError(f"match_lifecycle.{col} must be a UTC-aware datetime; got {dtype}")
+    frame = raw.select(
+        pl.col("match_key").cast(pl.Utf8),
+        pl.col("actual_kickoff_utc").dt.epoch("s").cast(pl.Int64).alias("kickoff_s"),
+        pl.col("actual_end_utc").dt.epoch("s").cast(pl.Int64).alias("end_s"),
+    )
+    dupes = frame.filter(pl.col("match_key").is_duplicated())
+    if dupes.height:
+        raise ValueError(f"match_lifecycle has duplicate match_key rows: {dupes['match_key'].unique().to_list()[:5]}")
+    return frame
 
 
 def _reproduction_check(frame: pl.DataFrame, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -145,45 +224,87 @@ def _reproduction_check(frame: pl.DataFrame, manifest: dict[str, Any] | None = N
 
 
 def load_copied_trades(path: Path | None = None) -> pl.DataFrame:
-    """Read var/factors/copy_trade_entry_attribution_trades.parquet read-only; reproduce its trade
-    set (count by design/delay matches the artifact) as copied rows.
+    """Read the entry-attribution artifact read-only and map its trades onto ATTRIBUTION_SCHEMA.
 
-    Raises ``ValueError`` if the reproduction check fails, if a condition cannot be
-    mapped to a match, or if the trade-set counts differ from the manifest.
+    Per row: ``token_symbol`` from ``token_id`` parity; ``token_key``; ``match_key`` and the
+    settlement ``y`` from the trader tape; ``league`` from the artifact, else the tape; ``fee``
+    from ``target.attach_fees`` at ``entry_ts``; ``phase`` from ``match_lifecycle`` at
+    ``signal_ts``.  ``ts_s`` is ``entry_ts``.  Unresolved settlement keeps the row with a null
+    ``edge_settle``.
+
+    Raises ``FileNotFoundError`` naming the dataset when the artifact, the tape or the lifecycle
+    is missing.  Raises ``ValueError`` if a condition cannot be mapped to a match, if a null
+    ``token_id`` makes the symbol unrecoverable, or if the reproduction check (trade-set counts
+    by cohort/delay against the manifest, and the net-PnL identity) fails.
     """
 
-    artifact = Path(path) if path is not None else _default_artifact()
+    artifact = _require(Path(path) if path is not None else _default_artifact(), "copy_trade_entry_attribution_trades")
     raw = pl.read_parquet(artifact, columns=_ARTIFACT_COLUMNS)
     manifest = _read_manifest(artifact)
-    matches = _condition_match_map(TAPE_PATH)
-    joined = raw.join(matches, on="condition_id", how="left", validate="m:1")
-    unmapped = joined.filter(pl.col("match_key").is_null()).height
+
+    null_ids = raw.filter(pl.col("token_id").is_null()).height
+    if null_ids:
+        raise ValueError(f"{null_ids} artifact rows have a null token_id; token_symbol cannot be recovered")
+
+    tokens = _tape_tokens(_tape_path())
+    conditions = _condition_match(tokens)
+    rows = (
+        raw.with_columns(
+            pl.when(pl.col("token_id") % 2 == 1).then(pl.lit("NO")).otherwise(pl.lit("YES")).alias("token_symbol")
+        )
+        .join(conditions, on="condition_id", how="left", validate="m:1")
+    )
+    unmapped = rows.filter(pl.col("match_key").is_null()).height
     if unmapped:
         raise ValueError(f"{unmapped} artifact rows have a condition_id with no tape match_key")
-
-    settled = (
-        (pl.col("shares_sold") == 0)
-        & (pl.col("shares_unresolved") == 0)
-        & (pl.col("shares") > 0)
-        & pl.col("gross_pnl_usd").is_not_null()
+    rows = rows.join(
+        tokens.select(["condition_id", "token_symbol", pl.col("league").alias("tape_league"), "y"]),
+        on=["condition_id", "token_symbol"],
+        how="left",
+        validate="m:1",
     )
-    frame = joined.select(
+
+    priced = rows.with_columns(
+        pl.concat_str([pl.col("condition_id"), pl.col("token_symbol")], separator=":").alias("token_key"),
+        pl.coalesce([pl.col("league"), pl.col("tape_league")]).alias("league_resolved"),
+        pl.col("entry_ts").alias("exec_ts_s"),
+        pl.col("copy_entry_vwap").alias("a"),
+    )
+    # fee per share = rate(entry_ts, league) * a * (1 - a); attach_fees is target's own rule.
+    priced = T.attach_fees(priced, league_col="league_resolved")
+    priced = priced.join(_lifecycle_bounds(_lifecycle_path()), on="match_key", how="left", validate="m:1")
+
+    ts = pl.col("signal_ts")
+    phase = (
+        pl.when(ts.is_null() | pl.col("kickoff_s").is_null() | pl.col("end_s").is_null())
+        .then(pl.lit("unknown"))
+        .when(ts < pl.col("kickoff_s"))
+        .then(pl.lit("pre_match"))
+        .when(ts < pl.col("end_s"))
+        .then(pl.lit("in_play"))
+        .otherwise(pl.lit("post_match"))
+    )
+    vwap = pl.col("copy_entry_vwap")
+    frame = priced.select(
         pl.col("cohort").alias("design"),
         "delay_seconds",
         pl.lit("copied").alias("trade_set"),
-        (pl.col("condition_id") + ":" + pl.col("token_id").cast(pl.Utf8)).alias("token_key"),
+        "token_key",
         "match_key",
         "wallet",
         pl.col("entry_ts").alias("ts_s"),
-        "league",
-        pl.lit(None, dtype=pl.Utf8).alias("phase"),
-        (pl.col("copy_entry_vwap") / (1.0 - pl.col("copy_entry_vwap"))).log().alias("logit_price"),
+        pl.col("league_resolved").alias("league"),
+        phase.alias("phase"),
+        (vwap / (1.0 - vwap)).log().alias("logit_price"),
         pl.lit(None, dtype=pl.Boolean).alias("anticipated"),
-        pl.when(settled).then(pl.col("gross_pnl_usd") / pl.col("shares")).otherwise(None)
-        .cast(pl.Float64).alias("edge_settle"),
-        (pl.col("copy_entry_raw_vwap") - pl.col("signal_price")).alias("cost_delay"),
-        (pl.col("copy_entry_vwap") - pl.col("copy_entry_raw_vwap")).alias("cost_spread_impact"),
-        pl.lit(None, dtype=pl.Float64).alias("cost_fee"),
+        pl.when(pl.col("y").is_not_null() & pl.col("fee").is_not_null() & vwap.is_not_null())
+        .then(pl.col("y") - vwap - pl.col("fee"))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("edge_settle"),
+        (vwap - pl.col("signal_price")).alias("cost_delay"),
+        (vwap - pl.col("copy_entry_raw_vwap")).alias("cost_spread_impact"),
+        pl.col("fee").cast(pl.Float64).alias("cost_fee"),
         pl.lit(None, dtype=pl.Float64).alias("markout_30s"),
         pl.lit(None, dtype=pl.Float64).alias("markout_60s"),
         pl.lit(None, dtype=pl.Float64).alias("markout_300s"),

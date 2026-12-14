@@ -36,8 +36,9 @@ Score convention
   visible instant; the goal row stays as an event (its trigger still fires).
   **Probe caveat:** on the real file this netting scores *fewer* finals than no
   netting (no netting 763/775, sequence-linked netting 689/775, time-constrained
-  netting 719/775).  The synthetic fixture and the brief assume netting, so it
-  stays on; see ``docs/`` report for the open decision.
+  netting 719/775).  Orchestrator decision 2026-12-15: netting is **off** by
+  default because the real goal rows already omit disallowed goals; the netting
+  path is kept (and tested) behind the switch.
 
 Visibility
 ----------
@@ -62,7 +63,7 @@ BUILDER_VERSION = "edge.match_events.v1"
 
 # Owner-facing switch for VAR netting.  True per the brief and the synthetic
 # fixture; the real-data probe in the module docstring favours False.
-NET_DISALLOWED_GOALS = True
+NET_DISALLOWED_GOALS = False
 
 DISALLOWED_EVENT_TYPE = "deleted-after-review"
 

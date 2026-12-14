@@ -16,6 +16,20 @@ M1 = S.M1
 M2 = S.M2
 
 
+@pytest.fixture(autouse=True)
+def _netting_on(monkeypatch):
+    """Most tests pin the netting path (fixture has a VAR overturn); default is off."""
+
+    monkeypatch.setattr(ME, "NET_DISALLOWED_GOALS", True)
+
+
+def test_netting_default_is_off():
+    import importlib
+
+    mod = importlib.reload(ME)
+    assert mod.NET_DISALLOWED_GOALS is False
+
+
 @pytest.fixture()
 def inputs(tmp_path):
     return S.write_inputs(tmp_path)

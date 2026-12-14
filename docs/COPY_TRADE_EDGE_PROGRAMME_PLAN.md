@@ -258,7 +258,21 @@ These change only the cost or sizing term; the bar does not move.
 Still to fix in R1: the ESPN observation lag, the price-move trigger size, the pre-match grid start, the
 embargo length, and the burn-in length of the skill default.
 
-## 9. Known limits
+## 9. Next session objective (set 2026-12-15)
+
+The owner's instruction is that the **next session delivers this whole plan**: Waves 0 through 3, registrations
+R1–R3 with their reveals, and the results document. Wave 4 is optional.
+
+- Start from this file. All eight decisions in §8 are made; do not re-ask them.
+- Before freezing R1, ask the owner for the five open items listed under §8: the ESPN observation lag,
+  the price-move trigger size, the pre-match grid start, the embargo length, and the skill burn-in length.
+  Do not guess any of them.
+- Run the waves in parallel as in §6, with gates G1–G3 and the stop rules in §7. A stop rule that fires
+  ends the programme at that point and is reported as the outcome. It is not a failure to work around.
+- Each reveal goes through the holdout ledger (A5) and happens once.
+- Commit and push after each gate, with `trail check` clean. End with a session master and trail learnings.
+
+## 10. Known limits
 
 - L2 book coverage is 2026-01-01..2026-10-21; earlier rows fall back to Conservative, and the rate is
   reported.

@@ -20,10 +20,9 @@ Facts about the artifact (``var/factors/copy_trade_entry_attribution_trades.parq
   fee_regime.historical_sports_rate(entry_ts, league))``.  Held to settlement: policy exits
   are not netted out.
 * ``phase`` is read from ``match_lifecycle`` at ``signal_ts``.
-* ``cost_delay = copy_entry_vwap - signal_price``.  ``cost_spread_impact = copy_entry_vwap -
-  copy_entry_raw_vwap``.  The artifact's ``copy_entry_vwap`` already contains the Conservative
-  slippage (vwap - raw is the 0.001 floor on most rows), so the two cost columns overlap by
-  that slippage; this is the registered B3F definition and is recorded in the report.
+* ``cost_delay = copy_entry_raw_vwap - signal_price`` (price drift over the delay) and
+  ``cost_spread_impact = copy_entry_vwap - copy_entry_raw_vwap`` (execution slippage), so the
+  two are additive: ``cost_delay + cost_spread_impact = copy_entry_vwap - signal_price``.
 * Markouts are not in the artifact; they stay null.  ``anticipated`` is null for copied rows.
 
 Inference: all intervals are cluster bootstraps.  ``decompose`` is a registered
@@ -302,7 +301,7 @@ def load_copied_trades(path: Path | None = None) -> pl.DataFrame:
         .otherwise(None)
         .cast(pl.Float64)
         .alias("edge_settle"),
-        (vwap - pl.col("signal_price")).alias("cost_delay"),
+        (pl.col("copy_entry_raw_vwap") - pl.col("signal_price")).alias("cost_delay"),
         (vwap - pl.col("copy_entry_raw_vwap")).alias("cost_spread_impact"),
         pl.col("fee").cast(pl.Float64).alias("cost_fee"),
         pl.lit(None, dtype=pl.Float64).alias("markout_30s"),

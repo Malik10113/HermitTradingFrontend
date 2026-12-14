@@ -338,7 +338,8 @@ def test_settlement_edge_known_answers(tmp_path, monkeypatch):
     yes = rows["0xa:YES"]  # y = 1, a = 0.40, fee = 0.03 * 0.40 * 0.60 = 0.0072
     assert yes["cost_fee"] == pytest.approx(0.0072, abs=1e-12)
     assert yes["edge_settle"] == pytest.approx(1.0 - 0.40 - 0.0072, abs=1e-12)
-    assert yes["cost_delay"] == pytest.approx(0.40 - 0.38, abs=1e-12)
+    assert yes["cost_delay"] == pytest.approx(0.399 - 0.38, abs=1e-12)
+    assert yes["cost_delay"] + yes["cost_spread_impact"] == pytest.approx(0.40 - 0.38, abs=1e-12)
     assert yes["cost_spread_impact"] == pytest.approx(0.40 - 0.399, abs=1e-12)
     assert yes["logit_price"] == pytest.approx(math.log(0.40 / 0.60), abs=1e-12)
 
@@ -360,7 +361,7 @@ def test_unresolved_settlement_keeps_row_with_null_edge(tmp_path, monkeypatch):
     unresolved = rows["0xb:YES"]
     assert unresolved["edge_settle"] is None
     assert unresolved["cost_fee"] == pytest.approx(0.03 * 0.30 * 0.70, abs=1e-12)  # fee still known
-    assert unresolved["cost_delay"] == pytest.approx(0.0, abs=1e-12)
+    assert unresolved["cost_delay"] == pytest.approx(-0.001, abs=1e-12)  # raw vwap 0.001 below signal
     assert unresolved["league"] == "epl"  # artifact league null -> tape league
     assert len(rows) == 5
 

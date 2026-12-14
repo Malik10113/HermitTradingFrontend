@@ -178,10 +178,42 @@ def test_null_price_gives_null_q():
     assert q[2] is not None
 
 
-def test_all_null_feature_raises_instead_of_inventing_a_median():
-    rows = [(0.5, 1, 1.0, None), (0.5, 0, 1.0, None), (0.5, 1, 1.0, None)]
-    with pytest.raises(ValueError, match="no median"):
-        Q.fit_q_model(_train(rows, ("f",)), ["f"])
+def test_all_null_training_feature_is_dropped_for_the_fold():
+    # Book-style feature: null on every training row (no book data before 2026).
+    # It must be dropped, with no median, no standardisation and no missing indicator.
+    rows = [
+        (0.5, 1, 1.0, 1.0, None),
+        (0.5, 0, 1.0, 2.0, None),
+        (0.5, 1, 1.0, 4.0, None),
+        (0.5, 0, 1.0, 5.0, None),
+    ]
+    model = Q.fit_q_model(_train(rows, ("f", "spread")), ["f", "spread"])
+    assert model["dropped_features"] == ["spread"]
+    assert model["features"] == ["f"]
+    assert model["indicators"] == []  # f has no nulls, and spread's indicator is dropped with it
+    assert len(model["medians"]) == len(model["means"]) == len(model["sds"]) == 1
+    assert len(model["coef"]) == 1 + 1
+    json.loads(json.dumps(model))  # still JSON-serialisable
+
+
+def test_predict_ignores_dropped_features_and_their_indicators():
+    rows = [
+        (0.5, 1, 1.0, 1.0, None),
+        (0.5, 0, 1.0, None, None),   # f null -> indicator kept
+        (0.5, 1, 1.0, 4.0, None),
+        (0.5, 0, 1.0, 5.0, None),
+    ]
+    model = Q.fit_q_model(_train(rows, ("f", "spread")), ["f", "spread"])
+    assert model["dropped_features"] == ["spread"]
+    assert model["indicators"] == ["f"]
+    # Frame without the dropped column works and needs no spread column at all.
+    bare = pl.DataFrame({"m": [0.5, 0.5], "f": [2.0, None]}, schema={"m": pl.Float64, "f": pl.Float64})
+    q_bare = Q.predict_q(model, bare)
+    # Adding a spread column with arbitrary values must not change q.
+    with_spread = bare.with_columns(pl.Series("spread", [123.0, None], dtype=pl.Float64))
+    assert Q.predict_q(model, with_spread).to_list() == pytest.approx(q_bare.to_list(), abs=1e-12)
+    # Still a null feature in a kept column triggers its indicator (predict uses the stored model).
+    assert q_bare[1] is not None
 
 
 def test_missing_columns_are_named_in_the_error():

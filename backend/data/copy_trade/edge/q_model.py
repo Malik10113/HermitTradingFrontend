@@ -12,9 +12,12 @@ Design notes
   null on the kept training rows, then mean / population-sd standardisation of the
   imputed continuous features.  Indicators are raw 0/1.  Design column order is
   ``features`` followed by ``indicators``.
-* An all-null training feature has no median, so the fit raises instead of
-  inventing one.  A constant feature has sd 0 and is stored with sd 1.0 (its
-  standardised column is then identically 0).
+* A feature that is all-null on the kept training rows (e.g. book features in
+  folds before 2026, which have no book data) is dropped for that fold: it has no
+  median, so it gets no standardisation and no missing indicator, and it is
+  recorded in ``dropped_features``.  ``predict_q`` ignores dropped features and
+  does not require their columns.  A constant feature has sd 0 and is stored with
+  sd 1.0 (its standardised column is then identically 0).
 * ``decide`` never computes a quantile from the evaluation frame.  A
   ``hazard_quantile`` is informational; it needs a fixed ``hazard_cut``.
 """
@@ -106,15 +109,16 @@ def fit_q_model(train: pl.DataFrame, features: Sequence[str], *, price_col: str 
     if n_train == 0:
         raise ValueError("no usable training rows after dropping nulls")
 
-    raw = {f: arrs[f][keep] for f in feats}
+    raw_all = {f: arrs[f][keep] for f in feats}
+    dropped = [f for f in feats if np.isnan(raw_all[f]).all()]
+    feats = [f for f in feats if f not in dropped]
+    raw = {f: raw_all[f] for f in feats}
     medians: list[float] = []
     means: list[float] = []
     sds: list[float] = []
     indicators: list[str] = []
     for f in feats:
         observed = raw[f][~np.isnan(raw[f])]
-        if observed.size == 0:
-            raise ValueError(f"feature {f!r} is null on every kept training row; no median")
         med = float(np.median(observed))
         imputed = np.where(np.isnan(raw[f]), med, raw[f])
         mean = float(imputed.mean())
@@ -135,6 +139,7 @@ def fit_q_model(train: pl.DataFrame, features: Sequence[str], *, price_col: str 
 
     return {
         "features": feats,
+        "dropped_features": dropped,
         "indicators": indicators,
         "medians": medians,
         "means": means,

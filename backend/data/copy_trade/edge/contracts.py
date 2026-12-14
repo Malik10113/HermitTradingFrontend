@@ -1,0 +1,528 @@
+"""Frozen contracts for the copy-trade edge programme (docs/COPY_TRADE_EDGE_PROGRAMME_PLAN.md).
+
+Wave 0 skeleton.  Every edge module exchanges **polars DataFrames that conform to
+one of the schemas below**, plus the dataclasses at the end.  Modules never
+import each other except through these contracts; integration happens in the
+scripts and in ``evaluate.py``.
+
+Changing anything here after the skeleton commit is a versioned orchestrator
+decision (bump ``CONTRACTS_VERSION``); executors report ``missing-contract``.
+
+Units and conventions
+---------------------
+* Time: ``*_s`` columns are UTC epoch **seconds** (Int64); ``*_ms`` epoch ms.
+  No naive datetimes anywhere.  ``month`` is the UTC ``"YYYY-MM"`` string.
+* Prices are token probabilities in (0, 1).  ``*_usd`` is USD notional.
+* A token is ``token_key = f"{condition_id}:{token_symbol}"`` with
+  ``token_symbol`` in ``{"YES", "NO"}``.  (``panel.token_id`` is universe
+  dependent and must not be used as a key.)
+* The independent unit for inference is ``match_key``.
+* Missing values are ``null`` with a reason column (``*_null_reason``) drawn
+  from ``NULL_REASONS``.  ``0`` never means "missing".  Nulls are imputed only
+  with training-fold medians (``harness`` / model modules).
+* Features use data **strictly before** the row's ``ts_s`` (``< t``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+import polars as pl
+
+CONTRACTS_VERSION = "edge.contracts.v1"
+
+# ---------------------------------------------------------------------------
+# Registered parameters (owner decisions, plan §8, and the R1 open items fixed
+# by the owner on 2026-12-15).  Registrations copy these; code reads them from
+# the registration, with these as the defaults.
+# ---------------------------------------------------------------------------
+
+STAKE_USD = 10.0                     # §8.8 depth-walk stake per decision
+DELAY_PRIMARY_S = 5                  # §8.2
+DELAY_SENSITIVITY_S = (1, 15, 30)    # §8.2
+PLAY_WINDOW_S = 60                   # §8.3 Δ
+EDGE_H_HORIZON_S = 15 * 60           # §8.3 +15 min (plus kickoff for pre-match)
+BOOK_STALENESS_S = 60                # AGENTS §7.1
+BOOK_MAX_LEVELS = 10
+CONSERVATIVE_SLIPPAGE_BPS = 10.0     # AGENTS §7.1 Conservative
+CONSERVATIVE_MIN_ABS = 0.001
+EFFECT_SIZE_PER_SHARE = 0.04         # §8.5
+THETA = 0.0                          # §8.5
+PER_SHARE_SD_BOUND = 0.5             # §2.3
+FDR_LEVEL = 0.10                     # §8.7
+BIDIR_CUT_GRID = (0.10, 0.25, 0.50)  # §8.7
+BIDIR_CUT_DEFAULT = 0.25             # owner 2026-12-15
+SKILL_BURNIN_MONTHS = 3              # owner 2026-12-15
+ESPN_OBSERVATION_LAG_S = 0           # owner 2026-12-15: instant for research; restate for live
+PRICE_MOVE_TRIGGER_ABS = 0.03        # owner 2026-12-15: |Δ last print| >= 0.03 within 60 s
+PRICE_MOVE_WINDOW_S = 60
+PREMATCH_GRID_START_S = 6 * 3600     # owner 2026-12-15: grid starts kickoff - 6 h
+EMBARGO_S = 24 * 3600                # owner 2026-12-15: 1 day
+GRID_BASE_STEP_S = 60                # §8.1
+DENSE_FINE_STEP_S = 1                # §8.1: 1 s for 60 s after a trigger
+DENSE_FINE_SPAN_S = 60
+DENSE_COARSE_STEP_S = 5              # §8.1: then 5 s for 4 min
+DENSE_COARSE_SPAN_S = 240
+BOOTSTRAP_N = 2000
+SEED = 20261215
+
+TRAIN_MONTHS_END = "2025-12"         # §8.4: every settled month up to 2025-12
+TEST_MONTHS = ("2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-08", "2026-09")
+EXCLUDED_MONTHS = ("2026-10",)       # unsettled
+BOOK_COVERAGE = ("2026-01-01T00:00:00Z", "2026-10-21T08:22:27Z")
+
+LEAGUES = ("epl", "lal", "bun", "fl1")
+ROLES = ("maker", "taker")
+SIDES = ("BUY", "SELL")
+TOKEN_SYMBOLS = ("YES", "NO")
+PHASES = ("pre_match", "in_play", "post_match", "unknown")
+EXEC_SOURCES = ("book", "book_partial", "conservative_fallback", "unfilled")
+TRIGGER_KINDS = ("kickoff", "goal", "red_card", "var", "penalty", "price_move", "skilled_fill")
+VERDICTS = ("pass", "fail", "underpowered", "no_skilled_set", "not_available")
+NULL_REASONS = (
+    "outside_coverage",      # ts outside the book window
+    "no_snapshot",           # no snapshot with ts <= query
+    "stale",                 # newest snapshot older than BOOK_STALENESS_S
+    "empty_side",            # snapshot has no levels on the needed side
+    "unmapped_token",        # token cannot be mapped to a book side
+    "unresolved",            # no settlement for the token
+    "no_lifecycle",          # match has no observed kickoff
+    "no_events",             # match has no ESPN events coverage
+    "no_prior_print",        # no trade strictly before t
+    "fee_unavailable",       # fee regime returned None
+    "warmup",                # rolling window not filled yet
+)
+
+# ---------------------------------------------------------------------------
+# Table schemas.  Column order is the canonical write order.
+# ---------------------------------------------------------------------------
+
+Schema = dict[str, pl.DataType]
+
+# L0 spine: one row per (fill, wallet role) exactly as in trader_tape_events,
+# wallet-perspective side/token.  Written under var/edge/spine/<version>/.
+SPINE_SCHEMA: Schema = {
+    "wallet": pl.Utf8,
+    "role": pl.Utf8,              # maker | taker
+    "side": pl.Utf8,              # BUY | SELL (wallet perspective)
+    "condition_id": pl.Utf8,
+    "token_symbol": pl.Utf8,      # YES | NO (token the wallet traded)
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "leg": pl.Utf8,               # home | away | draw
+    "league": pl.Utf8,
+    "ts_s": pl.Int64,
+    "log_index": pl.Int32,
+    "tx_fingerprint": pl.UInt64,
+    "price": pl.Float64,          # token price paid/received
+    "shares": pl.Float64,         # abs token amount
+    "usd": pl.Float64,            # abs USD notional
+    "y": pl.Float64,              # token settlement 0/1; null if unresolved
+    "month": pl.Utf8,             # of ts_s
+}
+
+# L0 tokens: one row per token_key.
+TOKENS_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "condition_id": pl.Utf8,
+    "token_symbol": pl.Utf8,
+    "match_key": pl.Utf8,
+    "leg": pl.Utf8,
+    "league": pl.Utf8,
+    "y": pl.Float64,              # null if unresolved
+    "resolved": pl.Boolean,
+    "resolved_ts_s": pl.Int64,    # tape resolved_ts; null if unresolved
+}
+
+# L0 matches: one row per match_key.
+MATCHES_SCHEMA: Schema = {
+    "match_key": pl.Utf8,
+    "league": pl.Utf8,
+    "kickoff_s": pl.Int64,        # observed (match_lifecycle); null if no row
+    "end_s": pl.Int64,            # observed end of regular time; null if no row
+    "lifecycle_status": pl.Utf8,  # observed | unknown
+    "month": pl.Utf8,             # month of kickoff_s, else of first fill
+}
+
+# Query frame for as-of lookups (book, last print, state).
+QUERY_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "ts_s": pl.Int64,
+}
+
+# L0 book quote as of ts_s (snapshot ts <= ts_s).
+BOOK_QUOTE_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "book_ts_ms": pl.Int64,
+    "book_age_s": pl.Float64,
+    "best_bid": pl.Float64,
+    "best_ask": pl.Float64,
+    "mid": pl.Float64,
+    "spread": pl.Float64,
+    "bid_depth_usd": pl.Float64,  # sum price*size over top BOOK_MAX_LEVELS
+    "ask_depth_usd": pl.Float64,
+    "tick_size": pl.Float64,
+    "book_null_reason": pl.Utf8,
+}
+
+# Ask-side depth walk for a USD stake at ts_s (buys only).
+BOOK_FILL_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "vwap_ask": pl.Float64,       # null if nothing filled
+    "filled_usd": pl.Float64,
+    "filled_shares": pl.Float64,
+    "fill_frac": pl.Float64,      # filled_usd / stake
+    "levels_used": pl.Int32,
+    "tick_size": pl.Float64,
+    "book_age_s": pl.Float64,
+    "book_null_reason": pl.Utf8,
+}
+
+# Last trade print strictly before ts_s (any wallet, any role; one print per fill).
+LAST_PRINT_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "last_price": pl.Float64,
+    "last_print_ts_s": pl.Int64,
+    "print_null_reason": pl.Utf8,
+}
+
+# L0 match events (ESPN), one row per counted event.
+MATCH_EVENTS_SCHEMA: Schema = {
+    "match_key": pl.Utf8,
+    "event_ts_s": pl.Int64,       # wallclock
+    "visible_ts_s": pl.Int64,     # event_ts_s + ESPN_OBSERVATION_LAG_S
+    "kind": pl.Utf8,              # goal | red_card | var | penalty
+    "is_home": pl.Boolean,
+    "home_score": pl.Int64,       # running score after the event
+    "away_score": pl.Int64,
+}
+
+# Decision grid row (§8.1).
+GRID_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "step_s": pl.Int32,           # 60 | 5 | 1
+    "weight": pl.Float64,         # step_s / 60
+    "dense": pl.Boolean,
+    "trigger_kind": pl.Utf8,      # kind of the trigger that opened the window; null on base rows
+    "phase": pl.Utf8,             # pre_match | in_play (from observed kickoff/end)
+    "month": pl.Utf8,
+}
+
+# Trigger frame consumed by the grid builder.
+TRIGGER_SCHEMA: Schema = {
+    "match_key": pl.Utf8,
+    "trigger_ts_s": pl.Int64,     # first instant the trigger is visible
+    "kind": pl.Utf8,              # one of TRIGGER_KINDS
+}
+
+# L1 state features at (token_key, ts_s), all from data < ts_s.
+STATE_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "last_price": pl.Float64,
+    "mid": pl.Float64,
+    "chg_60s": pl.Float64,        # last_price - last price as of ts-60
+    "chg_300s": pl.Float64,
+    "spread": pl.Float64,
+    "bid_depth_usd": pl.Float64,
+    "ask_depth_usd": pl.Float64,
+    "depth_imbalance": pl.Float64,  # (bid-ask)/(bid+ask)
+    "secs_since_print": pl.Float64,
+    "taker_buy_usd_60s": pl.Float64,
+    "taker_sell_usd_60s": pl.Float64,
+    "prints_60s": pl.Int64,
+    "taker_buy_usd_300s": pl.Float64,
+    "taker_sell_usd_300s": pl.Float64,
+    "prints_300s": pl.Int64,
+    "secs_since_kickoff": pl.Float64,   # negative pre-match; null if no lifecycle
+    "pre_match": pl.Boolean,
+    "secs_since_goal": pl.Float64,
+    "secs_since_red": pl.Float64,
+    "secs_since_var": pl.Float64,
+    "secs_since_penalty": pl.Float64,
+    "goal_diff": pl.Int64,              # from the token's side: YES of home leg -> home-away, etc.
+    "book_null_reason": pl.Utf8,
+    "events_null_reason": pl.Utf8,
+}
+
+# L2 skilled-flow features at (token_key, ts_s).
+SKILL_FLOW_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "sk_buy_usd_60s": pl.Float64,
+    "sk_buy_usd_300s": pl.Float64,
+    "sk_buy_usd_1800s": pl.Float64,
+    "sk_rival_buy_usd_60s": pl.Float64,   # other tokens of the same match
+    "sk_rival_buy_usd_300s": pl.Float64,
+    "sk_rival_buy_usd_1800s": pl.Float64,
+    "sk_wallets_match_1800s": pl.Int64,   # distinct skilled wallets active in the match
+    "secs_since_sk_buy": pl.Float64,      # on this token; null if none
+    "sk_maker_share_1800s": pl.Float64,
+    "sk_weighted_buy_usd_300s": pl.Float64,  # sum weight * usd
+}
+
+# Skill model output (§3.1), one row per (month, wallet) evaluated.
+SKILL_SCHEMA: Schema = {
+    "month": pl.Utf8,             # month the set applies to (computed at month start)
+    "wallet": pl.Utf8,
+    "n_lots": pl.Int64,
+    "mean_edge": pl.Float64,      # Y - entry_price, taker buys
+    "follower_edge": pl.Float64,  # Y - a_{t+delay} - fee, raw mean
+    "follower_edge_shrunk": pl.Float64,
+    "p_value": pl.Float64,        # side-flip permutation
+    "q_value": pl.Float64,        # BH across wallets in the month
+    "bidir_share": pl.Float64,
+    "bidir_cut": pl.Float64,      # cut in force for the month
+    "excluded_bidir": pl.Boolean,
+    "skilled": pl.Boolean,
+    "weight": pl.Float64,         # = follower_edge_shrunk if skilled else 0
+}
+
+# Wallet lots for the skill model (§3.1): one row per taker BUY fill.
+LOTS_SCHEMA: Schema = {
+    "wallet": pl.Utf8,
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "price": pl.Float64,
+    "usd": pl.Float64,
+    "y": pl.Float64,              # null if unresolved (such lots are never used)
+    "resolved_ts_s": pl.Int64,    # lot is usable only at month starts > resolved_ts_s
+    "edge": pl.Float64,           # y - price
+    "follower_edge": pl.Float64,  # y - a_{t+delay} - fee; null if not executable
+}
+
+# Skilled taker BUYs (spine rows by wallets in the month's skilled set).
+SKILLED_BUYS_SCHEMA: Schema = {
+    "wallet": pl.Utf8,
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "price": pl.Float64,
+    "usd": pl.Float64,
+    "weight": pl.Float64,         # skill weight of the wallet for that month
+    "month": pl.Utf8,
+}
+
+# Play label (§3.2).
+PLAY_LABEL_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "label": pl.Int8,             # skilled taker BUY of token in (t, t+Δ]
+    "weight": pl.Float64,         # grid weight / sampling rate
+    "month": pl.Utf8,
+}
+
+# Target / edge rows (§2.1).
+EDGE_ROW_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "ts_s": pl.Int64,             # decision time t
+    "delay_s": pl.Int32,
+    "exec_ts_s": pl.Int64,        # t + delay
+    "a": pl.Float64,              # executable ask (per share)
+    "exec_source": pl.Utf8,       # EXEC_SOURCES
+    "fill_frac": pl.Float64,
+    "fee_rate": pl.Float64,
+    "fee": pl.Float64,            # per share = rate * a * (1 - a)
+    "y": pl.Float64,
+    "edge_settle": pl.Float64,    # y - a - fee
+    "m_15m": pl.Float64,          # last print as of t + 15 min
+    "edge_15m": pl.Float64,
+    "m_kickoff": pl.Float64,      # pre-match decisions only
+    "edge_kickoff": pl.Float64,
+    "null_reason": pl.Utf8,
+}
+
+# Model decision (§3.3).
+DECISION_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "month": pl.Utf8,
+    "q": pl.Float64,
+    "a": pl.Float64,
+    "fee": pl.Float64,
+    "net_edge_est": pl.Float64,   # q - a - fee
+    "hazard": pl.Float64,         # play hazard (null if not used)
+    "acted": pl.Boolean,          # first instant per token with net_edge_est > theta
+    "model_id": pl.Utf8,
+}
+
+# Per-trade attribution rows (§3.4).
+ATTRIBUTION_SCHEMA: Schema = {
+    "trade_set": pl.Utf8,         # copied | acted | random
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "wallet": pl.Utf8,            # null for acted/random
+    "ts_s": pl.Int64,
+    "league": pl.Utf8,
+    "phase": pl.Utf8,
+    "logit_price": pl.Float64,
+    "anticipated": pl.Boolean,    # skilled buy followed within Δ (acted/random); null for copied
+    "edge_settle": pl.Float64,
+    "cost_delay": pl.Float64,     # a - price at t
+    "cost_spread_impact": pl.Float64,
+    "cost_fee": pl.Float64,
+    "markout_30s": pl.Float64,
+    "markout_60s": pl.Float64,
+    "markout_300s": pl.Float64,
+    "markout_900s": pl.Float64,
+}
+
+
+def empty_frame(schema: Schema) -> pl.DataFrame:
+    """An empty frame with exactly ``schema``."""
+
+    return pl.DataFrame(schema=schema)
+
+
+def conform(frame: pl.DataFrame, schema: Schema) -> pl.DataFrame:
+    """Select and cast ``frame`` to ``schema`` (column order and dtypes).
+
+    Raises ``KeyError`` naming any missing column; extra columns are dropped.
+    """
+
+    missing = [c for c in schema if c not in frame.columns]
+    if missing:
+        raise KeyError(f"missing columns: {missing}")
+    return frame.select([pl.col(c).cast(t) for c, t in schema.items()])
+
+
+def check_schema(frame: pl.DataFrame, schema: Schema) -> None:
+    """Assert ``frame`` has exactly ``schema`` (names, order, dtypes)."""
+
+    got = dict(zip(frame.columns, frame.dtypes))
+    if list(got) != list(schema) or any(got[c] != schema[c] for c in schema):
+        raise AssertionError(f"schema mismatch: got {got}, want {schema}")
+
+
+def token_key(condition_id: str, token_symbol: str) -> str:
+    if token_symbol not in TOKEN_SYMBOLS:
+        raise ValueError(f"token_symbol must be YES or NO: {token_symbol!r}")
+    return f"{condition_id}:{token_symbol}"
+
+
+def first_act_per_token(frame: pl.DataFrame, *, theta: float = THETA) -> pl.DataFrame:
+    """Mark ``acted`` on the first row per ``token_key`` (by ``ts_s``) whose
+    ``net_edge_est`` > ``theta``; every other row gets ``acted = False``.
+
+    One position per token, held to settlement, no pyramiding (§2.1).  Null
+    ``net_edge_est`` never acts.  Shared by ``q_model`` and ``baselines``.
+    """
+
+    ordered = frame.sort(["token_key", "ts_s"])
+    eligible = pl.col("net_edge_est").is_not_null() & (pl.col("net_edge_est") > theta)
+    first_ts = (
+        ordered.filter(eligible).group_by("token_key").agg(pl.col("ts_s").min().alias("_first"))
+    )
+    return (
+        ordered.join(first_ts, on="token_key", how="left")
+        .with_columns((pl.col("ts_s") == pl.col("_first")).fill_null(False).alias("acted"))
+        .drop("_first")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Layer-hash signature (§4): content-addressed, independent of mtimes.
+# ---------------------------------------------------------------------------
+
+
+def canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def layer_version(
+    layer: str,
+    *,
+    builder_version: str,
+    inputs: Mapping[str, str],
+    params: Mapping[str, Any] | None = None,
+) -> str:
+    """``sha256:<hex>`` over (layer, builder_version, input versions, params).
+
+    ``inputs`` maps an input name to its version string (a data version from
+    ``backend.data.versions`` or another layer's version).  The output path of a
+    layer is ``var/edge/<layer>/<version-hex[:16]>/``.
+    """
+
+    payload = {
+        "contracts": CONTRACTS_VERSION,
+        "layer": layer,
+        "builder_version": builder_version,
+        "inputs": dict(inputs),
+        "params": dict(params or {}),
+    }
+    return "sha256:" + hashlib.sha256(canonical_json(payload).encode()).hexdigest()
+
+
+def frame_digest(frame: pl.DataFrame) -> str:
+    """Deterministic content digest of a frame (row order matters)."""
+
+    h = hashlib.sha256()
+    h.update(canonical_json([(c, str(t)) for c, t in zip(frame.columns, frame.dtypes)]).encode())
+    for row in frame.iter_rows():
+        h.update(canonical_json(row).encode())
+    return "sha256:" + h.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Dataclasses
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Fold:
+    """One walk-forward fold (§5)."""
+
+    test_month: str
+    train_months: tuple[str, ...]
+    purged_matches: int = 0
+    embargoed_matches: int = 0
+
+
+@dataclass(frozen=True)
+class CI:
+    mean: float | None
+    lo: float | None
+    hi: float | None
+    n_clusters: int
+    n_rows: int
+
+
+@dataclass(frozen=True)
+class EvalResult:
+    """One test outcome (§2.2).  ``verdict`` is one of VERDICTS."""
+
+    test: str                      # T0 | T1 | T2a:<baseline> | T2b
+    verdict: str
+    n_matches: int
+    n_decisions: int
+    ci: CI | None
+    mde: float | None
+    registration_hash: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RevealRecord:
+    """Append-only holdout-ledger row (§5)."""
+
+    universe: str
+    registration_hash: str
+    split: str
+    reveal_index: int              # 1 for the first reveal of the key
+    variant: str
+    ts_utc: str                    # ISO-8601 UTC
+    code_sha: str
+    code_dirty: bool
+    warning: str | None = None

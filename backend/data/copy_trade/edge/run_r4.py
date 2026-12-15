@@ -44,6 +44,7 @@ import polars as pl
 
 from backend.data.copy_trade.edge import contracts as C
 from backend.data.copy_trade.edge import harness as H
+from backend.data.copy_trade.edge.io import atomic_write_parquet
 from backend.data.copy_trade.edge import pipeline as P
 from backend.data.copy_trade.edge import run_skill as R
 from backend.data.copy_trade.edge import skill as K
@@ -109,10 +110,7 @@ def _jsonable(obj: Any) -> Any:
 
 
 def _write_parquet(frame: pl.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    frame.write_parquet(tmp, compression="zstd", statistics=False)
-    tmp.replace(path)
+    atomic_write_parquet(frame, path)
 
 
 def _input_record(path: Path) -> dict[str, Any]:

@@ -360,49 +360,56 @@ def wash_mask(fills: pl.DataFrame, *, window_s: int = C.WASH_WINDOW_S) -> pl.Ser
         return pl.Series("wash", [], dtype=pl.Boolean)
     if fills.select(~pl.col("side").is_in(list(_SIDES))).to_series().any():
         raise ValueError("wash_mask: side must be BUY or SELL")
+    n = fills.height
+    # Linear in rows: no self-join.  A row with a null key never matches (as in an inner join).
     f = fills.with_row_index("_i").select(
-        "_i", "wallet", "token_key", "side", "price", "ts_s", "tx_fingerprint", "log_index"
-    )
-    other_token = f.select(
-        pl.col("_i").alias("_j"),
+        "_i",
         "wallet",
         "token_key",
-        pl.col("side").alias("side_j"),
-        pl.col("price").alias("price_j"),
-        pl.col("ts_s").alias("ts_j"),
-    )
-    offset = (
-        f.join(other_token, on=["wallet", "token_key"], how="inner")
-        .filter(
-            (pl.col("_i") != pl.col("_j"))
-            & (pl.col("side") != pl.col("side_j"))
-            & ((pl.col("price") - pl.col("price_j")).abs() <= 1e-9)
-            & ((pl.col("ts_s") - pl.col("ts_j")).abs() <= window_s)
-        )
-        .select("_i", "_j")
-    )
-    other_fill = f.select(
-        pl.col("_i").alias("_j"),
-        "wallet",
+        "side",
+        pl.col("price").round(9).alias("_p"),
+        "ts_s",
         "tx_fingerprint",
         "log_index",
-        pl.col("side").alias("side_j"),
     )
+    flagged: list[pl.DataFrame] = []
+
+    # (a) offsetting fill: per row, the nearest opposite-side fill of the same wallet, token and
+    # price (rounded to 1e-9) before and after it.  Existence within the window is equivalent to
+    # "nearest backward or nearest forward is within the window", so one asof pair suffices.
+    offset_rows = f.drop_nulls(["wallet", "token_key", "side", "_p", "ts_s"])
+    by = ["wallet", "token_key", "_p"]
+    for side in _SIDES:
+        left = (
+            offset_rows.filter(pl.col("side") == side)
+            .select("_i", "wallet", "token_key", "_p", "ts_s")
+            .sort("ts_s")
+        )
+        right = (
+            offset_rows.filter(pl.col("side") != side)
+            .select(pl.col("ts_s").alias("_tr"), "wallet", "token_key", "_p")
+            .sort("_tr")
+        )
+        if left.height == 0 or right.height == 0:
+            continue
+        back = left.join_asof(right, left_on="ts_s", right_on="_tr", by=by, strategy="backward")
+        fwd = left.join_asof(right, left_on="ts_s", right_on="_tr", by=by, strategy="forward")
+        flagged.append(back.filter((pl.col("ts_s") - pl.col("_tr")) <= window_s).select("_i"))
+        flagged.append(fwd.filter((pl.col("_tr") - pl.col("ts_s")) <= window_s).select("_i"))
+
+    # (b) the same wallet on both sides of one fill (same tx_fingerprint and log_index).
     self_trade = (
-        f.join(other_fill, on=["wallet", "tx_fingerprint", "log_index"], how="inner")
-        .filter((pl.col("_i") != pl.col("_j")) & (pl.col("side") != pl.col("side_j")))
-        .select("_i", "_j")
+        f.drop_nulls(["wallet", "tx_fingerprint", "log_index", "side"])
+        .with_columns(
+            pl.col("side").n_unique().over(["wallet", "tx_fingerprint", "log_index"]).alias("_ns")
+        )
+        .filter(pl.col("_ns") > 1)
+        .select("_i")
     )
-    flagged = pl.concat(
-        [
-            offset.select("_i"),
-            offset.select(pl.col("_j").alias("_i")),
-            self_trade.select("_i"),
-            self_trade.select(pl.col("_j").alias("_i")),
-        ]
-    ).unique()
-    flagged_ids = set(flagged["_i"].to_list())
-    mask = [i in flagged_ids for i in f["_i"].to_list()]
+    flagged.append(self_trade)
+
+    idx = pl.concat(flagged).unique().to_series().cast(pl.Int64).to_numpy()
+    mask = np.isin(np.arange(n, dtype=np.int64), idx)
     return pl.Series("wash", mask, dtype=pl.Boolean)
 
 

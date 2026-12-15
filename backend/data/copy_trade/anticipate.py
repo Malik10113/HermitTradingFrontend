@@ -53,6 +53,8 @@ from typing import Any, Final
 import numpy as np
 import polars as pl
 
+from backend.data.copy_trade.months import epoch_to_month_expr
+
 FEATURES: tuple[str, ...] = (
     "trail_flow_60s",
     "trail_flow_300s",
@@ -167,7 +169,7 @@ def _empty_dataset() -> pl.DataFrame:
 
 
 def _month_expr(column: str = "timestamp") -> pl.Expr:
-    return pl.from_epoch(pl.col(column), time_unit="s").dt.strftime("%Y-%m")
+    return epoch_to_month_expr(pl.col(column))
 
 
 def _normalise_fills(fills: pl.DataFrame, *, keep_wallet: bool = False) -> pl.DataFrame:

@@ -1,35 +1,388 @@
 """Phase D response policy after a skilled buy (roadmap §5).
 
 Contract (DESIGN_V2 §2): one decision per event, one position per token.  Costs use fresh
-book asks only (FRESH_BOOK_S).  Stub in F1-S; no behaviour yet.
+book asks only (C.FRESH_BOOK_S); a fallback-priced row is flagged by ``exec_source`` and is
+never priced from a stale book.  Missing data is null, never 0.
+
+Lookups are injected as as-of functions (queries[token_key, ts_s] -> frame) so the module
+never reads the sibling repository itself.  Production callers bind ``book.fills_asof`` and
+``book.quotes_asof`` with their ``token_map``, and ``spine.last_print_asof`` with the spine.
 """
 
 from __future__ import annotations
 
+import math
+import re
+from collections.abc import Callable
+
 import polars as pl
 
 from backend.data.copy_trade.edge import contracts as C
+from backend.data.copy_trade.edge import target
+
+AsOf = Callable[[pl.DataFrame], pl.DataFrame]
+
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+_COST_INPUT = ["event_id", "token_key", "delay_s", "t_s", "league"]
+_DECISION_COLS = [
+    "event_id", "token_key", "match_key", "is_placebo", "league", "delay_s", "t_s",
+    "decision_stat", "theta", "acted", "fill_price", "fee", "cost", "exec_source", "fresh",
+]
 
 
-def cost_at(rows: pl.DataFrame) -> pl.DataFrame:
-    """Fresh-book ask walk minus mid plus fee per row, with exec_source (EXEC_SOURCES)."""
+def _require(frame: pl.DataFrame, cols: list[str], name: str) -> None:
+    missing = [c for c in cols if c not in frame.columns]
+    if missing:
+        raise KeyError(f"{name} is missing columns: {missing}")
 
-    raise NotImplementedError("F1-S skeleton")
+
+def _check_unique(frame: pl.DataFrame, keys: list[str], name: str) -> None:
+    if frame.select(keys).is_duplicated().any():
+        raise ValueError(f"{name} has duplicate keys {keys}")
+
+
+def cost_at(
+    rows: pl.DataFrame,
+    *,
+    fills_fn: AsOf,
+    quotes_fn: AsOf,
+    prints_fn: AsOf,
+) -> pl.DataFrame:
+    """Fresh-book ask walk minus reference price plus fee per row, with exec_source (EXEC_SOURCES).
+
+    ``rows`` carries _COST_INPUT (plus any pass-through columns, e.g. match_key, is_placebo).
+    Each unique (token_key, t_s) is queried once through the injected as-of functions:
+      * fresh  = book age <= C.FRESH_BOOK_S (a stale book is never walked);
+      * fresh book -> fill_price = ask walk for C.STAKE_USD (exec_source book / book_partial),
+        reference = fresh mid;
+      * not fresh -> fill_price = Conservative formula on the last print (conservative_fallback),
+        reference = that last print (so cost = slippage + fee); no print -> unfilled, nulls.
+    fee = target.fee_per_share at the fill price with the fee regime rate for (t_s, league).
+    cost = fill_price - reference + fee, null when any part is missing.
+    Output: input columns plus book_age_s, fresh, mid, ref_price, fill_price, fill_frac,
+    fee_rate, fee, cost, exec_source.
+    """
+
+    _require(rows, _COST_INPUT, "rows")
+    _check_unique(rows, ["event_id", "delay_s"], "rows")
+    out_cols = [
+        "book_age_s", "fresh", "mid", "ref_price", "fill_price", "fill_frac",
+        "fee_rate", "fee", "cost", "exec_source",
+    ]
+    if rows.height == 0:
+        return rows.with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("book_age_s"),
+            pl.lit(None, dtype=pl.Boolean).alias("fresh"),
+            *[pl.lit(None, dtype=pl.Float64).alias(c) for c in out_cols[2:9]],
+            pl.lit(None, dtype=pl.Utf8).alias("exec_source"),
+        )
+
+    r = rows.with_columns(pl.col("t_s").cast(pl.Int64).alias("_ts"))
+    keys = r.select(pl.col("token_key"), pl.col("_ts").alias("ts_s")).unique().sort(["token_key", "ts_s"])
+
+    quotes = quotes_fn(keys)
+    fills = fills_fn(keys)
+    prints = prints_fn(keys)
+    _check_unique(quotes, ["token_key", "ts_s"], "quotes_fn result")
+    _check_unique(fills, ["token_key", "ts_s"], "fills_fn result")
+    _check_unique(prints, ["token_key", "ts_s"], "prints_fn result")
+
+    k = keys.join(
+        quotes.select(["token_key", "ts_s", "book_age_s", "mid"]), on=["token_key", "ts_s"], how="left", validate="1:1"
+    )
+    k = k.with_columns(
+        (pl.col("book_age_s").is_not_null() & (pl.col("book_age_s") <= C.FRESH_BOOK_S)).fill_null(False).alias("fresh")
+    )
+    k = k.join(
+        fills.select(["token_key", "ts_s", "vwap_ask", "fill_frac", "book_null_reason"]),
+        on=["token_key", "ts_s"], how="left", validate="1:1",
+    )
+    # A stale book is not walked: reason 'stale' keeps executable_ask on the fallback path.
+    k = k.with_columns(
+        pl.when(pl.col("fresh")).then(pl.col("vwap_ask")).otherwise(None).cast(pl.Float64).alias("vwap_ask"),
+        pl.when(pl.col("fresh")).then(pl.col("fill_frac")).otherwise(None).cast(pl.Float64).alias("fill_frac"),
+        pl.when(pl.col("fresh")).then(pl.col("book_null_reason")).otherwise(pl.lit("stale")).alias("book_null_reason"),
+    )
+    k = k.join(prints.select(["token_key", "ts_s", "last_price"]), on=["token_key", "ts_s"], how="left", validate="1:1")
+
+    ex = target.executable_ask(
+        k.select(["token_key", "ts_s", pl.col("ts_s").alias("exec_ts_s")]),
+        book_fills=k.select(["token_key", "ts_s", "vwap_ask", "fill_frac", "book_null_reason"]),
+        last_prints=k.select(["token_key", "ts_s", "last_price"]),
+    )
+    k = k.join(ex.select(["token_key", "ts_s", "a", "exec_source", "fill_frac"]).rename({"fill_frac": "_ff"}),
+               on=["token_key", "ts_s"], how="left", validate="1:1")
+    k = k.with_columns(
+        pl.col("a").cast(pl.Float64).alias("fill_price"),
+        pl.col("_ff").cast(pl.Float64).alias("fill_frac_exec"),
+        pl.when(pl.col("fresh")).then(pl.col("mid")).otherwise(pl.col("last_price")).cast(pl.Float64).alias("ref_price"),
+    )
+    k = k.select(
+        "token_key", "ts_s", "book_age_s", "fresh", "mid", "ref_price", "fill_price",
+        pl.col("fill_frac_exec").alias("fill_frac"), "exec_source",
+    )
+
+    lvl = r.join(k, left_on=["token_key", "_ts"], right_on=["token_key", "ts_s"], how="left", validate="m:1")
+    lvl = target.attach_fees(lvl.with_columns(pl.col("_ts").alias("exec_ts_s"), pl.col("fill_price").alias("a")))
+    lvl = lvl.with_columns(
+        pl.when(pl.col("fill_price").is_not_null() & pl.col("ref_price").is_not_null() & pl.col("fee").is_not_null())
+        .then(pl.col("fill_price") - pl.col("ref_price") + pl.col("fee"))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("cost"),
+        pl.col("fee_rate").cast(pl.Float64),
+        pl.col("fresh").fill_null(False),
+        pl.col("exec_source").fill_null("unfilled"),
+    )
+    keep = [c for c in rows.columns]
+    return lvl.select(keep + out_cols)
 
 
 def calibrate_theta(placebo_stats: pl.Series, *, q: float = C.RESPONSE_THETA_QUANTILE) -> float:
     """Threshold theta = q-quantile of the placebo decision statistic (placebo null)."""
 
-    raise NotImplementedError("F1-S skeleton")
+    if not (0.0 <= q <= 1.0):
+        raise ValueError(f"q must be in [0, 1]: {q!r}")
+    values = [float(v) for v in placebo_stats.drop_nulls().to_list() if math.isfinite(float(v))]
+    if not values:
+        raise ValueError("no non-null placebo decision statistics to calibrate theta")
+    values.sort()
+    n = len(values)
+    pos = q * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(lo + 1, n - 1)
+    frac = pos - lo
+    return float(values[lo] + (values[hi] - values[lo]) * frac)
 
 
 def decide(pred: pl.DataFrame, costs: pl.DataFrame, theta: float) -> pl.DataFrame:
-    """One decision per event: decision_stat = E[gap left] - cost; one position per token."""
+    """One decision per event, one position per token.
 
-    raise NotImplementedError("F1-S skeleton")
+    decision_stat(event, x) = pred_gap_mean(event, x) - cost(event, x).  Per event the chosen
+    delay is the earliest one with the maximal non-null stat.  acted = stat > theta and the
+    chosen row is fresh.  Among acted events of one token only the first by (t_s, event_id)
+    acts; the rest carry acted = False.  Events without any usable stat get null decision
+    fields and acted = False.  ``costs`` must carry _DECISION_COLS inputs (see cost_at).
+    """
+
+    _require(pred, ["event_id", "delay_label", "pred_gap_mean"], "pred")
+    _require(costs, ["event_id", "delay_s", "token_key", "match_key", "is_placebo", "league",
+                     "t_s", "fill_price", "fee", "cost", "exec_source", "fresh"], "costs")
+    theta = float(theta)
+    if not math.isfinite(theta):
+        raise ValueError(f"theta must be finite: {theta!r}")
+    _check_unique(costs, ["event_id", "delay_s"], "costs")
+    p = pred.select(
+        pl.col("event_id"),
+        pl.col("delay_label").cast(pl.Int64).alias("delay_s"),
+        pl.col("pred_gap_mean").cast(pl.Float64),
+    )
+    _check_unique(p, ["event_id", "delay_s"], "pred")
+
+    cand = costs.join(p, on=["event_id", "delay_s"], how="left", validate="1:1")
+    cand = cand.with_columns(
+        pl.when(pl.col("pred_gap_mean").is_not_null() & pl.col("cost").is_not_null())
+        .then(pl.col("pred_gap_mean") - pl.col("cost"))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("_stat"),
+        pl.col("fresh").fill_null(False).alias("_fresh"),
+    )
+    cand = cand.sort(["event_id", "_stat", "delay_s"], descending=[False, True, False], nulls_last=True)
+    chosen = cand.group_by("event_id", maintain_order=True).first()
+    chosen = chosen.with_columns(pl.col("_stat").is_not_null().alias("_has"))
+
+    dec = chosen.with_columns(
+        pl.when(pl.col("_has")).then(pl.col("delay_s")).otherwise(None).cast(pl.Int64).alias("delay_s"),
+        pl.when(pl.col("_has")).then(pl.col("t_s")).otherwise(None).cast(pl.Int64).alias("t_s"),
+        pl.when(pl.col("_has")).then(pl.col("_stat")).otherwise(None).cast(pl.Float64).alias("decision_stat"),
+        pl.when(pl.col("_has")).then(pl.col("fill_price")).otherwise(None).cast(pl.Float64).alias("fill_price"),
+        pl.when(pl.col("_has")).then(pl.col("fee")).otherwise(None).cast(pl.Float64).alias("fee"),
+        pl.when(pl.col("_has")).then(pl.col("cost")).otherwise(None).cast(pl.Float64).alias("cost"),
+        pl.when(pl.col("_has")).then(pl.col("exec_source")).otherwise(None).cast(pl.Utf8).alias("exec_source"),
+        pl.when(pl.col("_has")).then(pl.col("_fresh")).otherwise(None).cast(pl.Boolean).alias("fresh"),
+        pl.lit(theta).cast(pl.Float64).alias("theta"),
+    )
+    eligible = dec.filter(pl.col("_has") & (pl.col("decision_stat") > theta).fill_null(False) & pl.col("fresh").fill_null(False))
+    winners = (
+        eligible.sort(["token_key", "t_s", "event_id"])
+        .unique(subset=["token_key"], keep="first", maintain_order=True)
+        .get_column("event_id")
+    )
+    dec = dec.with_columns(pl.col("event_id").is_in(winners.to_list()).alias("acted"))
+    return dec.select(_DECISION_COLS).sort("event_id")
 
 
-def simulate_actions(decisions: pl.DataFrame, month: str) -> pl.DataFrame:
-    """RESPONSE_SCHEMA rows for each action in C.RESPONSE_ACTIONS over the month."""
+def simulate_actions(
+    decisions: pl.DataFrame,
+    month: str,
+    *,
+    events: pl.DataFrame,
+    prints: pl.DataFrame,
+    quotes_fn: AsOf,
+    fold: str = "",
+) -> pl.DataFrame:
+    """RESPONSE_SCHEMA rows for each action in C.RESPONSE_ACTIONS over the month.
 
-    raise NotImplementedError("F1-S skeleton")
+    * acted event -> ``take_hold`` (realised = y - fill_price - fee) and ``take_exit`` (sell at the
+      fresh best bid at t_s + C.RESPONSE_EXIT_S; realised = bid - fill_price - fee_total, where
+      fee_total = entry fee + sell fee; no fresh bid -> exit_price null, exec_source
+      'conservative_fallback', filled False, realised null).
+    * every event -> ``maker_bid``: resting bid at the trader's entry price for C.MAKER_WAIT_S;
+      filled iff a taker SELL print on the token at price <= entry occurs in (t_s, t_s+MAKER_WAIT_S];
+      realised = y - entry (no fee) if filled.  fill_price holds the bid price, fee 0.0.
+    * not acted -> ``none`` with realised null.
+    ``events`` carries event_id, y, entry_price (and month when several months are passed).
+    ``prints`` carries SPINE columns (token_key, ts_s, role, side, price).
+    """
+
+    if not _MONTH_RE.match(month):
+        raise ValueError(f"month must be YYYY-MM: {month!r}")
+    _require(decisions, _DECISION_COLS, "decisions")
+    _require(events, ["event_id", "y", "entry_price"], "events")
+    _require(prints, ["token_key", "ts_s", "role", "side", "price"], "prints")
+    _check_unique(decisions, ["event_id"], "decisions")
+    ev = events
+    if "month" in ev.columns:
+        ev = ev.filter(pl.col("month") == month)
+    _check_unique(ev, ["event_id"], "events")
+    ev = ev.select(
+        "event_id", pl.col("y").cast(pl.Float64), pl.col("entry_price").cast(pl.Float64)
+    )
+    d = decisions.join(ev, on="event_id", how="left", validate="1:1")
+    d = d.with_columns(pl.col("delay_s").cast(pl.Int64), pl.col("t_s").cast(pl.Int64))
+
+    # Exit leg: fresh best bid at t_s + RESPONSE_EXIT_S, for acted events only.
+    acted = d.filter(pl.col("acted"))
+    exit_ts = acted.select(
+        pl.col("event_id"), pl.col("token_key"), (pl.col("t_s") + C.RESPONSE_EXIT_S).alias("ts_s"), pl.col("league")
+    )
+    if exit_ts.height > 0:
+        q = exit_ts.select("token_key", "ts_s").unique().sort(["token_key", "ts_s"])
+        qb = quotes_fn(q)
+        _check_unique(qb, ["token_key", "ts_s"], "quotes_fn result")
+        qb = qb.select(
+            "token_key", "ts_s",
+            (pl.col("book_age_s").is_not_null() & (pl.col("book_age_s") <= C.FRESH_BOOK_S)
+             & pl.col("best_bid").is_not_null() & pl.col("book_null_reason").is_null()).fill_null(False).alias("_fresh"),
+            pl.col("best_bid").cast(pl.Float64).alias("_bid"),
+        )
+        ex = exit_ts.join(qb, on=["token_key", "ts_s"], how="left", validate="m:1")
+        ex = ex.with_columns(
+            pl.col("_fresh").fill_null(False),
+            pl.when(pl.col("_fresh")).then(pl.col("_bid")).otherwise(None).cast(pl.Float64).alias("exit_price"),
+        )
+        fee_frame = target.attach_fees(
+            ex.select(
+                "event_id",
+                pl.col("ts_s").alias("exec_ts_s"),
+                "league",
+                pl.col("exit_price").alias("a"),
+            )
+        ).select("event_id", pl.col("fee").alias("sell_fee"))
+        ex = ex.join(fee_frame, on="event_id", how="left", validate="1:1").select(
+            "event_id", "exit_price", "_fresh", "sell_fee"
+        )
+        acted = acted.join(ex, on="event_id", how="left", validate="1:1")
+    else:
+        acted = acted.with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("exit_price"),
+            pl.lit(False).alias("_fresh"),
+            pl.lit(None, dtype=pl.Float64).alias("sell_fee"),
+        )
+
+    # Maker leg: a resting bid at the entry price, filled by a taker SELL at or below it.
+    pr = prints.filter((pl.col("role") == "taker") & (pl.col("side") == "SELL")).select(
+        pl.col("token_key"), pl.col("ts_s").cast(pl.Int64).alias("p_ts"), pl.col("price").cast(pl.Float64).alias("p_px")
+    )
+    mk = d.select("event_id", "token_key", "t_s", "entry_price").with_columns(
+        pl.col("entry_price").cast(pl.Float64)
+    )
+    hits = (
+        mk.join(pr, on="token_key", how="inner")
+        .filter(
+            (pl.col("p_ts") > pl.col("t_s"))
+            & (pl.col("p_ts") <= pl.col("t_s") + C.MAKER_WAIT_S)
+            & (pl.col("p_px") <= pl.col("entry_price"))
+        )
+        .select("event_id")
+        .unique()
+        .with_columns(pl.lit(True).alias("_maker_filled"))
+    )
+    maker = d.join(hits, on="event_id", how="left").with_columns(pl.col("_maker_filled").fill_null(False))
+
+    def _common(frame: pl.DataFrame, action: str) -> pl.DataFrame:
+        return frame.with_columns(
+            pl.lit(action).alias("action"),
+            pl.lit(fold).alias("fold"),
+        )
+
+    hold = acted.with_columns(
+        pl.col("fill_price").is_not_null().alias("filled"),
+        pl.lit(None, dtype=pl.Float64).alias("exit_price"),
+        pl.when(pl.col("y").is_not_null() & pl.col("fill_price").is_not_null() & pl.col("fee").is_not_null())
+        .then(pl.col("y") - pl.col("fill_price") - pl.col("fee"))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("realised_edge"),
+    )
+    hold = _common(hold, "take_hold")
+
+    exit_leg = acted.with_columns(
+        pl.col("exit_price").cast(pl.Float64),
+        pl.col("_fresh").alias("fresh"),
+        pl.when(pl.col("_fresh")).then(pl.lit("book")).otherwise(pl.lit("conservative_fallback")).alias("exec_source"),
+        (pl.col("fill_price").is_not_null() & pl.col("exit_price").is_not_null()).alias("filled"),
+    ).with_columns(
+        pl.when(pl.col("fee").is_not_null() & pl.col("sell_fee").is_not_null())
+        .then(pl.col("fee") + pl.col("sell_fee"))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("fee"),
+    ).with_columns(
+        pl.when(pl.col("filled") & pl.col("fee").is_not_null())
+        .then(pl.col("exit_price") - pl.col("fill_price") - pl.col("fee"))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("realised_edge"),
+    )
+    exit_leg = _common(exit_leg, "take_exit")
+
+    none_leg = d.filter(~pl.col("acted")).with_columns(
+        pl.lit(False).alias("filled"),
+        pl.lit(None, dtype=pl.Float64).alias("exit_price"),
+        pl.lit(None, dtype=pl.Float64).alias("realised_edge"),
+    )
+    none_leg = _common(none_leg, "none")
+
+    maker_leg = maker.with_columns(
+        pl.col("_maker_filled").alias("filled"),
+        pl.col("entry_price").alias("fill_price"),
+        pl.lit(0.0).alias("fee"),
+        pl.lit(None, dtype=pl.Float64).alias("cost"),
+        pl.lit(None, dtype=pl.Utf8).alias("exec_source"),
+        pl.lit(None, dtype=pl.Boolean).alias("fresh"),
+        pl.lit(None, dtype=pl.Int64).alias("delay_s"),
+        pl.lit(True).alias("acted"),
+        pl.lit(None, dtype=pl.Float64).alias("exit_price"),
+        pl.when(pl.col("_maker_filled") & pl.col("y").is_not_null())
+        .then(pl.col("y") - pl.col("entry_price"))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("realised_edge"),
+    )
+    maker_leg = _common(maker_leg, "maker_bid")
+
+    out = pl.concat(
+        [x.select(_RESPONSE_FRAME_COLS) for x in (hold, exit_leg, none_leg, maker_leg)],
+        how="vertical_relaxed",
+    )
+    out = out.sort(["event_id", "action", "delay_s"], nulls_last=True)
+    return C.conform(out, C.RESPONSE_SCHEMA)
+
+
+_RESPONSE_FRAME_COLS = [
+    "event_id", "token_key", "match_key", "fold", "is_placebo", "action", "delay_s",
+    "decision_stat", "theta", "acted", "fill_price", "fee", "cost", "exec_source", "fresh",
+    "filled", "exit_price", "realised_edge",
+]

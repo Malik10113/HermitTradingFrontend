@@ -3,6 +3,9 @@
 > Plan only; nothing here is implemented, registered or measured. Historical simulation research; nothing
 > here says a strategy is or will be profitable. Backtests only. Builds on
 > `docs/COPY_TRADE_EDGE_PROGRAMME_PLAN.md` (R1–R3) and `docs/COPY_TRADE_EDGE_PROGRAMME_RESULTS.md`.
+>
+> **Status (2026-12-15):** phases A–E run as R4–R6 (`docs/COPY_TRADE_EDGE_V2_RESULTS.md`). R4 acceptance not met
+> (coverage 15/20, 14/20 vs ≥ 18/20); R6 T0 fails; G4 not available. Latency measured on past recordings only.
 
 ## 0. First task of the next session: a low-latency match-event source
 

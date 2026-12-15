@@ -16,6 +16,13 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-15  Copy-trade edge programme: R2, R3 and results
+
+- **Changed:** R2 skill run and R3 model run drivers (`edge/run_skill.py`, `edge/features.py`, `edge/run_models.py`, CLIs), memory bounds, the no_skilled_set path; results in `docs/COPY_TRADE_EDGE_PROGRAMME_RESULTS.md`, artifacts in `docs/edge/`.
+- **Why:** plan §5 registrations R2/R3 with one reveal per test month.
+- **Measured:** R2 → no_skilled_set (min BH q 0.275–0.337). R3 → T0 fails on base60 (−0.0032 [−0.0055, −0.0011]) and base60_dense (−0.0036 [−0.0051, −0.0022]); T1 passes (+0.0025) but the decision rule bought both sides of 2,786/2,799 conditions (degenerate), and T2b fails. Holdout ledger: 14 reveals, no repeat.
+- **Notes:** training subsample capped at 1.0M rows per fold (hash, weight-corrected; 11 GB RAM). Stop rule G3: no Wave 4.
+
 ## 2026-12-15  Copy-trade edge programme: waves 0–3 code, G1 / R1
 
 - **Changed:** new package `backend/data/copy_trade/edge/` (contracts, spine, book, match_events, harness, ledger, target, baselines, grid, state, skill, skill_flow, plays, attribution, play_model, q_model, feedback, evaluate, pipeline) with tests `tests/data/test_edge_*.py`; R1 registration `docs/edge/R1_registration.json` and training-month reference `docs/edge/R1_reference.json`.

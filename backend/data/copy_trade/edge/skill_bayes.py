@@ -30,9 +30,13 @@ Deterministic: inputs are sorted before aggregation; no random draws are used.
 
 from __future__ import annotations
 
+import io
 import math
+import multiprocessing
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Iterator, Sequence
 
 import numpy as np
 import polars as pl
@@ -58,6 +62,8 @@ _EM_INITS = (0.05, 0.3, 0.6)          # initial pi values; mu0 = 0.05, tau0 = 0
 _EM_MAX_ITER = 1000
 _EM_TOL = 1e-7
 _CHUNK = 4096                          # wallets per block in the grid posterior (memory bound)
+_PI_BINS = 4096                        # d-bins in the binned pi likelihood; N <= _PI_BINS uses the exact sum
+_BIN_CHUNK = 512                       # bins per block in the binned likelihood (memory bound)
 _SIDES = ("BUY", "SELL")
 _LOG_2PI = math.log(2.0 * math.pi)
 
@@ -144,15 +150,65 @@ def _em(x: np.ndarray, se2: np.ndarray, a: float, b: float, pi0: float) -> tuple
     return pi, mu, tau, _marginal_ll(lf0, lf1, pi)
 
 
+def _pi_ll_exact(lf0: np.ndarray, lf1: np.ndarray, lpi: np.ndarray, l1m: np.ndarray) -> np.ndarray:
+    """Exact marginal log-likelihood of each pi grid point: sum over every wallet (chunked)."""
+
+    ll = np.zeros(lpi.size)
+    for start in range(0, lf0.size, _CHUNK):
+        sl = slice(start, start + _CHUNK)
+        ll += np.logaddexp(l1m[:, None] + lf0[None, sl], lpi[:, None] + lf1[None, sl]).sum(axis=1)
+    return ll
+
+
+def _pi_ll_binned(
+    lf0: np.ndarray, lf1: np.ndarray, lpi: np.ndarray, l1m: np.ndarray, bins: int
+) -> np.ndarray:
+    """Binned marginal log-likelihood of each pi grid point.
+
+    With ``d_w = lf1_w - lf0_w``, ``logaddexp(l1m + lf0, lpi + lf1) = lf0 + logaddexp(l1m, lpi + d)``,
+    so the wallet sum is ``sum(lf0) + sum_w logaddexp(l1m, lpi + d_w)``.  The second sum depends on the
+    wallets only through ``d``; ``d`` is binned into ``bins`` equal-width bins over [min d, max d], each
+    non-empty bin is represented by the mean ``d`` of its members and weighted by its count.
+    """
+
+    d = lf1 - lf0
+    base = float(np.sum(lf0))
+    dmin = float(d.min())
+    dmax = float(d.max())
+    if dmax > dmin:
+        width = (dmax - dmin) / bins
+        idx = np.minimum(((d - dmin) / width).astype(np.int64), bins - 1)
+    else:
+        idx = np.zeros(d.size, dtype=np.int64)
+    cnt = np.bincount(idx, minlength=bins).astype(np.float64)
+    dsum = np.bincount(idx, weights=d, minlength=bins)
+    keep = cnt > 0.0
+    cnt = cnt[keep]
+    dbar = dsum[keep] / cnt
+    ll = np.full(lpi.size, base)
+    for start in range(0, dbar.size, _BIN_CHUNK):
+        sl = slice(start, start + _BIN_CHUNK)
+        ll += (cnt[sl, None] * np.logaddexp(l1m[None, :], lpi[None, :] + dbar[sl, None])).sum(axis=0)
+    return ll
+
+
 def _pi_posterior(
-    x: np.ndarray, se2: np.ndarray, mus: np.ndarray, taus: np.ndarray, a: float, b: float
+    x: np.ndarray,
+    se2: np.ndarray,
+    mus: np.ndarray,
+    taus: np.ndarray,
+    a: float,
+    b: float,
+    *,
+    bins: int | None = _PI_BINS,
 ) -> tuple[float, float, float]:
     """Posterior (mean, lo, hi) of pi on the grid, with mu and tau integrated out.
 
     The skilled offset mu over ``mus`` and the common spread tau over ``taus`` are integrated with
     equal weights, so a null population does not get a sharp pi from (mu, tau) fitted to noise.
     Per (mu, tau) pair the wallet log densities are computed once; the pi axis is vectorised over
-    the 1001-point grid and wallets are chunked to bound memory.
+    the 1001-point grid.  With more than ``bins`` wallets the wallet sum is binned (``_pi_ll_binned``);
+    otherwise, or when ``bins`` is None, every wallet is summed exactly (``_pi_ll_exact``).
     """
 
     g = _PI_GRID
@@ -162,15 +218,15 @@ def _pi_posterior(
     log_prior = (a - 1.0) * lpi + (b - 1.0) * l1m
     n_comb = mus.size * taus.size
     per_comb = np.empty((n_comb, g.size))
+    use_bins = bins is not None and x.size > bins
     k = 0
     for tau in taus:
         for mu in mus:
             lf0, lf1 = _components(x, se2, float(mu), float(tau))
-            ll = np.zeros(g.size)
-            for start in range(0, x.size, _CHUNK):
-                sl = slice(start, start + _CHUNK)
-                ll += np.logaddexp(l1m[:, None] + lf0[None, sl], lpi[:, None] + lf1[None, sl]).sum(axis=1)
-            per_comb[k] = ll
+            if use_bins:
+                per_comb[k] = _pi_ll_binned(lf0, lf1, lpi, l1m, int(bins))
+            else:
+                per_comb[k] = _pi_ll_exact(lf0, lf1, lpi, l1m)
             k += 1
     top = per_comb.max(axis=0)
     ll_pi = top + np.log(np.exp(per_comb - top).sum(axis=0)) - math.log(n_comb)
@@ -503,20 +559,18 @@ def price_sensitivity(fills: pl.DataFrame) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-def build_skill_v2(lots: pl.DataFrame, months: Sequence[str]) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Return (SKILL_V2_SCHEMA rows, SKILL_PI_SCHEMA rows); month m uses lots with resolved_ts_s < month start.
+@dataclass(frozen=True)
+class _MonthJob:
+    """One month's fit input: units and lot shares (both None when the month has no usable units)."""
 
-    Lots need LOTS_SCHEMA columns plus ``fee``.  A lot with null ``y`` or null ``resolved_ts_s`` is never
-    usable.  A month with no usable units gets one SKILL_PI row with null values and ``n_wallets = 0``.
-    """
+    month: str
+    units: pl.DataFrame | None
+    shares: pl.DataFrame | None
 
-    _check_columns(
-        lots,
-        ("wallet", "match_key", "price", "usd", "y", "resolved_ts_s", "fee"),
-        "build_skill_v2",
-    )
-    skill_parts: list[pl.DataFrame] = []
-    pi_rows: list[dict] = []
+
+def _month_jobs(lots: pl.DataFrame, months: Sequence[str]) -> Iterator[_MonthJob]:
+    """Yield per-month fit inputs in ``months`` order (point-in-time filter, then units and shares)."""
+
     for m in months:
         start = _month_start_s(m)
         usable = lots.filter(
@@ -526,6 +580,106 @@ def build_skill_v2(lots: pl.DataFrame, months: Sequence[str]) -> tuple[pl.DataFr
         )
         units = lot_units(usable)
         if units.height == 0:
+            yield _MonthJob(m, None, None)
+        else:
+            yield _MonthJob(m, units, _lot_shares(usable))
+
+
+def _fit_month(m: str, units: pl.DataFrame, shares: pl.DataFrame) -> dict:
+    """Fit one month: per-wallet frame (with month) and the pi summary; keys as in build_skill_v2."""
+
+    fit = fit_two_group(units, prior=C.SKILL_V2_PI_PRIOR)
+    wallets = fit.wallets.join(shares, on="wallet", how="left")
+    return {
+        "n_wallets": fit.wallets.height,
+        "n_units": units.height,
+        "pi_mean": fit.pi_mean,
+        "pi_lo90": fit.pi_lo90,
+        "pi_hi90": fit.pi_hi90,
+        "mu": fit.mu,
+        "skill": wallets.with_columns(pl.lit(m).alias("month")),
+    }
+
+
+def _ipc(frame: pl.DataFrame) -> bytes:
+    buf = io.BytesIO()
+    frame.write_ipc(buf)
+    return buf.getvalue()
+
+
+def _fit_month_worker(m: str, units_ipc: bytes, shares_ipc: bytes) -> dict:
+    """Process-pool task: decode one month's inputs, fit it, return the skill frame as IPC bytes."""
+
+    res = _fit_month(m, pl.read_ipc(io.BytesIO(units_ipc)), pl.read_ipc(io.BytesIO(shares_ipc)))
+    res["skill"] = _ipc(res["skill"])
+    return res
+
+
+def _fit_months_parallel(lots: pl.DataFrame, months: Sequence[str], workers: int) -> list[tuple[str, dict | None]]:
+    """Fit months in ``workers`` spawned processes; results come back in ``months`` order.
+
+    Only one month's units and shares are sent to a worker, and at most ``2 * workers`` months are in
+    flight at a time.  The spawn context is used so no thread state is inherited.
+    """
+
+    out: list[tuple[str, dict | None]] = []
+    inflight: deque[tuple[int, Future]] = deque()
+    window = 2 * workers
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+        for job in _month_jobs(lots, months):
+            if job.units is None or job.shares is None:
+                out.append((job.month, None))
+                continue
+            out.append((job.month, None))
+            fut = pool.submit(_fit_month_worker, job.month, _ipc(job.units), _ipc(job.shares))
+            inflight.append((len(out) - 1, fut))
+            while len(inflight) > window:
+                i, done = inflight.popleft()
+                out[i] = _decoded(out[i][0], done.result())
+        while inflight:
+            i, done = inflight.popleft()
+            out[i] = _decoded(out[i][0], done.result())
+    return out
+
+
+def _decoded(m: str, res: dict) -> tuple[str, dict]:
+    res = dict(res)
+    res["skill"] = pl.read_ipc(io.BytesIO(res["skill"]))
+    return m, res
+
+
+def build_skill_v2(
+    lots: pl.DataFrame, months: Sequence[str], *, workers: int = 1
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Return (SKILL_V2_SCHEMA rows, SKILL_PI_SCHEMA rows); month m uses lots with resolved_ts_s < month start.
+
+    Lots need LOTS_SCHEMA columns plus ``fee``.  A lot with null ``y`` or null ``resolved_ts_s`` is never
+    usable.  A month with no usable units gets one SKILL_PI row with null values and ``n_wallets = 0``.
+
+    ``workers`` (keyword-only) fits months in that many spawned processes.  The output is identical for
+    every value of ``workers``: results are reassembled in ``months`` order.
+    """
+
+    _check_columns(
+        lots,
+        ("wallet", "match_key", "price", "usd", "y", "resolved_ts_s", "fee"),
+        "build_skill_v2",
+    )
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError(f"build_skill_v2: workers must be a positive int: {workers!r}")
+    if workers == 1:
+        fits: list[tuple[str, dict | None]] = []
+        for job in _month_jobs(lots, months):
+            res = None if job.units is None or job.shares is None else _fit_month(job.month, job.units, job.shares)
+            fits.append((job.month, res))
+    else:
+        fits = _fit_months_parallel(lots, months, workers)
+
+    skill_parts: list[pl.DataFrame] = []
+    pi_rows: list[dict] = []
+    for m, res in fits:
+        if res is None:
             pi_rows.append(
                 {
                     "month": m,
@@ -539,19 +693,17 @@ def build_skill_v2(lots: pl.DataFrame, months: Sequence[str]) -> tuple[pl.DataFr
                 }
             )
             continue
-        fit = fit_two_group(units, prior=C.SKILL_V2_PI_PRIOR)
-        wallets = fit.wallets.join(_lot_shares(usable), on="wallet", how="left")
-        skill_parts.append(wallets.with_columns(pl.lit(m).alias("month")))
+        skill_parts.append(res["skill"])
         pi_rows.append(
             {
                 "month": m,
-                "n_wallets": fit.wallets.height,
-                "n_units": units.height,
-                "pi_mean": fit.pi_mean,
-                "pi_lo90": fit.pi_lo90,
-                "pi_hi90": fit.pi_hi90,
-                "mu": fit.mu,
-                "near_zero": fit.pi_hi90 < C.PI_NEAR_ZERO_UPPER,
+                "n_wallets": res["n_wallets"],
+                "n_units": res["n_units"],
+                "pi_mean": res["pi_mean"],
+                "pi_lo90": res["pi_lo90"],
+                "pi_hi90": res["pi_hi90"],
+                "mu": res["mu"],
+                "near_zero": res["pi_hi90"] < C.PI_NEAR_ZERO_UPPER,
             }
         )
 

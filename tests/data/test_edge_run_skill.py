@@ -283,3 +283,60 @@ def test_run_skill_with_skilled_set(env, monkeypatch):
     assert buys["weight"].to_list() == pytest.approx([0.1] * 4)
     assert summary["copy_all_decisions"] == 3  # c_home:YES, c_away:NO, c_draw:YES
     assert sum(summary["exec_mix"].values()) == 3
+
+
+# ---------------------------------------------------------------------------
+# reveal lookup keys on variant
+# ---------------------------------------------------------------------------
+
+
+def test_get_or_record_reveal_same_variant_reuses_without_append(tmp_path):
+    ledger = tmp_path / "holdout_ledger.jsonl"
+    reg = "sha256:" + "a" * 64
+    first = R.get_or_record_reveal(UNIVERSE, reg, M1, variant="v1", ledger_path=ledger, now_utc=NOW)
+    again = R.get_or_record_reveal(
+        UNIVERSE, reg, M1, variant="v1", ledger_path=ledger, now_utc="2026-12-16T09:00:00Z"
+    )
+    assert again == first
+    assert again.variant == "v1"
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_get_or_record_reveal_new_variant_records_its_own_line(tmp_path):
+    ledger = tmp_path / "holdout_ledger.jsonl"
+    reg = "sha256:" + "a" * 64
+    assert R.L.variant_count(UNIVERSE, path=ledger) == 0
+    v1 = R.get_or_record_reveal(UNIVERSE, reg, M1, variant="v1", ledger_path=ledger, now_utc=NOW)
+    assert R.L.variant_count(UNIVERSE, path=ledger) == 1
+    v2 = R.get_or_record_reveal(UNIVERSE, reg, M1, variant="v2", ledger_path=ledger, now_utc=NOW)
+    assert v2.variant == "v2"
+    assert v2.reveal_index == 2  # same registration and month: the second reveal of the key
+    assert v2.warning is not None
+    assert v1.reveal_index == 1 and v1.warning is None
+    assert R.L.variant_count(UNIVERSE, path=ledger) == 2
+    lines = ledger.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(x)["variant"] for x in lines] == ["v1", "v2"]
+    # A re-run of either variant reuses its own record and appends nothing.
+    assert R.get_or_record_reveal(UNIVERSE, reg, M1, variant="v2", ledger_path=ledger, now_utc=NOW) == v2
+    assert R.get_or_record_reveal(UNIVERSE, reg, M1, variant="v1", ledger_path=ledger, now_utc=NOW) == v1
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_get_or_record_reveal_r2_default_variant_unchanged(tmp_path):
+    """R2 ledger rows carry variant 'r2_skill'; an R2 call still reuses such a row."""
+    ledger = tmp_path / "holdout_ledger.jsonl"
+    reg = "sha256:" + "a" * 64
+    assert R.REVEAL_VARIANT == "r2_skill"
+    existing = _append_reveal(ledger, reg, M1, R.REVEAL_VARIANT)
+    got = R.get_or_record_reveal(
+        UNIVERSE, reg, M1, variant=R.REVEAL_VARIANT, ledger_path=ledger, now_utc="2026-12-16T09:00:00Z"
+    )
+    assert got == existing
+    assert len(ledger.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def _append_reveal(ledger, reg, month, variant):
+    return R.L.record_reveal(
+        UNIVERSE, reg, month, variant=variant, code_sha="c" * 40, code_dirty=False,
+        now_utc=NOW, path=ledger,
+    )

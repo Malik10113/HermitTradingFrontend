@@ -427,3 +427,16 @@ def write_spine(out_root: Path, *, events_path: Path | None = None, lifecycle_pa
     }
     atomic_write_json_indent(out_dir / "manifest.json", manifest)
     return manifest
+
+
+# ---------------------------------------------------------------------------
+# Edge v2 addition (roadmap 2026-12-15, DESIGN_V2 §2).  Stub in F1-S.
+# ---------------------------------------------------------------------------
+
+
+def match_leg_prices_asof(queries: pl.DataFrame) -> pl.DataFrame:
+    """For queries (match_key, ts_s): add p_home, p_draw, p_away (YES prices: fresh book mid, else the last
+    print strictly before ts_s), source_home/source_draw/source_away and max_age_s.
+    """
+
+    raise NotImplementedError("F1-S skeleton")

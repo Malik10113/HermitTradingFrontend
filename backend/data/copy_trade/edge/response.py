@@ -17,6 +17,7 @@ from collections.abc import Callable
 
 import polars as pl
 
+from backend.data.copy_trade.edge import book as B
 from backend.data.copy_trade.edge import contracts as C
 from backend.data.copy_trade.edge import target
 
@@ -28,6 +29,33 @@ _DECISION_COLS = [
     "event_id", "token_key", "match_key", "is_placebo", "league", "delay_s", "t_s",
     "decision_stat", "theta", "acted", "fill_price", "fee", "cost", "exec_source", "fresh",
 ]
+# Quiet-book rule: a snapshot older than FRESH_BOOK_S prices a decision only while it is the
+# live book (book.book_state_expr).  Only these sources are executable; partial and fallback
+# fills are never acted.
+_EXECUTABLE = ("book", "book_quiet")
+
+
+def _last_taker_print_before(prints: pl.DataFrame, keys: pl.DataFrame) -> pl.DataFrame:
+    """keys [token_key, ts_s] -> last_print_ts_s: the latest taker print on the token strictly
+    before ts_s (null: none).  Output rows follow the key order."""
+
+    taker = (
+        prints.filter(pl.col("role") == "taker")
+        .select("token_key", pl.col("ts_s").cast(pl.Int64).alias("print_ts_s"))
+        .sort("print_ts_s")
+    )
+    left = (
+        keys.select("token_key", pl.col("ts_s").cast(pl.Int64))
+        .with_row_index("_qi")
+        .with_columns((pl.col("ts_s") - 1).alias("_asof"))
+        .sort("_asof")
+    )
+    # both sides are sorted on the as-of key above; polars cannot verify it with `by`
+    j = left.join_asof(
+        taker, left_on="_asof", right_on="print_ts_s", by="token_key", strategy="backward",
+        check_sortedness=False,
+    )
+    return j.sort("_qi").select("token_key", "ts_s", pl.col("print_ts_s").alias("last_print_ts_s"))
 
 
 def _require(frame: pl.DataFrame, cols: list[str], name: str) -> None:
@@ -51,29 +79,34 @@ def cost_at(
     """Fresh-book ask walk minus reference price plus fee per row, with exec_source (EXEC_SOURCES).
 
     ``rows`` carries _COST_INPUT (plus any pass-through columns, e.g. match_key, is_placebo).
-    Each unique (token_key, t_s) is queried once through the injected as-of functions:
-      * fresh  = book age <= C.FRESH_BOOK_S (a stale book is never walked);
-      * fresh book -> fill_price = ask walk for C.STAKE_USD (exec_source book / book_partial),
-        reference = fresh mid;
-      * not fresh -> fill_price = Conservative formula on the last print (conservative_fallback),
-        reference = that last print (so cost = slippage + fee); no print -> unfilled, nulls.
+    Each unique (token_key, t_s) is queried once through the injected as-of functions.  The book
+    state comes from book.book_state_expr (snapshot time = ts_s - book_age_s; last taker print
+    strictly before ts_s from prints_fn):
+      * fresh  = age <= C.FRESH_BOOK_S;
+      * quiet  = older, but no taker print on the token after the snapshot (C.BOOK_QUIET_MAX_S cap);
+      * stale / none = not usable: the book is never walked.
+    fresh or quiet book -> fill_price = ask walk for C.STAKE_USD, reference = that mid;
+      exec_source 'book' (fresh) or 'book_quiet' (quiet) on a full walk, book_partial otherwise.
+    not usable -> fill_price = Conservative formula on the last print (conservative_fallback),
+      reference = that last print (so cost = slippage + fee); no print -> unfilled, nulls.
     fee = target.fee_per_share at the fill price with the fee regime rate for (t_s, league).
     cost = fill_price - reference + fee, null when any part is missing.
-    Output: input columns plus book_age_s, fresh, mid, ref_price, fill_price, fill_frac,
-    fee_rate, fee, cost, exec_source.
+    Output: input columns plus book_age_s, fresh, book_state, mid, ref_price, fill_price,
+    fill_frac, fee_rate, fee, cost, exec_source.
     """
 
     _require(rows, _COST_INPUT, "rows")
     _check_unique(rows, ["event_id", "delay_s"], "rows")
     out_cols = [
-        "book_age_s", "fresh", "mid", "ref_price", "fill_price", "fill_frac",
+        "book_age_s", "fresh", "book_state", "mid", "ref_price", "fill_price", "fill_frac",
         "fee_rate", "fee", "cost", "exec_source",
     ]
     if rows.height == 0:
         return rows.with_columns(
             pl.lit(None, dtype=pl.Float64).alias("book_age_s"),
             pl.lit(None, dtype=pl.Boolean).alias("fresh"),
-            *[pl.lit(None, dtype=pl.Float64).alias(c) for c in out_cols[2:9]],
+            pl.lit(None, dtype=pl.Utf8).alias("book_state"),
+            *[pl.lit(None, dtype=pl.Float64).alias(c) for c in out_cols[3:10]],
             pl.lit(None, dtype=pl.Utf8).alias("exec_source"),
         )
 
@@ -90,20 +123,28 @@ def cost_at(
     k = keys.join(
         quotes.select(["token_key", "ts_s", "book_age_s", "mid"]), on=["token_key", "ts_s"], how="left", validate="1:1"
     )
+    k = k.join(
+        prints.select(["token_key", "ts_s", "last_price", "last_print_ts_s"]),
+        on=["token_key", "ts_s"], how="left", validate="1:1",
+    )
+    k = k.with_columns((pl.col("ts_s") - pl.col("book_age_s")).cast(pl.Float64).alias("book_ts_s"))
     k = k.with_columns(
-        (pl.col("book_age_s").is_not_null() & (pl.col("book_age_s") <= C.FRESH_BOOK_S)).fill_null(False).alias("fresh")
+        B.book_state_expr("ts_s", "book_ts_s", "last_print_ts_s").alias("book_state"),
+    )
+    k = k.with_columns(
+        (pl.col("book_state") == "fresh").fill_null(False).alias("fresh"),
+        pl.col("book_state").is_in(["fresh", "quiet"]).fill_null(False).alias("_usable"),
     )
     k = k.join(
         fills.select(["token_key", "ts_s", "vwap_ask", "fill_frac", "book_null_reason"]),
         on=["token_key", "ts_s"], how="left", validate="1:1",
     )
-    # A stale book is not walked: reason 'stale' keeps executable_ask on the fallback path.
+    # An unusable book is not walked: reason 'stale' keeps executable_ask on the fallback path.
     k = k.with_columns(
-        pl.when(pl.col("fresh")).then(pl.col("vwap_ask")).otherwise(None).cast(pl.Float64).alias("vwap_ask"),
-        pl.when(pl.col("fresh")).then(pl.col("fill_frac")).otherwise(None).cast(pl.Float64).alias("fill_frac"),
-        pl.when(pl.col("fresh")).then(pl.col("book_null_reason")).otherwise(pl.lit("stale")).alias("book_null_reason"),
+        pl.when(pl.col("_usable")).then(pl.col("vwap_ask")).otherwise(None).cast(pl.Float64).alias("vwap_ask"),
+        pl.when(pl.col("_usable")).then(pl.col("fill_frac")).otherwise(None).cast(pl.Float64).alias("fill_frac"),
+        pl.when(pl.col("_usable")).then(pl.col("book_null_reason")).otherwise(pl.lit("stale")).alias("book_null_reason"),
     )
-    k = k.join(prints.select(["token_key", "ts_s", "last_price"]), on=["token_key", "ts_s"], how="left", validate="1:1")
 
     ex = target.executable_ask(
         k.select(["token_key", "ts_s", pl.col("ts_s").alias("exec_ts_s")]),
@@ -115,10 +156,15 @@ def cost_at(
     k = k.with_columns(
         pl.col("a").cast(pl.Float64).alias("fill_price"),
         pl.col("_ff").cast(pl.Float64).alias("fill_frac_exec"),
-        pl.when(pl.col("fresh")).then(pl.col("mid")).otherwise(pl.col("last_price")).cast(pl.Float64).alias("ref_price"),
+        pl.when(pl.col("_usable")).then(pl.col("mid")).otherwise(pl.col("last_price")).cast(pl.Float64).alias("ref_price"),
+        # A full walk of a quiet snapshot is flagged as such; it is never reported as a fresh book.
+        pl.when((pl.col("book_state") == "quiet") & (pl.col("exec_source") == "book"))
+        .then(pl.lit("book_quiet"))
+        .otherwise(pl.col("exec_source"))
+        .alias("exec_source"),
     )
     k = k.select(
-        "token_key", "ts_s", "book_age_s", "fresh", "mid", "ref_price", "fill_price",
+        "token_key", "ts_s", "book_age_s", "fresh", "book_state", "mid", "ref_price", "fill_price",
         pl.col("fill_frac_exec").alias("fill_frac"), "exec_source",
     )
 
@@ -160,7 +206,8 @@ def decide(pred: pl.DataFrame, costs: pl.DataFrame, theta: float) -> pl.DataFram
 
     decision_stat(event, x) = pred_gap_mean(event, x) - cost(event, x).  Per event the chosen
     delay is the earliest one with the maximal non-null stat.  acted = stat > theta and the
-    chosen row is fresh.  Among acted events of one token only the first by (t_s, event_id)
+    chosen row is executable (exec_source in _EXECUTABLE: a fresh or quiet full walk).  Among
+    acted events of one token only the first by (t_s, event_id)
     acts; the rest carry acted = False.  Events without any usable stat get null decision
     fields and acted = False.  ``costs`` must carry _DECISION_COLS inputs (see cost_at).
     """
@@ -203,7 +250,11 @@ def decide(pred: pl.DataFrame, costs: pl.DataFrame, theta: float) -> pl.DataFram
         pl.when(pl.col("_has")).then(pl.col("_fresh")).otherwise(None).cast(pl.Boolean).alias("fresh"),
         pl.lit(theta).cast(pl.Float64).alias("theta"),
     )
-    eligible = dec.filter(pl.col("_has") & (pl.col("decision_stat") > theta).fill_null(False) & pl.col("fresh").fill_null(False))
+    eligible = dec.filter(
+        pl.col("_has")
+        & (pl.col("decision_stat") > theta).fill_null(False)
+        & pl.col("exec_source").is_in(list(_EXECUTABLE)).fill_null(False)
+    )
     winners = (
         eligible.sort(["token_key", "t_s", "event_id"])
         .unique(subset=["token_key"], keep="first", maintain_order=True)
@@ -225,8 +276,9 @@ def simulate_actions(
     """RESPONSE_SCHEMA rows for each action in C.RESPONSE_ACTIONS over the month.
 
     * acted event -> ``take_hold`` (realised = y - fill_price - fee) and ``take_exit`` (sell at the
-      fresh best bid at t_s + C.RESPONSE_EXIT_S; realised = bid - fill_price - fee_total, where
-      fee_total = entry fee + sell fee; no fresh bid -> exit_price null, exec_source
+      best bid at t_s + C.RESPONSE_EXIT_S from a fresh book (exec_source 'book') or a quiet book
+      (exec_source 'book_quiet', fresh False); realised = bid - fill_price - fee_total, where
+      fee_total = entry fee + sell fee; no usable bid -> exit_price null, exec_source
       'conservative_fallback', filled False, realised null).
     * every event -> ``maker_bid``: resting bid at the trader's entry price for C.MAKER_WAIT_S;
       filled iff a taker SELL print on the token at price <= entry occurs in (t_s, t_s+MAKER_WAIT_S];
@@ -252,7 +304,8 @@ def simulate_actions(
     d = decisions.join(ev, on="event_id", how="left", validate="1:1")
     d = d.with_columns(pl.col("delay_s").cast(pl.Int64), pl.col("t_s").cast(pl.Int64))
 
-    # Exit leg: fresh best bid at t_s + RESPONSE_EXIT_S, for acted events only.
+    # Exit leg: best bid at t_s + RESPONSE_EXIT_S from a fresh or quiet book, acted events only.
+    # The book state uses the same rule as cost_at (snapshot age, last taker print before the exit).
     acted = d.filter(pl.col("acted"))
     exit_ts = acted.select(
         pl.col("event_id"), pl.col("token_key"), (pl.col("t_s") + C.RESPONSE_EXIT_S).alias("ts_s"), pl.col("league")
@@ -261,16 +314,24 @@ def simulate_actions(
         q = exit_ts.select("token_key", "ts_s").unique().sort(["token_key", "ts_s"])
         qb = quotes_fn(q)
         _check_unique(qb, ["token_key", "ts_s"], "quotes_fn result")
-        qb = qb.select(
-            "token_key", "ts_s",
-            (pl.col("book_age_s").is_not_null() & (pl.col("book_age_s") <= C.FRESH_BOOK_S)
-             & pl.col("best_bid").is_not_null() & pl.col("book_null_reason").is_null()).fill_null(False).alias("_fresh"),
-            pl.col("best_bid").cast(pl.Float64).alias("_bid"),
+        qb = qb.select("token_key", "ts_s", "book_age_s", "book_null_reason",
+                       pl.col("best_bid").cast(pl.Float64).alias("_bid"))
+        qb = qb.join(_last_taker_print_before(prints, q), on=["token_key", "ts_s"], how="left", validate="1:1")
+        qb = qb.with_columns((pl.col("ts_s") - pl.col("book_age_s")).cast(pl.Float64).alias("book_ts_s"))
+        qb = qb.with_columns(B.book_state_expr("ts_s", "book_ts_s", "last_print_ts_s").alias("_state"))
+        qb = qb.with_columns(
+            (pl.col("_state").is_in(["fresh", "quiet"]) & pl.col("_bid").is_not_null()
+             & pl.col("book_null_reason").is_null()).fill_null(False).alias("_usable"),
+        ).with_columns(
+            pl.when(pl.col("_usable") & (pl.col("_state") == "fresh")).then(pl.lit("book"))
+            .when(pl.col("_usable")).then(pl.lit("book_quiet"))
+            .otherwise(None).cast(pl.Utf8).alias("_exec"),
         )
-        ex = exit_ts.join(qb, on=["token_key", "ts_s"], how="left", validate="m:1")
+        ex = exit_ts.join(qb.select("token_key", "ts_s", "_usable", "_exec", "_bid"),
+                          on=["token_key", "ts_s"], how="left", validate="m:1")
         ex = ex.with_columns(
-            pl.col("_fresh").fill_null(False),
-            pl.when(pl.col("_fresh")).then(pl.col("_bid")).otherwise(None).cast(pl.Float64).alias("exit_price"),
+            pl.col("_usable").fill_null(False),
+            pl.when(pl.col("_usable")).then(pl.col("_bid")).otherwise(None).cast(pl.Float64).alias("exit_price"),
         )
         fee_frame = target.attach_fees(
             ex.select(
@@ -281,13 +342,13 @@ def simulate_actions(
             )
         ).select("event_id", pl.col("fee").alias("sell_fee"))
         ex = ex.join(fee_frame, on="event_id", how="left", validate="1:1").select(
-            "event_id", "exit_price", "_fresh", "sell_fee"
+            "event_id", "exit_price", "_exec", "sell_fee"
         )
         acted = acted.join(ex, on="event_id", how="left", validate="1:1")
     else:
         acted = acted.with_columns(
             pl.lit(None, dtype=pl.Float64).alias("exit_price"),
-            pl.lit(False).alias("_fresh"),
+            pl.lit(None, dtype=pl.Utf8).alias("_exec"),
             pl.lit(None, dtype=pl.Float64).alias("sell_fee"),
         )
 
@@ -330,8 +391,8 @@ def simulate_actions(
 
     exit_leg = acted.with_columns(
         pl.col("exit_price").cast(pl.Float64),
-        pl.col("_fresh").alias("fresh"),
-        pl.when(pl.col("_fresh")).then(pl.lit("book")).otherwise(pl.lit("conservative_fallback")).alias("exec_source"),
+        (pl.col("_exec") == "book").fill_null(False).alias("fresh"),
+        pl.col("_exec").fill_null("conservative_fallback").alias("exec_source"),
         (pl.col("fill_price").is_not_null() & pl.col("exit_price").is_not_null()).alias("filled"),
     ).with_columns(
         pl.when(pl.col("fee").is_not_null() & pl.col("sell_fee").is_not_null())

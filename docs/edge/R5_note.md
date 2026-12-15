@@ -96,12 +96,25 @@ R6 decides on these predictions. For skilled events they are 0.27–0.37 per sha
 predictions also do not discriminate between delays: the realised gap is nearly flat from 1 s to 60 s (0.0220 to
 0.0203). R6 therefore reports the fixed-delay arms alongside the chosen-delay verdict.
 
-## 6. Lag-12 variant: pending
+## 6. Lag-12 variant (`r5_picture_lag12`, counted variant)
 
-`var/edge/r5/r5_picture_lag12/` holds partial output: `events/` and `picture/` for 2026-01 and 2026-02. There is no
-`manifest.json`, `calibration.json` or `gap_curve.json`, so no fits or gap curve from the 12-second observation
-lag are reported here. The ledger records the run as `running` (`ledger.runs.r5_lag12`). This section will be
-completed from the run's manifest when it exists; until then the lag-12 variant is **pending**.
+Source: `var/edge/r5/r5_picture_lag12/note.md` and `manifest.json` (ESPN observation lag 12 s, the market-reaction
+p95 proxy from `docs/EVENT_SOURCE_LATENCY.md`; same skill set, months and events as lag 0).
+
+| delay | group | mean predicted (lag 12) | mean predicted (lag 0) | mean realised |
+|---|---|---|---|---|
+| 1 | skilled | 0.368283 | 0.368222 | 0.0219673 |
+| 5 | skilled | 0.367901 | 0.367981 | 0.0218516 |
+| 60 | skilled | 0.365415 | 0.365301 | 0.020298 |
+| 300 | skilled | 0.350799 | 0.34824 | 0.0201652 |
+| 900 | skilled | 0.281751 | 0.271187 | 0.0194348 |
+| 1 | placebo | 0.00654197 | 0.00677611 | -0.00543106 |
+| 60 | placebo | 0.00514021 | 0.00513453 | -0.00700698 |
+| kickoff | skilled | 0.0882101 | 0.0784067 | 0.0191787 |
+
+Realised gaps are identical by construction (the lag changes only which ESPN events are visible to the fair-value
+roll-forward). Predicted gaps move by less than 0.011 per share at every delay, so the 12-second lag does not
+change the R5 reading: the distortion model stays miscalibrated for skilled events under either lag.
 
 ## 7. Open items
 

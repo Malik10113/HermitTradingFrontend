@@ -631,27 +631,39 @@ def run_r3(
                 raise ValueError(f"fold {test_month}: test month has no feature rows")
 
             # 2. play model (hazard for train and test), 3. edge model.
-            play = PM.fit_play_model(train.filter(pl.col("label").is_not_null()), list(C.MODEL_FEATURES))
-            train = train.with_columns(PM.predict_hazard(play, train).alias("hazard"))
-            test = test.with_columns(PM.predict_hazard(play, test).alias("hazard"))
+            # Plan §7 G2: with no skilled set there are no positive play labels; the play model
+            # cannot be fitted, hazard is null (dropped by fit_q_model as an all-null feature)
+            # and the hazard-gated variant has no decisions ('not_available').
+            labelled = train.filter(pl.col("label").is_not_null())
+            play_status = "ok"
+            if labelled.height == 0 or int(labelled["label"].sum()) in (0, labelled.height):
+                play_status = "no_positive_labels" if labelled.height == 0 or int(labelled["label"].sum()) == 0 else "single_class"
+                train = train.with_columns(pl.lit(None, dtype=pl.Float64).alias("hazard"))
+                test = test.with_columns(pl.lit(None, dtype=pl.Float64).alias("hazard"))
+            else:
+                play = PM.fit_play_model(labelled, list(C.MODEL_FEATURES))
+                train = train.with_columns(PM.predict_hazard(play, train).alias("hazard"))
+                test = test.with_columns(PM.predict_hazard(play, test).alias("hazard"))
             qmod = Q.fit_q_model(train, [*C.MODEL_FEATURES, "hazard"], price_col="m")
             test = test.with_columns(Q.predict_q(qmod, test, price_col="m").alias("q"))
 
             # 4. decisions; the gate is fixed on training hazards only.
-            cut = weighted_quantile(train["hazard"].to_numpy(), train["weight"].to_numpy(), HAZARD_QUANTILE)
-            if cut is None:
-                raise ValueError(f"fold {test_month}: no weighted training hazard to set the gate")
             dec_in = _decision_input(test)
-            decided = {
-                "ungated": Q.decide(dec_in, theta=C.THETA, model_id=f"edge_q:{grid}:ungated"),
-                "hazard_gated": Q.decide(
+            decided = {"ungated": Q.decide(dec_in, theta=C.THETA, model_id=f"edge_q:{grid}:ungated")}
+            cut = None
+            if play_status == "ok":
+                cut = weighted_quantile(train["hazard"].to_numpy(), train["weight"].to_numpy(), HAZARD_QUANTILE)
+            if cut is None:
+                gated = Q.decide(dec_in, theta=C.THETA, model_id=f"edge_q:{grid}:hazard_gated")
+                decided["hazard_gated"] = gated.with_columns(pl.lit(False).alias("acted"))
+            else:
+                decided["hazard_gated"] = Q.decide(
                     dec_in,
                     theta=C.THETA,
                     hazard_quantile=HAZARD_QUANTILE,
                     hazard_cut=cut,
                     model_id=f"edge_q:{grid}:hazard_gated",
-                ),
-            }
+                )
             meta = test.select("token_key", "ts_s", "match_key", "league", "phase", "label", "m", "a_obs", "fee_obs")
             meta_nm = meta.drop("match_key")
 
@@ -758,14 +770,19 @@ def run_r3(
                         "embargoed_matches": len(split["embargoed"]),
                         "train_rate": float(train_rate),
                         "hazard_cut": cut,
-                        "play": {
-                            "n_train": play["n_train"],
-                            "base_rate": play["base_rate"],
-                            "all_null": play["all_null"],
-                            "c": play["c"],
-                            "coef": play["coef"],
-                            "features": play["features"],
-                        },
+                        "play_status": play_status,
+                        "play": (
+                            {
+                                "n_train": play["n_train"],
+                                "base_rate": play["base_rate"],
+                                "all_null": play["all_null"],
+                                "c": play["c"],
+                                "coef": play["coef"],
+                                "features": play["features"],
+                            }
+                            if play_status == "ok"
+                            else None
+                        ),
                         "q": {
                             "features": qmod["features"],
                             "dropped_features": qmod["dropped_features"],

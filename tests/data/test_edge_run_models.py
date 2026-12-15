@@ -513,3 +513,22 @@ def test_logloss_known_answer_weighted_by_grid_weight():
     assert per["a"]["ll_q"] == pytest.approx(ll_q_a)
     assert per["b"]["ll_market"] == pytest.approx(ll_m_b)
     assert summary["q"] < summary["market"]  # q beats the market on this toy
+
+
+def test_no_positive_labels_runs_without_hazard(world):
+    """Plan §7 G2 (no_skilled_set): all play labels 0 -> no play fit, hazard null and dropped
+    by the edge model, the hazard-gated variant has no acts, the ungated model still runs."""
+
+    feat = world["feat_root"] / "base60"
+    for month in ALL_MONTHS:
+        path = feat / f"month={month}" / "part-0.parquet"
+        frame = pl.read_parquet(path).with_columns(pl.lit(0, dtype=pl.Int8).alias("label"))
+        frame.write_parquet(path)
+        world["features"][month] = frame
+    summary, _ = _run(world, out_name="out_nolabels")
+    manifest = json.loads((world["tmp"] / "out_nolabels" / "r3" / "base60" / "ungated" / "R3_manifest.json").read_text())
+    text = json.dumps(manifest)
+    assert "no_positive_labels" in text
+    assert '"dropped_features": ["hazard"]' in text.replace(", ", ", ") or '"hazard"]' in text
+    gated = pl.read_parquet(world["tmp"] / "out_nolabels" / "r3" / "base60" / "hazard_gated" / "acted_edge_rows.parquet")
+    assert gated.height == 0

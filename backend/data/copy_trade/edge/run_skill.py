@@ -193,15 +193,22 @@ def get_or_record_reveal(
     ledger_path: Path | None = None,
     now_utc: str,
 ) -> C.RevealRecord:
-    """The first reveal for (universe, reg_hash, split=month), or a new one appended to the ledger.
+    """The reveal for (universe, reg_hash, split=month, variant), or a new one appended to the ledger.
 
-    A re-run finds the existing record and writes nothing.  ``now_utc`` is supplied by the caller
-    and is used only when a new record is written.
+    The lookup keys on the variant as well, so a new variant on the same registration and month
+    records its own reveal (and counts as a further variant).  A re-run of the same variant finds
+    the existing record and writes nothing.  ``now_utc`` is supplied by the caller and is used only
+    when a new record is written.
     """
 
     _check_month(month)
     for record in L.read_ledger(ledger_path):
-        if record.universe == universe and record.registration_hash == reg_hash and record.split == month:
+        if (
+            record.universe == universe
+            and record.registration_hash == reg_hash
+            and record.split == month
+            and record.variant == variant
+        ):
             return record
     sha, dirty = _code_state()
     return L.record_reveal(

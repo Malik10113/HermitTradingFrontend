@@ -1,19 +1,129 @@
 {
-  "registration": "R<n>",
-  "programme": "copy_trade_edge",
-  "plan": "docs/COPY_TRADE_EDGE_PROGRAMME_PLAN.md",
-  "contracts_version": "edge.contracts.v1",
-  "registered_utc": "<ISO-8601 UTC>",
-  "universe": "polymarket_football_moneyline_big4",
-  "split": {"train_months_end": "2025-12", "test_months": ["2026-01","2026-02","2026-03","2026-04","2026-05","2026-08","2026-09"], "excluded_months": ["2026-10"], "walk_forward": "expanding by month; test month added to training after scoring", "embargo_s": 86400, "purge": "training matches whose span overlaps the test month"},
-  "target": {"edge_settle": "Y - a_t - fee(a_t)", "stake_usd": 10.0, "delay_s": 5, "delay_sensitivity_s": [1, 15, 30], "book_staleness_s": 60, "book_max_levels": 10, "fallback": "Conservative (10 bps, min 0.001) on last print; never Frictionless", "fee": "fee_regime.historical_sports_rate * a * (1 - a)", "horizons": {"edge_h_s": 900, "pre_match_kickoff": true}},
-  "grid": {"base_step_s": 60, "prematch_start_s": 21600, "end": "observed end of regular time (exclusive)", "dense": {"fine_step_s": 1, "fine_span_s": 60, "coarse_step_s": 5, "coarse_span_s": 240}, "triggers": {"kickoff": true, "espn_kinds": ["goal","red_card","var","penalty"], "espn_observation_lag_s": 0, "price_move_abs": 0.03, "price_move_window_s": 60, "skilled_fill": true}, "weight": "step_s / 60", "variants": ["base60", "base60_dense"]},
-  "tests": {"T0": "mean edge_settle of acted > 0 and match-cluster bootstrap 95% lower bound > 0", "T1": "same on acted minus matched random (same token, realised phase, 0.05 price band)", "T2a": ["price_level", "momentum", "copy_all"], "T2b": "out-of-sample log-loss of q < log-loss of market price", "bootstrap_n": 2000, "seed": 20261215},
-  "power": {"effect_size_per_share": 0.04, "sd_bound": 0.5, "alpha": 0.05, "power": 0.8, "unit": "match"},
-  "skill": {"fdr": 0.10, "bidir_cut_grid": [0.10, 0.25, 0.50], "bidir_cut_default": 0.25, "burnin_months": 3, "shrinkage": "empirical Bayes toward 0 follower edge", "permutation": "match-cluster side flip", "n_perm": 2000},
-  "models": {"play": {"window_s": 60, "model": "L2 logistic, C=1"}, "edge": {"form": "sigmoid(logit(m) + f(x))", "theta": 0.0, "variant_hazard_quantile": 0.9}},
-  "data_versions": {},
-  "layer_versions": {},
-  "code": {"sha": "<git sha>", "dirty": false},
-  "open_items_resolved_2026_12_15": {"espn_observation_lag_s": 0, "price_move_trigger_abs": 0.03, "prematch_grid_start_s": 21600, "embargo_s": 86400, "skill_burnin_months": 3}
+ "registration": "R<n>",
+ "programme": "copy_trade_edge",
+ "plan": "docs/COPY_TRADE_EDGE_PROGRAMME_PLAN.md",
+ "contracts_version": "edge.contracts.v1",
+ "registered_utc": "<ISO-8601 UTC>",
+ "universe": "polymarket_football_moneyline_big4",
+ "split": {
+  "train_months_end": "2025-12",
+  "test_months": [
+   "2026-01",
+   "2026-02",
+   "2026-03",
+   "2026-04",
+   "2026-05",
+   "2026-08",
+   "2026-09"
+  ],
+  "excluded_months": [
+   "2026-10"
+  ],
+  "walk_forward": "expanding by month; test month added to training after scoring",
+  "embargo_s": 86400,
+  "purge": "training matches whose span overlaps the test month"
+ },
+ "target": {
+  "edge_settle": "Y - a_t - fee(a_t)",
+  "stake_usd": 10.0,
+  "delay_s": 5,
+  "delay_sensitivity_s": [
+   1,
+   15,
+   30
+  ],
+  "book_staleness_s": 60,
+  "book_max_levels": 10,
+  "fallback": "Conservative (10 bps, min 0.001) on last print; never Frictionless",
+  "fee": "fee_regime.historical_sports_rate * a * (1 - a)",
+  "horizons": {
+   "edge_h_s": 900,
+   "pre_match_kickoff": true
+  }
+ },
+ "grid": {
+  "base_step_s": 60,
+  "prematch_start_s": 21600,
+  "end": "observed end of regular time (exclusive)",
+  "dense": {
+   "fine_step_s": 1,
+   "fine_span_s": 60,
+   "coarse_step_s": 5,
+   "coarse_span_s": 240
+  },
+  "triggers": {
+   "kickoff": true,
+   "espn_kinds": [
+    "goal",
+    "red_card",
+    "var",
+    "penalty"
+   ],
+   "espn_observation_lag_s": 0,
+   "price_move_abs": 0.03,
+   "price_move_window_s": 60,
+   "skilled_fill": true
+  },
+  "weight": "step_s / 60",
+  "variants": [
+   "base60",
+   "base60_dense"
+  ]
+ },
+ "tests": {
+  "T0": "mean edge_settle of acted > 0 and match-cluster bootstrap 95% lower bound > 0",
+  "T1": "same on acted minus matched random (same token, realised phase, 0.05 price band)",
+  "T2a": [
+   "price_level",
+   "momentum",
+   "copy_all"
+  ],
+  "T2b": "out-of-sample log-loss of q < log-loss of market price",
+  "bootstrap_n": 2000,
+  "seed": 20261215
+ },
+ "power": {
+  "effect_size_per_share": 0.05,
+  "sd_bound": 0.5,
+  "alpha": 0.05,
+  "power": 0.8,
+  "unit": "match"
+ },
+ "skill": {
+  "fdr": 0.1,
+  "bidir_cut_grid": [
+   0.1,
+   0.25,
+   0.5
+  ],
+  "bidir_cut_default": 0.25,
+  "burnin_months": 3,
+  "shrinkage": "empirical Bayes toward 0 follower edge",
+  "permutation": "match-cluster side flip",
+  "n_perm": 2000
+ },
+ "models": {
+  "play": {
+   "window_s": 60,
+   "model": "L2 logistic, C=1"
+  },
+  "edge": {
+   "form": "sigmoid(logit(m) + f(x))",
+   "theta": 0.0,
+   "variant_hazard_quantile": 0.9
+  }
+ },
+ "data_versions": {},
+ "layer_versions": {},
+ "code": {
+  "sha": "<git sha>",
+  "dirty": false
+ },
+ "open_items_resolved_2026_12_15": {
+  "espn_observation_lag_s": 0,
+  "price_move_trigger_abs": 0.03,
+  "prematch_grid_start_s": 21600,
+  "embargo_s": 86400,
+  "skill_burnin_months": 3
+ }
 }

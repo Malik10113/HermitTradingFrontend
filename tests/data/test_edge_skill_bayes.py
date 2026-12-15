@@ -241,3 +241,72 @@ def test_build_skill_v2_outputs_conform_to_contracts():
     # No role/wash columns in the fixture: the optional shares are null, never 0.
     assert skill["maker_share"].null_count() == skill.height
     assert skill["wash_share"].null_count() == skill.height
+
+
+# ---------------------------------------------------------------------------
+# wash_mask: linear implementation equals a brute-force reference
+# ---------------------------------------------------------------------------
+
+
+def _brute_wash(fills: pl.DataFrame, window_s: int) -> np.ndarray:
+    """Quadratic reference: a row is flagged when some other row matches the offset or self-trade rule."""
+    codes = fills.select(
+        pl.col("wallet").cast(pl.Categorical).to_physical().alias("w"),
+        pl.col("token_key").cast(pl.Categorical).to_physical().alias("k"),
+        pl.col("side").cast(pl.Categorical).to_physical().alias("s"),
+        "tx_fingerprint",
+        "log_index",
+    )
+    w = codes["w"].to_numpy()[:, None] == codes["w"].to_numpy()[None, :]
+    k = codes["k"].to_numpy()
+    s = codes["s"].to_numpy()
+    p = fills["price"].to_numpy()
+    t = fills["ts_s"].to_numpy()
+    tx = codes["tx_fingerprint"].to_numpy()
+    li = codes["log_index"].to_numpy()
+    opp = s[:, None] != s[None, :]
+    offset = (
+        w
+        & (k[:, None] == k[None, :])
+        & opp
+        & (np.abs(p[:, None] - p[None, :]) <= 1e-9)
+        & (np.abs(t[:, None] - t[None, :]) <= window_s)
+    )
+    self_trade = w & (tx[:, None] == tx[None, :]) & (li[:, None] == li[None, :]) & opp
+    m = offset | self_trade
+    np.fill_diagonal(m, False)
+    return m.any(axis=1)
+
+
+@pytest.mark.parametrize("window_s", [0, 60])
+def test_wash_mask_equals_brute_force_reference_on_random_fills(window_s: int) -> None:
+    # Dense on purpose: few wallets and tokens, a coarse price grid (exact ties), and a short time
+    # range, so offsets, window edges and self-trades all occur.  Seeded from the contract seed.
+    rng = np.random.default_rng(C.SEED)
+    n = 5000
+    fills = pl.DataFrame(
+        {
+            "wallet": [f"W{k:02d}" for k in rng.integers(0, 40, n)],
+            "token_key": [f"T{k}" for k in rng.integers(0, 3, n)],
+            "side": ["BUY" if b else "SELL" for b in rng.random(n) < 0.5],
+            "price": np.round(0.40 + 0.01 * rng.integers(0, 21, n), 2).tolist(),
+            "ts_s": rng.integers(0, 3600, n).tolist(),
+            "tx_fingerprint": rng.integers(0, 300, n).astype(np.uint64).tolist(),
+            "log_index": rng.integers(0, 3, n).astype(np.int32).tolist(),
+        },
+        schema={
+            "wallet": pl.Utf8,
+            "token_key": pl.Utf8,
+            "side": pl.Utf8,
+            "price": pl.Float64,
+            "ts_s": pl.Int64,
+            "tx_fingerprint": pl.UInt64,
+            "log_index": pl.Int32,
+        },
+    )
+    ref = _brute_wash(fills, window_s)
+    ours = S.wash_mask(fills, window_s=window_s)
+    assert ours.dtype == pl.Boolean
+    assert ours.len() == n
+    assert 0 < int(ref.sum()) < n, "fixture must flag some but not all fills"
+    assert ours.to_list() == ref.tolist()

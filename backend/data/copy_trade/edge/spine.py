@@ -434,9 +434,144 @@ def write_spine(out_root: Path, *, events_path: Path | None = None, lifecycle_pa
 # ---------------------------------------------------------------------------
 
 
-def match_leg_prices_asof(queries: pl.DataFrame) -> pl.DataFrame:
-    """For queries (match_key, ts_s): add p_home, p_draw, p_away (YES prices: fresh book mid, else the last
-    print strictly before ts_s), source_home/source_draw/source_away and max_age_s.
+def match_leg_prices_asof(
+    queries: pl.DataFrame,
+    *,
+    tokens: pl.DataFrame | None = None,
+    prints: pl.DataFrame | None = None,
+    quotes_fn: Any = None,
+) -> pl.DataFrame:
+    """For queries (match_key, ts_s): YES price of each leg (home, draw, away) at ts_s.
+
+    Per leg the price is the fresh book mid (``book_age_s <= C.FRESH_BOOK_S``), else the last print
+    strictly before ts_s on that leg's YES token (``last_print_asof``), else null with source ``none``.
+    ``source_<leg>`` is one of ``book_mid`` | ``last_print`` | ``none``.  ``max_age_s`` is the largest
+    age in seconds over the three legs (book age or print age), null if any leg price is null.
+    Output rows follow query order; no value is interpolated or defaulted to 0.
+
+    Keyword-only seams (defaults read the real data lazily):
+    ``tokens``: TOKENS_SCHEMA frame; ``prints``: SPINE_SCHEMA frame for last prints;
+    ``quotes_fn(queries[token_key, ts_s]) -> BOOK_QUOTE_SCHEMA`` with one row per query, same order.
+    More than one YES token for one (match_key, leg) raises ValueError (no guessing).
     """
 
-    raise NotImplementedError("F1-S skeleton")
+    from backend.data.copy_trade.edge import book as _book
+
+    legs_order = ("home", "draw", "away")
+    schema: C.Schema = {
+        "match_key": pl.Utf8,
+        "ts_s": pl.Int64,
+        "p_home": pl.Float64,
+        "p_draw": pl.Float64,
+        "p_away": pl.Float64,
+        "source_home": pl.Utf8,
+        "source_draw": pl.Utf8,
+        "source_away": pl.Utf8,
+        "max_age_s": pl.Float64,
+    }
+
+    for col in ("match_key", "ts_s"):
+        if col not in queries.columns:
+            raise KeyError(f"queries are missing column {col!r}")
+    q = queries.select(pl.col("match_key").cast(pl.Utf8), pl.col("ts_s").cast(pl.Int64))
+    if q.null_count().row(0) != (0, 0):
+        raise ValueError("queries must not contain null match_key or ts_s")
+    q = q.with_row_index("_qi")
+
+    if tokens is None or prints is None:
+        spine = load_spine()
+        if tokens is None:
+            tokens = build_tokens(spine)
+        if prints is None:
+            prints = spine
+    C.check_schema(tokens, C.TOKENS_SCHEMA)
+    C.check_schema(prints, C.SPINE_SCHEMA)
+
+    yes = (
+        tokens.filter((pl.col("token_symbol") == "YES") & pl.col("leg").is_in(list(legs_order)))
+        .select("match_key", "leg", "token_key")
+        .unique()
+    )
+    dupes = yes.group_by(["match_key", "leg"]).len().filter(pl.col("len") > 1)
+    if dupes.height:
+        raise ValueError(f"more than one YES token for a match leg: {dupes.head(5).to_dicts()}")
+
+    if quotes_fn is None:
+        token_map = _book.map_tokens(tokens)
+
+        def quotes_fn(qq: pl.DataFrame) -> pl.DataFrame:
+            return _book.quotes_asof(qq, token_map=token_map)
+
+    out = q
+    for leg in legs_order:
+        legmap = yes.filter(pl.col("leg") == leg).select("match_key", "token_key")
+        sub = (
+            q.join(legmap, on="match_key", how="left")
+            .filter(pl.col("token_key").is_not_null())
+            .select("_qi", "token_key", "ts_s")
+        )
+        if sub.height:
+            qq = sub.select("token_key", "ts_s")
+            bq = quotes_fn(qq)
+            C.check_schema(bq, C.BOOK_QUOTE_SCHEMA)
+            if (
+                bq.height != qq.height
+                or not (bq["token_key"] == qq["token_key"]).all()
+                or not (bq["ts_s"] == qq["ts_s"]).all()
+            ):
+                raise ValueError("quotes_fn must return one BOOK_QUOTE_SCHEMA row per query, in query order")
+            lp = last_print_asof(prints, qq)
+            part = pl.DataFrame(
+                {
+                    "_qi": sub["_qi"],
+                    "ts_s": sub["ts_s"],
+                    "book_mid": bq["mid"],
+                    "book_age_s": bq["book_age_s"],
+                    "last_price": lp["last_price"],
+                    "last_print_ts_s": lp["last_print_ts_s"],
+                }
+            )
+            fresh = (pl.col("book_mid").is_not_null() & (pl.col("book_age_s") <= C.FRESH_BOOK_S)).fill_null(False)
+            has_print = pl.col("last_price").is_not_null()
+            part = part.select(
+                "_qi",
+                pl.when(fresh)
+                .then(pl.col("book_mid"))
+                .when(has_print)
+                .then(pl.col("last_price"))
+                .otherwise(None)
+                .cast(pl.Float64)
+                .alias(f"p_{leg}"),
+                pl.when(fresh)
+                .then(pl.lit("book_mid"))
+                .when(has_print)
+                .then(pl.lit("last_print"))
+                .otherwise(pl.lit("none"))
+                .alias(f"source_{leg}"),
+                pl.when(fresh)
+                .then(pl.col("book_age_s"))
+                .when(has_print)
+                .then((pl.col("ts_s") - pl.col("last_print_ts_s")).cast(pl.Float64))
+                .otherwise(None)
+                .cast(pl.Float64)
+                .alias(f"age_{leg}"),
+            )
+            out = out.join(part, on="_qi", how="left")
+        else:
+            out = out.with_columns(
+                pl.lit(None, dtype=pl.Float64).alias(f"p_{leg}"),
+                pl.lit(None, dtype=pl.Utf8).alias(f"source_{leg}"),
+                pl.lit(None, dtype=pl.Float64).alias(f"age_{leg}"),
+            )
+
+    all_priced = pl.all_horizontal([pl.col(f"p_{leg}").is_not_null() for leg in legs_order])
+    out = out.with_columns(
+        *[pl.col(f"source_{leg}").fill_null("none") for leg in legs_order],
+        pl.when(all_priced)
+        .then(pl.max_horizontal([pl.col(f"age_{leg}") for leg in legs_order]))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("max_age_s"),
+    )
+    res = out.sort("_qi").select(*schema)
+    return C.conform(res, schema)

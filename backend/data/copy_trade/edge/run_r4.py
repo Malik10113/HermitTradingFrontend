@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+import numpy as np
 import polars as pl
 
 from backend.data.copy_trade.edge import contracts as C
@@ -65,7 +66,12 @@ _LOT_KEYS = ["wallet", "token_key", "ts_s", "price", "usd"]
 _FILL_AGG_SCHEMA: dict[str, pl.DataType] = {
     "wallet": pl.Utf8, "month": pl.Utf8, "maker_usd": pl.Float64, "total_usd": pl.Float64,
 }
-_LOTS_OUT_SCHEMA: dict[str, pl.DataType] = {**C.LOTS_SCHEMA, "fee": pl.Float64, "wash": pl.Boolean}
+_LOT_OUT_SCHEMA: dict[str, pl.DataType] = {
+    "wallet": pl.Utf8, "token_key": pl.Utf8, "match_key": pl.Utf8, "ts_s": pl.Int64,
+    "price": pl.Float64, "usd": pl.Float64, "y": pl.Float64, "resolved_ts_s": pl.Int64,
+    "fee": pl.Float64, "wash": pl.Boolean,
+}
+_FIT_COLS = ["wallet", "token_key", "match_key", "ts_s", "price", "usd", "y", "resolved_ts_s", "fee"]
 _KYLE_SCHEMA: dict[str, pl.DataType] = {
     "wallet": pl.Utf8, "beta": pl.Float64, "beta_se": pl.Float64, "n": pl.Int64, "month": pl.Utf8,
 }
@@ -117,72 +123,204 @@ def _input_record(path: Path) -> dict[str, Any]:
     return {"path": str(path), "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns), "rows": rows}
 
 
-def _cap_lots(lots: pl.DataFrame, max_lots: int | None) -> pl.DataFrame:
-    """Deterministic smoke cap: keep the ``max_lots`` rows with the smallest sha256 of their key."""
+def _hash_expr() -> pl.Expr:
+    """Deterministic 64-bit key hash of a lot (polars hash with the contracts seed, not Python hash)."""
 
+    return pl.struct(_LOT_KEYS).hash(seed=C.SEED).alias("_h")
+
+
+def _keep_top(kept: pl.DataFrame, new: pl.DataFrame, max_lots: int | None) -> pl.DataFrame:
+    """Merge a month of lots into the kept set; with ``max_lots`` keep the smallest hashes only.
+
+    Applied month by month, so at most ``max_lots`` plus one month of lots is ever held.  The
+    selection is exact (a total order on hash then lot key) and the result is sorted by lot key.
+    """
+
+    combined = pl.concat([kept, new]) if kept.height else new
     if max_lots is None:
-        return lots
+        return combined.sort(_LOT_KEYS, nulls_last=True)
     if max_lots < 1:
         raise ValueError("max_lots must be >= 1")
-    if lots.height <= max_lots:
-        return lots
-    keys = lots.select(pl.concat_str([pl.col(c).cast(pl.Utf8) for c in _LOT_KEYS], separator="|")).to_series()
-    ranked = sorted(
-        range(lots.height),
-        key=lambda i: (hashlib.sha256(keys[i].encode("utf-8")).hexdigest(), i),
+    if combined.height <= max_lots:
+        return combined.sort(_LOT_KEYS, nulls_last=True)
+    top = (
+        combined.with_columns(_hash_expr())
+        .sort(["_h", *_LOT_KEYS], nulls_last=True)
+        .head(max_lots)
+        .drop("_h")
     )
-    keep = set(ranked[:max_lots])
-    return lots.with_row_index("_i").filter(pl.col("_i").is_in(sorted(keep))).drop("_i")
+    return top.sort(_LOT_KEYS, nulls_last=True)
 
 
-# ---------------------------------------------------------------------------
-# lots
-# ---------------------------------------------------------------------------
+def _wash_flags(spine_m: pl.DataFrame, *, window_s: int = C.WASH_WINDOW_S) -> pl.Series:
+    """Per spine row, the same flag as ``skill_bayes.wash_mask``, computed in linear time.
+
+    ``wash_mask`` self-joins fills on (wallet, token_key), which is quadratic in a wallet's fills on
+    one token and was OOM-killed on a real month.  Here: (a) for each fill, the nearest opposite-side
+    fill of the same wallet, token and price (rounded to 1e-9) before and after it, by an asof join,
+    flagged when either is within ``window_s``; (b) the same wallet with both sides on one
+    (tx_fingerprint, log_index).  Both rows of a flagged pair are flagged, as in ``wash_mask``.
+    """
+
+    n = spine_m.height
+    if n == 0:
+        return pl.Series("wash", [], dtype=pl.Boolean)
+    f = spine_m.with_row_index("_i").select(
+        "_i", "wallet", "token_key", "side", "ts_s", "tx_fingerprint", "log_index",
+        pl.col("price").round(9).alias("_p"),
+    )
+    flagged: list[pl.DataFrame] = []
+    for side in ("BUY", "SELL"):
+        left = f.filter(pl.col("side") == side).select("_i", "wallet", "token_key", "_p", "ts_s").sort("ts_s")
+        right = (
+            f.filter(pl.col("side") != side)
+            .select(pl.col("ts_s").alias("_tr"), "wallet", "token_key", "_p")
+            .sort("_tr")
+        )
+        by = ["wallet", "token_key", "_p"]
+        back = left.join_asof(right, left_on="ts_s", right_on="_tr", by=by, strategy="backward")
+        fwd = left.join_asof(right, left_on="ts_s", right_on="_tr", by=by, strategy="forward")
+        near = (
+            left.select("_i", "ts_s")
+            .with_columns(back["_tr"].alias("_b"), fwd["_tr"].alias("_f"))
+            .filter(
+                ((pl.col("ts_s") - pl.col("_b")) <= window_s) | ((pl.col("_f") - pl.col("ts_s")) <= window_s)
+            )
+            .select("_i")
+        )
+        flagged.append(near)
+    self_trade = (
+        f.with_columns(
+            pl.col("side").n_unique().over(["wallet", "tx_fingerprint", "log_index"]).alias("_ns")
+        )
+        .filter(pl.col("_ns") > 1)
+        .select("_i")
+    )
+    flagged.append(self_trade)
+    idx = pl.concat(flagged).unique().to_series().cast(pl.Int64).to_numpy()
+    return pl.Series("wash", np.isin(np.arange(n, dtype=np.int64), idx), dtype=pl.Boolean)
+
+
+def _build_tokens(tape: Path, months: Sequence[str]) -> pl.DataFrame:
+    """TOKENS_SCHEMA over the processed months, built once from a projected lazy scan of the tape.
+
+    Same rules as ``spine.build_tokens``: token attributes constant within a token_key, one
+    resolved_ts per token, ``y`` from settlement when known.  The group_by keeps one row per token,
+    so the tape is never collected whole.  Rows are restricted to the timestamp range of the months.
+    """
+
+    wanted = sorted({_check_month(m) for m in months})
+    lo = min(S._month_bounds(m)[0] for m in wanted)
+    hi = max(S._month_bounds(m)[1] for m in wanted)
+    agg = (
+        pl.scan_parquet(tape)
+        .select(
+            "condition_id", "token_symbol", "match_key", "leg", "league", "timestamp",
+            "token_settlement", "settlement_known", "resolved_ts",
+        )
+        .filter(pl.col("timestamp").is_between(lo, hi - 1))
+        .with_columns(
+            pl.concat_str(
+                [pl.col("condition_id").cast(pl.Utf8), pl.col("token_symbol").cast(pl.Utf8)], separator=":"
+            ).alias("token_key"),
+            pl.when(pl.col("settlement_known"))
+            .then(pl.col("token_settlement").cast(pl.Float64))
+            .otherwise(pl.lit(None, dtype=pl.Float64))
+            .alias("y"),
+        )
+        .group_by("token_key")
+        .agg(
+            pl.col("condition_id").n_unique().alias("_n_cid"),
+            pl.col("condition_id").cast(pl.Utf8).first(),
+            pl.col("token_symbol").cast(pl.Utf8).first(),
+            pl.col("match_key").n_unique().alias("_n_match"),
+            pl.col("match_key").cast(pl.Utf8).first(),
+            pl.col("leg").n_unique().alias("_n_leg"),
+            pl.col("leg").cast(pl.Utf8).first(),
+            pl.col("league").n_unique().alias("_n_league"),
+            pl.col("league").cast(pl.Utf8).first(),
+            pl.col("y").n_unique().alias("_n_y"),
+            pl.col("y").first(),
+            pl.col("resolved_ts").drop_nulls().n_unique().alias("_n_res"),
+            pl.col("resolved_ts").drop_nulls().first().alias("_res"),
+        )
+        .collect(engine="streaming")
+    )
+    for col in ("_n_cid", "_n_match", "_n_leg", "_n_league", "_n_y"):
+        bad = agg.filter(pl.col(col) > 1)
+        if bad.height:
+            raise ValueError(f"token attributes not constant within token_key ({col}): {bad['token_key'].to_list()[:5]}")
+    bad_res = agg.filter(pl.col("_n_res") > 1)
+    if bad_res.height:
+        raise ValueError("tape resolved_ts is not constant within a token")
+    out = agg.select(
+        pl.col("token_key"),
+        pl.col("condition_id"),
+        pl.col("token_symbol"),
+        pl.col("match_key"),
+        pl.col("leg"),
+        pl.col("league"),
+        pl.col("y"),
+        pl.col("y").is_not_null().alias("resolved"),
+        pl.when(pl.col("y").is_not_null()).then(pl.col("_res")).otherwise(None).alias("resolved_ts_s"),
+    ).sort("token_key")
+    return C.conform(out, C.TOKENS_SCHEMA)
 
 
 def _injected_lots(lots: pl.DataFrame, months: Sequence[str]) -> pl.DataFrame:
-    """Validate an injected lots frame (LOTS_SCHEMA + fee, optional wash flag) and keep ``months``."""
+    """Validate an injected lots frame (fit columns + fee, optional wash flag) and keep ``months``."""
 
-    need = [*C.LOTS_SCHEMA, "fee"]
-    missing = [c for c in need if c not in lots.columns]
+    missing = [c for c in _FIT_COLS if c not in lots.columns]
     if missing:
         raise KeyError(f"run_r4: injected lots missing columns {missing}")
-    cols = [*C.LOTS_SCHEMA, "fee"] + (["wash"] if "wash" in lots.columns else [])
+    cols = list(_FIT_COLS) + (["wash"] if "wash" in lots.columns else [])
     out = lots.select(cols)
     if "wash" not in out.columns:
         out = out.with_columns(pl.lit(None, dtype=pl.Boolean).alias("wash"))
-    out = C.conform(out, _LOTS_OUT_SCHEMA)
+    out = C.conform(out, _LOT_OUT_SCHEMA)
     return out.filter(_month_expr().is_in(list(months)))
 
 
 def _tape_lots(
-    tape: Path, months: Sequence[str], *, kyle: bool
-) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame | None]:
-    """Lots (taker BUY, with fee and wash flag), per-wallet monthly fill totals, and Kyle rows.
+    tape: Path, months: Sequence[str], tokens: pl.DataFrame, *, kyle: bool, max_lots: int | None
+) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame | None, dict[str, int]]:
+    """Kept lots (taker BUY, with fee and wash flag), per-wallet monthly fill totals, and Kyle rows.
 
-    One month of spine at a time: ``load_spine`` pushes the month predicate into the scan.  Tokens
-    (and therefore ``y``) are read here, after the reveals for the test months have been recorded.
+    One month of spine at a time (``load_spine`` pushes the month predicate into the scan).  Only
+    the fit columns of each lot are kept, and with ``max_lots`` the kept set is capped month by
+    month (``_keep_top``).  ``tokens`` is built once by the caller, after the test-month reveals.
     """
 
-    lot_parts: list[pl.DataFrame] = []
+    kept = C.empty_frame(_LOT_OUT_SCHEMA)
+    stats = {"taker_buy_rows": 0, "excluded_zero_usd": 0, "excluded_price_out_of_domain": 0}
     fill_parts: list[pl.DataFrame] = []
     kyle_parts: list[pl.DataFrame] = []
+    league_map = tokens.select("token_key", "league")
     for m in months:
         spine_m = S.load_spine(tape, months=[m])
-        tokens_m = S.build_tokens(spine_m, tape)
-        mask = SB.wash_mask(spine_m)
+        mask = _wash_flags(spine_m)
         spine_m = spine_m.with_columns(mask.alias("_wash"))
         flags = (
             spine_m.filter((pl.col("role") == "taker") & (pl.col("side") == "BUY"))
             .group_by(_LOT_KEYS)
             .agg(pl.col("_wash").any().alias("wash"))
         )
-        lots_m = K.wallet_lots(spine_m, tokens_m)
+        lots_m = K.wallet_lots(spine_m, tokens)
         lots_m = lots_m.join(flags, on=_LOT_KEYS, how="left", validate="m:1")
-        lots_m = lots_m.join(tokens_m.select("token_key", "league"), on="token_key", how="left", validate="m:1")
+        lots_m = lots_m.join(league_map, on="token_key", how="left", validate="m:1")
         lots_m = lots_m.with_columns(pl.col("ts_s").alias("exec_ts_s"), pl.col("price").alias("a"))
-        lots_m = T.attach_fees(lots_m, league_col="league").drop(["exec_ts_s", "a", "fee_rate"])
-        lot_parts.append(C.conform(lots_m, _LOTS_OUT_SCHEMA))
+        lots_m = T.attach_fees(lots_m, league_col="league")
+        lots_m = C.conform(lots_m, _LOT_OUT_SCHEMA)
+        # A lot needs a stake and a price strictly inside (0, 1) (lot_units rejects both).  A taker BUY
+        # whose USD cost rounds to 0 (tiny price) has zero shares and adds nothing to any edge sum, so it
+        # is dropped here and counted in the manifest.  No value is imputed.
+        zero_usd = int(lots_m.filter(pl.col("usd") <= 0).height)
+        bad_price = int(lots_m.filter((pl.col("price") <= 0) | (pl.col("price") >= 1)).height)
+        stats["taker_buy_rows"] += int(lots_m.height)
+        stats["excluded_zero_usd"] += zero_usd
+        stats["excluded_price_out_of_domain"] += bad_price
+        lots_m = lots_m.filter((pl.col("usd") > 0) & (pl.col("price") > 0) & (pl.col("price") < 1))
+        kept = _keep_top(kept, lots_m, max_lots)
         fill_parts.append(
             spine_m.group_by("wallet").agg(
                 pl.col("usd").filter(pl.col("role") == "maker").sum().alias("maker_usd"),
@@ -192,16 +330,10 @@ def _tape_lots(
         if kyle:
             fills_m = spine_m.select("wallet", "token_key", "ts_s", "side", "price", "usd")
             kyle_parts.append(SB.price_sensitivity(fills_m).with_columns(pl.lit(m).alias("month")))
-        del spine_m, tokens_m
-    lots_all = pl.concat(lot_parts) if lot_parts else C.empty_frame(_LOTS_OUT_SCHEMA)
+        del spine_m, lots_m
     fill_agg = pl.concat(fill_parts) if fill_parts else C.empty_frame(_FILL_AGG_SCHEMA)
     kyle_df = (pl.concat(kyle_parts) if kyle_parts else C.empty_frame(_KYLE_SCHEMA)) if kyle else None
-    return lots_all, fill_agg, kyle_df
-
-
-# ---------------------------------------------------------------------------
-# point-in-time shares, diagnostics, gate
-# ---------------------------------------------------------------------------
+    return kept, fill_agg, kyle_df, stats
 
 
 def _pit_shares(skill: pl.DataFrame, lots_all: pl.DataFrame, fill_agg: pl.DataFrame | None) -> pl.DataFrame:
@@ -440,16 +572,19 @@ def run_r4(
     }
 
     if lots is None:
-        lots_all, fill_agg, kyle_df = _tape_lots(tape, selected, kyle=kyle)
+        tokens = _build_tokens(tape, selected)  # once for the run; reads y only after the reveals above
+        lots_all, fill_agg, kyle_df, lot_stats = _tape_lots(tape, selected, tokens, kyle=kyle, max_lots=max_lots)
+        del tokens
     else:
-        lots_all = _injected_lots(lots, selected)
+        lots_all = _keep_top(C.empty_frame(_LOT_OUT_SCHEMA), _injected_lots(lots, selected), max_lots)
         fill_agg = None
         kyle_df = None
-    lots_all = _cap_lots(lots_all, max_lots)
+        # Exclusion counts exist only for tape input; an injected frame is taken as given.
+        lot_stats = {"taker_buy_rows": None, "excluded_zero_usd": None, "excluded_price_out_of_domain": None}
 
     if wash and lots_all.height and lots_all["wash"].null_count():
         raise ValueError("run_r4: wash=True needs a wash flag on every lot")
-    fit_lots = (lots_all.filter(~pl.col("wash")) if wash else lots_all).select([*C.LOTS_SCHEMA, "fee"])
+    fit_lots = (lots_all.filter(~pl.col("wash")) if wash else lots_all).select(_FIT_COLS)
 
     first_skill = _shift(selected[0], C.SKILL_BURNIN_MONTHS)
     skill_months = [m for m in selected if m >= first_skill]
@@ -544,6 +679,7 @@ def run_r4(
         "excluded_months": list(C.EXCLUDED_MONTHS),
         "reveals": {m: asdict(r) for m, r in reveals.items()},
         "row_counts": {
+            "lot_stats": lot_stats,
             "lots_all": lots_all.height,
             "lots_fit": fit_lots.height,
             "skill_v2": skill.height,

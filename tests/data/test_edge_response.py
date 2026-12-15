@@ -339,3 +339,198 @@ def test_decide_output_feeds_simulate_without_column_loss():
     dec = R.decide(pred, costs, theta=0.05)
     assert set(R._DECISION_COLS) <= set(dec.columns)
     assert dec.height == costs.get_column("event_id").n_unique()
+
+
+# --- Quiet-book rule (owner 2026-12-15): a snapshot older than FRESH_BOOK_S is the live book while
+# no taker print on the token came after it, capped at C.BOOK_QUIET_MAX_S.  Fakes return the
+# snapshot values unmasked (no 'stale' reason), as a reader that keeps old snapshots would.
+
+Q_TOK, S_TOK = "c5:YES", "c6:YES"
+OLD_S = 300.0  # snapshot age: well past FRESH_BOOK_S, well inside BOOK_QUIET_MAX_S
+
+
+def _quiet_inputs():
+    rows = [("e_quiet", Q_TOK, 1), ("e_moved", S_TOK, 1)]
+    return pl.DataFrame(
+        {
+            "event_id": [r[0] for r in rows],
+            "token_key": [r[1] for r in rows],
+            "delay_s": [r[2] for r in rows],
+            "t_s": [T0] * len(rows),
+            "league": [LEAGUE] * len(rows),
+            "match_key": ["m1"] * len(rows),
+            "is_placebo": [False] * len(rows),
+        }
+    )
+
+
+def _quiet_fns():
+    quotes = _fake_asof(
+        C.BOOK_QUOTE_SCHEMA,
+        {
+            (Q_TOK, T0): {"book_age_s": OLD_S, "mid": 0.48, "best_bid": 0.47, "best_ask": 0.49, "book_null_reason": None},
+            (S_TOK, T0): {"book_age_s": OLD_S, "mid": 0.30, "best_bid": 0.29, "best_ask": 0.31, "book_null_reason": None},
+        },
+        QUOTE_DEFAULTS,
+    )
+    fills = _fake_asof(
+        C.BOOK_FILL_SCHEMA,
+        {
+            (Q_TOK, T0): {"vwap_ask": 0.5, "fill_frac": 1.0, "book_age_s": OLD_S, "book_null_reason": None},
+            (S_TOK, T0): {"vwap_ask": 0.32, "fill_frac": 1.0, "book_age_s": OLD_S, "book_null_reason": None},
+        },
+        FILL_DEFAULTS,
+    )
+    prints = _fake_asof(
+        C.LAST_PRINT_SCHEMA,
+        {
+            # last print before the snapshot (T0 - 300): no later print -> quiet
+            (Q_TOK, T0): {"last_price": 0.44, "last_print_ts_s": T0 - 400, "print_null_reason": None},
+            # print after the snapshot (T0 - 100 > T0 - 300): the book has moved -> stale
+            (S_TOK, T0): {"last_price": 0.31, "last_print_ts_s": T0 - 100, "print_null_reason": None},
+        },
+        PRINT_DEFAULTS,
+    )
+    return {"fills_fn": fills, "quotes_fn": quotes, "prints_fn": prints}
+
+
+def test_cost_at_quiet_book_is_walked_and_flagged_book_quiet():
+    out = R.cost_at(_quiet_inputs(), **_quiet_fns()).sort("event_id")
+    row = out.filter(pl.col("event_id") == "e_quiet").row(0, named=True)
+    assert row["book_state"] == "quiet"
+    assert row["fresh"] is False
+    assert row["exec_source"] == "book_quiet"
+    assert row["fill_price"] == pytest.approx(0.5)
+    assert row["ref_price"] == pytest.approx(0.48)
+    assert row["cost"] == pytest.approx(0.5 - 0.48 + FEE_RATE * 0.25)
+
+
+def test_cost_at_old_snapshot_with_later_print_falls_back_not_walked():
+    out = R.cost_at(_quiet_inputs(), **_quiet_fns()).sort("event_id")
+    row = out.filter(pl.col("event_id") == "e_moved").row(0, named=True)
+    assert row["book_state"] == "stale"
+    assert row["fresh"] is False
+    assert row["exec_source"] == "conservative_fallback"
+    # Conservative on last print 0.31: slip = max(0.31 * 10 bps, 0.001) = 0.001
+    assert row["fill_price"] == pytest.approx(0.311)
+    assert row["ref_price"] == pytest.approx(0.31)
+
+
+def test_cost_at_quiet_book_expires_at_the_six_hour_cap():
+    fns = _quiet_fns()
+    fns["prints_fn"] = _fake_asof(C.LAST_PRINT_SCHEMA, {}, PRINT_DEFAULTS)  # no print at all
+    at_cap = C.BOOK_QUIET_MAX_S
+    past_cap = C.BOOK_QUIET_MAX_S + 1.0
+    # past the cap there is no usable book and no print to fall back on -> unfilled, null price
+    for age, state, source in ((at_cap, "quiet", "book_quiet"), (past_cap, "stale", "unfilled")):
+        fns["quotes_fn"] = _fake_asof(
+            C.BOOK_QUOTE_SCHEMA,
+            {(Q_TOK, T0): {"book_age_s": age, "mid": 0.48, "best_bid": 0.47, "best_ask": 0.49, "book_null_reason": None}},
+            QUOTE_DEFAULTS,
+        )
+        fns["fills_fn"] = _fake_asof(
+            C.BOOK_FILL_SCHEMA,
+            {(Q_TOK, T0): {"vwap_ask": 0.5, "fill_frac": 1.0, "book_age_s": age, "book_null_reason": None}},
+            FILL_DEFAULTS,
+        )
+        row = R.cost_at(_quiet_inputs().filter(pl.col("event_id") == "e_quiet"), **fns).row(0, named=True)
+        assert row["book_state"] == state
+        assert row["exec_source"] == source
+
+
+def test_decide_acts_on_quiet_book_and_never_on_moved_book():
+    costs = R.cost_at(_quiet_inputs(), **_quiet_fns())
+    pred = pl.DataFrame(
+        {"event_id": ["e_quiet", "e_moved"], "delay_label": ["1", "1"], "pred_gap_mean": [0.5, 0.5]}
+    )
+    dec = R.decide(pred, costs, theta=0.05).sort("event_id")
+    got = {r["event_id"]: r for r in dec.iter_rows(named=True)}
+    assert got["e_quiet"]["exec_source"] == "book_quiet"
+    assert got["e_quiet"]["acted"] is True
+    # fallback-priced statistic is kept for reporting but never acted
+    assert got["e_moved"]["decision_stat"] > 0.05
+    assert got["e_moved"]["acted"] is False
+
+
+def test_decide_does_not_act_on_a_partial_walk():
+    fns = _cost_fns()
+    fns["fills_fn"] = _fake_asof(
+        C.BOOK_FILL_SCHEMA,
+        {(X, T0): {"vwap_ask": 0.5, "fill_frac": 0.4, "book_age_s": 10.0, "book_null_reason": None}},
+        FILL_DEFAULTS,
+    )
+    costs = R.cost_at(_cost_inputs().filter(pl.col("event_id") == "e_fresh"), **fns)
+    assert costs.row(0, named=True)["exec_source"] == "book_partial"
+    pred = pl.DataFrame({"event_id": ["e_fresh"], "delay_label": ["1"], "pred_gap_mean": [0.5]})
+    got = R.decide(pred, costs, theta=0.05).row(0, named=True)
+    assert got["decision_stat"] > 0.05
+    assert got["acted"] is False
+
+
+def _quiet_exit_inputs(later_print: bool):
+    decisions = pl.DataFrame(
+        {
+            "event_id": ["eq"],
+            "token_key": [Q_TOK],
+            "match_key": ["m1"],
+            "is_placebo": [False],
+            "league": [LEAGUE],
+            "delay_s": [1],
+            "t_s": [T0 + 10],
+            "decision_stat": [0.4],
+            "theta": [0.05],
+            "acted": [True],
+            "fill_price": [0.5],
+            "fee": [0.0125],
+            "cost": [0.0325],
+            "exec_source": ["book_quiet"],
+            "fresh": [False],
+        }
+    )
+    events = pl.DataFrame({"event_id": ["eq"], "month": ["2026-08"], "y": [1.0], "entry_price": [0.45]})
+    # exit at T0 + 10 + RESPONSE_EXIT_S = T0 + 910; the snapshot is OLD_S old at the exit: T0 + 610
+    ts = [T0 + 100]
+    tokens = [X]
+    if later_print:
+        ts.append(T0 + 700)  # after the snapshot at T0 + 610
+        tokens.append(Q_TOK)
+    prints = pl.DataFrame(
+        {
+            "token_key": tokens,
+            "ts_s": ts,
+            "role": ["taker"] * len(ts),
+            "side": ["SELL"] * len(ts),
+            "price": [0.44] * len(ts),
+        }
+    )
+    quotes = _fake_asof(
+        C.BOOK_QUOTE_SCHEMA,
+        {(Q_TOK, T0 + 10 + C.RESPONSE_EXIT_S): {"book_age_s": OLD_S, "best_bid": 0.6, "mid": 0.62,
+                                                 "book_null_reason": None}},
+        QUOTE_DEFAULTS,
+    )
+    return decisions, events, prints, quotes
+
+
+def test_take_exit_sells_into_a_quiet_book_flagged_book_quiet():
+    decisions, events, prints, quotes = _quiet_exit_inputs(later_print=False)
+    out = R.simulate_actions(decisions, "2026-08", events=events, prints=prints, quotes_fn=quotes)
+    C.check_schema(out, C.RESPONSE_SCHEMA)
+    ex = out.filter((pl.col("event_id") == "eq") & (pl.col("action") == "take_exit")).row(0, named=True)
+    assert ex["exec_source"] == "book_quiet"
+    assert ex["fresh"] is False
+    assert ex["exit_price"] == pytest.approx(0.6)
+    assert ex["filled"] is True
+    sell_fee = FEE_RATE * 0.6 * 0.4
+    assert ex["realised_edge"] == pytest.approx(0.6 - 0.5 - (0.0125 + sell_fee))
+
+
+def test_take_exit_after_a_later_print_has_no_bid():
+    decisions, events, prints, quotes = _quiet_exit_inputs(later_print=True)
+    out = R.simulate_actions(decisions, "2026-08", events=events, prints=prints, quotes_fn=quotes)
+    ex = out.filter((pl.col("event_id") == "eq") & (pl.col("action") == "take_exit")).row(0, named=True)
+    assert ex["exit_price"] is None
+    assert ex["exec_source"] == "conservative_fallback"
+    assert ex["fresh"] is False
+    assert ex["filled"] is False
+    assert ex["realised_edge"] is None

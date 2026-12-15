@@ -1,0 +1,1692 @@
+{
+  "book_coverage": {
+    "end_utc": "2026-10-21T08:22:27Z",
+    "staleness_s": 60,
+    "start_utc": "2026-01-01T00:00:00Z"
+  },
+  "builder_version": "edge.evaluate.v1",
+  "code": {
+    "dirty": false,
+    "sha": "b56da2a5d38c2697844bf9071cc0654712d2eb86"
+  },
+  "contracts_version": "edge.contracts.v1",
+  "data_versions": {
+    "base": "sha256:7f4d65e6055fa2f2a7d68e214828704a9ea27cb11dc16515b7c59e0a00f30048",
+    "features": {
+      "base60": "var/edge/features/base60/6431ed5214eb23d1",
+      "base60_dense": "var/edge/features/base60_dense/310d74afbc71eb11"
+    },
+    "skill_dir": "var/edge/skill/bb3c450b6893a39e"
+  },
+  "execution": {
+    "conservative_fallback": 4010,
+    "exec_source_counts": {
+      "book": 1574,
+      "book_partial": 1,
+      "conservative_fallback": 4010,
+      "unfilled": 0
+    },
+    "fallback_rate": 0.7179946284691137,
+    "filled": 5585,
+    "total_decisions": 5585
+  },
+  "extra": {
+    "delay_primary_s": 5,
+    "delay_sensitivity": [
+      {
+        "delay_s": 1,
+        "hi": 0.003055688942763939,
+        "lo": 0.0023776957058664148,
+        "mean": 0.002733326283214279,
+        "n_clusters": 165,
+        "n_decisions": 990,
+        "n_settled": 990,
+        "test_month": "2026-01"
+      },
+      {
+        "delay_s": 15,
+        "hi": 0.0026527186143369356,
+        "lo": 0.0019312233183681052,
+        "mean": 0.0023007557046174406,
+        "n_clusters": 165,
+        "n_decisions": 990,
+        "n_settled": 990,
+        "test_month": "2026-01"
+      },
+      {
+        "delay_s": 30,
+        "hi": 0.0022576019126587382,
+        "lo": 0.0014595434445621625,
+        "mean": 0.0018724171492411337,
+        "n_clusters": 165,
+        "n_decisions": 990,
+        "n_settled": 990,
+        "test_month": "2026-01"
+      },
+      {
+        "delay_s": 1,
+        "hi": 0.0025243284269563407,
+        "lo": 0.0018893739436672996,
+        "mean": 0.002214437801745712,
+        "n_clusters": 152,
+        "n_decisions": 912,
+        "n_settled": 912,
+        "test_month": "2026-02"
+      },
+      {
+        "delay_s": 15,
+        "hi": 0.002400839117535185,
+        "lo": 0.001742286826180339,
+        "mean": 0.002077867364458462,
+        "n_clusters": 152,
+        "n_decisions": 912,
+        "n_settled": 912,
+        "test_month": "2026-02"
+      },
+      {
+        "delay_s": 30,
+        "hi": 0.0022609965178285356,
+        "lo": 0.0015284855807344436,
+        "mean": 0.0019014835363952822,
+        "n_clusters": 152,
+        "n_decisions": 912,
+        "n_settled": 912,
+        "test_month": "2026-02"
+      },
+      {
+        "delay_s": 1,
+        "hi": 0.001977136291030753,
+        "lo": 0.001270095070717334,
+        "mean": 0.0016382892821535388,
+        "n_clusters": 130,
+        "n_decisions": 780,
+        "n_settled": 780,
+        "test_month": "2026-03"
+      },
+      {
+        "delay_s": 15,
+        "hi": 0.0017796152564102591,
+        "lo": 0.001046728729661916,
+        "mean": 0.0014198357809439672,
+        "n_clusters": 130,
+        "n_decisions": 780,
+        "n_settled": 780,
+        "test_month": "2026-03"
+      },
+      {
+        "delay_s": 30,
+        "hi": 0.0015770507440452776,
+        "lo": 0.0007520270545203504,
+        "mean": 0.0011740502746316456,
+        "n_clusters": 130,
+        "n_decisions": 780,
+        "n_settled": 780,
+        "test_month": "2026-03"
+      },
+      {
+        "delay_s": 1,
+        "hi": -0.0037925047417288905,
+        "lo": -0.004518428776431541,
+        "mean": -0.004160890735448001,
+        "n_clusters": 141,
+        "n_decisions": 846,
+        "n_settled": 846,
+        "test_month": "2026-04"
+      },
+      {
+        "delay_s": 15,
+        "hi": -0.004024898094726241,
+        "lo": -0.004739946559897026,
+        "mean": -0.004388888761452725,
+        "n_clusters": 141,
+        "n_decisions": 846,
+        "n_settled": 846,
+        "test_month": "2026-04"
+      },
+      {
+        "delay_s": 30,
+        "hi": -0.004158108130881945,
+        "lo": -0.00490592989418874,
+        "mean": -0.004544555629065024,
+        "n_clusters": 141,
+        "n_decisions": 846,
+        "n_settled": 846,
+        "test_month": "2026-04"
+      },
+      {
+        "delay_s": 1,
+        "hi": -0.0041113965605925895,
+        "lo": -0.005447475026381215,
+        "mean": -0.004704607253269535,
+        "n_clusters": 146,
+        "n_decisions": 876,
+        "n_settled": 876,
+        "test_month": "2026-05"
+      },
+      {
+        "delay_s": 15,
+        "hi": -0.004364570830754523,
+        "lo": -0.005785843490760966,
+        "mean": -0.005012746143710135,
+        "n_clusters": 146,
+        "n_decisions": 876,
+        "n_settled": 876,
+        "test_month": "2026-05"
+      },
+      {
+        "delay_s": 30,
+        "hi": -0.004613252300771804,
+        "lo": -0.006020003861977822,
+        "mean": -0.0052542325376532684,
+        "n_clusters": 146,
+        "n_decisions": 876,
+        "n_settled": 876,
+        "test_month": "2026-05"
+      },
+      {
+        "delay_s": 1,
+        "hi": -0.008503078860730866,
+        "lo": -0.025462596028538877,
+        "mean": -0.017094879661602672,
+        "n_clusters": 76,
+        "n_decisions": 453,
+        "n_settled": 453,
+        "test_month": "2026-08"
+      },
+      {
+        "delay_s": 15,
+        "hi": -0.005269203182384788,
+        "lo": -0.022936325290306692,
+        "mean": -0.014371063887137412,
+        "n_clusters": 76,
+        "n_decisions": 453,
+        "n_settled": 453,
+        "test_month": "2026-08"
+      },
+      {
+        "delay_s": 30,
+        "hi": -0.004308941715149906,
+        "lo": -0.02268943742439893,
+        "mean": -0.013790467038549617,
+        "n_clusters": 76,
+        "n_decisions": 453,
+        "n_settled": 453,
+        "test_month": "2026-08"
+      },
+      {
+        "delay_s": 1,
+        "hi": -0.00674314653170398,
+        "lo": -0.023699924748342687,
+        "mean": -0.015018570793452781,
+        "n_clusters": 123,
+        "n_decisions": 728,
+        "n_settled": 728,
+        "test_month": "2026-09"
+      },
+      {
+        "delay_s": 15,
+        "hi": -0.005710238824730785,
+        "lo": -0.02313251348748325,
+        "mean": -0.014079741783755557,
+        "n_clusters": 123,
+        "n_decisions": 728,
+        "n_settled": 728,
+        "test_month": "2026-09"
+      },
+      {
+        "delay_s": 30,
+        "hi": -0.004626056666502326,
+        "lo": -0.022342206525102264,
+        "mean": -0.01312952742998667,
+        "n_clusters": 123,
+        "n_decisions": 728,
+        "n_settled": 728,
+        "test_month": "2026-09"
+      }
+    ],
+    "folds": [
+      {
+        "baseline_decisions": {
+          "copy_all": 0,
+          "momentum": 699,
+          "price_level": 729
+        },
+        "effective_train_rate": 0.07460510770440978,
+        "embargoed_matches": 2,
+        "hazard_cut": null,
+        "max_train_rows": 1000000,
+        "model_variant": "ungated",
+        "momentum_coef": [
+          -0.052841543274966346,
+          -0.026568968631329182,
+          -0.06009127976613668
+        ],
+        "n_test_rows": 2751456,
+        "n_test_rows_with_y": 2751456,
+        "n_train_matches": 873,
+        "n_train_rows": 999234,
+        "play": null,
+        "play_status": "no_positive_labels",
+        "price_level_coef": [
+          -0.035139274293816185,
+          1.179825628940377
+        ],
+        "purged_matches": 0,
+        "q": {
+          "c": 1.0,
+          "coef": [
+            -0.05124418836343083,
+            -0.02635539331748363,
+            -0.06090954699152419,
+            -0.4111604313972627,
+            -0.011094485244383749,
+            -0.0004556180922732224,
+            -0.001933967836025964,
+            0.005503468248788878,
+            0.014055795036335136,
+            0.00792480047183543,
+            0.018427090617814185,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -0.991574385955033,
+            0.15299475854115593
+          ],
+          "dropped_features": [
+            "spread",
+            "bid_depth_usd",
+            "ask_depth_usd",
+            "depth_imbalance",
+            "secs_since_goal",
+            "secs_since_red",
+            "secs_since_var",
+            "secs_since_penalty",
+            "goal_diff",
+            "secs_since_sk_buy",
+            "sk_maker_share_1800s",
+            "hazard"
+          ],
+          "features": [
+            "chg_60s",
+            "chg_300s",
+            "secs_since_print",
+            "taker_buy_usd_60s",
+            "taker_sell_usd_60s",
+            "prints_60s",
+            "taker_buy_usd_300s",
+            "taker_sell_usd_300s",
+            "prints_300s",
+            "secs_since_kickoff",
+            "sk_buy_usd_60s",
+            "sk_buy_usd_300s",
+            "sk_buy_usd_1800s",
+            "sk_rival_buy_usd_60s",
+            "sk_rival_buy_usd_300s",
+            "sk_rival_buy_usd_1800s",
+            "sk_wallets_match_1800s",
+            "sk_weighted_buy_usd_300s"
+          ],
+          "n_dropped": 0,
+          "n_train": 999234
+        },
+        "test_month": "2026-01",
+        "train_months": [
+          "2024-08",
+          "2024-09",
+          "2024-10",
+          "2024-11",
+          "2024-12",
+          "2025-01",
+          "2025-02",
+          "2025-03",
+          "2025-04",
+          "2025-05",
+          "2025-08",
+          "2025-09",
+          "2025-10",
+          "2025-11",
+          "2025-12"
+        ],
+        "train_rate": 1.0
+      },
+      {
+        "baseline_decisions": {
+          "copy_all": 0,
+          "momentum": 654,
+          "price_level": 663
+        },
+        "effective_train_rate": 0.06304103788747464,
+        "embargoed_matches": 18,
+        "hazard_cut": null,
+        "max_train_rows": 1000000,
+        "model_variant": "ungated",
+        "momentum_coef": [
+          -0.03607072557085492,
+          -0.020388050787123083,
+          -0.05989188160565295
+        ],
+        "n_test_rows": 2437848,
+        "n_test_rows_with_y": 2437848,
+        "n_train_matches": 1020,
+        "n_train_rows": 999950,
+        "play": null,
+        "play_status": "no_positive_labels",
+        "price_level_coef": [
+          -0.024250447994461164,
+          1.136577852218365
+        ],
+        "purged_matches": 0,
+        "q": {
+          "c": 1.0,
+          "coef": [
+            0.09636409714369203,
+            -0.020450284521415278,
+            -0.05822408999020241,
+            -0.018473057787998588,
+            0.0035537571977524627,
+            -0.01077037589715179,
+            -0.04031676717297351,
+            -0.3803955631215888,
+            -0.005614512039773767,
+            0.0002244449019511566,
+            -0.010501746320488529,
+            0.009245143874633245,
+            -0.0038937154682351606,
+            0.030270932277117038,
+            0.018761727959924365,
+            0.0029189905902721343,
+            0.0010919336815483367,
+            0.003920702266418479,
+            -0.005404167725841045,
+            -0.018757177431398975,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -1.1442597015443463,
+            0.19057450651226107,
+            0.05760380605168175,
+            -1.5004354700634517,
+            1.3187595892847213,
+            0.057603806051681763,
+            0.06782803228854076,
+            -0.060921693165489586,
+            -0.00736808586107492,
+            -0.0369172308141262,
+            -0.028622209215108482
+          ],
+          "dropped_features": [
+            "secs_since_sk_buy",
+            "sk_maker_share_1800s",
+            "hazard"
+          ],
+          "features": [
+            "chg_60s",
+            "chg_300s",
+            "spread",
+            "bid_depth_usd",
+            "ask_depth_usd",
+            "depth_imbalance",
+            "secs_since_print",
+            "taker_buy_usd_60s",
+            "taker_sell_usd_60s",
+            "prints_60s",
+            "taker_buy_usd_300s",
+            "taker_sell_usd_300s",
+            "prints_300s",
+            "secs_since_kickoff",
+            "secs_since_goal",
+            "secs_since_red",
+            "secs_since_var",
+            "secs_since_penalty",
+            "goal_diff",
+            "sk_buy_usd_60s",
+            "sk_buy_usd_300s",
+            "sk_buy_usd_1800s",
+            "sk_rival_buy_usd_60s",
+            "sk_rival_buy_usd_300s",
+            "sk_rival_buy_usd_1800s",
+            "sk_wallets_match_1800s",
+            "sk_weighted_buy_usd_300s"
+          ],
+          "n_dropped": 0,
+          "n_train": 999950
+        },
+        "test_month": "2026-02",
+        "train_months": [
+          "2024-08",
+          "2024-09",
+          "2024-10",
+          "2024-11",
+          "2024-12",
+          "2025-01",
+          "2025-02",
+          "2025-03",
+          "2025-04",
+          "2025-05",
+          "2025-08",
+          "2025-09",
+          "2025-10",
+          "2025-11",
+          "2025-12",
+          "2026-01"
+        ],
+        "train_rate": 1.0
+      },
+      {
+        "baseline_decisions": {
+          "copy_all": 0,
+          "momentum": 596,
+          "price_level": 580
+        },
+        "effective_train_rate": 0.05463917463811245,
+        "embargoed_matches": 17,
+        "hazard_cut": null,
+        "max_train_rows": 1000000,
+        "model_variant": "ungated",
+        "momentum_coef": [
+          -0.022424016084580254,
+          -0.01815855742739862,
+          -0.05602238564968551
+        ],
+        "n_test_rows": 2134260,
+        "n_test_rows_with_y": 2134260,
+        "n_train_matches": 1173,
+        "n_train_rows": 999649,
+        "play": null,
+        "play_status": "no_positive_labels",
+        "price_level_coef": [
+          -0.01384364898497089,
+          1.1082878778640985
+        ],
+        "purged_matches": 0,
+        "q": {
+          "c": 1.0,
+          "coef": [
+            0.0028155858372535415,
+            -0.01842263717631914,
+            -0.04354711635020118,
+            -0.007764648833008735,
+            -0.0015088490786809214,
+            -0.0008112383080017662,
+            -0.021569918466872836,
+            -0.34825940562406693,
+            -0.008254109142505895,
+            -0.00946774766067214,
+            -0.018646200232934868,
+            0.019360706837286655,
+            -0.0011686408583735932,
+            0.031156528429587056,
+            0.011067945188314296,
+            0.01695126380337989,
+            0.0031479086119522697,
+            0.0026504443430809405,
+            -0.0032130817006833967,
+            -0.08160173491361844,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -1.2433360401606182,
+            0.21010419871431282,
+            0.3152302452028795,
+            -2.2147547089208794,
+            1.5789504581369869,
+            0.31523024520287946,
+            0.06450098781132463,
+            -0.030923481501963727,
+            0.015375153175951822,
+            -0.03318442237223595,
+            -0.039920438297707916
+          ],
+          "dropped_features": [
+            "secs_since_sk_buy",
+            "sk_maker_share_1800s",
+            "hazard"
+          ],
+          "features": [
+            "chg_60s",
+            "chg_300s",
+            "spread",
+            "bid_depth_usd",
+            "ask_depth_usd",
+            "depth_imbalance",
+            "secs_since_print",
+            "taker_buy_usd_60s",
+            "taker_sell_usd_60s",
+            "prints_60s",
+            "taker_buy_usd_300s",
+            "taker_sell_usd_300s",
+            "prints_300s",
+            "secs_since_kickoff",
+            "secs_since_goal",
+            "secs_since_red",
+            "secs_since_var",
+            "secs_since_penalty",
+            "goal_diff",
+            "sk_buy_usd_60s",
+            "sk_buy_usd_300s",
+            "sk_buy_usd_1800s",
+            "sk_rival_buy_usd_60s",
+            "sk_rival_buy_usd_300s",
+            "sk_rival_buy_usd_1800s",
+            "sk_wallets_match_1800s",
+            "sk_weighted_buy_usd_300s"
+          ],
+          "n_dropped": 0,
+          "n_train": 999649
+        },
+        "test_month": "2026-03",
+        "train_months": [
+          "2024-08",
+          "2024-09",
+          "2024-10",
+          "2024-11",
+          "2024-12",
+          "2025-01",
+          "2025-02",
+          "2025-03",
+          "2025-04",
+          "2025-05",
+          "2025-08",
+          "2025-09",
+          "2025-10",
+          "2025-11",
+          "2025-12",
+          "2026-01",
+          "2026-02"
+        ],
+        "train_rate": 1.0
+      },
+      {
+        "baseline_decisions": {
+          "copy_all": 0,
+          "momentum": 554,
+          "price_level": 583
+        },
+        "effective_train_rate": 0.04824572047191841,
+        "embargoed_matches": 0,
+        "hazard_cut": null,
+        "max_train_rows": 1000000,
+        "model_variant": "ungated",
+        "momentum_coef": [
+          -0.021257117958624647,
+          -0.019100950093938744,
+          -0.055106530792075156
+        ],
+        "n_test_rows": 2255364,
+        "n_test_rows_with_y": 2255364,
+        "n_train_matches": 1320,
+        "n_train_rows": 999878,
+        "play": null,
+        "play_status": "no_positive_labels",
+        "price_level_coef": [
+          -0.014493414408355672,
+          1.098137524739587
+        ],
+        "purged_matches": 0,
+        "q": {
+          "c": 1.0,
+          "coef": [
+            -0.0076050134616124565,
+            -0.019475616776094235,
+            -0.03808327329388345,
+            -0.004545638901511959,
+            0.017206883482833654,
+            -0.02168922439091329,
+            -0.03533912756839149,
+            -0.34077036613776707,
+            -0.010934650316265634,
+            -0.0023915120611816784,
+            -0.02184450202136302,
+            0.01306995041764829,
+            -0.008299388810387793,
+            0.02556149863442264,
+            0.023844232522404522,
+            0.017456272450650148,
+            0.0008256480424694151,
+            -0.003560393503660888,
+            -0.01059906834992113,
+            -0.093013730110508,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.18762730493248325,
+            0.32084123131226205,
+            0.25838926484622965,
+            -2.2957247937393483,
+            1.7614626059655667,
+            0.2583892648462292,
+            0.05340987841464102,
+            -0.016320430456054802,
+            0.016141932097370713,
+            -0.0306860870475673,
+            -0.025400085707144793
+          ],
+          "dropped_features": [
+            "secs_since_sk_buy",
+            "sk_maker_share_1800s",
+            "hazard"
+          ],
+          "features": [
+            "chg_60s",
+            "chg_300s",
+            "spread",
+            "bid_depth_usd",
+            "ask_depth_usd",
+            "depth_imbalance",
+            "secs_since_print",
+            "taker_buy_usd_60s",
+            "taker_sell_usd_60s",
+            "prints_60s",
+            "taker_buy_usd_300s",
+            "taker_sell_usd_300s",
+            "prints_300s",
+            "secs_since_kickoff",
+            "secs_since_goal",
+            "secs_since_red",
+            "secs_since_var",
+            "secs_since_penalty",
+            "goal_diff",
+            "sk_buy_usd_60s",
+            "sk_buy_usd_300s",
+            "sk_buy_usd_1800s",
+            "sk_rival_buy_usd_60s",
+            "sk_rival_buy_usd_300s",
+            "sk_rival_buy_usd_1800s",
+            "sk_wallets_match_1800s",
+            "sk_weighted_buy_usd_300s"
+          ],
+          "n_dropped": 0,
+          "n_train": 999878
+        },
+        "test_month": "2026-04",
+        "train_months": [
+          "2024-08",
+          "2024-09",
+          "2024-10",
+          "2024-11",
+          "2024-12",
+          "2025-01",
+          "2025-02",
+          "2025-03",
+          "2025-04",
+          "2025-05",
+          "2025-08",
+          "2025-09",
+          "2025-10",
+          "2025-11",
+          "2025-12",
+          "2026-01",
+          "2026-02",
+          "2026-03"
+        ],
+        "train_rate": 1.0
+      },
+      {
+        "baseline_decisions": {
+          "copy_all": 0,
+          "momentum": 581,
+          "price_level": 597
+        },
+        "effective_train_rate": 0.043511195060643944,
+        "embargoed_matches": 0,
+        "hazard_cut": null,
+        "max_train_rows": 1000000,
+        "model_variant": "ungated",
+        "momentum_coef": [
+          -0.01666458905028642,
+          -0.017629966270615048,
+          -0.05361831674084873
+        ],
+        "n_test_rows": 2175900,
+        "n_test_rows_with_y": 2175900,
+        "n_train_matches": 1461,
+        "n_train_rows": 1000129,
+        "play": null,
+        "play_status": "no_positive_labels",
+        "price_level_coef": [
+          -0.01091489228882007,
+          1.0921885099057664
+        ],
+        "purged_matches": 0,
+        "q": {
+          "c": 1.0,
+          "coef": [
+            -0.02628561220582575,
+            -0.018167726322102496,
+            -0.035669940131140936,
+            -0.006427760886008976,
+            0.014324117270535447,
+            -0.017394715438332313,
+            -0.03810428582509556,
+            -0.29231943989632553,
+            -0.005931959923828881,
+            -0.0019310534277145268,
+            -0.014299554208644703,
+            0.01574972768433471,
+            -0.005745115417400518,
+            0.013146200640498321,
+            -0.007856024908824024,
+            0.003631375176314963,
+            -0.00021675697205586454,
+            -0.005359390447041651,
+            -0.009255713737002947,
+            -0.09304288676449814,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.18699186425826297,
+            0.34717086197723585,
+            0.23177851004343256,
+            -2.0930230811983357,
+            1.6185400030996102,
+            0.2317785100434324,
+            0.03842865148551652,
+            -0.010205530366577772,
+            0.019151476598235514,
+            -0.015861598908511215,
+            -0.022140111396752704
+          ],
+          "dropped_features": [
+            "secs_since_sk_buy",
+            "sk_maker_share_1800s",
+            "hazard"
+          ],
+          "features": [
+            "chg_60s",
+            "chg_300s",
+            "spread",
+            "bid_depth_usd",
+            "ask_depth_usd",
+            "depth_imbalance",
+            "secs_since_print",
+            "taker_buy_usd_60s",
+            "taker_sell_usd_60s",
+            "prints_60s",
+            "taker_buy_usd_300s",
+            "taker_sell_usd_300s",
+            "prints_300s",
+            "secs_since_kickoff",
+            "secs_since_goal",
+            "secs_since_red",
+            "secs_since_var",
+            "secs_since_penalty",
+            "goal_diff",
+            "sk_buy_usd_60s",
+            "sk_buy_usd_300s",
+            "sk_buy_usd_1800s",
+            "sk_rival_buy_usd_60s",
+            "sk_rival_buy_usd_300s",
+            "sk_rival_buy_usd_1800s",
+            "sk_wallets_match_1800s",
+            "sk_weighted_buy_usd_300s"
+          ],
+          "n_dropped": 0,
+          "n_train": 1000129
+        },
+        "test_month": "2026-05",
+        "train_months": [
+          "2024-08",
+          "2024-09",
+          "2024-10",
+          "2024-11",
+          "2024-12",
+          "2025-01",
+          "2025-02",
+          "2025-03",
+          "2025-04",
+          "2025-05",
+          "2025-08",
+          "2025-09",
+          "2025-10",
+          "2025-11",
+          "2025-12",
+          "2026-01",
+          "2026-02",
+          "2026-03",
+          "2026-04"
+        ],
+        "train_rate": 1.0
+      },
+      {
+        "baseline_decisions": {
+          "copy_all": 0,
+          "momentum": 218,
+          "price_level": 287
+        },
+        "effective_train_rate": 0.039748387934567635,
+        "embargoed_matches": 0,
+        "hazard_cut": null,
+        "max_train_rows": 1000000,
+        "model_variant": "ungated",
+        "momentum_coef": [
+          -0.011376705425454492,
+          -0.020676412714687457,
+          -0.038328222148724556
+        ],
+        "n_test_rows": 1430322,
+        "n_test_rows_with_y": 1430322,
+        "n_train_matches": 1607,
+        "n_train_rows": 999783,
+        "play": null,
+        "play_status": "no_positive_labels",
+        "price_level_coef": [
+          -0.006937069723069773,
+          1.0763572160779087
+        ],
+        "purged_matches": 0,
+        "q": {
+          "c": 1.0,
+          "coef": [
+            -0.01866424672716334,
+            -0.02069515534324879,
+            -0.023400198436919206,
+            -0.006422638281798186,
+            0.006101467317601455,
+            -0.00785338423125927,
+            -0.03343486581574686,
+            -0.2797447589038561,
+            -0.02161100945894301,
+            -0.005527020542192329,
+            -0.003336068726522953,
+            0.020389323323842475,
+            -0.0009310659973357875,
+            0.012783699077279602,
+            -0.007739128453739225,
+            -0.007772770737256889,
+            0.002661012018084636,
+            -0.007753318803130672,
+            -0.009503281942657853,
+            -0.07201602767104481,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.24959708665155433,
+            0.3828054052869573,
+            0.1664991002998726,
+            -2.043089727430753,
+            1.7027399622443689,
+            0.16649910029987258,
+            0.02882845252691148,
+            -0.025789836663455634,
+            0.03087286741864159,
+            -0.008915333553907081,
+            -0.019976118661870244
+          ],
+          "dropped_features": [
+            "secs_since_sk_buy",
+            "sk_maker_share_1800s",
+            "hazard"
+          ],
+          "features": [
+            "chg_60s",
+            "chg_300s",
+            "spread",
+            "bid_depth_usd",
+            "ask_depth_usd",
+            "depth_imbalance",
+            "secs_since_print",
+            "taker_buy_usd_60s",
+            "taker_sell_usd_60s",
+            "prints_60s",
+            "taker_buy_usd_300s",
+            "taker_sell_usd_300s",
+            "prints_300s",
+            "secs_since_kickoff",
+            "secs_since_goal",
+            "secs_since_red",
+            "secs_since_var",
+            "secs_since_penalty",
+            "goal_diff",
+            "sk_buy_usd_60s",
+            "sk_buy_usd_300s",
+            "sk_buy_usd_1800s",
+            "sk_rival_buy_usd_60s",
+            "sk_rival_buy_usd_300s",
+            "sk_rival_buy_usd_1800s",
+            "sk_wallets_match_1800s",
+            "sk_weighted_buy_usd_300s"
+          ],
+          "n_dropped": 0,
+          "n_train": 999783
+        },
+        "test_month": "2026-08",
+        "train_months": [
+          "2024-08",
+          "2024-09",
+          "2024-10",
+          "2024-11",
+          "2024-12",
+          "2025-01",
+          "2025-02",
+          "2025-03",
+          "2025-04",
+          "2025-05",
+          "2025-08",
+          "2025-09",
+          "2025-10",
+          "2025-11",
+          "2025-12",
+          "2026-01",
+          "2026-02",
+          "2026-03",
+          "2026-04",
+          "2026-05"
+        ],
+        "train_rate": 1.0
+      },
+      {
+        "baseline_decisions": {
+          "copy_all": 0,
+          "momentum": 354,
+          "price_level": 464
+        },
+        "effective_train_rate": 0.037695993722561556,
+        "embargoed_matches": 4,
+        "hazard_cut": null,
+        "max_train_rows": 1000000,
+        "model_variant": "ungated",
+        "momentum_coef": [
+          -0.011330465293954881,
+          -0.01892432031095898,
+          -0.036264693244331646
+        ],
+        "n_test_rows": 2192580,
+        "n_test_rows_with_y": 2192580,
+        "n_train_matches": 1680,
+        "n_train_rows": 999999,
+        "play": null,
+        "play_status": "no_positive_labels",
+        "price_level_coef": [
+          -0.00729490996356175,
+          1.0730358883971596
+        ],
+        "purged_matches": 0,
+        "q": {
+          "c": 1.0,
+          "coef": [
+            -0.016374787396766656,
+            -0.018825412495461213,
+            -0.021249542208630425,
+            -0.005522933425008259,
+            0.0010178669081622649,
+            -0.002484444160108921,
+            -0.03201804377618716,
+            -0.18429567085829998,
+            -0.019811522132916017,
+            -0.001232042887670294,
+            -0.003440214355495676,
+            0.023465214242644666,
+            -0.009169655661188282,
+            0.015687552660395118,
+            -0.09490844442480854,
+            -0.004100602164876222,
+            0.0025877371975849416,
+            -0.004440655596248732,
+            -0.009879268741041015,
+            -0.07326463385160208,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            -1.7113638802605744,
+            0.3375413090731437,
+            0.1608629247631705,
+            -2.1172700227006884,
+            1.785045480044406,
+            0.16086292472900401,
+            -0.9477596682987188,
+            0.02562358687680753,
+            -0.014260256553061618,
+            0.03517591019037576,
+            -0.025745726532910435,
+            -0.012747492124264717
+          ],
+          "dropped_features": [
+            "secs_since_sk_buy",
+            "sk_maker_share_1800s",
+            "hazard"
+          ],
+          "features": [
+            "chg_60s",
+            "chg_300s",
+            "spread",
+            "bid_depth_usd",
+            "ask_depth_usd",
+            "depth_imbalance",
+            "secs_since_print",
+            "taker_buy_usd_60s",
+            "taker_sell_usd_60s",
+            "prints_60s",
+            "taker_buy_usd_300s",
+            "taker_sell_usd_300s",
+            "prints_300s",
+            "secs_since_kickoff",
+            "secs_since_goal",
+            "secs_since_red",
+            "secs_since_var",
+            "secs_since_penalty",
+            "goal_diff",
+            "sk_buy_usd_60s",
+            "sk_buy_usd_300s",
+            "sk_buy_usd_1800s",
+            "sk_rival_buy_usd_60s",
+            "sk_rival_buy_usd_300s",
+            "sk_rival_buy_usd_1800s",
+            "sk_wallets_match_1800s",
+            "sk_weighted_buy_usd_300s"
+          ],
+          "n_dropped": 0,
+          "n_train": 999999
+        },
+        "test_month": "2026-09",
+        "train_months": [
+          "2024-08",
+          "2024-09",
+          "2024-10",
+          "2024-11",
+          "2024-12",
+          "2025-01",
+          "2025-02",
+          "2025-03",
+          "2025-04",
+          "2025-05",
+          "2025-08",
+          "2025-09",
+          "2025-10",
+          "2025-11",
+          "2025-12",
+          "2026-01",
+          "2026-02",
+          "2026-03",
+          "2026-04",
+          "2026-05",
+          "2026-08"
+        ],
+        "train_rate": 1.0
+      }
+    ],
+    "grid_variant": "base60_dense",
+    "hazard_cuts": {
+      "2026-01": null,
+      "2026-02": null,
+      "2026-03": null,
+      "2026-04": null,
+      "2026-05": null,
+      "2026-08": null,
+      "2026-09": null
+    },
+    "logloss": {
+      "market": 0.551716225497375,
+      "n": 15375491,
+      "q": 0.5520446995951062
+    },
+    "matched_stats": [
+      {
+        "n_acted": 990,
+        "n_acted_without_candidate": 1,
+        "n_matched": 989,
+        "test_month": "2026-01"
+      },
+      {
+        "n_acted": 912,
+        "n_acted_without_candidate": 7,
+        "n_matched": 905,
+        "test_month": "2026-02"
+      },
+      {
+        "n_acted": 780,
+        "n_acted_without_candidate": 5,
+        "n_matched": 775,
+        "test_month": "2026-03"
+      },
+      {
+        "n_acted": 846,
+        "n_acted_without_candidate": 3,
+        "n_matched": 843,
+        "test_month": "2026-04"
+      },
+      {
+        "n_acted": 876,
+        "n_acted_without_candidate": 4,
+        "n_matched": 872,
+        "test_month": "2026-05"
+      },
+      {
+        "n_acted": 453,
+        "n_acted_without_candidate": 7,
+        "n_matched": 446,
+        "test_month": "2026-08"
+      },
+      {
+        "n_acted": 728,
+        "n_acted_without_candidate": 12,
+        "n_matched": 716,
+        "test_month": "2026-09"
+      }
+    ],
+    "model_variant": "ungated",
+    "n_variants": 7,
+    "power": {
+      "effect": 0.05,
+      "mde": 0.04585989116856677,
+      "n": 933,
+      "underpowered": false
+    },
+    "primary": true,
+    "primary_fallback": null,
+    "primary_grid": "base60_dense",
+    "reveals": [
+      {
+        "code_dirty": false,
+        "code_sha": "f4f3cd898b02399e20401441c19d49340ecd264a",
+        "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+        "reveal_index": 1,
+        "split": "2026-01",
+        "ts_utc": "2026-12-15T00:19:22.186058Z",
+        "universe": "polymarket_football_moneyline_big4",
+        "variant": "r3_all_registered:7",
+        "warning": null
+      },
+      {
+        "code_dirty": false,
+        "code_sha": "f4f3cd898b02399e20401441c19d49340ecd264a",
+        "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+        "reveal_index": 1,
+        "split": "2026-02",
+        "ts_utc": "2026-12-15T00:19:22.186058Z",
+        "universe": "polymarket_football_moneyline_big4",
+        "variant": "r3_all_registered:7",
+        "warning": null
+      },
+      {
+        "code_dirty": false,
+        "code_sha": "f4f3cd898b02399e20401441c19d49340ecd264a",
+        "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+        "reveal_index": 1,
+        "split": "2026-03",
+        "ts_utc": "2026-12-15T00:19:22.186058Z",
+        "universe": "polymarket_football_moneyline_big4",
+        "variant": "r3_all_registered:7",
+        "warning": null
+      },
+      {
+        "code_dirty": false,
+        "code_sha": "f4f3cd898b02399e20401441c19d49340ecd264a",
+        "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+        "reveal_index": 1,
+        "split": "2026-04",
+        "ts_utc": "2026-12-15T00:19:22.186058Z",
+        "universe": "polymarket_football_moneyline_big4",
+        "variant": "r3_all_registered:7",
+        "warning": null
+      },
+      {
+        "code_dirty": false,
+        "code_sha": "f4f3cd898b02399e20401441c19d49340ecd264a",
+        "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+        "reveal_index": 1,
+        "split": "2026-05",
+        "ts_utc": "2026-12-15T00:19:22.186058Z",
+        "universe": "polymarket_football_moneyline_big4",
+        "variant": "r3_all_registered:7",
+        "warning": null
+      },
+      {
+        "code_dirty": false,
+        "code_sha": "f4f3cd898b02399e20401441c19d49340ecd264a",
+        "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+        "reveal_index": 1,
+        "split": "2026-08",
+        "ts_utc": "2026-12-15T00:19:22.186058Z",
+        "universe": "polymarket_football_moneyline_big4",
+        "variant": "r3_all_registered:7",
+        "warning": null
+      },
+      {
+        "code_dirty": false,
+        "code_sha": "f4f3cd898b02399e20401441c19d49340ecd264a",
+        "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+        "reveal_index": 1,
+        "split": "2026-09",
+        "ts_utc": "2026-12-15T00:19:22.186058Z",
+        "universe": "polymarket_football_moneyline_big4",
+        "variant": "r3_all_registered:7",
+        "warning": null
+      }
+    ],
+    "seed": 20261215,
+    "skipped_grid_variants": {},
+    "train_rate": 1.0,
+    "variant_label": "r3_all_registered:7"
+  },
+  "fee_regime": "fee_regime.historical_sports_rate evaluated at exec_ts per league; fee per share = rate * a * (1 - a) (target.build_edge_rows)",
+  "generated_utc": "2026-12-15T00:53:10Z",
+  "layer_versions": {
+    "base": "sha256:7f4d65e6055fa2f2a7d68e214828704a9ea27cb11dc16515b7c59e0a00f30048",
+    "baselines": "edge.baselines.v1",
+    "contracts": "edge.contracts.v1",
+    "evaluate": "edge.evaluate.v1",
+    "harness": "edge.harness.v1",
+    "pipeline": "edge.pipeline.v1",
+    "play_model": "edge.play_model.v1",
+    "q_model": "edge.q_model.v1",
+    "run_models": "edge.run_models.v1",
+    "spine": "sha256:41165ea952252adfc252934d37564dd96a4cd5817ecb479f6d395384de73e2aa"
+  },
+  "ledger_reveal": null,
+  "power": {
+    "effect": 0.05,
+    "mde": 0.04585989116856677,
+    "underpowered": false
+  },
+  "registration": {
+    "amendments": [
+      {
+        "by": "owner",
+        "change": "effect_size_per_share 0.04 -> 0.05 (5 ticks)",
+        "date": "2026-12-15",
+        "power_check_after": {
+          "effect": 0.05,
+          "mde": 0.04585989116856677,
+          "n": 933,
+          "underpowered": false
+        },
+        "reason": "power check counted 933 test matches (plan estimate ~1,300); MDE 0.0459. Amended after the count and before any test-month outcome was computed or revealed; frozen from here."
+      },
+      {
+        "change": "plan \u00a77 G2 stop rule applied: R3 runs with market and match features only as the registered variant. Skill-flow features are identically zero, the play model has no positive labels (hazard null; hazard-gated variant not_available), copy_all baseline has no decisions (not_available).",
+        "date": "2026-12-15",
+        "when": "after the R2 reveal, before any R3 reveal"
+      }
+    ],
+    "baselines": {
+      "copy_all": "first skilled taker buy per token (R2 skill set)",
+      "momentum": "offset logistic on chg_60s, chg_300s",
+      "price_level": "logistic of y on logit(m)"
+    },
+    "contracts_version": "edge.contracts.v1",
+    "data_versions": {
+      "fixture_map": {
+        "path": "/root/FundedBetBacktesting/data/events/fixture_map.parquet",
+        "sha256": "f3abaac5be31b2a3e3e97835e62f248366ac2a7b0699925f418cf00ef98f5b43"
+      },
+      "markets": {
+        "path": "/root/FundedBetBacktesting/data/polymarket/sii/markets.parquet"
+      },
+      "match_events": {
+        "path": "/root/FundedBetBacktesting/data/events/match_events.parquet",
+        "sha256": "0ef55b9fa12d432a36098af7812e6879f4d320a126911f98a79f80953fba0ef8"
+      },
+      "match_lifecycle": {
+        "path": "/root/HermitTradingFrontend/var/lifecycle/match_lifecycle.parquet",
+        "sha256": "4ba0e86cd1a37af7f74b400fcca6cc158241fa7eccbff7c8fedd9f0b137e5f74"
+      },
+      "trader_tape_events": {
+        "path": "/root/HermitTradingFrontend/var/factors/trader_tape_events.parquet",
+        "sha256": "9840adda6d0788dbeb78b6fb09f906936418450466e3e0825e300262eebff6c1"
+      }
+    },
+    "decisions_2026_12_15": {
+      "book_token_map": "YES=token1 from sii markets (95.3% within 0.02 of tape price_yes on 2026-02)",
+      "copied_trade_token": "panel token_id parity (100% on 5k sample)",
+      "espn_observation_lag_s": 0,
+      "espn_publication_latency_s": 30,
+      "espn_var_netting": "off (ESPN goal rows already exclude disallowed goals: 763/775 finals vs 719 with netting)"
+    },
+    "g2_outcome": "no_skilled_set (R2: no wallet survives BH-FDR 10% in any test month; minimum q 0.27-0.34 in test months; p<=0.01 count below the null expectation)",
+    "grid": {
+      "base_step_s": 60,
+      "dense": {
+        "coarse_span_s": 240,
+        "coarse_step_s": 5,
+        "fine_span_s": 60,
+        "fine_step_s": 1
+      },
+      "end": "observed end of regular time (exclusive)",
+      "prematch_start_s": 21600,
+      "triggers": {
+        "espn_kinds": [
+          "goal",
+          "red_card",
+          "var",
+          "penalty"
+        ],
+        "espn_observation_lag_s": 0,
+        "kickoff": true,
+        "price_move_abs": 0.03,
+        "price_move_window_s": 60,
+        "skilled_fill": true
+      },
+      "variants": [
+        "base60",
+        "base60_dense"
+      ],
+      "weight": "step_s / 60"
+    },
+    "layer_versions": {
+      "base": "sha256:7f4d65e6055fa2f2a7d68e214828704a9ea27cb11dc16515b7c59e0a00f30048"
+    },
+    "models": {
+      "edge": {
+        "decision_price": "a_obs = strict best ask at t else Conservative on last print; fee at a_obs",
+        "execution": "realised at t+delay (book walk $10, else Conservative)",
+        "form": "sigmoid(logit(m) + f(x)), m = strict mid else last print",
+        "theta": 0.0
+      },
+      "features": "contracts.MODEL_FEATURES (+hazard for the edge model)",
+      "play": {
+        "model": "L2 logistic C=1, train medians, missing indicators, standardised",
+        "window_s": 60
+      },
+      "train_rate": 1.0
+    },
+    "plan": "docs/COPY_TRADE_EDGE_PROGRAMME_PLAN.md",
+    "power": {
+      "alpha": 0.05,
+      "effect_size_per_share": 0.05,
+      "power": 0.8,
+      "sd_bound": 0.5,
+      "unit": "match"
+    },
+    "programme": "copy_trade_edge",
+    "r1_registration": "docs/edge/R1_registration.json",
+    "r2_registration": "docs/edge/R2_registration.json",
+    "registered_utc": "2026-12-15T00:00:00Z",
+    "registration": "R3",
+    "scope": "play and edge models, theta, delay and horizons (plan \u00a73.2-3.3) with one reveal per test month",
+    "split": {
+      "embargo_s": 86400,
+      "excluded_months": [
+        "2026-10"
+      ],
+      "purge": "training matches whose span overlaps the test month",
+      "test_months": [
+        "2026-01",
+        "2026-02",
+        "2026-03",
+        "2026-04",
+        "2026-05",
+        "2026-08",
+        "2026-09"
+      ],
+      "train_months_end": "2025-12",
+      "walk_forward": "expanding by month; test month added to training after scoring"
+    },
+    "stop_rules": {
+      "G3_T0_fails": "no wave 4; attribution and feedback still published",
+      "T0_pass_T1_or_T2_fail": "reported as edge explained by chance or baselines"
+    },
+    "target": {
+      "book_max_levels": 10,
+      "book_staleness_s": 60,
+      "delay_s": 5,
+      "delay_sensitivity_s": [
+        1,
+        15,
+        30
+      ],
+      "edge_settle": "Y - a_t - fee(a_t)",
+      "fallback": "Conservative (10 bps, min 0.001) on last print; never Frictionless",
+      "fee": "fee_regime.historical_sports_rate * a * (1 - a)",
+      "horizons": {
+        "edge_h_s": 900,
+        "pre_match_kickoff": true
+      },
+      "stake_usd": 10.0
+    },
+    "tests": {
+      "T0": "mean edge_settle of acted > 0 and match-cluster bootstrap 95% lower bound > 0",
+      "T1": "same on acted minus matched random (same token, realised phase, 0.05 price band)",
+      "T2a": [
+        "price_level",
+        "momentum",
+        "copy_all"
+      ],
+      "T2b": "out-of-sample log-loss of q < log-loss of market price",
+      "bootstrap_n": 2000,
+      "seed": 20261215
+    },
+    "universe": "polymarket_football_moneyline_big4",
+    "variants": {
+      "count": 7,
+      "delay_sensitivity_on": "base60_dense direct",
+      "delay_sensitivity_s": [
+        1,
+        15,
+        30
+      ],
+      "grid": [
+        "base60",
+        "base60_dense"
+      ],
+      "model": [
+        "direct",
+        "hazard_gated_q90 (cut = weighted 90th percentile of train hazard)"
+      ]
+    }
+  },
+  "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+  "verdict_counts": {
+    "fail": 3,
+    "no_skilled_set": 1,
+    "not_available": 0,
+    "pass": 2,
+    "underpowered": 0
+  },
+  "verdicts": [
+    {
+      "ci": {
+        "hi": -0.002174731453098255,
+        "lo": -0.00510672912149725,
+        "mean": -0.003568611924052091,
+        "n_clusters": 933,
+        "n_rows": 5585
+      },
+      "details": {
+        "dropped_null_rows": 0,
+        "input_rows": 5585,
+        "power": {
+          "effect": 0.05,
+          "mde": 0.04585989116856677,
+          "n": 933,
+          "underpowered": false
+        },
+        "rule": "mean > 0 and bootstrap lower bound > 0",
+        "underpowered_report_only": false,
+        "would_be_verdict": "fail"
+      },
+      "mde": 0.04585989116856677,
+      "n_decisions": 5585,
+      "n_matches": 933,
+      "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+      "test": "T0",
+      "verdict": "fail"
+    },
+    {
+      "ci": {
+        "hi": 0.0030039545698197483,
+        "lo": 0.002040550226675386,
+        "mean": 0.002538267969115663,
+        "n_clusters": 933,
+        "n_rows": 5546
+      },
+      "details": {
+        "dropped_null_rows": 0,
+        "input_rows": 5546,
+        "power": {
+          "effect": 0.05,
+          "mde": 0.04585989116856677,
+          "n": 933,
+          "underpowered": false
+        },
+        "rule": "mean(model - matched random) > 0 and bootstrap lower bound > 0",
+        "underpowered_report_only": false,
+        "would_be_verdict": "pass"
+      },
+      "mde": 0.04585989116856677,
+      "n_decisions": 5546,
+      "n_matches": 933,
+      "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+      "test": "T1",
+      "verdict": "pass"
+    },
+    {
+      "ci": null,
+      "details": {
+        "baseline_dropped_rows": 0,
+        "baseline_input_rows": 0,
+        "model_dropped_null_rows": 0,
+        "power": {
+          "effect": 0.05,
+          "mde": 0.04585989116856677,
+          "n": 933,
+          "underpowered": false
+        },
+        "reason": "baseline has no decisions (skilled set empty on the test months)",
+        "underpowered_report_only": false,
+        "would_be_verdict": "no_skilled_set"
+      },
+      "mde": 0.04585989116856677,
+      "n_decisions": 0,
+      "n_matches": 0,
+      "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+      "test": "T2a:copy_all",
+      "verdict": "no_skilled_set"
+    },
+    {
+      "ci": {
+        "hi": 0.06505580646399219,
+        "lo": 0.04453716540517651,
+        "mean": 0.05499521880913694,
+        "n_clusters": 887,
+        "n_rows": 887
+      },
+      "details": {
+        "baseline_dropped_rows": 0,
+        "baseline_input_rows": 3656,
+        "baseline_only_matches": 0,
+        "model_dropped_null_rows": 0,
+        "model_only_matches": 46,
+        "paired_baseline_rows": 3656,
+        "paired_matches": 887,
+        "paired_model_rows": 5311,
+        "pairing": "per-match weighted mean edge_settle; model minus baseline; matches present in both only",
+        "power": {
+          "effect": 0.05,
+          "mde": 0.04585989116856677,
+          "n": 933,
+          "underpowered": false
+        },
+        "rule": "mean > 0 and bootstrap lower bound > 0",
+        "underpowered_report_only": false,
+        "would_be_verdict": "pass"
+      },
+      "mde": 0.04585989116856677,
+      "n_decisions": 5311,
+      "n_matches": 887,
+      "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+      "test": "T2a:momentum",
+      "verdict": "pass"
+    },
+    {
+      "ci": {
+        "hi": -0.011430268211660254,
+        "lo": -0.03210647127633428,
+        "mean": -0.021959730151169306,
+        "n_clusters": 933,
+        "n_rows": 933
+      },
+      "details": {
+        "baseline_dropped_rows": 0,
+        "baseline_input_rows": 3903,
+        "baseline_only_matches": 0,
+        "model_dropped_null_rows": 0,
+        "model_only_matches": 0,
+        "paired_baseline_rows": 3903,
+        "paired_matches": 933,
+        "paired_model_rows": 5585,
+        "pairing": "per-match weighted mean edge_settle; model minus baseline; matches present in both only",
+        "power": {
+          "effect": 0.05,
+          "mde": 0.04585989116856677,
+          "n": 933,
+          "underpowered": false
+        },
+        "rule": "mean > 0 and bootstrap lower bound > 0",
+        "underpowered_report_only": false,
+        "would_be_verdict": "fail"
+      },
+      "mde": 0.04585989116856677,
+      "n_decisions": 5585,
+      "n_matches": 933,
+      "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+      "test": "T2a:price_level",
+      "verdict": "fail"
+    },
+    {
+      "ci": {
+        "hi": 0.0007199984020978256,
+        "lo": -6.024177206511072e-05,
+        "mean": 0.000333428662963938,
+        "n_clusters": 933,
+        "n_rows": 933
+      },
+      "details": {
+        "ci_computed": true,
+        "ll_market": 0.551716225497375,
+        "ll_q": 0.5520446995951062,
+        "n_provided": true,
+        "per_match_dropped_rows": 0,
+        "power": {
+          "effect": 0.05,
+          "mde": 0.04585989116856677,
+          "n": 933,
+          "underpowered": false
+        },
+        "rule": "q < market and match-cluster CI upper bound < 0",
+        "underpowered_report_only": false,
+        "would_be_verdict": "fail"
+      },
+      "mde": 0.04585989116856677,
+      "n_decisions": 15375491,
+      "n_matches": 933,
+      "registration_hash": "sha256:e3136ee0723c877c23abc4fd5b16a9f9bffe3a675e24a16b67f561a22e136333",
+      "test": "T2b",
+      "verdict": "fail"
+    }
+  ]
+}

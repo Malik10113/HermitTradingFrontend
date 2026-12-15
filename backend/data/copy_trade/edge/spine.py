@@ -19,7 +19,6 @@ Conventions
 
 from __future__ import annotations
 
-import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +28,7 @@ import polars as pl
 
 from backend import config
 from backend.data.copy_trade.edge import contracts as C
+from backend.data.copy_trade.edge.io import atomic_write_parquet
 from backend.data.copy_trade.research.io import atomic_write_json_indent, sha256_file
 
 BUILDER_VERSION = "edge.spine.v1"
@@ -97,10 +97,7 @@ def _check_enums(frame: pl.DataFrame) -> None:
 def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
     """Fixed-settings Parquet written to a sibling temp file, then replaced."""
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    frame.write_parquet(temporary, compression="zstd", statistics=False)
-    os.replace(temporary, path)
+    atomic_write_parquet(frame, path)
 
 
 # ---------------------------------------------------------------------------

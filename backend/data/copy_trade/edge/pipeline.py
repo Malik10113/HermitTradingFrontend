@@ -39,7 +39,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 import subprocess
 from datetime import datetime, timezone
@@ -57,6 +56,7 @@ from backend.data.copy_trade.edge import harness as H
 from backend.data.copy_trade.edge import match_events as ME
 from backend.data.copy_trade.edge import spine as S
 from backend.data.copy_trade.edge import target as T
+from backend.data.copy_trade.edge.io import atomic_write_parquet
 from backend.data.copy_trade.research.io import atomic_write_json_indent, sha256_file
 
 BUILDER_VERSION = "edge.pipeline.v1"
@@ -131,10 +131,7 @@ def _require_file(path: Path, dataset: str) -> Path:
 
 
 def _write_parquet_atomic(frame: pl.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    frame.write_parquet(tmp, compression="zstd", statistics=False)
-    os.replace(tmp, path)
+    atomic_write_parquet(frame, path)
 
 
 def _read_manifest(base_dir: Path) -> dict[str, Any]:

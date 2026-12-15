@@ -38,7 +38,7 @@ def test_binned_posterior_matches_exact_on_20000_wallets(pi):
     x, se2 = _wallet_x_se2(lots)
     assert x.size == 20_000
     exact = S._pi_posterior(x, se2, S._MU_GRID, S._TAU_POST_GRID, 1.0, 1.0, bins=None)
-    binned = S._pi_posterior(x, se2, S._MU_GRID, S._TAU_POST_GRID, 1.0, 1.0)
+    binned = S._pi_posterior(x, se2, S._MU_GRID, S._TAU_POST_GRID, 1.0, 1.0, bins=S._PI_BINS)
     assert abs(binned[0] - exact[0]) <= 1e-3
     assert abs(binned[1] - exact[1]) <= 2 * GRID_STEP + 1e-12
     assert abs(binned[2] - exact[2]) <= 2 * GRID_STEP + 1e-12
@@ -100,7 +100,7 @@ def test_binned_posterior_100k_wallets_runs_quickly():
     x = rng.normal(0.0, 0.05, n)
     se2 = np.full(n, 0.03 * 0.03)
     t0 = time.perf_counter()
-    mean, lo, hi = S._pi_posterior(x, se2, S._MU_GRID, S._TAU_POST_GRID, 1.0, 1.0)
+    mean, lo, hi = S._pi_posterior(x, se2, S._MU_GRID, S._TAU_POST_GRID, 1.0, 1.0, bins=S._PI_BINS)
     elapsed = time.perf_counter() - t0
     assert elapsed < 30.0, f"binned posterior on 100k wallets took {elapsed:.1f}s"
     # The HPD set is a hull of grid points, so the posterior mean is not bounded by hi when mass sits at 0.

@@ -62,7 +62,7 @@ _EM_INITS = (0.05, 0.3, 0.6)          # initial pi values; mu0 = 0.05, tau0 = 0
 _EM_MAX_ITER = 1000
 _EM_TOL = 1e-7
 _CHUNK = 4096                          # wallets per block in the grid posterior (memory bound)
-_PI_BINS = 4096                        # d-bins in the binned pi likelihood; N <= _PI_BINS uses the exact sum
+_PI_BINS = 4096                        # opt-in d-bins (bins=_PI_BINS); off by default: on real 2026 data equal-width bins moved pi by up to 0.010 and flipped near_zero in 5/19 months
 _BIN_CHUNK = 512                       # bins per block in the binned likelihood (memory bound)
 _SIDES = ("BUY", "SELL")
 _LOG_2PI = math.log(2.0 * math.pi)
@@ -200,7 +200,7 @@ def _pi_posterior(
     a: float,
     b: float,
     *,
-    bins: int | None = _PI_BINS,
+    bins: int | None = None,  # exact by default: equal-width bins failed a real-data check (2026-12-15)
 ) -> tuple[float, float, float]:
     """Posterior (mean, lo, hi) of pi on the grid, with mu and tau integrated out.
 

@@ -198,3 +198,15 @@ def test_empty_selection_returns_empty_frame_with_schema():
     out = A.ledger_rows(ev, pic, rsp)
     C.check_schema(out, C.ATTRIB_LEDGER_SCHEMA)
     assert out.height == 0
+
+
+def test_kickoff_row_with_coinciding_delay_is_ignored():
+    """A kickoff picture row whose delay_s equals a response delay must not break the m:1 join."""
+
+    events, pictures, responses = _three_events()
+    base = _frames(events, pictures, responses)
+    expected = A.ledger_rows(*base)
+    clash = dict(pictures[0])
+    clash["delay_label"] = C.PICTURE_KICKOFF_LABEL  # same event_id and delay_s as a numeric row
+    out = A.ledger_rows(*_frames(events, pictures + [clash], responses))
+    assert out.equals(expected)

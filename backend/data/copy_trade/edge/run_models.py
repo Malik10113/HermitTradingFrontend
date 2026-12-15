@@ -42,7 +42,6 @@ import dataclasses
 import hashlib
 import json
 import math
-import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,6 +61,7 @@ from backend.data.copy_trade.edge import pipeline as P
 from backend.data.copy_trade.edge import play_model as PM
 from backend.data.copy_trade.edge import q_model as Q
 from backend.data.copy_trade.edge import spine as S
+from backend.data.copy_trade.edge.io import atomic_write_parquet
 from backend.data.copy_trade.research.io import atomic_write_json_indent
 
 BUILDER_VERSION = "edge.run_models.v1"
@@ -198,10 +198,7 @@ def _concat(frames: Sequence[pl.DataFrame], schema: C.Schema) -> pl.DataFrame:
 
 
 def _write_parquet(frame: pl.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    frame.write_parquet(tmp, compression="zstd", statistics=False)
-    os.replace(tmp, path)
+    atomic_write_parquet(frame, path)
 
 
 def weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> float | None:

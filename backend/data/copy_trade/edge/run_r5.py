@@ -41,6 +41,7 @@ from backend.data.copy_trade.edge import distortion as D
 from backend.data.copy_trade.edge import events as EV
 from backend.data.copy_trade.edge import market_picture as MP
 from backend.data.copy_trade.edge import run_skill as R
+from backend.data.copy_trade.edge.io import atomic_write_parquet
 from backend.data.copy_trade.research.io import atomic_write_json_indent, sha256_file
 
 BUILDER_VERSION = "edge.run_r5.v1"
@@ -77,10 +78,7 @@ def _validate_months(months: Sequence[str]) -> list[str]:
 
 
 def _write_parquet(frame: pl.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    frame.write_parquet(tmp, compression="zstd", statistics=False)
-    tmp.replace(path)
+    atomic_write_parquet(frame, path)
 
 
 def _jsonable(obj: Any) -> Any:

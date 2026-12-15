@@ -33,7 +33,6 @@ Conventions
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +49,7 @@ from backend.data.copy_trade.edge import plays as PL
 from backend.data.copy_trade.edge import skill_flow as SF
 from backend.data.copy_trade.edge import state as ST
 from backend.data.copy_trade.edge import target as T
+from backend.data.copy_trade.edge.io import atomic_write_parquet
 from backend.data.copy_trade.fee_regime import historical_sports_rate
 from backend.data.copy_trade.model import profiled_price
 from backend.data.copy_trade.research.io import atomic_write_json_indent, sha256_file
@@ -121,10 +121,7 @@ def _unique(name: str, frame: pl.DataFrame, keys: Sequence[str]) -> None:
 
 
 def _write_atomic(frame: pl.DataFrame, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    frame.write_parquet(tmp, compression="zstd", statistics=False)
-    os.replace(tmp, path)
+    atomic_write_parquet(frame, path)
 
 
 def features_version(base_dir: Path, variant: str, skill_dir: Path) -> str:

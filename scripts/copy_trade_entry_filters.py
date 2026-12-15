@@ -24,7 +24,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -38,6 +37,7 @@ from backend import config
 from backend.data.copy_trade import entry_filter_contracts as contracts
 from backend.data.copy_trade.entry_filter_contracts import registration_hash
 from backend.data.copy_trade.entry_filters import run_matrix
+from backend.data.copy_trade.research.io import atomic_write_text as _atomic_write_text
 from backend.data.versions import factor_data_version
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -673,14 +673,6 @@ def render_note(artifact: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # IO
 # ---------------------------------------------------------------------------
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
-    temporary.write_text(text, encoding="utf-8")
-    os.replace(temporary, path)
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:

@@ -545,9 +545,6 @@ _atomic_write_text = research_io.atomic_write_text
 _atomic_write_json = research_io.atomic_write_json_indent
 
 
-def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
-    research_io.atomic_write_parquet(frame, path)
-
 
 # ---------------------------------------------------------------------------
 # Artifact and note
@@ -845,7 +842,7 @@ def run(args: argparse.Namespace) -> int:
         signals_path = args.signals
         # Always rewrite: a stale frame on disk must never be the one hashed
         # while a different frame is audited.
-        _atomic_write_parquet(signals_path, signals)
+        research_io.atomic_write_parquet(signals, signals_path)
         signals_sha256 = _frame_sha256(signals)
         on_disk = _sha256(signals_path)
         if on_disk != signals_sha256:
@@ -894,7 +891,7 @@ def run(args: argparse.Namespace) -> int:
         summary=summary,
     )
 
-    _atomic_write_parquet(args.skips, with_markouts)
+    research_io.atomic_write_parquet(with_markouts, args.skips)
     _atomic_write_json(args.output, artifact)
     write_note(args.note, artifact)
 

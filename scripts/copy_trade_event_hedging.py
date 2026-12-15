@@ -848,9 +848,6 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     )
 
 
-def _atomic_write_parquet(path: Path, frame: pl.DataFrame) -> None:
-    research_io.atomic_write_parquet(frame, path)
-
 
 def _display_path(path: Path) -> str:
     candidate = Path(path)
@@ -1285,7 +1282,7 @@ def run(
 
     trades = frame.select(list(TRADE_COLUMNS))
     _atomic_write_json(args.out, artifact)
-    _atomic_write_parquet(args.trades, trades)
+    research_io.atomic_write_parquet(trades, args.trades)
     _atomic_write_text(args.note, render_note(_clean(artifact)))
     print(
         "copy_trade_event_hedging: "

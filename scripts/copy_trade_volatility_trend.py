@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend import config
 from backend.data.copy_trade import adaptive, model, sltp, volatility, wallet_behavior
+from backend.data.copy_trade.research import io as research_io
 from backend.data.copy_trade.research.fmt import pct_feasibility as _pct
 from backend.data.copy_trade.sltp_contracts import (
     PROFILES,
@@ -1325,12 +1326,8 @@ def render_note(artifact: Mapping[str, Any], *, artifact_bytes: int | None = Non
 # ---------------------------------------------------------------------------
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    FIXED._atomic_write_text(path, text)
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    FIXED._atomic_write_json(path, dict(payload))
+_atomic_write_text = research_io.atomic_write_text
+_atomic_write_json = research_io.atomic_write_json_indent
 
 
 def build_parser() -> argparse.ArgumentParser:

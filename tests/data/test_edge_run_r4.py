@@ -283,6 +283,44 @@ def test_tape_path_end_to_end_on_synthetic_tape(tmp_path: Path, monkeypatch) -> 
     assert sorted(r["split"] for r in manifest["reveals"].values()) == ["2026-01", "2026-02", "2026-03", "2026-04"]
 
 
+def test_streaming_tokens_match_spine_build_tokens(tmp_path: Path, monkeypatch) -> None:
+    """The one-pass token build in run_r4 must equal spine.build_tokens on the same tape."""
+    from backend.data.copy_trade.edge import spine as S
+
+    tape = tmp_path / "tape" / "trader_tape_events.parquet"
+    tape.parent.mkdir(parents=True, exist_ok=True)
+    months = ["2026-01", "2026-02"]
+    _synthetic_tape(tape, months)
+    ours = R4._build_tokens(tape, months)
+    reference = S.build_tokens(S.load_spine(tape, months=months), tape)
+    C.check_schema(ours, C.TOKENS_SCHEMA)
+    assert ours.equals(reference)
+
+
+def test_wash_flags_match_skill_bayes_wash_mask() -> None:
+    """The linear wash flags in run_r4 must equal skill_bayes.wash_mask (the reference) on small fills."""
+    import numpy as np
+    from backend.data.copy_trade.edge import skill_bayes as SB
+
+    rng = np.random.default_rng(9)
+    n = 400
+    fills = pl.DataFrame(
+        {
+            "wallet": [f"0xw{i}" for i in rng.integers(0, 4, n)],
+            "token_key": [f"t{i}" for i in rng.integers(0, 3, n)],
+            "side": [("BUY" if s else "SELL") for s in rng.integers(0, 2, n)],
+            "price": [float(p) for p in rng.choice([0.3, 0.5, 0.7], n)],
+            "ts_s": rng.integers(0, 600, n).astype("int64"),
+            "tx_fingerprint": rng.integers(0, 150, n).astype("uint64"),
+            "log_index": rng.integers(0, 2, n).astype("int32"),
+        }
+    )
+    ours = R4._wash_flags(fills, window_s=60).to_list()
+    reference = SB.wash_mask(fills, window_s=60).to_list()
+    assert ours == reference
+    assert any(reference) and not all(reference)
+
+
 def test_cli_help_smoke() -> None:
     proc = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "edge_r4.py"), "--help"],

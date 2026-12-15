@@ -92,8 +92,15 @@ def production_bindings(base_dir: Path | str) -> BindingsFn:
         prints, cov = P._window(base, manifest, month)
         return MonthBindings(
             prints=prints,
-            quotes_fn=lambda q: BK.quotes_asof(q, token_map=token_map, books_dir=books_dir),
-            fills_fn=lambda q: BK.fills_asof(q, token_map=token_map, stake_usd=C.STAKE_USD, books_dir=books_dir),
+            # Quiet-book rule: snapshots up to BOOK_QUIET_MAX_S reach the state classifier; the 60 s
+            # default would null every quiet snapshot before it is priced.
+            quotes_fn=lambda q: BK.quotes_asof(
+                q, token_map=token_map, books_dir=books_dir, max_age_s=C.BOOK_QUIET_MAX_S
+            ),
+            fills_fn=lambda q: BK.fills_asof(
+                q, token_map=token_map, stake_usd=C.STAKE_USD, books_dir=books_dir,
+                max_age_s=C.BOOK_QUIET_MAX_S,
+            ),
             prints_fn=lambda q: P._last_prints(prints, cov, q),
         )
 

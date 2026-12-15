@@ -122,10 +122,15 @@ def _quotes(keys: pl.DataFrame) -> pl.DataFrame:
 
 def _prints() -> pl.DataFrame:
     # One taker SELL at 0.49 on the first event's token, 100 s after its entry: a maker fill.
+    # One taker BUY on the stale-quote token at 4400 s into its month (quiet-book rule): the exit
+    # book snapshot (exit - 500 s, see _quotes) is then older than the last print, so it is stale.
     start = _start_s(MONTHS[1])
+    start_3 = _start_s(MONTHS[2])
     return pl.DataFrame({
-        "token_key": [f"{MONTHS[1]}-tok0"], "ts_s": [start + 3700], "role": ["taker"],
-        "side": ["SELL"], "price": [0.49],
+        "token_key": [f"{MONTHS[1]}-tok0", f"{MONTHS[2]}-tok1"],
+        "ts_s": [start + 3700, start_3 + 4400],
+        "role": ["taker", "taker"],
+        "side": ["SELL", "BUY"], "price": [0.49, 0.5],
     }, schema={"token_key": pl.Utf8, "ts_s": pl.Int64, "role": pl.Utf8, "side": pl.Utf8, "price": pl.Float64})
 
 

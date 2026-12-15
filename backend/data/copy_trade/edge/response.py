@@ -1,12 +1,14 @@
 """Phase D response policy after a skilled buy (roadmap §5).
 
-Contract (DESIGN_V2 §2): one decision per event, one position per token.  Costs use fresh
-book asks only (C.FRESH_BOOK_S); a fallback-priced row is flagged by ``exec_source`` and is
-never priced from a stale book.  Missing data is null, never 0.
+Contract (DESIGN_V2 §2): one decision per event, one position per token.  Costs use fresh or
+quiet book asks (``book.book_state_expr``; C.FRESH_BOOK_S, quiet-book rule); a fallback-priced row
+is flagged by ``exec_source`` and is never priced from a stale book.  Missing data is null, never 0.
 
 Lookups are injected as as-of functions (queries[token_key, ts_s] -> frame) so the module
 never reads the sibling repository itself.  Production callers bind ``book.fills_asof`` and
-``book.quotes_asof`` with their ``token_map``, and ``spine.last_print_asof`` with the spine.
+``book.quotes_asof`` with their ``token_map`` and ``max_age_s=C.BOOK_QUIET_MAX_S`` (otherwise the
+default 60 s cap nulls every quiet snapshot before it is classified), and ``spine.last_print_asof``
+with the spine.  The production binding is ``run_r6.production_bindings``.
 """
 
 from __future__ import annotations
@@ -76,7 +78,7 @@ def cost_at(
     quotes_fn: AsOf,
     prints_fn: AsOf,
 ) -> pl.DataFrame:
-    """Fresh-book ask walk minus reference price plus fee per row, with exec_source (EXEC_SOURCES).
+    """Fresh-or-quiet-book ask walk minus reference price plus fee per row, with exec_source (EXEC_SOURCES_V2).
 
     ``rows`` carries _COST_INPUT (plus any pass-through columns, e.g. match_key, is_placebo).
     Each unique (token_key, t_s) is queried once through the injected as-of functions.  The book

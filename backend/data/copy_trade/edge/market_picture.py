@@ -364,10 +364,12 @@ def build_picture_month(
         token_map = B.map_tokens(tokens)
 
         def quotes_fn(qq: pl.DataFrame) -> pl.DataFrame:
-            return B.quotes_asof(qq, token_map=token_map)
+            # Quiet-book rule: keep snapshots up to BOOK_QUIET_MAX_S; book_state_expr classifies them.
+            return B.quotes_asof(qq, token_map=token_map, max_age_s=C.BOOK_QUIET_MAX_S)
 
     if micro_fn is None:
-        micro_fn = B.book_micro_asof
+        def micro_fn(qq: pl.DataFrame) -> pl.DataFrame:
+            return B.book_micro_asof(qq, max_age_s=C.BOOK_QUIET_MAX_S)
     if match_events is None:
         match_events = ME.load_match_events(lag_s=lag_s)
     if covered is None:

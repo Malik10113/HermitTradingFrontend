@@ -443,15 +443,18 @@ def match_leg_prices_asof(
 ) -> pl.DataFrame:
     """For queries (match_key, ts_s): YES price of each leg (home, draw, away) at ts_s.
 
-    Per leg the price is the fresh book mid (``book_age_s <= C.FRESH_BOOK_S``), else the last print
-    strictly before ts_s on that leg's YES token (``last_print_asof``), else null with source ``none``.
-    ``source_<leg>`` is one of ``book_mid`` | ``last_print`` | ``none``.  ``max_age_s`` is the largest
-    age in seconds over the three legs (book age or print age), null if any leg price is null.
-    Output rows follow query order; no value is interpolated or defaulted to 0.
+    Per leg the price is the book mid when the book is ``fresh`` (``book_age_s <= C.FRESH_BOOK_S``)
+    or ``quiet`` (older, but no taker print on the token after the snapshot, age
+    ``<= C.BOOK_QUIET_MAX_S``; ``book.book_state_expr``), else the last print strictly before ts_s on
+    that leg's YES token (``last_print_asof``), else null with source ``none``.
+    ``source_<leg>`` is one of ``book_mid`` (fresh) | ``book_mid_quiet`` (quiet) | ``last_print`` | ``none``.
+    ``max_age_s`` is the largest age in seconds over the three legs (book age or print age), null if
+    any leg price is null.  Output rows follow query order; no value is interpolated or defaulted to 0.
 
     Keyword-only seams (defaults read the real data lazily):
     ``tokens``: TOKENS_SCHEMA frame; ``prints``: SPINE_SCHEMA frame for last prints;
-    ``quotes_fn(queries[token_key, ts_s]) -> BOOK_QUOTE_SCHEMA`` with one row per query, same order.
+    ``quotes_fn(queries[token_key, ts_s]) -> BOOK_QUOTE_SCHEMA`` with one row per query, same order
+    (the default binds ``book.quotes_asof`` with ``max_age_s=C.BOOK_QUIET_MAX_S``).
     More than one YES token for one (match_key, leg) raises ValueError (no guessing).
     """
 
@@ -500,7 +503,7 @@ def match_leg_prices_asof(
         token_map = _book.map_tokens(tokens)
 
         def quotes_fn(qq: pl.DataFrame) -> pl.DataFrame:
-            return _book.quotes_asof(qq, token_map=token_map)
+            return _book.quotes_asof(qq, token_map=token_map, max_age_s=C.BOOK_QUIET_MAX_S)
 
     out = q
     for leg in legs_order:
@@ -525,17 +528,27 @@ def match_leg_prices_asof(
                 {
                     "_qi": sub["_qi"],
                     "ts_s": sub["ts_s"],
-                    "book_mid": bq["mid"],
-                    "book_age_s": bq["book_age_s"],
+                    "book_mid": bq["mid"].cast(pl.Float64),
+                    "book_age_s": bq["book_age_s"].cast(pl.Float64),
                     "last_price": lp["last_price"],
                     "last_print_ts_s": lp["last_print_ts_s"],
                 }
             )
-            fresh = (pl.col("book_mid").is_not_null() & (pl.col("book_age_s") <= C.FRESH_BOOK_S)).fill_null(False)
+            # Quiet-book rule: book state at ts_s from the snapshot time and the last taker print
+            # strictly before ts_s (same classification as book.book_state_expr everywhere else).
+            part = part.with_columns(
+                (pl.col("ts_s").cast(pl.Float64) - pl.col("book_age_s")).alias("_book_ts_s"),
+            ).with_columns(
+                _book.book_state_expr("ts_s", "_book_ts_s", "last_print_ts_s").alias("_state"),
+            )
+            has_mid = pl.col("book_mid").is_not_null()
+            fresh = (has_mid & (pl.col("_state") == "fresh")).fill_null(False)
+            quiet = (has_mid & (pl.col("_state") == "quiet")).fill_null(False)
+            usable = fresh | quiet
             has_print = pl.col("last_price").is_not_null()
             part = part.select(
                 "_qi",
-                pl.when(fresh)
+                pl.when(usable)
                 .then(pl.col("book_mid"))
                 .when(has_print)
                 .then(pl.col("last_price"))
@@ -544,11 +557,13 @@ def match_leg_prices_asof(
                 .alias(f"p_{leg}"),
                 pl.when(fresh)
                 .then(pl.lit("book_mid"))
+                .when(quiet)
+                .then(pl.lit("book_mid_quiet"))
                 .when(has_print)
                 .then(pl.lit("last_print"))
                 .otherwise(pl.lit("none"))
                 .alias(f"source_{leg}"),
-                pl.when(fresh)
+                pl.when(usable)
                 .then(pl.col("book_age_s"))
                 .when(has_print)
                 .then((pl.col("ts_s") - pl.col("last_print_ts_s")).cast(pl.Float64))

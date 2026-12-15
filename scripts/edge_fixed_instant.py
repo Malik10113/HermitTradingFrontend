@@ -3,9 +3,10 @@
 
 Builds FIXED_INSTANT_SCHEMA rows month by month, then writes ``rows.parquet`` and
 ``summary.json`` under ``--out``.  The summary reports, per instant and per exec source,
-n, mean ``edge_settle`` and a match-cluster bootstrap 95% CI, plus the T0 verdict on the
-fresh-book rows (``exec_source == 'book'``) only.  Fallback-priced rows are reported
-separately and are never pooled into the fresh-book verdict.
+n, mean ``edge_settle`` and a match-cluster bootstrap 95% CI.  The T0 verdict ``t0`` is on
+the executable rows (``book`` and ``book_quiet``); ``t0_fresh_only`` is the sensitivity on
+``book`` rows only.  Fallback-priced rows are reported in ``by_exec_source`` and are never
+pooled into either verdict.
 
 Reads the sibling-derived spine and lifecycle read-only; missing inputs exit with status 2
 and a message naming the dataset.
@@ -30,6 +31,8 @@ from backend.data.copy_trade.edge import fixed_instant, harness  # noqa: E402
 from backend.data.copy_trade.research.io import atomic_write_json_indent  # noqa: E402
 
 NOT_COMPUTED = "not_computed"
+# Rows that price a decision from a usable book (quiet-book rule).  Fallback and partial rows are not.
+EXECUTABLE_SOURCES = ("book", "book_quiet")
 
 
 def _group_label(value: object) -> str:
@@ -48,12 +51,40 @@ def _ci_block(frame: pl.DataFrame) -> dict[str, Any]:
     }
 
 
-def summarise(rows: pl.DataFrame) -> dict[str, Any]:
-    """Per instant: by exec source (n, mean, CI), null reasons, and the fresh-book T0 verdict.
+def _t0_block(rows: pl.DataFrame) -> dict[str, Any]:
+    """T0 verdict on the given rows (edge_settle not null).
 
-    The T0 verdict uses ``exec_source == 'book'`` rows only.  ``pass`` requires the T0 rule
-    (mean > 0 and CI lower bound > 0); no fresh rows -> ``not_available``; too few match
-    clusters for the registered effect size -> ``underpowered``; otherwise ``fail``.
+    ``pass`` requires the T0 rule (mean > 0 and CI lower bound > 0); no rows -> ``not_available``;
+    too few match clusters for the registered effect size -> ``underpowered``; otherwise ``fail``.
+    """
+
+    valued = rows.filter(pl.col("edge_settle").is_not_null())
+    if valued.height == 0:
+        return {"verdict": "not_available", "passed": False, "n_clusters": 0, "n_rows": 0}
+    test = harness.t0_test(valued, "edge_settle", cluster_col="match_key")
+    power = harness.power_verdict(int(test["n_clusters"]))
+    if test["passed"]:
+        verdict = "pass"
+    elif power["underpowered"]:
+        verdict = "underpowered"
+    else:
+        verdict = "fail"
+    return {
+        "verdict": verdict,
+        "passed": bool(test["passed"]),
+        "n_clusters": int(test["n_clusters"]),
+        "n_rows": int(test["n_rows"]),
+        "mde": power["mde"],
+        "effect": power["effect"],
+    }
+
+
+def summarise(rows: pl.DataFrame) -> dict[str, Any]:
+    """Per instant: by exec source (n, mean, CI), null reasons, and two T0 verdicts.
+
+    ``t0`` is on the executable rows (``book`` and ``book_quiet``).  ``t0_fresh_only`` is the
+    sensitivity on ``book`` rows only.  Fallback and partial-book rows are never pooled into
+    either verdict; ``by_exec_source`` keeps every group.
     """
 
     C.check_schema(rows, C.FIXED_INSTANT_SCHEMA)
@@ -73,28 +104,14 @@ def summarise(rows: pl.DataFrame) -> dict[str, Any]:
             if reason is not None:
                 reasons[reason] = reasons.get(reason, 0) + 1
 
-        fresh = per_inst.filter((pl.col("exec_source") == "book") & pl.col("edge_settle").is_not_null())
-        if fresh.height == 0:
-            verdict = "not_available"
-            t0: dict[str, Any] = {"verdict": verdict, "passed": False, "n_clusters": 0, "n_rows": 0}
-        else:
-            test = harness.t0_test(fresh, "edge_settle", cluster_col="match_key")
-            power = harness.power_verdict(int(test["n_clusters"]))
-            if test["passed"]:
-                verdict = "pass"
-            elif power["underpowered"]:
-                verdict = "underpowered"
-            else:
-                verdict = "fail"
-            t0 = {
-                "verdict": verdict,
-                "passed": bool(test["passed"]),
-                "n_clusters": int(test["n_clusters"]),
-                "n_rows": int(test["n_rows"]),
-                "mde": power["mde"],
-                "effect": power["effect"],
-            }
-        instants[name] = {"by_exec_source": sources, "null_reasons": reasons, "t0": t0}
+        executable = per_inst.filter(pl.col("exec_source").is_in(list(EXECUTABLE_SOURCES)))
+        fresh = per_inst.filter(pl.col("exec_source") == "book")
+        instants[name] = {
+            "by_exec_source": sources,
+            "null_reasons": reasons,
+            "t0": _t0_block(executable),
+            "t0_fresh_only": _t0_block(fresh),
+        }
 
     return {
         "builder_version": fixed_instant.BUILDER_VERSION,

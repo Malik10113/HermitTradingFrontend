@@ -144,11 +144,11 @@ def _snap() -> dict[tuple[str, int], dict]:
 
 
 def _build(*, kickoff: int | None = KICKOFF, half_time: pl.DataFrame | None = None,
-           snap: dict | None = None) -> pl.DataFrame:
+           snap: dict | None = None, prints: list[tuple[str, int, float]] | None = None) -> pl.DataFrame:
     quotes, fills = _book(_snap() if snap is None else snap)
     return FI.build_fixed_instant_month(
         MONTH,
-        spine_frame=_spine(_prints()),
+        spine_frame=_spine(_prints() if prints is None else prints),
         matches=_matches(kickoff),
         tokens=_tokens(),
         half_time=half_time,
@@ -241,19 +241,54 @@ def test_snapshot_at_exactly_fresh_threshold_is_still_book():
     assert row["ask"] == pytest.approx(0.55)
 
 
-def test_stale_book_falls_back_to_conservative_on_last_print_and_is_flagged():
+def test_quiet_book_is_priced_from_the_snapshot_and_labelled_book_quiet():
+    # Snapshot 90 s old (> FRESH_BOOK_S) with no taker print on YES after it: still the live book.
     row = _row(_build(), YES, "kickoff")
+    assert row["exec_source"] == "book_quiet"
+    assert row["ask"] == pytest.approx(0.50)
+    assert row["mid"] == pytest.approx(0.49)  # a quiet book's mid is usable, as for a fresh one
+    assert row["book_age_s"] == pytest.approx(90.0)
+    assert row["edge_settle"] == pytest.approx(1.0 - 0.50 - row["fee"])
+    assert row["null_reason"] is None
+
+
+def test_stale_book_with_a_print_after_the_snapshot_falls_back_and_is_flagged():
+    # A YES print at kickoff - 30 s lies after the 90 s-old snapshot (kickoff - 85 s): not quiet.
+    prints = _prints() + [(YES, KICKOFF - 30, 0.45)]
+    row = _row(_build(prints=prints), YES, "kickoff")
     assert row["exec_source"] == "conservative_fallback"
-    # Last print strictly before the execution instant is 0.40; Conservative slippage is 10 bps
-    # with a 0.001 floor, so the fallback ask is 0.401 (never the stale 0.50 book ask).
-    expected = model.profiled_price(0.40, is_buy=True,
+    # Last print strictly before the execution instant is 0.45; Conservative slippage is 10 bps
+    # with a 0.001 floor, so the fallback ask is 0.451 (never the stale 0.50 book ask).
+    expected = model.profiled_price(0.45, is_buy=True,
                                     slippage_bps=C.CONSERVATIVE_SLIPPAGE_BPS,
                                     min_abs_slippage=C.CONSERVATIVE_MIN_ABS)
     assert row["ask"] == pytest.approx(expected)
-    assert row["ask"] == pytest.approx(0.401)
+    assert row["ask"] == pytest.approx(0.451)
     assert row["mid"] is None  # the stale snapshot's mid is not used
     assert row["book_age_s"] == pytest.approx(90.0)
     assert row["null_reason"] is None  # fallback rows are emitted, not dropped
+
+
+def test_snapshot_older_than_the_quiet_cap_is_stale_even_without_a_later_print():
+    # Earlier prints only, so no print follows the snapshot; the age is beyond BOOK_QUIET_MAX_S.
+    old_prints = [(YES, KICKOFF - 30_000, 0.40), (NO, KICKOFF - 30_000, 0.60), (RIVAL_YES, KICKOFF - 30_000, 0.30)]
+    t_p15 = _instants("ko_plus_15m") + C.DELAY_PRIMARY_S
+    snap = {(YES, t_p15): {"age": float(C.BOOK_QUIET_MAX_S + 1), "ask": 0.55, "mid": 0.545}}
+    row = _row(_build(prints=old_prints, snap=snap), YES, "ko_plus_15m")
+    assert row["exec_source"] == "conservative_fallback"
+    assert row["ask"] == pytest.approx(0.401)
+    assert row["mid"] is None
+
+
+def test_quiet_row_is_counted_in_the_executable_verdict_and_not_in_the_fresh_only_one():
+    driver = _load_driver()
+    summary = driver.summarise(_build())
+    kick = summary["instants"]["kickoff"]
+    assert kick["by_exec_source"]["book_quiet"]["n"] == 1
+    assert kick["t0"]["n_rows"] == 1  # executable: book + book_quiet
+    assert kick["t0"]["n_clusters"] == 1
+    assert kick["t0"]["verdict"] == "underpowered"
+    assert kick["t0_fresh_only"]["verdict"] == "not_available"  # sensitivity sees no fresh row
 
 
 def test_missing_snapshot_is_fallback_not_zero():
@@ -355,15 +390,19 @@ def test_driver_summary_separates_fresh_book_rows_from_fallback():
     frame = _build()
     summary = driver.summarise(frame)
     inst = summary["instants"]
-    # kickoff: YES book is stale (90 s) and NO has no snapshot -> both fall back, both kept.
-    assert inst["kickoff"]["by_exec_source"]["conservative_fallback"]["n"] == 2
+    # kickoff: YES book is quiet (90 s, no later print) -> book_quiet; NO has no snapshot -> fallback.
+    # Both are kept in by_exec_source; only the quiet row enters the executable verdict.
+    assert inst["kickoff"]["by_exec_source"]["book_quiet"]["n"] == 1
+    assert inst["kickoff"]["by_exec_source"]["conservative_fallback"]["n"] == 1
     assert "book" not in inst["kickoff"]["by_exec_source"]
     # ko_minus_1h: one fresh book row, one match -> one cluster, no CI, underpowered.
     assert inst["ko_minus_1h"]["by_exec_source"]["book"]["n"] == 1
     assert inst["ko_minus_1h"]["by_exec_source"]["book"]["n_clusters"] == 1
     assert inst["ko_minus_1h"]["t0"]["verdict"] == "underpowered"
-    # kickoff has no fresh-book row at all -> not available, never a pass on fallback prices.
-    assert inst["kickoff"]["t0"]["verdict"] == "not_available"
+    assert inst["ko_minus_1h"]["t0_fresh_only"]["verdict"] == "underpowered"
+    # kickoff has no fresh-book row -> the fresh-only sensitivity is not available; fallback is never pooled.
+    assert inst["kickoff"]["t0_fresh_only"]["verdict"] == "not_available"
+    assert inst["kickoff"]["t0"]["n_rows"] == 1
     assert inst["half_time"]["null_reasons"] == {"no_lifecycle": 2}
     for block in inst.values():
         assert block["t0"]["verdict"] in C.VERDICTS

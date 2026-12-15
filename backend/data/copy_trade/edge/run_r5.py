@@ -208,10 +208,18 @@ def _walk_forward(
         train = pl.concat(
             [_joined(_read(out / "picture" / f"{p}.parquet"), _read(out / "events" / f"{p}.parquet")) for p in earlier]
         )
+        # Rows whose match has no ESPN coverage have no moment type (n_news_events unknown);
+        # they are excluded from the distortion fit and prediction and counted, never guessed.
+        n_train_no_moment = int(train.filter(pl.col("moment_type").is_null()).height) if "moment_type" in train.columns else 0
+        if "moment_type" in train.columns:
+            train = train.filter(pl.col("moment_type").is_not_null())
         if train.height == 0:
             fits[m] = {"status": "no_training_rows", "train_months": earlier}
             continue
         test_rows = _joined(picture_m, events_m)
+        n_pred_no_moment = int(test_rows.filter(pl.col("moment_type").is_null()).height) if "moment_type" in test_rows.columns else 0
+        if "moment_type" in test_rows.columns:
+            test_rows = test_rows.filter(pl.col("moment_type").is_not_null())
         if test_rows.height == 0:
             fits[m] = {"status": "no_predicted_rows", "train_months": earlier}
             continue
@@ -232,6 +240,8 @@ def _walk_forward(
                 "n_train": fit.n_train,
                 "n_train_rows": train.height,
                 "n_predict_rows": test_rows.height,
+                "n_train_rows_no_moment_type": n_train_no_moment,
+                "n_predict_rows_no_moment_type": n_pred_no_moment,
             }
         )
         pred_parts.append(pred)

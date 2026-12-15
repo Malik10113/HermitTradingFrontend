@@ -335,3 +335,72 @@ def test_cli_help_smoke():
     assert "--skill-v2" in proc.stdout
     assert "--max-events-per-month" in proc.stdout
     assert "--lag-s" in proc.stdout
+
+
+def test_walk_forward_excludes_rows_without_moment_type(tmp_path):
+    """Rows with a null moment_type (no ESPN coverage) are counted and kept out of fit/predict."""
+
+    import polars as pl
+
+    from backend.data.copy_trade.edge import run_r5 as R5
+
+    seen: dict[str, int] = {}
+
+    def fit_fn(train):
+        assert train.filter(pl.col("moment_type").is_null()).height == 0
+        seen["train"] = train.height
+        from backend.data.copy_trade.edge.distortion import DistortionFit
+
+        return DistortionFit(kappa_s={"quiet": 60.0}, gamma=0.0, rho_s=60.0, sigma=0.1, n_train=train.height)
+
+    def predict_fn(fit, rows):
+        assert rows.filter(pl.col("moment_type").is_null()).height == 0
+        return pl.DataFrame(
+            {
+                "event_id": rows["event_id"],
+                "delay_label": rows["delay_label"],
+                "pred_gap_mean": [0.0] * rows.height,
+                "pred_gap_lo90": [0.0] * rows.height,
+                "pred_gap_hi90": [0.0] * rows.height,
+                "pit": [None] * rows.height,
+                "absorption": [0.0] * rows.height,
+                "moment_type": rows["moment_type"],
+            }
+        )
+
+    for m in ("2026-01", "2026-02"):
+        pic = pl.DataFrame(
+            {
+                "event_id": ["a", "b"],
+                "delay_label": ["5", "5"],
+                "moment_type": ["quiet", None],
+                "gap_left": [0.1, 0.2],
+            }
+        )
+        ev = pl.DataFrame(
+            {
+                "event_id": ["a", "b"],
+                "is_skilled": [True, False],
+                "own_edge_shrunk": [0.01, None],
+                "p_skilled": [0.9, 0.1],
+                "size_usd": [10.0, 10.0],
+                "phase": ["in_play", "in_play"],
+                "y": [1.0, 0.0],
+            }
+        )
+        (tmp_path / "picture").mkdir(exist_ok=True)
+        (tmp_path / "events").mkdir(exist_ok=True)
+        pic.write_parquet(tmp_path / "picture" / f"{m}.parquet")
+        ev.write_parquet(tmp_path / "events" / f"{m}.parquet")
+
+    walk = R5._walk_forward(
+        ["2026-01", "2026-02"],
+        out=tmp_path,
+        fit_fn=fit_fn,
+        predict_fn=predict_fn,
+        calibration_fn=lambda pred, pic: {"status": "evaluated"},
+        outputs={},
+    )
+    f = walk["fits"]["2026-02"]
+    assert f["n_train_rows_no_moment_type"] == 1
+    assert f["n_predict_rows_no_moment_type"] == 1

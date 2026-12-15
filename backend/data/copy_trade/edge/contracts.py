@@ -584,6 +584,12 @@ RESPONSE_DELAYS_S = (1, 5, 15, 30, 60)           # owner 2026-12-15 (roadmap §1
 RESPONSE_EXIT_S = 900                # owner 2026-12-15 (roadmap §10 default)
 MAKER_WAIT_S = 300                   # owner 2026-12-15 (roadmap §10 default)
 FRESH_BOOK_S = 60                    # owner 2026-12-15 (roadmap §10 default)
+# Quiet-book rule (owner 2026-12-15, after the freshness study): the store is change-driven, so a
+# snapshot older than FRESH_BOOK_S is still the live book if no taker print on that token happened
+# after it.  Valid until the next print or snapshot, capped at BOOK_QUIET_MAX_S.
+BOOK_QUIET_MAX_S = 6 * 3600          # owner 2026-12-15
+BOOK_STATES = ("fresh", "quiet", "stale", "none")
+EXEC_SOURCES_V2 = ("book", "book_quiet", "book_partial", "conservative_fallback", "unfilled")
 RESPONSE_THETA_QUANTILE = 0.95       # orchestrator default 2026-12-15
 SKILL_V2_PI_PRIOR = (1.0, 1.0)       # orchestrator default 2026-12-15 (uniform Beta)
 WASH_WINDOW_S = 60                   # orchestrator default 2026-12-15

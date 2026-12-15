@@ -10,11 +10,11 @@ messages and temporary-file naming are unchanged. Paths are resolved against
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
 from backend import config
+from backend.data.copy_trade.research.io import sha256_file
 
 
 class RunnerError(RuntimeError):
@@ -34,11 +34,7 @@ def display_path(path: Path) -> str:
 def sha256_file_prefixed(path: Path) -> str:
     """``sha256:<hex>`` over the file bytes, read in 1 MiB chunks."""
 
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return "sha256:" + digest.hexdigest()
+    return "sha256:" + sha256_file(Path(path))
 
 
 def prefixed_digest(digest: str) -> str:

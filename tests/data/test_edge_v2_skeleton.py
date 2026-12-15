@@ -178,3 +178,21 @@ def test_picture_fixture_absorption_recovered_in_mean():
     at_1 = move.filter(pl.col("delay_s") == 1)
     expected_1 = (1 - pow(2.718281828459045, -1 / 60.0)) * own_mean
     assert abs(at_1["move"].mean() - expected_1) < 0.002
+
+
+def test_book_state_expr_quiet_rule():
+    import polars as pl
+
+    from backend.data.copy_trade.edge import book
+
+    f = pl.DataFrame(
+        {
+            "ts_s": [100, 100, 100, 100, 100, 30000],
+            "book_ts_s": [None, 70, 10, 10, 10, 10],
+            "last_print_ts_s": [None, None, None, 5, 50, None],
+        }
+    )
+    got = f.select(book.book_state_expr().alias("s"))["s"].to_list()
+    assert got == ["none", "fresh", "quiet", "quiet", "stale", "stale"]
+    assert book.book_usable("quiet") and book.book_usable("fresh")
+    assert not book.book_usable("stale") and not book.book_usable(None)

@@ -762,3 +762,47 @@ def snapshot_gaps(month: str) -> pl.DataFrame:
     """
 
     return _freshness_from_snapshots(_snapshot_rows(month), month)
+
+
+# ---------------------------------------------------------------------------
+# Quiet-book rule (owner 2026-12-15).  The store is change-driven: a snapshot
+# is still the live book until the token trades again (or a newer snapshot
+# exists, which the as-of lookup already handles).
+# ---------------------------------------------------------------------------
+
+
+def book_state_expr(
+    ts_col: str = "ts_s",
+    book_ts_col: str = "book_ts_s",
+    last_print_col: str = "last_print_ts_s",
+) -> pl.Expr:
+    """Polars expression giving the book state for each row (one of ``C.BOOK_STATES``).
+
+    ``book_ts_col``: epoch seconds of the as-of snapshot (null: no snapshot).
+    ``last_print_col``: epoch seconds of the latest taker print on the same token
+    strictly before ``ts_col`` (null: none).
+
+    - ``none``  — no snapshot;
+    - ``fresh`` — age <= ``C.FRESH_BOOK_S``;
+    - ``quiet`` — older, but no print after the snapshot (``last_print <= book_ts``)
+      and age <= ``C.BOOK_QUIET_MAX_S``;
+    - ``stale`` — otherwise.
+    """
+
+    age = pl.col(ts_col) - pl.col(book_ts_col)
+    no_later_print = pl.col(last_print_col).is_null() | (pl.col(last_print_col) <= pl.col(book_ts_col))
+    return (
+        pl.when(pl.col(book_ts_col).is_null())
+        .then(pl.lit("none"))
+        .when(age <= C.FRESH_BOOK_S)
+        .then(pl.lit("fresh"))
+        .when(no_later_print & (age <= C.BOOK_QUIET_MAX_S))
+        .then(pl.lit("quiet"))
+        .otherwise(pl.lit("stale"))
+    )
+
+
+def book_usable(state: str | None) -> bool:
+    """True for states whose snapshot may price a decision (``fresh`` or ``quiet``)."""
+
+    return state in ("fresh", "quiet")

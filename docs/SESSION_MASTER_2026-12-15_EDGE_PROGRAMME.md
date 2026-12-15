@@ -52,5 +52,7 @@ stopping.
 
 ## Next step
 
-Register a non-degenerate decision rule (one decision per token at fixed instants, live book only) and test
-the pre-match effect as a single hypothesis. See results §7. Start a fresh session for it.
+Start a fresh session from `docs/COPY_TRADE_EDGE_NEXT_STEPS_ROADMAP.md`. **First task (§0):** find and verify
+a free match-event source with median latency < 5 s and measure ESPN's real delay. The ESPN file's
+`publication_latency_s = 30` is a constant assumed bound on every row, not a measurement, and R3 used lag 0.
+This is verification only: keep the historical ESPN data, and register the measured lag for the model.

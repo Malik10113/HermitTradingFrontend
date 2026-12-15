@@ -521,6 +521,7 @@ def _spine_for(
     spine_fn: SpineFn, base_dir: Path, month: str, written: set[str], cache: dict[str, pl.DataFrame]
 ) -> pl.DataFrame:
     if month not in cache:
+        cache.clear()  # memory: hold one month's spine window at a time
         cache[month] = spine_fn(base_dir, _window_months(written, month))
     return cache[month]
 

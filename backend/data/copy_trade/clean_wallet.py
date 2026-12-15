@@ -377,30 +377,23 @@ def bucket_label(naked_share: float | None) -> str:
     value = float(naked_share)
     if not math.isfinite(value):
         return UNKNOWN_BUCKET
-    if value <= 0.0:
-        return "clean"
-    if value <= 0.05:
-        return "near_clean"
-    if value <= 0.2:
-        return "partial"
-    return "naked"
+    for edge, label in zip(BUCKET_EDGES, BUCKET_LABELS):
+        if value <= edge:
+            return label
+    return BUCKET_LABELS[-1]
 
 
 def _bucket_expr() -> pl.Expr:
     share = pl.col("naked_share")
-    return (
+    chain = (
         pl.when(share.is_null())
         .then(pl.lit(NOT_APPLICABLE_BUCKET, dtype=pl.Utf8))
         .when(share.is_nan() | share.is_infinite())
         .then(pl.lit(UNKNOWN_BUCKET, dtype=pl.Utf8))
-        .when(share <= 0.0)
-        .then(pl.lit("clean", dtype=pl.Utf8))
-        .when(share <= 0.05)
-        .then(pl.lit("near_clean", dtype=pl.Utf8))
-        .when(share <= 0.2)
-        .then(pl.lit("partial", dtype=pl.Utf8))
-        .otherwise(pl.lit("naked", dtype=pl.Utf8))
     )
+    for edge, label in zip(BUCKET_EDGES, BUCKET_LABELS):
+        chain = chain.when(share <= edge).then(pl.lit(label, dtype=pl.Utf8))
+    return chain.otherwise(pl.lit(BUCKET_LABELS[-1], dtype=pl.Utf8))
 
 
 def tie_break_column(columns: Iterable[str]) -> str | None:

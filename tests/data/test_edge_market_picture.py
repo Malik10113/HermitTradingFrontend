@@ -392,10 +392,11 @@ def test_missing_leg_price_gives_null_fair_not_zero() -> None:
 def test_stale_book_nulls_condition_fields_fresh_book_keeps_them() -> None:
     ev = _events([{"event_id": "e1", "token_key": HOME_YES, "t0_s": T_PLAY, "secs_to_kickoff": -1800}])
     snaps = {**_legs_snaps(T_PLAY - 30), HOME_YES: [(T_PLAY - 30, 0.49, 0.51)]}
-    prints = [(HOME_YES, T_PLAY - 30, 0.50, 1)]
+    # A taker print after the snapshot ends the quiet window: the book is stale at age 330 s.
+    prints = [(HOME_YES, T_PLAY - 30, 0.50, 1), (HOME_YES, T_PLAY + 100, 0.50, 2)]
     out = _run(ev, snaps=snaps, prints=prints, match_events=_match_events([]))
     fresh = _row(out, "1")  # book age 31 s at t_s = t0 + 1: within FRESH_BOOK_S
-    stale = _row(out, "300")  # book age 330 s: beyond FRESH_BOOK_S
+    stale = _row(out, "300")  # book age 330 s, and a print happened after the snapshot
     assert fresh["spread"] == pytest.approx(0.02, abs=1e-12)
     assert fresh["ask_depth_usd"] == pytest.approx(50.0)
     assert fresh["micro_minus_mid"] == pytest.approx(0.0)
@@ -406,7 +407,8 @@ def test_stale_book_nulls_condition_fields_fresh_book_keeps_them() -> None:
     # The stale book is not used for the price either: the last print before t_s is.
     assert stale["price_source"] == "last_print"
     assert stale["price_at"] == pytest.approx(0.50, abs=1e-12)
-    assert stale["book_age_s"] is None
+    # book_age_s is always the snapshot age, even when the book is not used.
+    assert stale["book_age_s"] == pytest.approx(330.0, abs=1e-9)
 
 
 def test_gap_left_uses_settlement_and_is_null_when_unresolved() -> None:
@@ -474,3 +476,73 @@ def test_footprint_is_own_fill_move_capped_and_sign_matched() -> None:
     assert r3["residual"] == pytest.approx(
         (r3["price_at"] - r3["price_before"]) - r3["clock_drift"] - r3["news_jump"], abs=1e-12
     )
+
+
+# ---------------------------------------------------------------------------
+# Quiet-book rule (owner 2026-12-15): a snapshot older than FRESH_BOOK_S is still the live book
+# while no taker print on the token happened after it, up to BOOK_QUIET_MAX_S.
+# ---------------------------------------------------------------------------
+
+
+def _quiet_run(*, later_print: bool):
+    """One in-play event; the HOME_YES snapshot is 330 s old at delay 300 in both variants."""
+
+    ev = _events([{"event_id": "e1", "token_key": HOME_YES, "t0_s": T_PLAY, "secs_to_kickoff": -1800}])
+    snaps = {**_legs_snaps(T_PLAY - 30), HOME_YES: [(T_PLAY - 30, 0.49, 0.51)]}
+    prints = [(HOME_YES, T_PLAY - 30, 0.50, 1)]
+    if later_print:
+        prints.append((HOME_YES, T_PLAY + 100, 0.55, 2))
+    return _run(ev, snaps=snaps, prints=prints, match_events=_match_events([]))
+
+
+def test_quiet_and_stale_books_at_the_same_age_differ() -> None:
+    quiet = _row(_quiet_run(later_print=False), "300")
+    stale = _row(_quiet_run(later_print=True), "300")
+    # Same snapshot age in both variants; only the print after the snapshot differs.
+    assert quiet["book_age_s"] == pytest.approx(330.0, abs=1e-9)
+    assert stale["book_age_s"] == pytest.approx(330.0, abs=1e-9)
+    # Quiet: the book mid prices the token and the condition fields are live.
+    assert quiet["price_source"] == "book_mid_quiet"
+    assert quiet["price_at"] == pytest.approx(0.50, abs=1e-12)
+    assert quiet["spread"] == pytest.approx(0.02, abs=1e-12)
+    assert quiet["ask_depth_usd"] == pytest.approx(50.0)
+    assert quiet["micro_minus_mid"] == pytest.approx(0.0)
+    # Stale: the last print prices the token and the condition fields are null.
+    assert stale["price_source"] == "last_print"
+    assert stale["price_at"] == pytest.approx(0.55, abs=1e-12)
+    assert stale["spread"] is None
+    assert stale["ask_depth_usd"] is None
+    assert stale["micro_minus_mid"] is None
+
+
+def test_fresh_book_is_labelled_book_mid() -> None:
+    fresh = _row(_quiet_run(later_print=False), "1")  # age 31 s
+    assert fresh["price_source"] == "book_mid"
+    assert fresh["price_at"] == pytest.approx(0.50, abs=1e-12)
+    assert fresh["spread"] == pytest.approx(0.02, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("age_s", "source"),
+    [(C.BOOK_QUIET_MAX_S, "book_mid_quiet"), (C.BOOK_QUIET_MAX_S + 1, "last_print")],
+)
+def test_quiet_window_is_inclusive_at_book_quiet_max(age_s: int, source: str) -> None:
+    ev = _events([{"event_id": "e1", "token_key": HOME_YES, "t0_s": T_PLAY, "secs_to_kickoff": -1800}])
+    snap_ts = T_PLAY + 300 - age_s
+    snaps = {HOME_YES: [(snap_ts, 0.49, 0.51)]}
+    prints = [(HOME_YES, snap_ts, 0.50, 1)]  # the last print is the snapshot's own trade: no later print
+    out = _run(ev, snaps=snaps, prints=prints, match_events=_match_events([]))
+    r = _row(out, "300")
+    assert r["book_age_s"] == pytest.approx(float(age_s), abs=1e-9)
+    assert r["price_source"] == source
+    assert r["price_at"] == pytest.approx(0.50, abs=1e-12)
+
+
+def test_no_book_and_no_print_gives_source_none_and_null_price() -> None:
+    ev = _events([{"event_id": "e1", "token_key": HOME_YES, "t0_s": T_PLAY, "secs_to_kickoff": -1800}])
+    out = _run(ev, snaps={}, prints=[], match_events=_match_events([]))
+    r = _row(out, "300")
+    assert r["price_source"] == "none"
+    assert r["price_at"] is None
+    assert r["book_age_s"] is None
+    assert r["spread"] is None

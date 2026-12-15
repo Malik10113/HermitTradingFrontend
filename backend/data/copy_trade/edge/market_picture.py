@@ -135,10 +135,13 @@ def _fair_row(
 
 
 def _yes_prices(keys: pl.DataFrame, *, quotes_fn: Any, prints: pl.DataFrame) -> pl.DataFrame:
-    """Per unique (yes_token_key, qts, pts): fresh book mid at qts, else last print strictly before pts.
+    """Per unique (yes_token_key, qts, pts): the YES price under the quiet-book rule.
 
-    ``qts`` drives the quote (fresh means age <= FRESH_BOOK_S); ``pts`` drives the print fallback.
-    Source is book_mid | last_print | none; nothing is interpolated.  Returns _YES_PRICE_SCHEMA.
+    The book state is evaluated at ``qts`` (snapshot age, and the last taker print strictly before
+    ``pts``, which is the decision time).  A ``fresh`` or ``quiet`` state with a mid prices the token
+    as ``book_mid`` or ``book_mid_quiet``; otherwise the last print strictly before ``pts`` gives
+    ``last_print``; otherwise ``none``.  ``yes_book_age_s`` is the snapshot age whenever a snapshot
+    resolved, whatever the state.  Nothing is interpolated.  Returns _YES_PRICE_SCHEMA.
     """
 
     uk = keys.select("yes_token_key", "qts", "pts").unique(maintain_order=True).filter(
@@ -156,20 +159,28 @@ def _yes_prices(keys: pl.DataFrame, *, quotes_fn: Any, prints: pl.DataFrame) -> 
     lp = S.last_print_asof(prints, uk.select(pl.col("yes_token_key").alias("token_key"), pl.col("pts").alias("ts_s")))
     part = uk.with_columns(
         bq["mid"].alias("_mid"),
-        bq["book_age_s"].alias("_age"),
+        bq["book_age_s"].cast(pl.Float64).alias("_age"),
+        (bq["book_ts_ms"].cast(pl.Float64) / 1000.0).alias("_book_ts_s"),
         lp["last_price"].alias("_last"),
+        lp["last_print_ts_s"].alias("_last_ts"),
+    ).with_columns(
+        B.book_state_expr("qts", "_book_ts_s", "_last_ts").alias("_state"),
     )
-    fresh = (pl.col("_mid").is_not_null() & (pl.col("_age") <= C.FRESH_BOOK_S)).fill_null(False)
+    has_mid = pl.col("_mid").is_not_null()
+    is_fresh = ((pl.col("_state") == "fresh") & has_mid).fill_null(False)
+    is_quiet = ((pl.col("_state") == "quiet") & has_mid).fill_null(False)
     has_print = pl.col("_last").is_not_null()
     return part.select(
         "yes_token_key",
         "qts",
         "pts",
-        pl.when(fresh).then(pl.col("_mid")).when(has_print).then(pl.col("_last"))
+        pl.when(is_fresh | is_quiet).then(pl.col("_mid")).when(has_print).then(pl.col("_last"))
         .otherwise(None).cast(pl.Float64).alias("yes_price"),
-        pl.when(fresh).then(pl.lit("book_mid")).when(has_print).then(pl.lit("last_print"))
+        pl.when(is_fresh).then(pl.lit("book_mid"))
+        .when(is_quiet).then(pl.lit("book_mid_quiet"))
+        .when(has_print).then(pl.lit("last_print"))
         .otherwise(pl.lit("none")).alias("yes_source"),
-        pl.when(fresh).then(pl.col("_age")).otherwise(None).cast(pl.Float64).alias("yes_book_age_s"),
+        pl.col("_age").alias("yes_book_age_s"),
     )
 
 
@@ -260,8 +271,12 @@ def _intensity(rows: pl.DataFrame, *, prints: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def _condition(rows: pl.DataFrame, *, micro_fn: Any) -> pl.DataFrame:
-    """Per _r: spread, ask_depth_usd, ofi, micro_minus_mid of the event token at t_s (fresh only)."""
+def _condition(rows: pl.DataFrame, *, micro_fn: Any, prints: pl.DataFrame) -> pl.DataFrame:
+    """Per _r: spread, ask_depth_usd, ofi, micro_minus_mid of the event token at t_s.
+
+    Non-null only when the event token's book state at t_s is ``fresh`` or ``quiet`` (quiet-book
+    rule); the last print used is the last taker print strictly before t_s.  Otherwise null.
+    """
 
     qq = rows.select(pl.col("token_key"), pl.col("t_s").alias("ts_s")).unique(maintain_order=True).filter(
         pl.col("token_key").is_not_null()
@@ -279,14 +294,26 @@ def _condition(rows: pl.DataFrame, *, micro_fn: Any) -> pl.DataFrame:
         mic["ts_s"] == qq["ts_s"]
     ).all():
         raise ValueError("micro_fn must return one BOOK_MICRO_SCHEMA row per query, in query order")
-    fresh = (pl.col("book_age_s") <= C.FRESH_BOOK_S).fill_null(False)
-    part = mic.select(
+    lp = S.last_print_asof(prints, qq.select("token_key", "ts_s"))
+    st = mic.select(
+        pl.col("token_key"),
+        pl.col("ts_s"),
+        (pl.col("book_ts_ms").cast(pl.Float64) / 1000.0).alias("_book_ts_s"),
+        pl.col("ask"),
+        pl.col("bid"),
+        pl.col("ask_depth_usd"),
+        pl.col("ofi"),
+        pl.col("micro_minus_mid"),
+        lp["last_print_ts_s"].alias("_last_ts"),
+    ).with_columns(B.book_state_expr("ts_s", "_book_ts_s", "_last_ts").alias("_state"))
+    usable = pl.col("_state").is_in(["fresh", "quiet"]).fill_null(False)
+    part = st.select(
         pl.col("token_key"),
         pl.col("ts_s").alias("t_s"),
-        pl.when(fresh).then(pl.col("ask") - pl.col("bid")).otherwise(None).cast(pl.Float64).alias("spread"),
-        pl.when(fresh).then(pl.col("ask_depth_usd")).otherwise(None).cast(pl.Float64).alias("ask_depth_usd"),
-        pl.when(fresh).then(pl.col("ofi")).otherwise(None).cast(pl.Float64).alias("ofi"),
-        pl.when(fresh).then(pl.col("micro_minus_mid")).otherwise(None).cast(pl.Float64).alias("micro_minus_mid"),
+        pl.when(usable).then(pl.col("ask") - pl.col("bid")).otherwise(None).cast(pl.Float64).alias("spread"),
+        pl.when(usable).then(pl.col("ask_depth_usd")).otherwise(None).cast(pl.Float64).alias("ask_depth_usd"),
+        pl.when(usable).then(pl.col("ofi")).otherwise(None).cast(pl.Float64).alias("ofi"),
+        pl.when(usable).then(pl.col("micro_minus_mid")).otherwise(None).cast(pl.Float64).alias("micro_minus_mid"),
     )
     return _attach(
         rows.select("_r", "token_key", "t_s"),
@@ -507,7 +534,7 @@ def build_picture_month(
     )
 
     # ---- condition at t_s, intensity, news ------------------------------------------------
-    cond = _condition(rows, micro_fn=micro_fn)
+    cond = _condition(rows, micro_fn=micro_fn, prints=prints)
     rows = rows.join(cond, on="_r", how="left")
     intensity = _intensity(rows, prints=prints)
     rows = rows.join(intensity, on="_r", how="left")

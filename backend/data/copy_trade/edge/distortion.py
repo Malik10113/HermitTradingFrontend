@@ -21,6 +21,7 @@ class DistortionFit:
     rho_s: float
     sigma: float
     n_train: int
+    prior_sd: float = 0.0  # s0: prior SD of δ in log-odds, estimated from training residual dispersion
 
 
 def fit_distortion(train: pl.DataFrame) -> DistortionFit:

@@ -16,6 +16,13 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-15  Copy-trade edge programme: waves 0–3 code, G1 / R1
+
+- **Changed:** new package `backend/data/copy_trade/edge/` (contracts, spine, book, match_events, harness, ledger, target, baselines, grid, state, skill, skill_flow, plays, attribution, play_model, q_model, feedback, evaluate, pipeline) with tests `tests/data/test_edge_*.py`; R1 registration `docs/edge/R1_registration.json` and training-month reference `docs/edge/R1_reference.json`.
+- **Why:** docs/COPY_TRADE_EDGE_PROGRAMME_PLAN.md (owner objective 2026-12-15).
+- **Measured:** `scripts/test_domains.sh --domain data --fast` green. Power: 933 test matches, MDE 0.0459 > 0.04 per share → G1 outcome **underpowered** (owner: record and continue; later reveals report-only). R1 reference (training months, Conservative fallback, zero fee era): always-buy −0.0083 [−0.0210, 0.0019]; copy-all taker buys −0.0048 [−0.0073, −0.0023]; price-level +0.0090 [−0.0006, 0.0183]; momentum +0.0420 [0.0313, 0.0529] (likely a last-print fill artifact: no book before 2026).
+- **Notes:** VAR goal netting off (data-backed); IRLS convergence fix; copied-trade cost split made additive.
+
 ## 2026-12-10  Copy-trade audit fixes, batch 2 (remaining A items)
 
 - **Changed:** closed A8, A10, A11, A14–A23 (`4761cbc`…`21608f5`); A13 and A24 confirmed as

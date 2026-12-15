@@ -483,15 +483,282 @@ def fills_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, stake_usd: flo
 # ---------------------------------------------------------------------------
 
 
-def book_micro_asof(queries: pl.DataFrame, *, stake_usd: float = C.STAKE_USD) -> pl.DataFrame:
-    """For queries (token_key, ts_s): add bid, ask, bid_size, ask_size, micro_minus_mid, ofi (vs previous
-    snapshot), ask_depth_usd and book_age_s, using the latest snapshot with ts <= query ts.
+BOOK_MICRO_SCHEMA: C.Schema = {
+    "token_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "book_ts_ms": pl.Int64,
+    "book_age_s": pl.Float64,
+    "bid": pl.Float64,             # best bid price
+    "ask": pl.Float64,             # best ask price
+    "bid_size": pl.Float64,        # shares at the best bid
+    "ask_size": pl.Float64,        # shares at the best ask
+    "micro_minus_mid": pl.Float64,
+    "ofi": pl.Float64,             # Cont et al. OFI vs the previous snapshot; null if there is none
+    "ask_depth_usd": pl.Float64,   # sum price*size over the top BOOK_MAX_LEVELS asks
+    "book_null_reason": pl.Utf8,
+}
+
+_LONG_GAP_S = 60  # fixed by the share_gap_gt_60 column name
+
+
+def _micro_minus_mid(bid: float, bid_size: float, ask: float, ask_size: float) -> float:
+    """Size-weighted micro price minus the quote mid; each price is weighted by the opposite side's size."""
+
+    micro = (ask * bid_size + bid * ask_size) / (bid_size + ask_size)
+    return micro - (bid + ask) / 2.0
+
+
+def _ofi(
+    bid: float,
+    bid_size: float,
+    ask: float,
+    ask_size: float,
+    prev_bid: float,
+    prev_bid_size: float,
+    prev_ask: float,
+    prev_ask_size: float,
+) -> float:
+    """Cont, Kukanov & Stoikov (2014) order-flow imbalance between two consecutive top-of-book states."""
+
+    return (
+        (bid_size if bid >= prev_bid else 0.0)
+        - (prev_bid_size if bid <= prev_bid else 0.0)
+        - (ask_size if ask <= prev_ask else 0.0)
+        + (prev_ask_size if ask >= prev_ask else 0.0)
+    )
+
+
+def _previous_snapshots(
+    recs: list[dict[str, Any]],
+    *,
+    token_map: pl.DataFrame,
+    books_dir: Path | None,
+) -> dict[int, tuple[list[tuple[float, float]], list[tuple[float, float]]]]:
+    """Best-first (bids, asks) of the latest snapshot strictly before each resolved snapshot.
+
+    ``_resolve`` searches at whole-second query resolution.  OFI needs the previous snapshot at
+    millisecond resolution, so this search uses ``timestamp_ms < book_ts_ms`` with the same month
+    window (query month and previous month) and the same winner rule as ``_resolve``.
     """
 
-    raise NotImplementedError("F1-S skeleton")
+    book_of = {
+        r[0]: r[1]
+        for r in token_map.select(["token_key", "book_token_id"])
+        .unique(subset=["token_key"], keep="first", maintain_order=True)
+        .iter_rows()
+    }
+    pending: list[dict[str, Any]] = []
+    for rec in recs:
+        if rec["reason"] is None and rec["book_ts_ms"] is not None:
+            ym, prev_start = _month_of(rec["ts_s"])
+            pending.append(
+                {
+                    "row": rec["row"],
+                    "token_id": book_of[rec["token_key"]],
+                    "bms": rec["book_ts_ms"],
+                    "lo_ms": prev_start * 1000,
+                    "ym": ym,
+                }
+            )
+    found: dict[int, tuple[list[tuple[float, float]], list[tuple[float, float]]]] = {}
+    if not pending:
+        return found
+    months: set[str] = set()
+    for p in pending:
+        months.add(p["ym"])
+        months.add(_prev_month(p["ym"]))
+    files = _store_files(_books_root(books_dir), months)
+    if not files:
+        return found
+    pp_df = pl.DataFrame(
+        [{k: p[k] for k in ("row", "token_id", "bms", "lo_ms")} for p in pending],
+        schema={"row": pl.Int64, "token_id": pl.Utf8, "bms": pl.Int64, "lo_ms": pl.Int64},
+    )
+    con = _duck()
+    con.register("pp_src", pp_df)
+    con.execute("CREATE TEMP TABLE pp AS SELECT * FROM pp_src")
+    con.execute(
+        "CREATE TEMP TABLE bk AS SELECT b.token_id, b.timestamp_ms FROM read_parquet(?) b "
+        "WHERE b.token_id IN (SELECT token_id FROM pp)",
+        [files],
+    )
+    con.execute(
+        "CREATE TEMP TABLE prv AS SELECT q.row AS qrow, q.token_id, "
+        "CASE WHEN bk.timestamp_ms >= q.lo_ms THEN bk.timestamp_ms END AS prev_ts_ms "
+        "FROM pp q ASOF LEFT JOIN bk ON q.token_id = bk.token_id AND bk.timestamp_ms < q.bms"
+    )
+    hits = con.execute(
+        "SELECT p.qrow, b.bids, b.asks FROM prv p JOIN "
+        "(SELECT token_id, timestamp_ms, indexed_at_ms, book_hash, bids, asks FROM read_parquet(?) "
+        "WHERE token_id IN (SELECT token_id FROM pp)) b "
+        "ON b.token_id = p.token_id AND b.timestamp_ms = p.prev_ts_ms "
+        "WHERE p.prev_ts_ms IS NOT NULL "
+        "QUALIFY row_number() OVER (PARTITION BY p.qrow ORDER BY b.indexed_at_ms DESC, b.book_hash DESC) = 1",
+        [files],
+    ).fetchall()
+    con.close()
+    for qrow, bids, asks in hits:
+        found[int(qrow)] = (_bids_best_first(bids), _asks_best_first(asks))
+    return found
+
+
+def book_micro_asof(queries: pl.DataFrame, *, stake_usd: float = C.STAKE_USD) -> pl.DataFrame:
+    """BOOK_MICRO_SCHEMA for each (token_key, ts_s) query, from the latest snapshot with ts <= ts_s.
+
+    Top-of-book price and size come from the best level of each side.  ``micro_minus_mid`` is the
+    size-weighted micro price minus the mid.  ``ofi`` compares that snapshot with the latest
+    snapshot of the same token strictly before it (null if there is none).  ``ask_depth_usd`` is
+    computed as in ``quotes_asof``.  Null semantics follow ``quotes_asof``: ``book_null_reason`` is
+    one of outside_coverage, unmapped_token, no_snapshot, stale (age > BOOK_STALENESS_S) or
+    empty_side, and every value is null in those cases.  ``stake_usd`` is validated as in
+    ``fills_asof``; no output depends on it.
+    """
+
+    stake = float(stake_usd)
+    if not math.isfinite(stake) or stake <= 0.0:
+        raise ValueError(f"stake_usd must be a positive finite number: {stake_usd!r}")
+    if queries.height == 0:
+        return C.empty_frame(BOOK_MICRO_SCHEMA)
+    token_map = map_tokens(queries.select(["token_key"]).unique())
+    recs = _resolve(queries, token_map=token_map, books_dir=None, strict=False)
+    previous = _previous_snapshots(recs, token_map=token_map, books_dir=None)
+    out: list[dict[str, Any]] = []
+    for rec in recs:
+        row: dict[str, Any] = {
+            "token_key": rec["token_key"],
+            "ts_s": rec["ts_s"],
+            "book_ts_ms": None,
+            "book_age_s": None,
+            "bid": None,
+            "ask": None,
+            "bid_size": None,
+            "ask_size": None,
+            "micro_minus_mid": None,
+            "ofi": None,
+            "ask_depth_usd": None,
+            "book_null_reason": rec["reason"],
+        }
+        if rec["reason"] is None:
+            row["book_ts_ms"] = rec["book_ts_ms"]
+            row["book_age_s"] = _age_s(rec)
+            if row["book_age_s"] > C.BOOK_STALENESS_S:
+                row["book_null_reason"] = "stale"
+            else:
+                bids = _bids_best_first(rec["bids"])
+                asks = _asks_best_first(rec["asks"])
+                if asks:
+                    row["ask_depth_usd"] = sum(p * s for p, s in asks[: C.BOOK_MAX_LEVELS])
+                if not bids or not asks:
+                    row["book_null_reason"] = "empty_side"
+                else:
+                    bid, bid_size = bids[0]
+                    ask, ask_size = asks[0]
+                    row["bid"] = bid
+                    row["ask"] = ask
+                    row["bid_size"] = bid_size
+                    row["ask_size"] = ask_size
+                    row["micro_minus_mid"] = _micro_minus_mid(bid, bid_size, ask, ask_size)
+                    prev = previous.get(rec["row"])
+                    if prev is not None and prev[0] and prev[1]:
+                        (prev_bid, prev_bid_size), (prev_ask, prev_ask_size) = prev[0][0], prev[1][0]
+                        row["ofi"] = _ofi(
+                            bid, bid_size, ask, ask_size, prev_bid, prev_bid_size, prev_ask, prev_ask_size
+                        )
+        out.append(row)
+    return _frame(out, BOOK_MICRO_SCHEMA)
+
+
+def _check_month(month: str) -> None:
+    try:
+        datetime.strptime(month, "%Y-%m")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"month must be YYYY-MM: {month!r}") from exc
+
+
+def _snapshot_rows(month: str) -> pl.DataFrame:
+    """One row per distinct (token, snapshot timestamp) in ``month``: league, phase, token_id, gap_s.
+
+    ``gap_s`` is the seconds since the same token's previous snapshot in the month (null for its
+    first).  Each league partition is scanned lazily with only the two needed columns projected.
+    ``phase`` is 'unknown' for every row: the store has no match key, and the token-to-match link
+    lives in the trade tape, which this tape-free study does not read.
+    """
+
+    schema = {"league": pl.Utf8, "phase": pl.Utf8, "token_id": pl.Utf8, "gap_s": pl.Float64}
+    _check_month(month)
+    part = _books_root(None) / f"year_month={month}"
+    if not part.is_dir():
+        return pl.DataFrame(schema=schema)
+    frames: list[pl.DataFrame] = []
+    for league_dir in sorted(part.glob("league=*")):
+        files = sorted(str(p) for p in league_dir.glob("*.parquet"))
+        if not files:
+            continue
+        league = league_dir.name.split("=", 1)[1]
+        snaps = (
+            pl.scan_parquet(files)
+            .select(["token_id", "timestamp_ms"])
+            .unique()
+            .sort(["token_id", "timestamp_ms"])
+            .collect()
+        )
+        frames.append(
+            snaps.with_columns(
+                pl.lit(league).alias("league"),
+                pl.lit("unknown").alias("phase"),
+                (
+                    (pl.col("timestamp_ms") - pl.col("timestamp_ms").shift(1).over("token_id")).cast(pl.Float64)
+                    / 1000.0
+                ).alias("gap_s"),
+            ).select(list(schema))
+        )
+    if not frames:
+        return pl.DataFrame(schema=schema)
+    return pl.concat(frames, how="vertical")
+
+
+def _freshness_from_snapshots(snaps: pl.DataFrame, month: str) -> pl.DataFrame:
+    """FRESHNESS_SCHEMA rows per (league, phase) from ``_snapshot_rows`` output.
+
+    share_time_fresh = sum(min(gap, FRESH_BOOK_S)) / sum(gap): the share of token-seconds during
+    which the latest snapshot is at most FRESH_BOOK_S old.  Quantiles use linear interpolation.
+    Metrics are null where a group has no gap (one snapshot per token), never zero.
+    """
+
+    if snaps.height == 0:
+        return C.empty_frame(C.FRESHNESS_SCHEMA)
+    counts = snaps.group_by(["league", "phase"]).agg(
+        pl.col("token_id").n_unique().cast(pl.Int64).alias("n_tokens"),
+        pl.len().cast(pl.Int64).alias("n_snapshots"),
+    )
+    gaps = (
+        snaps.filter(pl.col("gap_s").is_not_null())
+        .group_by(["league", "phase"])
+        .agg(
+            pl.col("gap_s").quantile(0.5, "linear").alias("gap_median_s"),
+            pl.col("gap_s").quantile(0.9, "linear").alias("gap_p90_s"),
+            pl.col("gap_s").quantile(0.99, "linear").alias("gap_p99_s"),
+            (pl.col("gap_s") > _LONG_GAP_S).mean().alias("share_gap_gt_60"),
+            (
+                pl.col("gap_s").clip(upper_bound=C.FRESH_BOOK_S).sum() / pl.col("gap_s").sum()
+            ).alias("share_time_fresh"),
+        )
+    )
+    out = (
+        counts.join(gaps, on=["league", "phase"], how="left")
+        .with_columns(pl.lit(month).alias("month"))
+        .sort(["league", "phase"])
+    )
+    out = C.conform(out, C.FRESHNESS_SCHEMA)
+    C.check_schema(out, C.FRESHNESS_SCHEMA)
+    return out
 
 
 def snapshot_gaps(month: str) -> pl.DataFrame:
-    """FRESHNESS_SCHEMA rows for ``month``: snapshot gap distribution and share of time fresh."""
+    """FRESHNESS_SCHEMA rows for ``month``, one per (league, phase), from the compacted book store.
 
-    raise NotImplementedError("F1-S skeleton")
+    Gaps are between consecutive distinct snapshots of one token inside the month.  Phase is
+    'unknown' everywhere (see ``_snapshot_rows``).  Raises FileNotFoundError if the store is missing.
+    """
+
+    return _freshness_from_snapshots(_snapshot_rows(month), month)

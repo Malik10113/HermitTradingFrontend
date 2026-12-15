@@ -622,7 +622,9 @@ def ledger_rows(events: pl.DataFrame, picture: pl.DataFrame, response: pl.DataFr
         "fill_price",
         "realised_edge",
     )
-    pic_cols = pic.select(
+    # The kickoff row's delay_s (seconds to kickoff) can coincide with a numeric delay; the
+    # ledger joins response delays, so only numeric-delay picture rows take part.
+    pic_cols = pic.filter(pl.col("delay_label") != C.PICTURE_KICKOFF_LABEL).select(
         "event_id", "delay_s", "moment_type", "price_before", "price_at",
         "clock_drift", "news_jump", "footprint", "residual",
     )

@@ -392,7 +392,7 @@ def _frame(rows: list[dict[str, Any]], schema: C.Schema) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-def quotes_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, books_dir: Path | None = None, strict: bool = False) -> pl.DataFrame:
+def quotes_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, books_dir: Path | None = None, strict: bool = False, max_age_s: int = C.BOOK_STALENESS_S) -> pl.DataFrame:
     """BOOK_QUOTE_SCHEMA for each QUERY row: latest snapshot with ts_ms <= ts_s*1000 (``strict``: <).
 
     Outside BOOK_COVERAGE -> 'outside_coverage'; none -> 'no_snapshot'; age >
@@ -417,7 +417,7 @@ def quotes_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, books_dir: Pa
         if rec["reason"] is None:
             row["book_ts_ms"] = rec["book_ts_ms"]
             row["book_age_s"] = _age_s(rec)
-            if row["book_age_s"] > C.BOOK_STALENESS_S:
+            if row["book_age_s"] > max_age_s:
                 row["book_null_reason"] = "stale"
             else:
                 bids = _bids_best_first(rec["bids"])
@@ -438,7 +438,7 @@ def quotes_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, books_dir: Pa
     return _frame(out, C.BOOK_QUOTE_SCHEMA)
 
 
-def fills_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, stake_usd: float = C.STAKE_USD, books_dir: Path | None = None) -> pl.DataFrame:
+def fills_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, stake_usd: float = C.STAKE_USD, books_dir: Path | None = None, max_age_s: int = C.BOOK_STALENESS_S) -> pl.DataFrame:
     """BOOK_FILL_SCHEMA: walk the asks of the as-of snapshot (same rules as quotes_asof, non-strict)."""
 
     stake = float(stake_usd)
@@ -460,7 +460,7 @@ def fills_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, stake_usd: flo
         }
         if rec["reason"] is None:
             row["book_age_s"] = _age_s(rec)
-            if row["book_age_s"] > C.BOOK_STALENESS_S:
+            if row["book_age_s"] > max_age_s:
                 row["book_null_reason"] = "stale"
             else:
                 row["tick_size"] = rec["tick_size"]
@@ -602,7 +602,7 @@ def _previous_snapshots(
     return found
 
 
-def book_micro_asof(queries: pl.DataFrame, *, stake_usd: float = C.STAKE_USD) -> pl.DataFrame:
+def book_micro_asof(queries: pl.DataFrame, *, stake_usd: float = C.STAKE_USD, max_age_s: int = C.BOOK_STALENESS_S) -> pl.DataFrame:
     """BOOK_MICRO_SCHEMA for each (token_key, ts_s) query, from the latest snapshot with ts <= ts_s.
 
     Top-of-book price and size come from the best level of each side.  ``micro_minus_mid`` is the
@@ -641,7 +641,7 @@ def book_micro_asof(queries: pl.DataFrame, *, stake_usd: float = C.STAKE_USD) ->
         if rec["reason"] is None:
             row["book_ts_ms"] = rec["book_ts_ms"]
             row["book_age_s"] = _age_s(rec)
-            if row["book_age_s"] > C.BOOK_STALENESS_S:
+            if row["book_age_s"] > max_age_s:
                 row["book_null_reason"] = "stale"
             else:
                 bids = _bids_best_first(rec["bids"])

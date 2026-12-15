@@ -257,28 +257,42 @@ def _train_frame(
     *,
     train_rate: float,
     seed: int,
-) -> pl.DataFrame:
-    """Training rows: matches in ``train_matches``, ``y`` and ``m`` not null; optional subsample."""
+    max_train_rows: int | None = None,
+) -> tuple[pl.DataFrame, float]:
+    """Training rows: matches in ``train_matches``, ``y`` and ``m`` not null; optional subsample.
 
-    parts: list[pl.DataFrame] = []
+    The subsample is a deterministic hash of (token_key, ts_s) — independent of labels and
+    features — applied per month before concatenation; kept rows get ``weight / rate``.
+    With ``max_train_rows`` the rate is ``min(train_rate, max_train_rows / n_eligible)``
+    (memory bound).  Returns ``(frame, effective_rate)``.
+    """
+
     keep_keys = sorted(train_matches)
+    keep = pl.col("match_key").is_in(keep_keys) & pl.col("y").is_not_null() & pl.col("m").is_not_null()
+    rate = float(train_rate)
+    if max_train_rows is not None:
+        n_eligible = 0
+        for month in months:
+            for path in _feature_partitions(feat_dir, month):
+                n_eligible += int(
+                    pl.scan_parquet(path).select("match_key", "y", "m").filter(keep).select(pl.len()).collect().item()
+                )
+        if n_eligible > max_train_rows:
+            rate = min(rate, float(max_train_rows) / float(n_eligible))
+    threshold = rate * float(2**64)
+    parts: list[pl.DataFrame] = []
     for month in months:
-        frame = load_features(feat_dir, month)
-        frame = frame.filter(
-            pl.col("match_key").is_in(keep_keys) & pl.col("y").is_not_null() & pl.col("m").is_not_null()
-        )
+        frame = load_features(feat_dir, month).filter(keep)
+        if rate < 1.0 and frame.height:
+            draw = pl.concat_str([pl.col("token_key"), pl.col("ts_s").cast(pl.Utf8)]).hash(seed=seed)
+            frame = frame.filter(draw.cast(pl.Float64) < threshold).with_columns(
+                (pl.col("weight") / rate).alias("weight")
+            )
         if frame.height:
             parts.append(frame)
     if not parts:
-        return C.conform(pl.DataFrame(schema=_LOAD_SCHEMA), _LOAD_SCHEMA)
-    df = pl.concat(parts)
-    if train_rate < 1.0:
-        draw = pl.concat_str([pl.col("token_key"), pl.col("ts_s").cast(pl.Utf8)]).hash(seed=seed)
-        threshold = float(train_rate) * float(2**64)
-        df = df.filter(draw.cast(pl.Float64) < threshold).with_columns(
-            (pl.col("weight") / float(train_rate)).alias("weight")
-        )
-    return df
+        return C.conform(pl.DataFrame(schema=_LOAD_SCHEMA), _LOAD_SCHEMA), rate
+    return pl.concat(parts), rate
 
 
 def _check_no_leak(train: pl.DataFrame, fold: C.Fold, test_matches: set[str]) -> None:
@@ -533,6 +547,7 @@ def run_r3(
     now_utc: str,
     variants: Sequence[str] = GRID_VARIANTS,
     train_rate: float = 1.0,
+    max_train_rows: int | None = None,
     seed: int = C.SEED,
     edge_rows_fn: EdgeFn = P.edge_rows_month,
     spine_fn: SpineFn = P.load_spine_months,
@@ -620,8 +635,13 @@ def run_r3(
             test_month = fold.test_month
             reveal = reveals[test_month]
             split = H.split_matches(matches, fold, embargo_s=C.EMBARGO_S)
-            train = _train_frame(
-                feat_dir, list(fold.train_months), split["train"], train_rate=train_rate, seed=seed
+            train, eff_rate = _train_frame(
+                feat_dir,
+                list(fold.train_months),
+                split["train"],
+                train_rate=train_rate,
+                seed=seed,
+                max_train_rows=max_train_rows,
             )
             if train.height == 0:
                 raise ValueError(f"fold {test_month}: no training rows after purge and embargo")
@@ -769,6 +789,8 @@ def run_r3(
                         "purged_matches": len(split["purged"]),
                         "embargoed_matches": len(split["embargoed"]),
                         "train_rate": float(train_rate),
+                        "effective_train_rate": float(eff_rate),
+                        "max_train_rows": max_train_rows,
                         "hazard_cut": cut,
                         "play_status": play_status,
                         "play": (

@@ -1,0 +1,197 @@
+{
+  "registration": "R6",
+  "programme": "copy_trade_edge",
+  "plan": "docs/COPY_TRADE_EDGE_NEXT_STEPS_ROADMAP.md",
+  "roadmap_phase": "D (response policy), E (attribution feedback), §7.2 (fixed-instant state strategy); build plan G3 and G4",
+  "contracts_version": "edge.contracts.v2",
+  "registered_utc": "2026-12-15T00:00:00Z",
+  "universe": "polymarket_football_moneyline_big4",
+  "scope": "response policy after a skilled buy (roadmap §5), attribution ledger (§6), fixed-instant state strategy as one registered hypothesis (§7.2), and the confirmatory protocol G4 (§9). G3 verdicts are exploratory on revealed months; G4 is the only confirmatory step.",
+  "r1_registration": "docs/edge/R1_registration.json",
+  "r2_registration": "docs/edge/R2_registration.json",
+  "r3_registration": "docs/edge/R3_registration.json",
+  "r4_registration": "docs/edge/R4_registration.json",
+  "r5_registration": "docs/edge/R5_registration.json",
+  "amendments": [
+    {
+      "by": "owner",
+      "date": "2026-12-15",
+      "change": "Owner instruction 2026-12-15: run fully autonomously and continue through stop gates (Gate A etc.); any gate that would stop is recorded as tripped and the run continues as exploratory.",
+      "reason": "Owner away; the programme must not halt on a gate. A tripped gate is a recorded result, not a stop. This does not apply to G4: G4 opens only when its power condition holds, and a failed condition is a recorded verdict, not a reveal."
+    }
+  ],
+  "holdout": {
+    "revealed_months": ["2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-08", "2026-09"],
+    "status": "exploratory for G3; confirmatory only for G4 on unseen months",
+    "ledger": "var/edge/holdout_ledger.jsonl",
+    "counting": "every G3 run is one counted variant in the ledger; G4 is one reveal, recorded separately"
+  },
+  "split": {
+    "train_months_end": "2025-12",
+    "test_months": ["2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-08", "2026-09"],
+    "excluded_months": ["2026-10"],
+    "walk_forward": "expanding by month; the decision threshold theta for month m is calibrated on training folds only",
+    "embargo_s": 86400,
+    "purge": "training matches whose span overlaps the test month"
+  },
+  "actions": {
+    "set": ["take_hold", "take_exit", "maker_bid", "none"],
+    "take_hold": {
+      "delays_s": [1, 5, 15, 30, 60],
+      "hold": "to settlement; realised Y in {0, 1}"
+    },
+    "take_exit": {
+      "delays_s": [1, 5, 15, 30, 60],
+      "exit_after_s": 900,
+      "exit": "sell at the bid after RESPONSE_EXIT_S; fill-and-kill"
+    },
+    "maker_bid": {
+      "price": "the trader's entry price",
+      "wait_s": 300,
+      "fee": 0,
+      "fill": "only if the ripple reverts within the wait; adverse selection measured, not assumed"
+    },
+    "none": "no position"
+  },
+  "decision_rule": {
+    "rule": "act at delay x if E[gap left at x] - cost(x) > theta",
+    "gap_source": "predicted mean gap left from the R5 distortion model (DISTORTION_SCHEMA)",
+    "cost": "fresh-book ask walk minus mid, plus fee; fee = fee_regime.historical_sports_rate * a * (1 - a); computed by response.cost_at",
+    "theta": {
+      "definition": "calibrate_theta(placebo_stats, q = 0.95): the 0.95 quantile of the placebo decision statistic on training folds",
+      "not": "0",
+      "source": "RESPONSE_THETA_QUANTILE = 0.95 (orchestrator default 2026-12-15)"
+    },
+    "one_decision": "one decision per event; one position per token; no pyramiding",
+    "execution": "market orders at t + delay; buys walk asks; sells walk bids and are fill-and-kill; no naked short"
+  },
+  "pricing": {
+    "confirmatory": "fresh book only (snapshot age <= FRESH_BOOK_S = 60 s)",
+    "fallback": "Conservative (10 bps, minimum 0.001) on the last print; exec_source = conservative_fallback; reported separately in G3 and never pooled with fresh-book decisions; excluded from G4",
+    "never": "Frictionless"
+  },
+  "tests": {
+    "T0": "mean edge_settle of acted decisions > 0 and match-cluster bootstrap 95% lower bound > 0",
+    "T1": "same statistic on acted minus matched random (same token, realised phase, 0.05 price band)",
+    "T2a": ["price_level", "momentum", "copy_all"],
+    "T2b": "out-of-sample log-loss of q < log-loss of the market price",
+    "T3": {
+      "definition": "mean realised edge of skilled-event actions minus mean realised edge of placebo-event actions, under the same decision rule",
+      "inference": "match-cluster bootstrap 95% CI; T3 passes when the lower bound > 0"
+    },
+    "bootstrap_n": 2000,
+    "seed": 20261215
+  },
+  "fixed_instant": {
+    "hypothesis": "one decision per token at the registered instants, live fresh book only",
+    "instants": ["ko_minus_1h", "kickoff", "ko_plus_15m", "half_time"],
+    "function": "backend.data.copy_trade.edge.fixed_instant (instants_for_match, build_fixed_instant_month)",
+    "null_rows": "a missing fresh book or missing lifecycle gives null_reason; never 0",
+    "reference": "pre-match attribution candidate +0.019 [0.0004, 0.039] (roadmap §7.2); this registration tests it as one hypothesis and does not reuse it as evidence"
+  },
+  "attribution": {
+    "ledger": "ATTRIB_LEDGER_SCHEMA, one row per event and delay",
+    "identity": "realised_edge = own_edge - absorbed - clock_news - spread_impact - fee, exact within 1e-9",
+    "reports": "by wallet decile of P(skilled), moment type, phase, delay and price band, with match- and wallet-cluster CIs",
+    "feedback": "candidates feed the next registration only by hand"
+  },
+  "stop_rules": {
+    "G3_T0_fails": "recorded as tripped; no wave 4 from this registration; attribution and feedback still published; the run continues as exploratory (owner instruction 2026-12-15)",
+    "T0_pass_T1_or_T2_fail": "reported as edge explained by chance or by baselines"
+  },
+  "confirmatory_G4": {
+    "window": "settled matches from 2026-10 onward, plus later months as they settle; no match in a revealed month",
+    "protocol": "one pre-registered policy (the one frozen after G3); one reveal",
+    "effect_size_per_share": 0.05,
+    "alpha": 0.05,
+    "power": 0.8,
+    "unit": "match",
+    "sd_bound": 0.5,
+    "step_1": "compute the MDE from the unseen settled matches before any outcome is opened",
+    "open_rule": "open the reveal only if MDE <= C.EFFECT_SIZE_PER_SHARE (0.05)",
+    "otherwise": "verdict 'underpowered' (or 'not_available' if no settled matches exist); no reveal; wait for more months; the bar is not loosened"
+  },
+  "verdicts": ["pass", "fail", "underpowered", "no_skilled_set", "not_available"],
+  "variants": {
+    "count": 4,
+    "r6_base": "all four actions across RESPONSE_DELAYS_S, fresh-book pricing for G4, Conservative fallback reported separately in G3",
+    "r6_fixed_instant": "fixed-instant state strategy (§7.2)",
+    "r6_maker_wait": "maker_bid with MAKER_WAIT_S = 300 as the only maker variant",
+    "r6_lag_p95_proxy": "lag 12 s (proxy, see latency)"
+  },
+  "power": {
+    "effect_size_per_share": 0.05,
+    "sd_bound": 0.5,
+    "alpha": 0.05,
+    "power": 0.8,
+    "unit": "match"
+  },
+  "data_versions": {
+    "fixture_map": {
+      "path": "/root/FundedBetBacktesting/data/events/fixture_map.parquet",
+      "sha256": "f3abaac5be31b2a3e3e97835e62f248366ac2a7b0699925f418cf00ef98f5b43"
+    },
+    "markets": {
+      "path": "/root/FundedBetBacktesting/data/polymarket/sii/markets.parquet"
+    },
+    "match_events": {
+      "path": "/root/FundedBetBacktesting/data/events/match_events.parquet",
+      "sha256": "0ef55b9fa12d432a36098af7812e6879f4d320a126911f98a79f80953fba0ef8"
+    },
+    "match_lifecycle": {
+      "path": "/root/HermitTradingFrontend/var/lifecycle/match_lifecycle.parquet",
+      "sha256": "4ba0e86cd1a37af7f74b400fcca6cc158241fa7eccbff7c8fedd9f0b137e5f74"
+    },
+    "trader_tape_events": {
+      "path": "/root/HermitTradingFrontend/var/factors/trader_tape_events.parquet",
+      "sha256": "9840adda6d0788dbeb78b6fb09f906936418450466e3e0825e300262eebff6c1"
+    },
+    "orderbooks_compact": {
+      "path": "/root/FundedBetBacktesting/data/cache/orderbooks_compact",
+      "sha256": "not recorded (directory; read-only as-of snapshots)"
+    }
+  },
+  "layer_versions": {
+    "base": "sha256:7f4d65e6055fa2f2a7d68e214828704a9ea27cb11dc16515b7c59e0a00f30048"
+  },
+  "decisions_2026_12_15": {
+    "book_token_map": "YES=token1 from sii markets (95.3% within 0.02 of tape price_yes on 2026-02)",
+    "copied_trade_token": "panel token_id parity (100% on 5k sample)",
+    "espn_observation_lag_s": 0,
+    "espn_publication_latency_s": 30,
+    "espn_publication_latency_note": "30 s is an assumed constant bound in the data, not a measured delay (see docs/EVENT_SOURCE_LATENCY.md)"
+  },
+  "owner_decisions_2026_12_15": {
+    "P_SKILLED_FLOOR": 0.5,
+    "PI_NEAR_ZERO_UPPER": 0.01,
+    "picture_delays_s": [1, 5, 15, 30, 60, 300, 900, "kickoff"],
+    "response_delays_s": [1, 5, 15, 30, 60],
+    "maker_wait_T_s": 300,
+    "freshness_max_s": 60,
+    "kyle_test": "registered variant r4_kyle",
+    "confirmatory_min_matches": "set by MDE (G4 step 1)"
+  },
+  "orchestrator_defaults_2026_12_15": {
+    "note": "logged defaults; owner away; applied as registered values",
+    "RESPONSE_THETA_QUANTILE": 0.95,
+    "SKILL_V2_PI_PRIOR": [1.0, 1.0],
+    "WASH_WINDOW_S": 60,
+    "CROWD_INTENSITY_RATIO": 3.0,
+    "play_clock": "PLAY_SECONDS_REGULAR = 5400 s and HALF_TIME_BREAK_S = 900 s, for the fair-value play clock only, never a lifecycle phase"
+  },
+  "latency": {
+    "ESPN_OBSERVATION_LAG_S": 0,
+    "basis": "unchanged for exploratory runs; the measured publication latency is unknown (no live capture yet)",
+    "sensitivity_variant": {
+      "name": "lag_p95_proxy",
+      "lag_s": 12,
+      "basis": "all-league p95 of the market-reaction lag in var/edge/latency/summary.json; a proxy, not a publication delay",
+      "run_in_r6": true
+    },
+    "reference": "docs/EVENT_SOURCE_LATENCY.md"
+  },
+  "code": {
+    "sha": "<git sha at run time>",
+    "dirty": false
+  }
+}

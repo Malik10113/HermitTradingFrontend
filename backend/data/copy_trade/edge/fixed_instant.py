@@ -12,10 +12,14 @@ Rules
   Nothing is ever estimated from a nominal duration.
 * The decision is taken at the instant; the execution is at ``t + C.DELAY_PRIMARY_S``
   (the same convention as ``target.build_edge_rows``).
-* Only a *fresh* live book counts as ``exec_source='book'``: the snapshot age at the
-  execution instant must be ``<= C.FRESH_BOOK_S``.  Otherwise the ask falls back to the
-  Conservative price on the last print (``conservative_fallback``) through
-  ``target.executable_ask``.  Fallback rows are emitted and flagged, never dropped.
+* Book state at the execution instant follows ``book.book_state_expr`` (owner 2026-12-15,
+  quiet-book rule).  ``fresh`` (age ``<= C.FRESH_BOOK_S``) gives ``exec_source='book'``;
+  ``quiet`` (older, but no taker print on the token after the snapshot, age
+  ``<= C.BOOK_QUIET_MAX_S``) gives ``exec_source='book_quiet'``.  ``stale`` and ``none`` do not
+  price the decision: the ask falls back to the Conservative price on the last print
+  (``conservative_fallback``) through ``target.executable_ask``.  Fallback rows are emitted and
+  flagged, never dropped.  ``book_partial`` (a fresh or quiet book that fills < 1 of the stake)
+  keeps its own label and is not an executable verdict row.
 * ``edge_settle = y - ask - fee`` (``target.py`` definition; fee from
   ``target.attach_fees``).  Missing inputs give a null edge, never 0.
 
@@ -72,14 +76,86 @@ def _default_spine_window(month: str) -> pl.DataFrame:
     return spine.load_spine(months=[_prev_month(month), month])
 
 
-def _book_quotes_fn(tokens: pl.DataFrame) -> BookFn:
+def _raw_quotes_fn(tokens: pl.DataFrame) -> BookFn:
+    """Mid at the as-of snapshot with no age cap.
+
+    ``book.quotes_asof`` nulls every snapshot older than ``BOOK_STALENESS_S``, which would hide
+    the quiet-book snapshots this module must price.  The quiet/stale decision is taken here
+    (``_book_state_frame``), so the reader only reports the snapshot and its age.
+    """
+
     token_map = book.map_tokens(tokens)
-    return lambda queries: book.quotes_asof(queries, token_map=token_map)
+
+    def quotes(queries: pl.DataFrame) -> pl.DataFrame:
+        rows: list[dict[str, object]] = []
+        for rec in book._resolve(queries, token_map=token_map, books_dir=None, strict=False):
+            row: dict[str, object] = {
+                "token_key": rec["token_key"],
+                "ts_s": rec["ts_s"],
+                "book_age_s": None,
+                "mid": None,
+                "book_null_reason": rec["reason"],
+            }
+            if rec["reason"] is None:
+                row["book_age_s"] = book._age_s(rec)
+                bids = book._bids_best_first(rec["bids"])
+                asks = book._asks_best_first(rec["asks"])
+                if not bids or not asks:
+                    row["book_null_reason"] = "empty_side"
+                else:
+                    row["mid"] = (bids[0][0] + asks[0][0]) / 2.0
+            rows.append(row)
+        return pl.DataFrame(rows, schema=_RAW_QUOTE_SCHEMA)
+
+    return quotes
 
 
-def _book_fills_fn(tokens: pl.DataFrame) -> BookFn:
+def _raw_fills_fn(tokens: pl.DataFrame) -> BookFn:
+    """Ask-walk fill at the as-of snapshot with no age cap (see ``_raw_quotes_fn``)."""
+
     token_map = book.map_tokens(tokens)
-    return lambda queries: book.fills_asof(queries, token_map=token_map, stake_usd=C.STAKE_USD)
+
+    def fills(queries: pl.DataFrame) -> pl.DataFrame:
+        rows: list[dict[str, object]] = []
+        for rec in book._resolve(queries, token_map=token_map, books_dir=None, strict=False):
+            row: dict[str, object] = {
+                "token_key": rec["token_key"],
+                "ts_s": rec["ts_s"],
+                "vwap_ask": None,
+                "fill_frac": None,
+                "book_age_s": None,
+                "book_null_reason": rec["reason"],
+            }
+            if rec["reason"] is None:
+                row["book_age_s"] = book._age_s(rec)
+                asks = book._asks_best_first(rec["asks"])
+                if not asks:
+                    row["book_null_reason"] = "empty_side"
+                else:
+                    walk = book.walk_asks(asks, C.STAKE_USD)
+                    row["vwap_ask"] = walk["vwap"]
+                    row["fill_frac"] = walk["filled_usd"] / C.STAKE_USD
+            rows.append(row)
+        return pl.DataFrame(rows, schema=_RAW_FILL_SCHEMA)
+
+    return fills
+
+
+_RAW_QUOTE_SCHEMA: dict[str, pl.DataType] = {
+    "token_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "book_age_s": pl.Float64,
+    "mid": pl.Float64,
+    "book_null_reason": pl.Utf8,
+}
+_RAW_FILL_SCHEMA: dict[str, pl.DataType] = {
+    "token_key": pl.Utf8,
+    "ts_s": pl.Int64,
+    "vwap_ask": pl.Float64,
+    "fill_frac": pl.Float64,
+    "book_age_s": pl.Float64,
+    "book_null_reason": pl.Utf8,
+}
 
 
 def _half_time_frame(half_time: pl.DataFrame | None, match_keys: list[str]) -> pl.DataFrame:
@@ -94,19 +170,45 @@ def _half_time_frame(half_time: pl.DataFrame | None, match_keys: list[str]) -> p
     return half_time.select(["match_key", "half_time_s"])
 
 
-def _mark_stale_books(fills: pl.DataFrame) -> pl.DataFrame:
-    """A snapshot older than C.FRESH_BOOK_S is not a live book for this strategy.
+def _book_state_frame(fills: pl.DataFrame, last_prints: pl.DataFrame) -> pl.DataFrame:
+    """[token_key, ts_s, book_age_s, book_ts_s, last_print_ts_s, book_state] per query.
 
-    ``book.fills_asof`` already nulls snapshots older than BOOK_STALENESS_S; this applies the
-    stricter fresh-book threshold.  The raw ``book_age_s`` is kept for reporting.
+    ``ts_s`` is the execution instant.  ``book_ts_s = ts_s - book_age_s`` (null without a
+    snapshot).  ``book_state`` is ``book.book_state_expr``: fresh / quiet / stale / none.
     """
 
-    stale = pl.col("book_null_reason").is_null() & (pl.col("book_age_s") > C.FRESH_BOOK_S)
-    return fills.with_columns(
-        pl.when(stale).then(pl.lit(None, dtype=pl.Float64)).otherwise(pl.col("vwap_ask")).alias("vwap_ask"),
-        pl.when(stale).then(pl.lit(None, dtype=pl.Float64)).otherwise(pl.col("fill_frac")).alias("fill_frac"),
-        pl.when(stale).then(pl.lit("stale")).otherwise(pl.col("book_null_reason")).alias("book_null_reason"),
+    base = fills.select(["token_key", "ts_s", "book_age_s"]).join(
+        last_prints.select(["token_key", "ts_s", "last_print_ts_s"]), on=["token_key", "ts_s"], how="left"
     )
+    return base.with_columns(
+        pl.when(pl.col("book_age_s").is_null())
+        .then(pl.lit(None, dtype=pl.Float64))
+        .otherwise(pl.col("ts_s").cast(pl.Float64) - pl.col("book_age_s"))
+        .alias("book_ts_s"),
+    ).with_columns(
+        book.book_state_expr(ts_col="ts_s", book_ts_col="book_ts_s", last_print_col="last_print_ts_s").alias(
+            "book_state"
+        )
+    )
+
+
+def _apply_book_state(fills: pl.DataFrame, state: pl.DataFrame) -> pl.DataFrame:
+    """Null the walk of every snapshot that is not usable (only fresh and quiet price a decision).
+
+    A ``stale`` snapshot is reported as ``book_null_reason='stale'``; ``none`` keeps the reader's
+    reason.  The raw ``book_age_s`` is left untouched for reporting.
+    """
+
+    usable = pl.col("book_state").is_in(["fresh", "quiet"])
+    joined = fills.join(state.select(["token_key", "ts_s", "book_state"]), on=["token_key", "ts_s"], how="left")
+    return joined.with_columns(
+        pl.when(usable).then(pl.col("vwap_ask")).otherwise(pl.lit(None, dtype=pl.Float64)).alias("vwap_ask"),
+        pl.when(usable).then(pl.col("fill_frac")).otherwise(pl.lit(None, dtype=pl.Float64)).alias("fill_frac"),
+        pl.when(pl.col("book_state") == "stale")
+        .then(pl.lit("stale"))
+        .otherwise(pl.col("book_null_reason"))
+        .alias("book_null_reason"),
+    ).select(["token_key", "ts_s", "vwap_ask", "fill_frac", "book_null_reason"])
 
 
 def build_fixed_instant_month(
@@ -181,44 +283,54 @@ def build_fixed_instant_month(
     if live.height:
         # Book quotes and fills at the execution instant; last print strictly before it.
         bq_queries = live.select(["token_key", pl.col("exec_ts_s").alias("ts_s")]).unique()
-        quotes_fn = book_quotes if book_quotes is not None else _book_quotes_fn(tokens)
-        fills_fn = book_fills if book_fills is not None else _book_fills_fn(tokens)
+        quotes_fn = book_quotes if book_quotes is not None else _raw_quotes_fn(tokens)
+        fills_fn = book_fills if book_fills is not None else _raw_fills_fn(tokens)
         quotes = quotes_fn(bq_queries).select(
             [
                 "token_key",
                 pl.col("ts_s").alias("_qts"),
                 pl.col("mid").alias("_mid"),
-                pl.col("book_age_s").alias("_q_age"),
                 pl.col("book_null_reason").alias("_q_reason"),
             ]
         )
-        fills_raw = _mark_stale_books(fills_fn(bq_queries))
-        fills_bf = fills_raw.select(
-            ["token_key", "ts_s", "vwap_ask", "fill_frac", "book_null_reason"]
+        fills_raw = fills_fn(bq_queries)
+        lp = spine.last_print_asof(spine_w, bq_queries).select(
+            ["token_key", "ts_s", "last_price", "last_print_ts_s"]
         )
-        fills_age = fills_raw.select(
-            ["token_key", pl.col("ts_s").alias("_fts"), pl.col("book_age_s").alias("_f_age")]
-        )
-        lp = spine.last_print_asof(spine_w, bq_queries).select(["token_key", "ts_s", "last_price"])
+        state = _book_state_frame(fills_raw, lp)
+        fills_bf = _apply_book_state(fills_raw, state)
 
         asks = target.executable_ask(
             live.select(["token_key", pl.col("t_s").alias("ts_s"), "exec_ts_s"]),
             book_fills=fills_bf,
-            last_prints=lp,
+            last_prints=lp.select(["token_key", "ts_s", "last_price"]),
         )
         live = live.with_columns(
             asks.get_column("a").alias("ask"),
             asks.get_column("exec_source").alias("exec_source"),
         )
+        state_at_exec = state.select(
+            [
+                "token_key",
+                pl.col("ts_s").alias("_sts"),
+                pl.col("book_state").alias("_state"),
+                pl.col("book_age_s").cast(pl.Float64).alias("_f_age"),
+            ]
+        )
+        live = live.join(state_at_exec, left_on=["token_key", "exec_ts_s"], right_on=["token_key", "_sts"], how="left")
         live = live.join(quotes, left_on=["token_key", "exec_ts_s"], right_on=["token_key", "_qts"], how="left")
-        live = live.join(fills_age, left_on=["token_key", "exec_ts_s"], right_on=["token_key", "_fts"], how="left")
         live = live.with_columns(
-            pl.when(pl.col("_q_reason").is_null() & (pl.col("_q_age") <= C.FRESH_BOOK_S))
+            # Quiet-book rows are priced from the book and labelled apart from fresh ones.
+            pl.when((pl.col("exec_source") == "book") & (pl.col("_state") == "quiet"))
+            .then(pl.lit("book_quiet"))
+            .otherwise(pl.col("exec_source"))
+            .alias("exec_source"),
+            pl.when(pl.col("_state").is_in(["fresh", "quiet"]) & pl.col("_q_reason").is_null())
             .then(pl.col("_mid"))
             .otherwise(None)
             .cast(pl.Float64)
             .alias("mid"),
-            pl.col("_f_age").cast(pl.Float64).alias("book_age_s"),
+            pl.col("_f_age").alias("book_age_s"),
         ).sort("_row")
         live = live.select(grid.columns)
 

@@ -124,7 +124,12 @@ def _unique(frame: pl.DataFrame, keys: list[str], name: str) -> None:
 
 
 def _r5_months(r5_dir: Path) -> list[str]:
-    """Months present in all three R5 datasets; a missing dataset is named."""
+    """Months of the R5 output; events and picture must cover every month (a missing one is named).
+
+    Distortion is per month optional: R5 makes no prediction for its first month (no training data),
+    so a month without a distortion file is kept and recorded as ``months_no_prediction`` by the caller.
+    A distortion month with no events or picture is an error.
+    """
 
     found: dict[str, set[str]] = {}
     for kind in ("events", "picture", "distortion"):
@@ -135,13 +140,17 @@ def _r5_months(r5_dir: Path) -> list[str]:
     union = set().union(*found.values())
     if not union:
         raise FileNotFoundError(f"no month present under {r5_dir}")
-    for kind in ("events", "picture", "distortion"):
+    for kind in ("events", "picture"):
         missing = sorted(union - found[kind])
         if missing:
             raise FileNotFoundError(
                 f"R5 {kind} missing for months {missing} under {r5_dir / kind} (no silent fallback)"
             )
     return sorted(union)
+
+
+def _has_prediction(r5_dir: Path, month: str) -> bool:
+    return (r5_dir / "distortion" / f"{month}.parquet").is_file()
 
 
 def _read_month(r5_dir: Path, kind: str, month: str) -> pl.DataFrame:
@@ -278,8 +287,14 @@ def _simulate_month(
 def _walk_forward(
     r5_dir: Path, months: list[str], cache_dir: Path, out_dir: Path, *,
     cost_fn: CostFn | None, simulate_fn: SimulateFn | None, bindings_fn: BindingsFn | None,
+    no_prediction: frozenset[str] = frozenset(),
 ) -> dict[str, dict[str, Any]]:
-    """Run the walk-forward; returns per-month frames keyed by month."""
+    """Run the walk-forward; returns per-month frames keyed by month.
+
+    A month in ``no_prediction`` has no distortion file: it is read for events and picture, makes no
+    decision, and contributes no placebo statistic to any later theta (its own theta is still the
+    calibration of the earlier months).
+    """
 
     per: dict[str, dict[str, Any]] = {}
     stats: dict[str, pl.Series] = {}
@@ -287,19 +302,21 @@ def _walk_forward(
         ev = _population(_read_month(r5_dir, "events", m))
         pop = _decision_population(ev).with_columns(pl.lit(m).alias("month"))
         ev_m = ev.with_columns(pl.lit(m).alias("month"))
-        dist = _read_month(r5_dir, "distortion", m)
+        has_pred = m not in no_prediction
+        dist = _read_month(r5_dir, "distortion", m) if has_pred else C.empty_frame(C.DISTORTION_SCHEMA)
         picture = _read_month(r5_dir, "picture", m)
         costs = (
             _cost_month(_cost_rows(pop), m, cache_dir, cost_fn=cost_fn, bindings_fn=bindings_fn)
-            if pop.height else C.empty_frame(_cost_schema())
+            if pop.height and has_pred else C.empty_frame(_cost_schema())
         )
         stats[m] = _placebo_stats(dist, costs) if costs.height else pl.Series("decision_stat", [], dtype=pl.Float64)
         prior = [stats[p] for p in months if p < m]
         per[m] = {"ev": ev_m, "pop": pop, "dist": dist, "picture": picture, "costs": costs,
-                  "theta": _calibrate(prior), "prior_n": int(sum(s.len() for s in prior))}
+                  "theta": _calibrate(prior), "prior_n": int(sum(s.len() for s in prior)),
+                  "has_prediction": has_pred}
     for m in months:
         d = per[m]
-        if d["pop"].height == 0:
+        if d["pop"].height == 0 or not d["has_prediction"]:
             resp = C.empty_frame(C.RESPONSE_SCHEMA)
         else:
             bindings = None if simulate_fn is not None and cost_fn is not None else _need_bindings(bindings_fn)(m)
@@ -322,6 +339,19 @@ def _cost_schema() -> C.Schema:
 # ---------------------------------------------------------------------------
 # evaluation
 # ---------------------------------------------------------------------------
+
+
+def _concat_nonempty(frames: list[pl.DataFrame], schema: C.Schema) -> pl.DataFrame:
+    """Vertical concat of the non-empty frames by name.
+
+    A month without a prediction contributes an empty placeholder built from the schema, whose column
+    order need not match the produced frames; only non-empty frames are concatenated.
+    """
+
+    keep = [f for f in frames if f.height]
+    if not keep:
+        return C.empty_frame(schema)
+    return pl.concat(keep, how="vertical_relaxed")
 
 
 def _ci_dict(ci: C.CI | None) -> dict[str, Any] | None:
@@ -406,8 +436,8 @@ def _evaluate(
     price_fn: Callable[[pl.DataFrame, str], pl.DataFrame],
 ) -> dict[str, Any]:
     ev_all = pl.concat([per[m]["ev"] for m in test_months], how="vertical_relaxed") if test_months else None
-    resp = pl.concat([per[m]["response"] for m in test_months], how="vertical_relaxed") if test_months else None
-    costs = pl.concat([per[m]["costs"] for m in test_months], how="vertical_relaxed") if test_months else None
+    resp = _concat_nonempty([per[m]["response"] for m in test_months], C.RESPONSE_SCHEMA) if test_months else None
+    costs = _concat_nonempty([per[m]["costs"] for m in test_months], _cost_schema()) if test_months else None
     tests: dict[str, Any] = {}
     arms: dict[str, Any] = {}
     if ev_all is None or resp is None:
@@ -525,7 +555,7 @@ def _evaluate(
 
     # Realised vs predicted gap per delay (skilled events; gap_left resolved only).
     gap_rows = []
-    dist_all = pl.concat([per[m]["dist"] for m in test_months], how="vertical_relaxed")
+    dist_all = _concat_nonempty([per[m]["dist"] for m in test_months], C.DISTORTION_SCHEMA)
     pic_all = pl.concat([per[m]["picture"] for m in test_months], how="vertical_relaxed")
     sk = ev_y.filter(pl.col("is_skilled").fill_null(False)).select("event_id")
     gap_frame = (
@@ -546,6 +576,66 @@ def _evaluate(
 
     return {"tests": tests, "fresh_only": fresh_only, "arms": arms, "fallback": fallback, "reg_hash": reg_hash,
             "_ledger_inputs": {"ev": ev_all, "picture": pic_all, "response": resp}}
+
+
+def _per_delay(
+    per: dict[str, dict[str, Any]], months: list[str], test_months: list[str], *,
+    cost_fn: CostFn | None, simulate_fn: SimulateFn | None, bindings_fn: BindingsFn | None,
+) -> dict[str, Any]:
+    """Fixed-delay arms: every event is decided at one response delay x only (sensitivity, not verdict).
+
+    Same procedure as the chosen-delay policy, per arm: theta_m is calibrated on the placebo decision
+    statistics at x of the months strictly before m (none gives None: no action); decisions go through
+    ``R.decide`` (executable books only, one position per token); verdicts use the primary rows
+    (``PRIMARY_EXEC_SOURCES``).  Responses are simulated for the test months and are not written to disk.
+    ``n_acted`` counts acted settled skilled holds on primary rows; ``n_clusters`` their distinct matches.
+    """
+
+    skilled_ids = int(sum(per[m]["ev"].filter(pl.col("is_skilled").fill_null(False)).height for m in test_months))
+    bind_cache: dict[str, MonthBindings | None] = {}
+
+    def bindings_for(month: str) -> MonthBindings | None:
+        # Read once per month, shared by all delay arms (production bindings are not cheap).
+        if month not in bind_cache:
+            bind_cache[month] = (None if simulate_fn is not None and cost_fn is not None
+                                 else _need_bindings(bindings_fn)(month))
+        return bind_cache[month]
+
+    arms: dict[str, Any] = {}
+    for x in C.RESPONSE_DELAYS_S:
+        costs_x: dict[str, pl.DataFrame] = {}
+        stats: dict[str, pl.Series] = {}
+        for m in months:
+            cx = per[m]["costs"].filter(pl.col("delay_s") == x)
+            costs_x[m] = cx
+            stats[m] = (_placebo_stats(per[m]["dist"], cx) if cx.height
+                        else pl.Series("decision_stat", [], dtype=pl.Float64))
+        theta_by_month: dict[str, float | None] = {}
+        resp_parts: list[pl.DataFrame] = []
+        for m in months:
+            theta = _calibrate([stats[p] for p in months if p < m])
+            if m not in test_months:
+                continue
+            theta_by_month[m] = theta
+            d = per[m]
+            if d["pop"].height == 0 or not d["has_prediction"]:
+                continue
+            dec = _decide_split(d["dist"], costs_x[m], theta)
+            resp_parts.append(_simulate_month(dec, m, d["pop"], bindings=bindings_for(m), simulate_fn=simulate_fn))
+        resp = (pl.concat(resp_parts, how="vertical_relaxed") if resp_parts
+                else C.empty_frame(C.RESPONSE_SCHEMA))
+        hold = resp.filter((pl.col("action") == "take_hold") & pl.col("acted").fill_null(False))
+        hold_s = hold.filter(~pl.col("is_placebo").fill_null(False))
+        hold_p = hold.filter(pl.col("is_placebo").fill_null(False))
+        prim_s = hold_s.filter(_in_sources("exec_source", PRIMARY_EXEC_SOURCES) & pl.col("realised_edge").is_not_null())
+        prim_p = hold_p.filter(_in_sources("exec_source", PRIMARY_EXEC_SOURCES) & pl.col("realised_edge").is_not_null())
+        t = _t0_t3(prim_s, prim_p, skilled_ids, source=f"fixed_delay_{x}", extra=None)
+        arms[str(x)] = {
+            "delay_s": int(x), "T0": t["T0"], "T3": t["T3"],
+            "n_acted": prim_s.height, "n_clusters": prim_s["match_key"].drop_nulls().n_unique(),
+            "theta_by_month": theta_by_month,
+        }
+    return arms
 
 
 def _matched_random_realised(
@@ -710,6 +800,19 @@ def _note(results: dict[str, Any], manifest: dict[str, Any]) -> str:
               "| test | verdict | matches | decisions | mean | lo | hi |", "|---|---|---|---|---|---|---|"]
     for name, t in (results.get("fresh_only") or {}).items():
         lines.append(_test_row(name, t))
+    if results.get("per_delay"):
+        lines += ["", "## Per fixed delay (sensitivity: every event decided at that one delay)", "",
+                  "| delay_s | n_acted | n_clusters | T0 | T0 mean | T0 lo | T3 | T3 mean | T3 lo |",
+                  "|---|---|---|---|---|---|---|---|---|"]
+        for key, arm in results["per_delay"].items():
+            c0 = arm["T0"].get("ci") or {}
+            c3 = arm["T3"].get("ci") or {}
+            lines.append(
+                f"| {key} | {arm['n_acted']} | {arm['n_clusters']} | {arm['T0']['verdict']} | "
+                f"{_fmt(c0.get('mean'))} | {_fmt(c0.get('lo'))} | {arm['T3']['verdict']} | "
+                f"{_fmt(c3.get('mean'))} | {_fmt(c3.get('lo'))} |"
+            )
+        lines += ["", "Each row is a sensitivity arm, not a verdict; the chosen-delay policy above is the verdict.", ""]
     lines += ["", "## Thresholds theta by month", ""]
     for m, th in manifest["theta"].items():
         lines.append(f"- {m}: {_fmt(th)} (placebo statistics used: {manifest['prior_placebo_n'][m]})")
@@ -786,9 +889,12 @@ def run_r6(
     out.mkdir(parents=True, exist_ok=True)
     cache_dir = out / "cache"
     price_fn = _cost_seam(cost_fn, bindings_fn)
+    months_no_prediction = [m for m in months if not _has_prediction(r5, m)]
     per = _walk_forward(r5, months, cache_dir, out, cost_fn=cost_fn, simulate_fn=simulate_fn,
-                        bindings_fn=bindings_fn)
+                        bindings_fn=bindings_fn, no_prediction=frozenset(months_no_prediction))
     ev_out = _evaluate(per, test_months, reg_hash, price_fn=price_fn)
+    per_delay = _per_delay(per, months, test_months, cost_fn=cost_fn, simulate_fn=simulate_fn,
+                           bindings_fn=bindings_fn)
 
     inputs = ev_out.pop("_ledger_inputs")
     ledger, attribution = _attribution(
@@ -807,10 +913,12 @@ def run_r6(
         "registration_hash": reg_hash,
         "test_months": test_months,
         "predicted_months": months,
+        "months_no_prediction": months_no_prediction,
         "skipped_months": skipped,
         "theta": theta,
         "tests": ev_out["tests"],
         "fresh_only": ev_out.get("fresh_only", {}),
+        "per_delay": per_delay,
         "verdict_exec_sources": list(PRIMARY_EXEC_SOURCES),
         "fresh_only_exec_sources": list(FRESH_ONLY_EXEC_SOURCES),
         "arms": ev_out["arms"],
@@ -834,6 +942,7 @@ def run_r6(
         "months": months,
         "test_months": test_months,
         "skipped_months": skipped,
+        "months_no_prediction": months_no_prediction,
         "theta": theta,
         "prior_placebo_n": prior_n,
         "reveals": reveals,

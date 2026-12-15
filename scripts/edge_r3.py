@@ -42,6 +42,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ledger", type=Path, default=None, help="holdout ledger path (default: var/edge/holdout_ledger.jsonl)")
     parser.add_argument("--variants", type=_parse_variants, default=R.GRID_VARIANTS, help="comma-separated grid variants")
     parser.add_argument("--train-rate", type=float, default=1.0, help="deterministic training subsample rate in (0, 1]")
+    parser.add_argument(
+        "--max-train-rows",
+        type=int,
+        default=None,
+        help="memory bound: per-fold deterministic subsample rate min(train_rate, N / eligible rows)",
+    )
     args = parser.parse_args(argv)
 
     for label, path in (("base layer manifest", args.base / "manifest.json"), ("registration", args.registration)):
@@ -76,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
             now_utc=now_utc,
             variants=args.variants,
             train_rate=args.train_rate,
+            max_train_rows=args.max_train_rows,
             copied_trades=copied,
         )
     except (FileNotFoundError, KeyError, ValueError) as exc:

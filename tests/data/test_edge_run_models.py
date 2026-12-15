@@ -19,6 +19,7 @@ import pytest
 
 from backend.data.copy_trade.edge import attribution as A
 from backend.data.copy_trade.edge import contracts as C
+from backend.data.copy_trade.edge import harness as H
 from backend.data.copy_trade.edge import ledger as L
 from backend.data.copy_trade.edge import run_models as R
 
@@ -333,9 +334,9 @@ def test_one_decision_per_token(world):
 def test_train_rate_subsample_is_deterministic_and_reweighted(world):
     split = R.H.split_matches(_matches(), R.H.make_folds(_matches())[0], embargo_s=C.EMBARGO_S)
     feat = world["tmp"] / "base60"
-    full = R._train_frame(feat, list(TRAIN_MONTHS), split["train"], train_rate=1.0, seed=7)
-    a = R._train_frame(feat, list(TRAIN_MONTHS), split["train"], train_rate=0.5, seed=7)
-    b = R._train_frame(feat, list(TRAIN_MONTHS), split["train"], train_rate=0.5, seed=7)
+    full = R._train_frame(feat, list(TRAIN_MONTHS), split["train"], train_rate=1.0, seed=7)[0]
+    a = R._train_frame(feat, list(TRAIN_MONTHS), split["train"], train_rate=0.5, seed=7)[0]
+    b = R._train_frame(feat, list(TRAIN_MONTHS), split["train"], train_rate=0.5, seed=7)[0]
     assert a.equals(b)
     assert 0 < a.height < full.height
     assert set(a["weight"].unique().to_list()) == {2.0}
@@ -532,3 +533,19 @@ def test_no_positive_labels_runs_without_hazard(world):
     assert '"dropped_features": ["hazard"]' in text.replace(", ", ", ") or '"hazard"]' in text
     gated = pl.read_parquet(world["tmp"] / "out_nolabels" / "r3" / "base60" / "hazard_gated" / "acted_edge_rows.parquet")
     assert gated.height == 0
+
+
+def test_max_train_rows_caps_the_training_frame(world):
+    feat = world["feat_root"] / "base60"
+    matches = pl.read_parquet(world["base"] / "matches.parquet")
+    fold = next(f for f in H.make_folds(matches) if f.train_months)
+    split = H.split_matches(matches, fold, embargo_s=C.EMBARGO_S)
+    full, rate_full = R._train_frame(feat, list(fold.train_months), split["train"], train_rate=1.0, seed=7)
+    capped, rate = R._train_frame(
+        feat, list(fold.train_months), split["train"], train_rate=1.0, seed=7, max_train_rows=full.height // 4
+    )
+    assert rate_full == 1.0
+    assert rate == pytest.approx((full.height // 4) / full.height)
+    assert capped.height < full.height / 2
+    # weight-corrected: the capped weight total estimates the full total
+    assert capped["weight"].sum() == pytest.approx(full["weight"].sum(), rel=0.25)

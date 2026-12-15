@@ -77,66 +77,33 @@ def _default_spine_window(month: str) -> pl.DataFrame:
 
 
 def _raw_quotes_fn(tokens: pl.DataFrame) -> BookFn:
-    """Mid at the as-of snapshot with no age cap.
+    """Mid at the as-of snapshot, capped only at ``C.BOOK_QUIET_MAX_S`` (quiet-book rule).
 
-    ``book.quotes_asof`` nulls every snapshot older than ``BOOK_STALENESS_S``, which would hide
-    the quiet-book snapshots this module must price.  The quiet/stale decision is taken here
-    (``_book_state_frame``), so the reader only reports the snapshot and its age.
+    ``book.quotes_asof`` with the default ``max_age_s`` nulls every snapshot older than
+    ``BOOK_STALENESS_S``, which would hide the quiet-book snapshots this module must price.  The
+    fresh/quiet/stale decision is taken in ``_book_state_frame``; the reader only reports the
+    snapshot, its age and its mid.
     """
 
     token_map = book.map_tokens(tokens)
 
     def quotes(queries: pl.DataFrame) -> pl.DataFrame:
-        rows: list[dict[str, object]] = []
-        for rec in book._resolve(queries, token_map=token_map, books_dir=None, strict=False):
-            row: dict[str, object] = {
-                "token_key": rec["token_key"],
-                "ts_s": rec["ts_s"],
-                "book_age_s": None,
-                "mid": None,
-                "book_null_reason": rec["reason"],
-            }
-            if rec["reason"] is None:
-                row["book_age_s"] = book._age_s(rec)
-                bids = book._bids_best_first(rec["bids"])
-                asks = book._asks_best_first(rec["asks"])
-                if not bids or not asks:
-                    row["book_null_reason"] = "empty_side"
-                else:
-                    row["mid"] = (bids[0][0] + asks[0][0]) / 2.0
-            rows.append(row)
-        return pl.DataFrame(rows, schema=_RAW_QUOTE_SCHEMA)
+        out = book.quotes_asof(queries, token_map=token_map, max_age_s=C.BOOK_QUIET_MAX_S)
+        return out.select(list(_RAW_QUOTE_SCHEMA))
 
     return quotes
 
 
 def _raw_fills_fn(tokens: pl.DataFrame) -> BookFn:
-    """Ask-walk fill at the as-of snapshot with no age cap (see ``_raw_quotes_fn``)."""
+    """Ask-walk fill at the as-of snapshot, capped at ``C.BOOK_QUIET_MAX_S`` (see ``_raw_quotes_fn``)."""
 
     token_map = book.map_tokens(tokens)
 
     def fills(queries: pl.DataFrame) -> pl.DataFrame:
-        rows: list[dict[str, object]] = []
-        for rec in book._resolve(queries, token_map=token_map, books_dir=None, strict=False):
-            row: dict[str, object] = {
-                "token_key": rec["token_key"],
-                "ts_s": rec["ts_s"],
-                "vwap_ask": None,
-                "fill_frac": None,
-                "book_age_s": None,
-                "book_null_reason": rec["reason"],
-            }
-            if rec["reason"] is None:
-                row["book_age_s"] = book._age_s(rec)
-                asks = book._asks_best_first(rec["asks"])
-                if not asks:
-                    row["book_null_reason"] = "empty_side"
-                else:
-                    walk = book.walk_asks(asks, C.STAKE_USD)
-                    row["vwap_ask"] = walk["vwap"]
-                    row["fill_frac"] = walk["filled_usd"] / C.STAKE_USD
-            rows.append(row)
-        return pl.DataFrame(rows, schema=_RAW_FILL_SCHEMA)
+        out = book.fills_asof(
+            queries, token_map=token_map, stake_usd=C.STAKE_USD, max_age_s=C.BOOK_QUIET_MAX_S
+        )
+        return out.select(list(_RAW_FILL_SCHEMA))
 
     return fills
 

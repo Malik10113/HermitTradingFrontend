@@ -80,7 +80,7 @@ def test_power_verdict_flags_underpowered():
     assert ok["effect"] == C.EFFECT_SIZE_PER_SHARE
     assert ok["mde"] == pytest.approx(0.038851, abs=1e-5)
     assert ok["underpowered"] is False
-    small = H.power_verdict(1000)
+    small = H.power_verdict(500)
     assert small["mde"] > C.EFFECT_SIZE_PER_SHARE
     assert small["underpowered"] is True
     none = H.power_verdict(1)

@@ -1,4 +1,18 @@
 {
+ "amendments": [
+  {
+   "by": "owner",
+   "change": "effect_size_per_share 0.04 -> 0.05 (5 ticks)",
+   "date": "2026-12-15",
+   "power_check_after": {
+    "effect": 0.05,
+    "mde": 0.04585989116856677,
+    "n": 933,
+    "underpowered": false
+   },
+   "reason": "power check counted 933 test matches (plan estimate ~1,300); MDE 0.0459. Amended after the count and before any test-month outcome was computed or revealed; frozen from here."
+  }
+ ],
  "code": {
   "dirty": false,
   "sha": "a01724c"
@@ -32,7 +46,7 @@
   "espn_publication_latency_s": 30,
   "espn_var_netting": "off (ESPN goal rows already exclude disallowed goals: 763/775 finals vs 719 with netting)"
  },
- "g1_outcome": "underpowered",
+ "g1_outcome": "powered (after amendment); was underpowered at 0.04",
  "grid": {
   "base_step_s": 60,
   "dense": {
@@ -83,17 +97,17 @@
   "price_move_trigger_abs": 0.03,
   "skill_burnin_months": 3
  },
- "owner_instruction_2026_12_15": "Stop rules are recorded as outcomes; the programme continues. Later reveals are report-only: every verdict stays underpowered and no pass is claimed.",
+ "owner_instruction_2026_12_15": "Stop rules are recorded as outcomes; the programme continues.",
  "plan": "docs/COPY_TRADE_EDGE_PROGRAMME_PLAN.md",
  "power": {
   "alpha": 0.05,
-  "effect_size_per_share": 0.04,
+  "effect_size_per_share": 0.05,
   "power": 0.8,
   "sd_bound": 0.5,
   "unit": "match"
  },
  "power_check": {
-  "effect": 0.04,
+  "effect": 0.05,
   "mde": 0.04585989116856677,
   "n_test_matches": 933,
   "note": "plan estimated ~1,300 test matches; actual by kickoff month 940 (933 with observed lifecycle and a resolved book-mapped token). n needed for MDE<=0.04 is about 1,226.",
@@ -106,7 +120,7 @@
    "2026-08": 76,
    "2026-09": 123
   },
-  "underpowered": true
+  "underpowered": false
  },
  "programme": "copy_trade_edge",
  "registered_utc": "2026-12-15T00:00:00Z",

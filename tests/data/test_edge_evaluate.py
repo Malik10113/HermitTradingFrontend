@@ -20,8 +20,8 @@ from backend.data.copy_trade.edge import harness as H
 
 ROOT = Path(__file__).resolve().parents[2]
 REG = "sha256:" + "c" * 64
-N_POWERED = 1300      # MDE ~ 0.0389 < 0.04
-N_UNDER = 1000        # MDE ~ 0.0443 > 0.04
+N_POWERED = 1300      # MDE ~ 0.0389 < 0.05
+N_UNDER = 500         # MDE ~ 0.0627 > 0.05
 
 ACTED_SCHEMA = {"match_key": pl.Utf8, "edge_settle": pl.Float64}
 MATCHED_SCHEMA = {

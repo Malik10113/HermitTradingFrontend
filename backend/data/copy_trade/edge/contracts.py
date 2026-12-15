@@ -358,6 +358,47 @@ DECISION_SCHEMA: Schema = {
     "model_id": pl.Utf8,
 }
 
+# Per-month model feature table (spine addition 2026-12-15, additive to v1).
+# One row per grid instant; written by the feature builder under
+# var/edge/features/<variant>/<ver16>/month=YYYY-MM.parquet and read by the
+# model/evaluation driver.  Column order: GRID columns, then STATE features
+# (without token_key/ts_s), then SKILL_FLOW features (without token_key/ts_s),
+# then FEATURE_TAIL_SCHEMA.
+FEATURE_TAIL_SCHEMA: Schema = {
+    "league": pl.Utf8,
+    "label": pl.Int8,             # play label (skilled taker BUY in (t, t+Δ]); null when not computed
+    "y": pl.Float64,              # token settlement; null if unresolved
+    "m": pl.Float64,              # market price offset: book mid (strict as-of t) else last_price
+    "a_obs": pl.Float64,          # ask observable at t (strict): best ask, else Conservative on last_price
+    "a_obs_source": pl.Utf8,      # book | conservative_fallback | unfilled
+    "fee_obs": pl.Float64,        # fee per share at a_obs (rate at t)
+}
+
+
+def feature_schema() -> Schema:
+    """Full FEATURE schema: GRID + STATE + SKILL_FLOW features + FEATURE_TAIL."""
+
+    out: Schema = dict(GRID_SCHEMA)
+    for src in (STATE_SCHEMA, SKILL_FLOW_SCHEMA):
+        for c, t in src.items():
+            if c not in ("token_key", "ts_s"):
+                out[c] = t
+    out.update(FEATURE_TAIL_SCHEMA)
+    return out
+
+
+# Model feature columns (numeric) used by the play and edge models in R3.
+MODEL_FEATURES: tuple[str, ...] = (
+    "chg_60s", "chg_300s", "spread", "bid_depth_usd", "ask_depth_usd", "depth_imbalance",
+    "secs_since_print", "taker_buy_usd_60s", "taker_sell_usd_60s", "prints_60s",
+    "taker_buy_usd_300s", "taker_sell_usd_300s", "prints_300s", "secs_since_kickoff",
+    "secs_since_goal", "secs_since_red", "secs_since_var", "secs_since_penalty", "goal_diff",
+    "sk_buy_usd_60s", "sk_buy_usd_300s", "sk_buy_usd_1800s", "sk_rival_buy_usd_60s",
+    "sk_rival_buy_usd_300s", "sk_rival_buy_usd_1800s", "sk_wallets_match_1800s",
+    "secs_since_sk_buy", "sk_maker_share_1800s", "sk_weighted_buy_usd_300s",
+)
+
+
 # Per-trade attribution rows (§3.4).
 ATTRIBUTION_SCHEMA: Schema = {
     "trade_set": pl.Utf8,         # copied | acted | random

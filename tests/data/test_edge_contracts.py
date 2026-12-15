@@ -58,3 +58,10 @@ def test_fixture_writes(tmp_path):
     assert tape.filter(~pl.col("settlement_known")).height == 2
     assert set(tape["wallet"]) == set(synthetic.WALLETS)
     assert pl.read_parquet(paths["books_dir"] / "year_month=2026-02/league=epl/data_0.parquet").height == 3
+
+
+def test_feature_schema_contains_model_features():
+    fs = C.feature_schema()
+    assert list(fs)[: len(C.GRID_SCHEMA)] == list(C.GRID_SCHEMA)
+    assert all(f in fs for f in C.MODEL_FEATURES)
+    assert list(fs)[-len(C.FEATURE_TAIL_SCHEMA):] == list(C.FEATURE_TAIL_SCHEMA)

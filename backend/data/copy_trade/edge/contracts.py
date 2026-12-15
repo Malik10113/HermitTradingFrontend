@@ -567,3 +567,208 @@ class RevealRecord:
     code_sha: str
     code_dirty: bool
     warning: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Edge v2 (roadmap 2026-12-15).  Design spine: DESIGN_V2 §1.  Appended in W0;
+# existing names and values above are unchanged.  CONTRACTS_VERSION stays v1.
+# ---------------------------------------------------------------------------
+
+CONTRACTS_V2_VERSION = "edge.contracts.v2"
+
+P_SKILLED_FLOOR = 0.5                # owner 2026-12-15 (roadmap §10 default)
+PI_NEAR_ZERO_UPPER = 0.01            # owner 2026-12-15 (roadmap §10 default)
+PICTURE_DELAYS_S = (1, 5, 15, 30, 60, 300, 900)  # owner 2026-12-15 (roadmap §10 default)
+PICTURE_KICKOFF_LABEL = "kickoff"    # owner 2026-12-15 (roadmap §10 default)
+RESPONSE_DELAYS_S = (1, 5, 15, 30, 60)           # owner 2026-12-15 (roadmap §10 default)
+RESPONSE_EXIT_S = 900                # owner 2026-12-15 (roadmap §10 default)
+MAKER_WAIT_S = 300                   # owner 2026-12-15 (roadmap §10 default)
+FRESH_BOOK_S = 60                    # owner 2026-12-15 (roadmap §10 default)
+RESPONSE_THETA_QUANTILE = 0.95       # orchestrator default 2026-12-15
+SKILL_V2_PI_PRIOR = (1.0, 1.0)       # orchestrator default 2026-12-15 (uniform Beta)
+WASH_WINDOW_S = 60                   # orchestrator default 2026-12-15
+MOMENT_TYPES = ("quiet", "news", "crowd")
+CROWD_INTENSITY_RATIO = 3.0          # orchestrator default 2026-12-15: prints_60s / trailing-1h mean per 60 s >= 3
+INTENSITY_TRAIL_S = 3600             # orchestrator default 2026-12-15
+RESPONSE_ACTIONS = ("take_hold", "take_exit", "maker_bid", "none")
+FIXED_INSTANTS = ("ko_minus_1h", "kickoff", "ko_plus_15m", "half_time")
+PLAY_SECONDS_REGULAR = 5400          # fair-value play clock only (Laws of the Game), never a lifecycle phase
+HALF_TIME_BREAK_S = 900              # fair-value play clock only (Laws of the Game maximum)
+
+# Edge v2 schemas.  Column order is the canonical write order (DESIGN_V2 §1).
+
+# One row per month x wallet.  own_edge_mean is the raw mean of Y - price - fee per share;
+# own_edge_shrunk is the posterior expected own edge.
+SKILL_V2_SCHEMA: Schema = {
+    "month": pl.Utf8,
+    "wallet": pl.Utf8,
+    "n_lots": pl.Int64,
+    "n_matches": pl.Int64,
+    "own_edge_mean": pl.Float64,
+    "own_edge_se": pl.Float64,
+    "own_edge_shrunk": pl.Float64,
+    "p_skilled": pl.Float64,
+    "maker_share": pl.Float64,
+    "wash_share": pl.Float64,
+}
+
+# One row per month: two-group mixture fit (pi = skilled share, mu = skilled edge offset).
+SKILL_PI_SCHEMA: Schema = {
+    "month": pl.Utf8,
+    "n_wallets": pl.Int64,
+    "n_units": pl.Int64,
+    "pi_mean": pl.Float64,
+    "pi_lo90": pl.Float64,
+    "pi_hi90": pl.Float64,
+    "mu": pl.Float64,
+    "near_zero": pl.Boolean,
+}
+
+# One row per taker BUY of a month.  event_id = sha256(wallet|token_key|ts_s|log_index)[:16].
+SKILL_EVENT_SCHEMA: Schema = {
+    "event_id": pl.Utf8,
+    "month": pl.Utf8,
+    "wallet": pl.Utf8,
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "league": pl.Utf8,
+    "t0_s": pl.Int64,
+    "entry_price": pl.Float64,
+    "size_usd": pl.Float64,
+    "p_skilled": pl.Float64,
+    "own_edge_shrunk": pl.Float64,
+    "is_skilled": pl.Boolean,
+    "is_placebo": pl.Boolean,
+    "phase": pl.Utf8,
+    "secs_to_kickoff": pl.Int64,  # kickoff - t0; negative in play; null if no lifecycle
+    "goal_diff": pl.Int64,        # token-side; null if unknown
+    "price_band": pl.Utf8,
+    "y": pl.Float64,              # null if unresolved
+}
+
+# One row per event x delay.  Identity (nulls propagate, never 0 for missing):
+#   price_at - price_before = clock_drift + news_jump + footprint + residual
+#   clock_drift = fair_at_noevent - fair_before; news_jump = fair_at - fair_at_noevent;
+#   footprint = part explained by the event's own fill (capped to the move); residual = remainder.
+PICTURE_SCHEMA: Schema = {
+    "event_id": pl.Utf8,
+    "delay_label": pl.Utf8,       # "1", "5", ..., "900", "kickoff"
+    "delay_s": pl.Int64,
+    "t_s": pl.Int64,
+    "price_before": pl.Float64,
+    "price_at": pl.Float64,
+    "price_source": pl.Utf8,      # book_mid | last_print | none
+    "book_age_s": pl.Float64,
+    "fair_before": pl.Float64,
+    "fair_at": pl.Float64,
+    "clock_drift": pl.Float64,
+    "news_jump": pl.Float64,
+    "footprint": pl.Float64,
+    "residual": pl.Float64,
+    "gap_left": pl.Float64,       # Y - price_at; null if unresolved
+    "fair_gap": pl.Float64,       # fair_at - price_at
+    "spread": pl.Float64,
+    "ask_depth_usd": pl.Float64,  # USD within top levels; >= $10 means fillable
+    "ofi": pl.Float64,
+    "micro_minus_mid": pl.Float64,
+    "intensity_ratio": pl.Float64,
+    "moment_type": pl.Utf8,
+    "n_news_events": pl.Int64,
+}
+
+# Distortion model prediction per event x delay.  pit null if unresolved.
+DISTORTION_SCHEMA: Schema = {
+    "event_id": pl.Utf8,
+    "delay_label": pl.Utf8,
+    "pred_gap_mean": pl.Float64,
+    "pred_gap_lo90": pl.Float64,
+    "pred_gap_hi90": pl.Float64,
+    "pit": pl.Float64,
+    "absorption": pl.Float64,     # A(x; state)
+    "moment_type": pl.Utf8,
+}
+
+# One row per (event, action, delay).  realised_edge is per share; null if not acted/unfilled/unresolved.
+RESPONSE_SCHEMA: Schema = {
+    "event_id": pl.Utf8,
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "fold": pl.Utf8,
+    "is_placebo": pl.Boolean,
+    "action": pl.Utf8,            # RESPONSE_ACTIONS
+    "delay_s": pl.Int64,
+    "decision_stat": pl.Float64,  # E[gap left] - cost
+    "theta": pl.Float64,
+    "acted": pl.Boolean,
+    "fill_price": pl.Float64,
+    "fee": pl.Float64,
+    "cost": pl.Float64,
+    "exec_source": pl.Utf8,       # EXEC_SOURCES
+    "fresh": pl.Boolean,
+    "filled": pl.Boolean,
+    "exit_price": pl.Float64,
+    "realised_edge": pl.Float64,
+}
+
+# Attribution ledger.  Exact identity (1e-9):
+#   realised_edge = own_edge - absorbed - clock_news - spread_impact - fee.
+ATTRIB_LEDGER_SCHEMA: Schema = {
+    "event_id": pl.Utf8,
+    "wallet": pl.Utf8,
+    "p_skilled": pl.Float64,
+    "moment_type": pl.Utf8,
+    "phase": pl.Utf8,
+    "delay_s": pl.Int64,
+    "price_band": pl.Utf8,
+    "own_edge": pl.Float64,
+    "absorbed": pl.Float64,
+    "clock_news": pl.Float64,
+    "spread_impact": pl.Float64,
+    "fee": pl.Float64,
+    "realised_edge": pl.Float64,
+}
+
+# Fixed-instant snapshots per match (instant in FIXED_INSTANTS).
+FIXED_INSTANT_SCHEMA: Schema = {
+    "token_key": pl.Utf8,
+    "match_key": pl.Utf8,
+    "league": pl.Utf8,
+    "month": pl.Utf8,
+    "instant": pl.Utf8,
+    "t_s": pl.Int64,
+    "ask": pl.Float64,
+    "mid": pl.Float64,
+    "book_age_s": pl.Float64,
+    "exec_source": pl.Utf8,
+    "fee": pl.Float64,
+    "y": pl.Float64,
+    "edge_settle": pl.Float64,
+    "null_reason": pl.Utf8,
+}
+
+# Book snapshot freshness per month x league x phase.
+FRESHNESS_SCHEMA: Schema = {
+    "month": pl.Utf8,
+    "league": pl.Utf8,
+    "phase": pl.Utf8,
+    "n_tokens": pl.Int64,
+    "n_snapshots": pl.Int64,
+    "gap_median_s": pl.Float64,
+    "gap_p90_s": pl.Float64,
+    "gap_p99_s": pl.Float64,
+    "share_gap_gt_60": pl.Float64,
+    "share_time_fresh": pl.Float64,  # share of token-seconds within FRESH_BOOK_S of a snapshot
+}
+
+# Feed-latency lags (method = tape_jump_vs_wallclock for market_jump lags).
+LATENCY_SCHEMA: Schema = {
+    "source": pl.Utf8,
+    "league": pl.Utf8,
+    "match_key": pl.Utf8,
+    "event_kind": pl.Utf8,
+    "wallclock_s": pl.Int64,
+    "received_s": pl.Int64,       # null for past recordings
+    "market_jump_s": pl.Int64,
+    "lag_s": pl.Float64,
+    "method": pl.Utf8,
+}

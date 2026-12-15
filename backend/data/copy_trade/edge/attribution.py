@@ -565,3 +565,16 @@ def rank_candidates(report: dict[str, Any]) -> list[dict[str, Any]]:
             )
     candidates.sort(key=lambda item: (not item[0], -abs(item[1]["effect"]), item[1]["name"]))
     return [entry for _, entry in candidates]
+
+
+# ---------------------------------------------------------------------------
+# Edge v2 addition (roadmap 2026-12-15, DESIGN_V2 §2).  Stub in F1-S.
+# ---------------------------------------------------------------------------
+
+
+def ledger_rows(events: pl.DataFrame, picture: pl.DataFrame, response: pl.DataFrame) -> pl.DataFrame:
+    """ATTRIB_LEDGER_SCHEMA rows.  Asserts realised_edge = own_edge - absorbed - clock_news - spread_impact
+    - fee to 1e-9 on every row.
+    """
+
+    raise NotImplementedError("F1-S skeleton")

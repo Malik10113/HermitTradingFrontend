@@ -476,3 +476,22 @@ def fills_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, stake_usd: flo
                     row["levels_used"] = walk["levels_used"]
         out.append(row)
     return _frame(out, C.BOOK_FILL_SCHEMA)
+
+
+# ---------------------------------------------------------------------------
+# Edge v2 additions (roadmap 2026-12-15, DESIGN_V2 §2).  Stubs in F1-S.
+# ---------------------------------------------------------------------------
+
+
+def book_micro_asof(queries: pl.DataFrame, *, stake_usd: float = C.STAKE_USD) -> pl.DataFrame:
+    """For queries (token_key, ts_s): add bid, ask, bid_size, ask_size, micro_minus_mid, ofi (vs previous
+    snapshot), ask_depth_usd and book_age_s, using the latest snapshot with ts <= query ts.
+    """
+
+    raise NotImplementedError("F1-S skeleton")
+
+
+def snapshot_gaps(month: str) -> pl.DataFrame:
+    """FRESHNESS_SCHEMA rows for ``month``: snapshot gap distribution and share of time fresh."""
+
+    raise NotImplementedError("F1-S skeleton")

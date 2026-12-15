@@ -525,6 +525,7 @@ def run_r4(
     months: Sequence[str] | None = None,
     max_lots: int | None = None,
     lots: pl.DataFrame | None = None,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Run the skill v2 layer over the tape (or an injected lots frame) and write all R4 artifacts.
 
@@ -586,7 +587,9 @@ def run_r4(
 
     first_skill = _shift(selected[0], C.SKILL_BURNIN_MONTHS)
     skill_months = [m for m in selected if m >= first_skill]
-    skill, pi = SB.build_skill_v2(fit_lots, skill_months)
+    # workers is forwarded only when it is not the default: test stubs that replace build_skill_v2 take two arguments.
+    build_kwargs = {} if workers == 1 else {"workers": workers}
+    skill, pi = SB.build_skill_v2(fit_lots, skill_months, **build_kwargs)
     pit = _pit_shares(skill, lots_all, fill_agg)
     skill = (
         skill.drop(["maker_share", "wash_share"])

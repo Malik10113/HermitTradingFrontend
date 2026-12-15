@@ -5,6 +5,7 @@ Usage::
 
     edge_r4.py --registration docs/edge/R4_registration.json [--out var/edge/r4] [--ledger PATH]
                [--variant r4_skill_v2] [--wash] [--kyle] [--months 2026-01,2026-02] [--max-lots N]
+               [--workers N]
 
 Reads the trader tape read-only (``backend.config.TRADER_TAPE_EVENTS_PATH``), writes
 ``OUT/<layer_version hex16>/`` (skill_v2.parquet, pi.parquet, diagnostics.json, manifest.json, note.md,
@@ -39,7 +40,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--kyle", action="store_true", help="write the Kyle price-sensitivity output (tape input)")
     parser.add_argument("--months", type=_months, default=None, help="comma-separated YYYY-MM list (default: all)")
     parser.add_argument("--max-lots", type=int, default=None, help="deterministic smoke cap on lots")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="parallel processes for the per-month skill fits (default 1; output is identical for any value; "
+        "4 fits in 11 GB)",
+    )
     args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
     try:
         summary = R4.run_r4(
             registration_path=args.registration,
@@ -50,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
             kyle=args.kyle,
             months=args.months,
             max_lots=args.max_lots,
+            workers=args.workers,
         )
     except (FileNotFoundError, PermissionError, ValueError, RuntimeError, KeyError) as exc:
         print(f"edge_r4: {exc}", file=sys.stderr)

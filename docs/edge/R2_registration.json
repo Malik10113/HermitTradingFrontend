@@ -1,0 +1,117 @@
+{
+ "amendments": [
+  {
+   "by": "owner",
+   "change": "effect_size_per_share 0.04 -> 0.05 (5 ticks)",
+   "date": "2026-12-15",
+   "power_check_after": {
+    "effect": 0.05,
+    "mde": 0.04585989116856677,
+    "n": 933,
+    "underpowered": false
+   },
+   "reason": "power check counted 933 test matches (plan estimate ~1,300); MDE 0.0459. Amended after the count and before any test-month outcome was computed or revealed; frozen from here."
+  }
+ ],
+ "contracts_version": "edge.contracts.v1",
+ "data_versions": {
+  "fixture_map": {
+   "path": "/root/FundedBetBacktesting/data/events/fixture_map.parquet",
+   "sha256": "f3abaac5be31b2a3e3e97835e62f248366ac2a7b0699925f418cf00ef98f5b43"
+  },
+  "markets": {
+   "path": "/root/FundedBetBacktesting/data/polymarket/sii/markets.parquet"
+  },
+  "match_events": {
+   "path": "/root/FundedBetBacktesting/data/events/match_events.parquet",
+   "sha256": "0ef55b9fa12d432a36098af7812e6879f4d320a126911f98a79f80953fba0ef8"
+  },
+  "match_lifecycle": {
+   "path": "/root/HermitTradingFrontend/var/lifecycle/match_lifecycle.parquet",
+   "sha256": "4ba0e86cd1a37af7f74b400fcca6cc158241fa7eccbff7c8fedd9f0b137e5f74"
+  },
+  "trader_tape_events": {
+   "path": "/root/HermitTradingFrontend/var/factors/trader_tape_events.parquet",
+   "sha256": "9840adda6d0788dbeb78b6fb09f906936418450466e3e0825e300262eebff6c1"
+  }
+ },
+ "decisions_2026_12_15": {
+  "book_token_map": "YES=token1 from sii markets (95.3% within 0.02 of tape price_yes on 2026-02)",
+  "copied_trade_token": "panel token_id parity (100% on 5k sample)",
+  "espn_observation_lag_s": 0,
+  "espn_publication_latency_s": 30,
+  "espn_var_netting": "off (ESPN goal rows already exclude disallowed goals: 763/775 finals vs 719 with netting)"
+ },
+ "layer_versions": {
+  "base": "sha256:7f4d65e6055fa2f2a7d68e214828704a9ea27cb11dc16515b7c59e0a00f30048"
+ },
+ "lots": "taker BUY fills; follower edge = y - a_{t+5s} - fee (book walk $10 else Conservative on last print)",
+ "plan": "docs/COPY_TRADE_EDGE_PROGRAMME_PLAN.md",
+ "power": {
+  "alpha": 0.05,
+  "effect_size_per_share": 0.05,
+  "power": 0.8,
+  "sd_bound": 0.5,
+  "unit": "match"
+ },
+ "programme": "copy_trade_edge",
+ "r1_registration": "docs/edge/R1_registration.json",
+ "registered_utc": "2026-12-15T00:00:00Z",
+ "registration": "R2",
+ "scope": "skill model (plan \u00a73.1) with one reveal per test month",
+ "skill": {
+  "bidir_cut_default": 0.25,
+  "bidir_cut_grid": [
+   0.1,
+   0.25,
+   0.5
+  ],
+  "burnin_months": 3,
+  "fdr": 0.1,
+  "n_perm": 2000,
+  "permutation": "match-cluster side flip",
+  "shrinkage": "empirical Bayes toward 0 follower edge"
+ },
+ "split": {
+  "embargo_s": 86400,
+  "excluded_months": [
+   "2026-10"
+  ],
+  "purge": "training matches whose span overlaps the test month",
+  "test_months": [
+   "2026-01",
+   "2026-02",
+   "2026-03",
+   "2026-04",
+   "2026-05",
+   "2026-08",
+   "2026-09"
+  ],
+  "train_months_end": "2025-12",
+  "walk_forward": "expanding by month; test month added to training after scoring"
+ },
+ "target": {
+  "book_max_levels": 10,
+  "book_staleness_s": 60,
+  "delay_s": 5,
+  "delay_sensitivity_s": [
+   1,
+   15,
+   30
+  ],
+  "edge_settle": "Y - a_t - fee(a_t)",
+  "fallback": "Conservative (10 bps, min 0.001) on last print; never Frictionless",
+  "fee": "fee_regime.historical_sports_rate * a * (1 - a)",
+  "horizons": {
+   "edge_h_s": 900,
+   "pre_match_kickoff": true
+  },
+  "stake_usd": 10.0
+ },
+ "tests": {
+  "G2_stop_rule": "no wallet skilled in any test month -> no_skilled_set",
+  "T0_copy_all_skilled": "first skilled taker buy per token in each test month, held to settlement; T0 rule as R1",
+  "report": "per test month: skilled count; follower edge skilled vs non-skilled lots with match-cluster CI"
+ },
+ "universe": "polymarket_football_moneyline_big4"
+}

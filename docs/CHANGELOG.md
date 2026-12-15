@@ -16,6 +16,25 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-15  Copy-trade edge v2: R4–R6 notes, quiet-book probe, programme results
+
+- **Changed:** edge v2 package (`backend/data/copy_trade/edge/`: skill_bayes, fair_value, events, market_picture,
+  distortion, response, fixed_instant, latency, attribution ledger; `edge.contracts.v2`), run drivers and CLIs
+  (`scripts/edge_r4.py`, `edge_r5.py`, `edge_r6.py`, `edge_fixed_instant.py`, `edge_freshness.py`, `edge_latency.py`),
+  registrations `docs/edge/R4–R6_registration.json`. Docs: `docs/edge/R4_note.md`, `R5_note.md`, `R6_note.md`,
+  `QUIET_BOOK_PROBE.md`, and `docs/COPY_TRADE_EDGE_V2_RESULTS.md`.
+- **Why:** `docs/COPY_TRADE_EDGE_NEXT_STEPS_ROADMAP.md` (phases A–E, fixed-instant hypothesis, latency and freshness).
+- **Measured:** R4 `r4_skill_v2b` (`var/edge/r4/e527f685de02c47d/`): Gate A clear; known-answer coverage 15/20 and
+  14/20, **acceptance not met**. R5 `r5_picture` (`var/edge/r5/r5_picture/`): skilled predicted gap ~0.37 vs realised
+  ~0.022 per share, miscalibrated. R6 `r6_response` (`var/edge/r6/r6_response/results.json`): T0 **fail**
+  −0.0163 [−0.0458, 0.0129]; T1 pass +0.0028; T2a pass +0.0054; T3 pass +0.0710 only against a worse placebo, and
+  fails at every fixed delay. G4 not_available. Fixed instants, freshness and latency summarised from their
+  `summary.json` artifacts. Quiet-book probe (`scratch/F5-R1-out.json`): in-play snapshots within 60 s of a print
+  95–97%; pre-match sparse. R5 lag-12 variant pending.
+- **Notes:** Owner instruction 2026-12-15: continue through stop gates; tripped gates recorded, not stopped on. Binning
+  of the skill likelihood is opt-in (fails on real longshot tails). The quiet-book rule cannot price copy decisions
+  right after a fill (0 such decisions). No profit claim: all results are exploratory on revealed months.
+
 ## 2026-12-15  Copy-trade edge programme: R2, R3 and results
 
 - **Changed:** R2 skill run and R3 model run drivers (`edge/run_skill.py`, `edge/features.py`, `edge/run_models.py`, CLIs), memory bounds, the no_skilled_set path; results in `docs/COPY_TRADE_EDGE_PROGRAMME_RESULTS.md`, artifacts in `docs/edge/`.

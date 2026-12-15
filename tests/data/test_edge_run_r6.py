@@ -329,3 +329,74 @@ def test_book_quiet_rows_enter_primary_verdict_and_not_fresh_only(tmp_path: Path
     assert results["arms"]["take_hold_skilled"]["fallback_rows"] == fallback_rows.height
     note = (tmp_path / "out" / "note.md").read_text(encoding="utf-8")
     assert "Sensitivity: fresh-only rows" in note
+
+
+PROFIT_DELAY_S = 30
+GOOD_FILL = FRESH_FILL     # skilled realises 1 - 0.51 - 0.01 = +0.48 at PROFIT_DELAY_S
+BAD_FILL = 0.999           # skilled realises 1 - 0.999 - 0.01 = -0.009 at every other delay
+
+
+def _cost_one_delay(rows: pl.DataFrame) -> pl.DataFrame:
+    """Fresh-book cost that is profitable for skilled events at PROFIT_DELAY_S only."""
+
+    fill = (pl.when(pl.col("delay_s") == PROFIT_DELAY_S).then(pl.lit(GOOD_FILL))
+            .otherwise(pl.lit(BAD_FILL)).cast(pl.Float64))
+    return rows.with_columns(
+        fill.alias("fill_price"),
+        pl.lit(FEE).cast(pl.Float64).alias("fee"),
+        pl.lit(True).alias("fresh"),
+        (fill - 0.5 + pl.lit(FEE)).alias("cost"),
+        pl.lit("book").alias("exec_source"),
+    )
+
+
+def test_per_delay_arms_show_only_the_profitable_delay_and_are_not_pooled(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg, cost_fn=_cost_one_delay)
+    per_delay = results["per_delay"]
+    assert set(per_delay) == {str(d) for d in C.RESPONSE_DELAYS_S}, "every response delay has an arm"
+    for key, arm in per_delay.items():
+        assert {"T0", "T3", "n_acted", "n_clusters", "delay_s", "theta_by_month"} <= set(arm)
+        assert arm["delay_s"] == int(key)
+        assert arm["n_clusters"] <= arm["n_acted"]
+    good = per_delay[str(PROFIT_DELAY_S)]
+    assert good["T0"]["verdict"] == "pass"
+    assert good["T0"]["ci"]["mean"] == pytest.approx(1.0 - GOOD_FILL - FEE)
+    assert good["n_acted"] >= 1
+    for key, arm in per_delay.items():
+        if int(key) == PROFIT_DELAY_S:
+            continue
+        assert arm["T0"]["verdict"] == "fail", f"delay {key} is not profitable and must not pass"
+        assert arm["T0"]["ci"]["mean"] == pytest.approx(1.0 - BAD_FILL - FEE)
+    # Not pooled: the chosen-delay policy takes the cheapest delay for every event, so its T0 equals
+    # the PROFIT_DELAY_S arm; the loss-making arms do not inherit that pass.
+    assert results["tests"]["T0"]["verdict"] == "pass"
+    assert results["tests"]["T0"]["ci"]["mean"] == pytest.approx(good["T0"]["ci"]["mean"])
+    assert results["tests"]["T0"]["ci"]["mean"] != pytest.approx(per_delay["1"]["T0"]["ci"]["mean"])
+    note = (tmp_path / "out" / "note.md").read_text(encoding="utf-8")
+    assert "Per fixed delay" in note
+    assert f"| {PROFIT_DELAY_S} |" in note
+
+
+def test_month_without_distortion_is_recorded_and_makes_no_decision(tmp_path: Path, r5: Path, reg: Path) -> None:
+    """R5 has no prediction for its first month: kept, recorded, no decision, no placebo statistic."""
+
+    first = MONTHS[0]
+    (r5 / "distortion" / f"{first}.parquet").unlink()
+    results = _run(tmp_path, r5, reg)
+    out = tmp_path / "out"
+    assert results["months_no_prediction"] == [first]
+    assert json.loads((out / "manifest.json").read_text(encoding="utf-8"))["months_no_prediction"] == [first]
+    resp_first = pl.read_parquet(out / "response" / f"{first}.parquet")
+    assert resp_first.filter(pl.col("acted").fill_null(False)).height == 0, "no decision in the unpredicted month"
+    # Its placebo statistics do not exist, so the next month has no theta; the one after uses month 2 only.
+    assert results["theta"][MONTHS[1]] is None
+    prior_02 = [0.08, 0.08, 0.08]  # 2026-02 placebo statistics: predicted gap 0.10 minus cost 0.02
+    assert results["theta"][MONTHS[2]] == pytest.approx(R.calibrate_theta(pl.Series(prior_02)))
+
+
+def test_distortion_month_without_events_still_fails(tmp_path: Path, r5: Path, reg: Path) -> None:
+    src = _write_r5(tmp_path / "r5c")
+    (src / "distortion" / f"{MONTHS[0]}.parquet").unlink()
+    (src / "distortion" / "2026-06.parquet").write_bytes((src / "distortion" / f"{MONTHS[2]}.parquet").read_bytes())
+    with pytest.raises(FileNotFoundError, match=r"events missing for months \['2026-06'\]"):
+        _run(tmp_path, src, reg)

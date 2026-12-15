@@ -1,0 +1,177 @@
+{
+ "code": {
+  "dirty": false,
+  "sha": "a01724c"
+ },
+ "contracts_version": "edge.contracts.v1",
+ "data_versions": {
+  "fixture_map": {
+   "path": "/root/FundedBetBacktesting/data/events/fixture_map.parquet",
+   "sha256": "f3abaac5be31b2a3e3e97835e62f248366ac2a7b0699925f418cf00ef98f5b43"
+  },
+  "markets": {
+   "path": "/root/FundedBetBacktesting/data/polymarket/sii/markets.parquet"
+  },
+  "match_events": {
+   "path": "/root/FundedBetBacktesting/data/events/match_events.parquet",
+   "sha256": "0ef55b9fa12d432a36098af7812e6879f4d320a126911f98a79f80953fba0ef8"
+  },
+  "match_lifecycle": {
+   "path": "/root/HermitTradingFrontend/var/lifecycle/match_lifecycle.parquet",
+   "sha256": "4ba0e86cd1a37af7f74b400fcca6cc158241fa7eccbff7c8fedd9f0b137e5f74"
+  },
+  "trader_tape_events": {
+   "path": "/root/HermitTradingFrontend/var/factors/trader_tape_events.parquet",
+   "sha256": "9840adda6d0788dbeb78b6fb09f906936418450466e3e0825e300262eebff6c1"
+  }
+ },
+ "decisions_2026_12_15": {
+  "book_token_map": "YES=token1 from sii markets (95.3% within 0.02 of tape price_yes on 2026-02)",
+  "copied_trade_token": "panel token_id parity (100% on 5k sample)",
+  "espn_observation_lag_s": 0,
+  "espn_publication_latency_s": 30,
+  "espn_var_netting": "off (ESPN goal rows already exclude disallowed goals: 763/775 finals vs 719 with netting)"
+ },
+ "g1_outcome": "underpowered",
+ "grid": {
+  "base_step_s": 60,
+  "dense": {
+   "coarse_span_s": 240,
+   "coarse_step_s": 5,
+   "fine_span_s": 60,
+   "fine_step_s": 1
+  },
+  "end": "observed end of regular time (exclusive)",
+  "prematch_start_s": 21600,
+  "triggers": {
+   "espn_kinds": [
+    "goal",
+    "red_card",
+    "var",
+    "penalty"
+   ],
+   "espn_observation_lag_s": 0,
+   "kickoff": true,
+   "price_move_abs": 0.03,
+   "price_move_window_s": 60,
+   "skilled_fill": true
+  },
+  "variants": [
+   "base60",
+   "base60_dense"
+  ],
+  "weight": "step_s / 60"
+ },
+ "layer_versions": {
+  "base": "sha256:7f4d65e6055fa2f2a7d68e214828704a9ea27cb11dc16515b7c59e0a00f30048"
+ },
+ "models": {
+  "edge": {
+   "form": "sigmoid(logit(m) + f(x))",
+   "theta": 0.0,
+   "variant_hazard_quantile": 0.9
+  },
+  "play": {
+   "model": "L2 logistic, C=1",
+   "window_s": 60
+  }
+ },
+ "open_items_resolved_2026_12_15": {
+  "embargo_s": 86400,
+  "espn_observation_lag_s": 0,
+  "prematch_grid_start_s": 21600,
+  "price_move_trigger_abs": 0.03,
+  "skill_burnin_months": 3
+ },
+ "owner_instruction_2026_12_15": "Stop rules are recorded as outcomes; the programme continues. Later reveals are report-only: every verdict stays underpowered and no pass is claimed.",
+ "plan": "docs/COPY_TRADE_EDGE_PROGRAMME_PLAN.md",
+ "power": {
+  "alpha": 0.05,
+  "effect_size_per_share": 0.04,
+  "power": 0.8,
+  "sd_bound": 0.5,
+  "unit": "match"
+ },
+ "power_check": {
+  "effect": 0.04,
+  "mde": 0.04585989116856677,
+  "n_test_matches": 933,
+  "note": "plan estimated ~1,300 test matches; actual by kickoff month 940 (933 with observed lifecycle and a resolved book-mapped token). n needed for MDE<=0.04 is about 1,226.",
+  "per_month": {
+   "2026-01": 165,
+   "2026-02": 152,
+   "2026-03": 130,
+   "2026-04": 141,
+   "2026-05": 146,
+   "2026-08": 76,
+   "2026-09": 123
+  },
+  "underpowered": true
+ },
+ "programme": "copy_trade_edge",
+ "registered_utc": "2026-12-15T00:00:00Z",
+ "registration": "R1",
+ "scope": "target, harness and baselines; reference numbers on training months only; no test reveal",
+ "skill": {
+  "bidir_cut_default": 0.25,
+  "bidir_cut_grid": [
+   0.1,
+   0.25,
+   0.5
+  ],
+  "burnin_months": 3,
+  "fdr": 0.1,
+  "n_perm": 2000,
+  "permutation": "match-cluster side flip",
+  "shrinkage": "empirical Bayes toward 0 follower edge"
+ },
+ "split": {
+  "embargo_s": 86400,
+  "excluded_months": [
+   "2026-10"
+  ],
+  "purge": "training matches whose span overlaps the test month",
+  "test_months": [
+   "2026-01",
+   "2026-02",
+   "2026-03",
+   "2026-04",
+   "2026-05",
+   "2026-08",
+   "2026-09"
+  ],
+  "train_months_end": "2025-12",
+  "walk_forward": "expanding by month; test month added to training after scoring"
+ },
+ "target": {
+  "book_max_levels": 10,
+  "book_staleness_s": 60,
+  "delay_s": 5,
+  "delay_sensitivity_s": [
+   1,
+   15,
+   30
+  ],
+  "edge_settle": "Y - a_t - fee(a_t)",
+  "fallback": "Conservative (10 bps, min 0.001) on last print; never Frictionless",
+  "fee": "fee_regime.historical_sports_rate * a * (1 - a)",
+  "horizons": {
+   "edge_h_s": 900,
+   "pre_match_kickoff": true
+  },
+  "stake_usd": 10.0
+ },
+ "tests": {
+  "T0": "mean edge_settle of acted > 0 and match-cluster bootstrap 95% lower bound > 0",
+  "T1": "same on acted minus matched random (same token, realised phase, 0.05 price band)",
+  "T2a": [
+   "price_level",
+   "momentum",
+   "copy_all"
+  ],
+  "T2b": "out-of-sample log-loss of q < log-loss of market price",
+  "bootstrap_n": 2000,
+  "seed": 20261215
+ },
+ "universe": "polymarket_football_moneyline_big4"
+}

@@ -36,6 +36,7 @@ from typing import Any, Final
 import numpy as np
 import polars as pl
 
+from backend.data.copy_trade.months import epoch_to_month_expr
 from backend.data.copy_trade.research.columns import (
     require_columns as _require_columns,
 )
@@ -104,9 +105,7 @@ def _prepare(panel: pl.DataFrame, role: str | None) -> pl.DataFrame:
 
     frame = panel.with_columns(
         pl.col("timestamp").cast(pl.Int64),
-        pl.from_epoch(pl.col("timestamp").cast(pl.Int64), time_unit="s")
-        .dt.strftime("%Y-%m")
-        .alias("month"),
+        epoch_to_month_expr(pl.col("timestamp").cast(pl.Int64)).alias("month"),
         pl.when(pl.col("exec_price") < 0.2)
         .then(pl.lit("<0.2"))
         .when(pl.col("exec_price") <= 0.8)

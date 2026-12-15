@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
 from typing import Any
 
 import numpy as np
+
+from backend.data.copy_trade.months import month_start_epoch_strict as _month_start_s
 
 __all__ = [
     "FEATURES",
@@ -68,11 +69,6 @@ def target_of(row: Mapping[str, Any]) -> float | None:
     return net / cost
 
 
-def _month_start_s(month: str) -> int:
-    """UTC epoch seconds of the first instant of a ``YYYY-MM`` month."""
-
-    year, number = (int(part) for part in month.split("-"))
-    return int(datetime(year, number, 1, tzinfo=timezone.utc).timestamp())
 
 
 def _settled_before(row: Mapping[str, Any], start_s: int) -> bool:

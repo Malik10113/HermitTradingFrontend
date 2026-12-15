@@ -31,7 +31,6 @@ import bisect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Any
 
 import polars as pl
@@ -47,6 +46,7 @@ from backend.data.copy_trade.entry_filter_contracts import (
     VALUE_COLUMN,
     WALLET_ROI_BANDS,
 )
+from backend.data.copy_trade.months import month_start_epoch as _month_start_s
 from backend.data.factors.walkforward_stats import (
     WalkforwardStatsError,
     adjust_p_values,
@@ -380,13 +380,6 @@ _REASON_IN_SAMPLE = "in_sample"
 EXIT_TS_COLUMN = "exit_ts"
 
 
-def _month_start_s(month: str) -> int:
-    """UTC epoch seconds of the first instant of ``YYYY-MM``."""
-
-    year_text, _, month_text = str(month).partition("-")
-    return int(
-        datetime(int(year_text), int(month_text), 1, tzinfo=timezone.utc).timestamp()
-    )
 
 
 def _settled_priors(

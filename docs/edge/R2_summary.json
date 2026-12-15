@@ -1,0 +1,459 @@
+{
+  "base_version": "sha256:7f4d65e6055fa2f2a7d68e214828704a9ea27cb11dc16515b7c59e0a00f30048",
+  "builder_version": "edge.run_skill.v1",
+  "copy_all_decisions": 0,
+  "excluded_months": [
+    "2026-10"
+  ],
+  "exec_mix": {
+    "book": 0,
+    "book_partial": 0,
+    "conservative_fallback": 0,
+    "unfilled": 0
+  },
+  "generated_utc": "2026-12-15T00:12:53.543241Z",
+  "layer_version": "sha256:bb3c450b6893a39ebb902b4716b2808768f7964b7971ac92889760c7725fd347",
+  "months": [
+    "2024-08",
+    "2024-09",
+    "2024-10",
+    "2024-11",
+    "2024-12",
+    "2025-01",
+    "2025-02",
+    "2025-03",
+    "2025-04",
+    "2025-05",
+    "2025-08",
+    "2025-09",
+    "2025-10",
+    "2025-11",
+    "2025-12",
+    "2026-01",
+    "2026-02",
+    "2026-03",
+    "2026-04",
+    "2026-05",
+    "2026-08",
+    "2026-09"
+  ],
+  "n_test_matches": 933,
+  "outcome": "no_skilled_set",
+  "paths": {
+    "r2_manifest": "var/edge/r2/R2_manifest.json",
+    "r2_note": "var/edge/r2/R2_note.md",
+    "r2_summary": "var/edge/r2/r2_summary.json",
+    "skill_dir": "var/edge/skill/bb3c450b6893a39e"
+  },
+  "per_month": [
+    {
+      "month": "2026-01",
+      "n_skilled": 0,
+      "other_follower_edge": {
+        "hi": 0.013114326535644321,
+        "lo": -0.01655220804466746,
+        "mean": -0.0012284204280345996,
+        "n_clusters": 210,
+        "n_rows": 159865
+      },
+      "other_lots": 159865,
+      "skilled_follower_edge": {
+        "hi": null,
+        "lo": null,
+        "mean": null,
+        "n_clusters": 0,
+        "n_rows": 0
+      },
+      "skilled_lots": 0
+    },
+    {
+      "month": "2026-02",
+      "n_skilled": 0,
+      "other_follower_edge": {
+        "hi": 0.035231312901695004,
+        "lo": -0.011346077231095106,
+        "mean": 0.010841204568707427,
+        "n_clusters": 206,
+        "n_rows": 134601
+      },
+      "other_lots": 134601,
+      "skilled_follower_edge": {
+        "hi": null,
+        "lo": null,
+        "mean": null,
+        "n_clusters": 0,
+        "n_rows": 0
+      },
+      "skilled_lots": 0
+    },
+    {
+      "month": "2026-03",
+      "n_skilled": 0,
+      "other_follower_edge": {
+        "hi": 0.009692685987506184,
+        "lo": -0.030963887014140268,
+        "mean": -0.010241227997343502,
+        "n_clusters": 177,
+        "n_rows": 125029
+      },
+      "other_lots": 125029,
+      "skilled_follower_edge": {
+        "hi": null,
+        "lo": null,
+        "mean": null,
+        "n_clusters": 0,
+        "n_rows": 0
+      },
+      "skilled_lots": 0
+    },
+    {
+      "month": "2026-04",
+      "n_skilled": 0,
+      "other_follower_edge": {
+        "hi": -0.001852085470976333,
+        "lo": -0.03886613300618008,
+        "mean": -0.020393292787989747,
+        "n_clusters": 192,
+        "n_rows": 151084
+      },
+      "other_lots": 151084,
+      "skilled_follower_edge": {
+        "hi": null,
+        "lo": null,
+        "mean": null,
+        "n_clusters": 0,
+        "n_rows": 0
+      },
+      "skilled_lots": 0
+    },
+    {
+      "month": "2026-05",
+      "n_skilled": 0,
+      "other_follower_edge": {
+        "hi": 0.029905700188472648,
+        "lo": -0.02010097341510181,
+        "mean": 0.00421893467862325,
+        "n_clusters": 150,
+        "n_rows": 161239
+      },
+      "other_lots": 161239,
+      "skilled_follower_edge": {
+        "hi": null,
+        "lo": null,
+        "mean": null,
+        "n_clusters": 0,
+        "n_rows": 0
+      },
+      "skilled_lots": 0
+    },
+    {
+      "month": "2026-08",
+      "n_skilled": 0,
+      "other_follower_edge": {
+        "hi": 0.01806963012147871,
+        "lo": -0.021000120397379182,
+        "mean": -0.0021057237900384143,
+        "n_clusters": 113,
+        "n_rows": 65638
+      },
+      "other_lots": 65638,
+      "skilled_follower_edge": {
+        "hi": null,
+        "lo": null,
+        "mean": null,
+        "n_clusters": 0,
+        "n_rows": 0
+      },
+      "skilled_lots": 0
+    },
+    {
+      "month": "2026-09",
+      "n_skilled": 0,
+      "other_follower_edge": {
+        "hi": 0.0013740637524237759,
+        "lo": -0.0414550404251034,
+        "mean": -0.020006112821626915,
+        "n_clusters": 123,
+        "n_rows": 71023
+      },
+      "other_lots": 71023,
+      "skilled_follower_edge": {
+        "hi": null,
+        "lo": null,
+        "mean": null,
+        "n_clusters": 0,
+        "n_rows": 0
+      },
+      "skilled_lots": 0
+    }
+  ],
+  "registration_hash": "sha256:758d6765d6cbc6ee4c260b5f32af13e5447f50d65e5e942ef462c4dbbcfb6ab4",
+  "reveals": {
+    "2026-01": {
+      "code_dirty": false,
+      "code_sha": "4eb54acf46ba4486cf4f797571826e5d3434d045",
+      "registration_hash": "sha256:758d6765d6cbc6ee4c260b5f32af13e5447f50d65e5e942ef462c4dbbcfb6ab4",
+      "reveal_index": 1,
+      "split": "2026-01",
+      "ts_utc": "2026-12-15T00:12:53.543241Z",
+      "universe": "polymarket_football_moneyline_big4",
+      "variant": "r2_skill",
+      "warning": null
+    },
+    "2026-02": {
+      "code_dirty": false,
+      "code_sha": "4eb54acf46ba4486cf4f797571826e5d3434d045",
+      "registration_hash": "sha256:758d6765d6cbc6ee4c260b5f32af13e5447f50d65e5e942ef462c4dbbcfb6ab4",
+      "reveal_index": 1,
+      "split": "2026-02",
+      "ts_utc": "2026-12-15T00:12:53.543241Z",
+      "universe": "polymarket_football_moneyline_big4",
+      "variant": "r2_skill",
+      "warning": null
+    },
+    "2026-03": {
+      "code_dirty": false,
+      "code_sha": "4eb54acf46ba4486cf4f797571826e5d3434d045",
+      "registration_hash": "sha256:758d6765d6cbc6ee4c260b5f32af13e5447f50d65e5e942ef462c4dbbcfb6ab4",
+      "reveal_index": 1,
+      "split": "2026-03",
+      "ts_utc": "2026-12-15T00:12:53.543241Z",
+      "universe": "polymarket_football_moneyline_big4",
+      "variant": "r2_skill",
+      "warning": null
+    },
+    "2026-04": {
+      "code_dirty": false,
+      "code_sha": "4eb54acf46ba4486cf4f797571826e5d3434d045",
+      "registration_hash": "sha256:758d6765d6cbc6ee4c260b5f32af13e5447f50d65e5e942ef462c4dbbcfb6ab4",
+      "reveal_index": 1,
+      "split": "2026-04",
+      "ts_utc": "2026-12-15T00:12:53.543241Z",
+      "universe": "polymarket_football_moneyline_big4",
+      "variant": "r2_skill",
+      "warning": null
+    },
+    "2026-05": {
+      "code_dirty": false,
+      "code_sha": "4eb54acf46ba4486cf4f797571826e5d3434d045",
+      "registration_hash": "sha256:758d6765d6cbc6ee4c260b5f32af13e5447f50d65e5e942ef462c4dbbcfb6ab4",
+      "reveal_index": 1,
+      "split": "2026-05",
+      "ts_utc": "2026-12-15T00:12:53.543241Z",
+      "universe": "polymarket_football_moneyline_big4",
+      "variant": "r2_skill",
+      "warning": null
+    },
+    "2026-08": {
+      "code_dirty": false,
+      "code_sha": "4eb54acf46ba4486cf4f797571826e5d3434d045",
+      "registration_hash": "sha256:758d6765d6cbc6ee4c260b5f32af13e5447f50d65e5e942ef462c4dbbcfb6ab4",
+      "reveal_index": 1,
+      "split": "2026-08",
+      "ts_utc": "2026-12-15T00:12:53.543241Z",
+      "universe": "polymarket_football_moneyline_big4",
+      "variant": "r2_skill",
+      "warning": null
+    },
+    "2026-09": {
+      "code_dirty": false,
+      "code_sha": "4eb54acf46ba4486cf4f797571826e5d3434d045",
+      "registration_hash": "sha256:758d6765d6cbc6ee4c260b5f32af13e5447f50d65e5e942ef462c4dbbcfb6ab4",
+      "reveal_index": 1,
+      "split": "2026-09",
+      "ts_utc": "2026-12-15T00:12:53.543241Z",
+      "universe": "polymarket_football_moneyline_big4",
+      "variant": "r2_skill",
+      "warning": null
+    }
+  },
+  "skill_counts": {
+    "2024-08": {
+      "cut": null,
+      "eligible": 0,
+      "excluded_bidir": 0,
+      "skilled": 0,
+      "wallets_evaluated": 0
+    },
+    "2024-09": {
+      "cut": 0.25,
+      "eligible": 77,
+      "excluded_bidir": 105,
+      "skilled": 2,
+      "wallets_evaluated": 392
+    },
+    "2024-10": {
+      "cut": 0.25,
+      "eligible": 209,
+      "excluded_bidir": 252,
+      "skilled": 0,
+      "wallets_evaluated": 1056
+    },
+    "2024-11": {
+      "cut": 0.25,
+      "eligible": 473,
+      "excluded_bidir": 464,
+      "skilled": 0,
+      "wallets_evaluated": 2059
+    },
+    "2024-12": {
+      "cut": 0.25,
+      "eligible": 857,
+      "excluded_bidir": 963,
+      "skilled": 0,
+      "wallets_evaluated": 3684
+    },
+    "2025-01": {
+      "cut": 0.25,
+      "eligible": 1785,
+      "excluded_bidir": 5159,
+      "skilled": 0,
+      "wallets_evaluated": 10017
+    },
+    "2025-02": {
+      "cut": 0.25,
+      "eligible": 2373,
+      "excluded_bidir": 8180,
+      "skilled": 0,
+      "wallets_evaluated": 14395
+    },
+    "2025-03": {
+      "cut": 0.25,
+      "eligible": 2879,
+      "excluded_bidir": 11603,
+      "skilled": 0,
+      "wallets_evaluated": 19142
+    },
+    "2025-04": {
+      "cut": 0.25,
+      "eligible": 3026,
+      "excluded_bidir": 11833,
+      "skilled": 0,
+      "wallets_evaluated": 19782
+    },
+    "2025-05": {
+      "cut": 0.25,
+      "eligible": 3415,
+      "excluded_bidir": 12281,
+      "skilled": 0,
+      "wallets_evaluated": 21140
+    },
+    "2025-08": {
+      "cut": 0.25,
+      "eligible": 3813,
+      "excluded_bidir": 12695,
+      "skilled": 0,
+      "wallets_evaluated": 22543
+    },
+    "2025-09": {
+      "cut": 0.25,
+      "eligible": 4266,
+      "excluded_bidir": 13243,
+      "skilled": 0,
+      "wallets_evaluated": 24071
+    },
+    "2025-10": {
+      "cut": 0.25,
+      "eligible": 5330,
+      "excluded_bidir": 14252,
+      "skilled": 0,
+      "wallets_evaluated": 27108
+    },
+    "2025-11": {
+      "cut": 0.25,
+      "eligible": 6789,
+      "excluded_bidir": 15714,
+      "skilled": 0,
+      "wallets_evaluated": 31890
+    },
+    "2025-12": {
+      "cut": 0.25,
+      "eligible": 8771,
+      "excluded_bidir": 23631,
+      "skilled": 0,
+      "wallets_evaluated": 43598
+    },
+    "2026-01": {
+      "cut": 0.25,
+      "eligible": 11763,
+      "excluded_bidir": 30054,
+      "skilled": 0,
+      "wallets_evaluated": 55375
+    },
+    "2026-02": {
+      "cut": 0.25,
+      "eligible": 15503,
+      "excluded_bidir": 35334,
+      "skilled": 0,
+      "wallets_evaluated": 67557
+    },
+    "2026-03": {
+      "cut": 0.25,
+      "eligible": 19256,
+      "excluded_bidir": 40000,
+      "skilled": 0,
+      "wallets_evaluated": 79502
+    },
+    "2026-04": {
+      "cut": 0.25,
+      "eligible": 23590,
+      "excluded_bidir": 44786,
+      "skilled": 0,
+      "wallets_evaluated": 92164
+    },
+    "2026-05": {
+      "cut": 0.25,
+      "eligible": 28017,
+      "excluded_bidir": 50553,
+      "skilled": 0,
+      "wallets_evaluated": 105824
+    },
+    "2026-08": {
+      "cut": 0.25,
+      "eligible": 31978,
+      "excluded_bidir": 55173,
+      "skilled": 0,
+      "wallets_evaluated": 117807
+    },
+    "2026-09": {
+      "cut": 0.25,
+      "eligible": 33659,
+      "excluded_bidir": 57199,
+      "skilled": 0,
+      "wallets_evaluated": 122991
+    }
+  },
+  "test_months": [
+    "2026-01",
+    "2026-02",
+    "2026-03",
+    "2026-04",
+    "2026-05",
+    "2026-08",
+    "2026-09"
+  ],
+  "universe": "polymarket_football_moneyline_big4",
+  "verdicts": [
+    {
+      "ci": null,
+      "n_decisions": 0,
+      "n_matches": 0,
+      "test": "T0",
+      "verdict": "not_available"
+    },
+    {
+      "ci": null,
+      "n_decisions": 0,
+      "n_matches": 0,
+      "test": "T1",
+      "verdict": "not_available"
+    },
+    {
+      "ci": null,
+      "n_decisions": 0,
+      "n_matches": 933,
+      "test": "T2b",
+      "verdict": "not_available"
+    }
+  ]
+}

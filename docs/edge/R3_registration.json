@@ -11,6 +11,11 @@
     "underpowered": false
    },
    "reason": "power check counted 933 test matches (plan estimate ~1,300); MDE 0.0459. Amended after the count and before any test-month outcome was computed or revealed; frozen from here."
+  },
+  {
+   "change": "plan \u00a77 G2 stop rule applied: R3 runs with market and match features only as the registered variant. Skill-flow features are identically zero, the play model has no positive labels (hazard null; hazard-gated variant not_available), copy_all baseline has no decisions (not_available).",
+   "date": "2026-12-15",
+   "when": "after the R2 reveal, before any R3 reveal"
   }
  ],
  "baselines": {
@@ -47,6 +52,7 @@
   "espn_publication_latency_s": 30,
   "espn_var_netting": "off (ESPN goal rows already exclude disallowed goals: 763/775 finals vs 719 with netting)"
  },
+ "g2_outcome": "no_skilled_set (R2: no wallet survives BH-FDR 10% in any test month; minimum q 0.27-0.34 in test months; p<=0.01 count below the null expectation)",
  "grid": {
   "base_step_s": 60,
   "dense": {

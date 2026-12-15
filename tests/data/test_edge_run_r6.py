@@ -272,3 +272,55 @@ def test_cli_help_smoke() -> None:
     with pytest.raises(SystemExit) as exc:
         module.main(["--help"])
     assert exc.value.code == 0
+
+
+QUIET_EVENT = "{m}-e1"      # skilled, priced on a quiet book (owner 2026-12-15 quiet-book rule)
+FALLBACK_HOLD_EVENT = "{m}-e2"  # skilled, priced on the conservative fallback
+
+
+def _quiet_sim(dec, month, *, events, prints, fold):
+    """Stand-in for a cost layer that prices some acted decisions on a quiet book.
+
+    ``response.decide`` gates acting on ``fresh`` and ``cost_at`` does not emit ``book_quiet`` yet, so
+    this wrapper relabels one skilled event per month as a quiet-book hold and one as a fallback hold
+    (``fresh`` False) and lets the real ``simulate_actions`` price the holds, exits and maker legs.
+    The test checks the verdict aggregation in run_r6, not the pricing rule.
+    """
+
+    quiet = pl.col("event_id") == QUIET_EVENT.format(m=month)
+    fallback = pl.col("event_id") == FALLBACK_HOLD_EVENT.format(m=month)
+    d = dec.with_columns(
+        pl.when(quiet).then(pl.lit("book_quiet")).when(fallback).then(pl.lit("conservative_fallback"))
+        .otherwise(pl.col("exec_source")).alias("exec_source"),
+        pl.when(quiet | fallback).then(pl.lit(False)).otherwise(pl.col("fresh")).alias("fresh"),
+    )
+    return R.simulate_actions(d, month, events=events, prints=_prints(), quotes_fn=_quotes, fold=fold)
+
+
+def test_book_quiet_rows_enter_primary_verdict_and_not_fresh_only(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg, simulate_fn=_quiet_sim)
+    resp = pl.concat([pl.read_parquet(p) for p in sorted((tmp_path / "out" / "response").glob("*.parquet"))])
+    acted_s = resp.filter((pl.col("action") == "take_hold") & pl.col("acted").fill_null(False)
+                          & ~pl.col("is_placebo").fill_null(False))
+    settled_s = acted_s.filter(pl.col("realised_edge").is_not_null())
+    quiet = settled_s.filter(pl.col("exec_source") == "book_quiet")
+    book = settled_s.filter(pl.col("exec_source") == "book")
+    fallback_rows = acted_s.filter(~pl.col("exec_source").is_in(["book", "book_quiet"]))
+
+    assert quiet.height >= 1, "the quiet-book holds must exist in the test months"
+    assert fallback_rows.height >= 1, "the fallback holds must exist in the test months"
+    # Primary verdict: fresh and quiet books both enter; the fallback rows never do.
+    assert results["tests"]["T0"]["n_decisions"] == book.height + quiet.height
+    assert results["tests"]["T0"]["verdict"] == "pass"
+    assert results["verdict_exec_sources"] == ["book", "book_quiet"]
+    # Fresh-only sensitivity: the quiet rows are not in it.
+    assert set(results["fresh_only"]) == {"T0", "T3"}
+    assert results["fresh_only"]["T0"]["n_decisions"] == book.height
+    assert results["fresh_only"]["T0"]["details"]["source"] == "fresh_only"
+    assert results["tests"]["T0"]["details"]["source"] == "primary"
+    # Fallback rows are counted and reported apart, never pooled.
+    assert results["fallback"]["skilled_fallback_rows"] == fallback_rows.height
+    assert results["fallback"]["skilled_quiet_rows"] == acted_s.filter(pl.col("exec_source") == "book_quiet").height
+    assert results["arms"]["take_hold_skilled"]["fallback_rows"] == fallback_rows.height
+    note = (tmp_path / "out" / "note.md").read_text(encoding="utf-8")
+    assert "Sensitivity: fresh-only rows" in note

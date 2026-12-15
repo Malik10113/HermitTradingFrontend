@@ -11,8 +11,10 @@ Walk-forward over the months of an R5 output directory (``events/``, ``picture/`
 * skilled and placebo events are decided separately with the same ``theta_m`` and simulated
   with ``response.simulate_actions``; the rows go to ``<out>/response/<m>.parquet``.
 
-Evaluation uses fresh-book rows only for verdicts; fallback-priced rows are counted and reported
-apart and are never pooled into a verdict.  Outcomes of months in ``C.EXCLUDED_MONTHS`` and later
+Verdicts use the primary rows only: ``exec_source`` in ``PRIMARY_EXEC_SOURCES`` (a fresh live book or
+a quiet book, see ``book.book_state_expr``).  T0 and T3 are also reported on the fresh-only rows
+(``exec_source == 'book'``) as a sensitivity block ``fresh_only`` in results.json.  Rows priced on any
+other source are counted and reported apart and are never pooled into a verdict.  Outcomes of months in ``C.EXCLUDED_MONTHS`` and later
 are never read: such months are skipped.  Reveals are recorded for the registered test months
 before any outcome of them is read; G4 (power of the unseen months) only counts settled matches
 and records no reveal.
@@ -57,6 +59,8 @@ _LAST_TEST_MONTH = max(C.TEST_MONTHS)
 _DECILE_COUNT = 10
 _COMPONENTS = ("own_edge", "absorbed", "clock_news", "spread_impact", "fee", "realised_edge")
 _ATTR_GROUPS = ("p_decile", "moment_type", "phase", "delay_s", "price_band")
+PRIMARY_EXEC_SOURCES = ("book", "book_quiet")   # verdict rows (owner 2026-12-15: quiet-book rule)
+FRESH_ONLY_EXEC_SOURCES = ("book",)            # sensitivity rows: live fresh book only
 
 AsOf = Callable[[pl.DataFrame], pl.DataFrame]
 
@@ -322,9 +326,55 @@ def _verdict_t(frame: pl.DataFrame, value: str, *, rule_note: str) -> tuple[str,
 
     kept = frame.filter(pl.col(value).is_not_null() & pl.col("match_key").is_not_null())
     if kept.height == 0:
-        return "not_available", None, {"rule": rule_note, "reason": "no fresh-book settled row"}
+        return "not_available", None, {"rule": rule_note, "reason": "no settled row on a verdict book"}
     ci, passed = E._t0(kept, value)
     return ("pass" if passed else "fail"), ci, {"rule": rule_note}
+
+
+def _in_sources(col: str, sources: Sequence[str]) -> pl.Expr:
+    """Boolean membership of ``exec_source``-style column in ``sources``; null is False."""
+
+    return pl.col(col).is_in(list(sources)).fill_null(False)
+
+
+def _entry(verdict: str, ci: C.CI | None, n_matches: int, n_dec: int, details: dict[str, Any]) -> dict[str, Any]:
+    return {"verdict": verdict, "n_matches": n_matches, "n_decisions": n_dec, "ci": _ci_dict(ci), "details": details}
+
+
+def _t0_t3(
+    skilled: pl.DataFrame, placebo: pl.DataFrame, skilled_ids: int, *, source: str,
+    extra: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """T0 (skilled mean > 0) and T3 (skilled minus placebo per match) on the given acted settled holds.
+
+    ``skilled`` and ``placebo`` are already restricted to the rows of ``source`` (primary or fresh_only).
+    ``extra`` (fallback counts) is attached to T0 only.
+    """
+
+    out: dict[str, dict[str, Any]] = {}
+    if skilled_ids == 0:
+        out["T0"] = _entry("no_skilled_set", None, 0, 0, {"source": source, "reason": "no skilled event in test months"})
+    else:
+        v, ci, det = _verdict_t(skilled, "realised_edge", rule_note="mean > 0 and match-cluster bootstrap lower bound > 0")
+        out["T0"] = _entry(v, ci, ci.n_clusters if ci else 0, ci.n_rows if ci else 0,
+                           {**det, "source": source, **(extra or {})})
+
+    ms = skilled.group_by("match_key").agg(pl.col("realised_edge").mean().alias("s"))
+    mp = placebo.group_by("match_key").agg(pl.col("realised_edge").mean().alias("p"))
+    pairs3 = ms.join(mp, on="match_key", how="inner", validate="1:1").with_columns((pl.col("s") - pl.col("p")).alias("diff"))
+    if pairs3.height < 1:
+        out["T3"] = _entry("not_available", None, 0, 0,
+                           {"source": source, "reason": "no match with both skilled and placebo acted settled holds"})
+    else:
+        ci3 = H.cluster_bootstrap(pairs3, "diff", cluster_col="match_key")
+        passed3 = ci3.mean is not None and ci3.mean > 0 and ci3.lo is not None and ci3.lo > 0
+        out["T3"] = _entry("pass" if passed3 else "fail", ci3, ci3.n_clusters, ci3.n_rows, {
+            "rule": "per-match mean(skilled) - mean(placebo), acted settled holds; match-cluster bootstrap lower bound > 0",
+            "source": source,
+            "mean_skilled": _mean(skilled, "realised_edge"), "mean_placebo": _mean(placebo, "realised_edge"),
+            "n_placebo_rows": placebo.height, "n_skilled_rows": skilled.height,
+        })
+    return out
 
 
 def _pairwise(a: pl.DataFrame, b: pl.DataFrame, key: str, value_a: str, value_b: str) -> pl.DataFrame:
@@ -354,7 +404,7 @@ def _evaluate(
     tests: dict[str, Any] = {}
     arms: dict[str, Any] = {}
     if ev_all is None or resp is None:
-        return {"tests": tests, "arms": arms, "reg_hash": reg_hash, "note": "no test month"}
+        return {"tests": tests, "fresh_only": {}, "arms": arms, "reg_hash": reg_hash, "note": "no test month"}
 
     ev_y = ev_all.select("event_id", "y", "entry_price", "is_skilled", "is_placebo", "phase", "price_band",
                          "wallet", "t0_s", "league")
@@ -362,14 +412,18 @@ def _evaluate(
     hold = resp.filter((pl.col("action") == "take_hold") & pl.col("acted").fill_null(False))
     hold_s = hold.filter(~pl.col("is_placebo").fill_null(False))
     hold_p = hold.filter(pl.col("is_placebo").fill_null(False))
-    fresh_s = hold_s.filter(pl.col("fresh").fill_null(False) & pl.col("realised_edge").is_not_null())
-    fresh_p = hold_p.filter(pl.col("fresh").fill_null(False) & pl.col("realised_edge").is_not_null())
+    prim_s = hold_s.filter(_in_sources("exec_source", PRIMARY_EXEC_SOURCES) & pl.col("realised_edge").is_not_null())
+    prim_p = hold_p.filter(_in_sources("exec_source", PRIMARY_EXEC_SOURCES) & pl.col("realised_edge").is_not_null())
+    fresh_only_s = hold_s.filter(_in_sources("exec_source", FRESH_ONLY_EXEC_SOURCES) & pl.col("realised_edge").is_not_null())
+    fresh_only_p = hold_p.filter(_in_sources("exec_source", FRESH_ONLY_EXEC_SOURCES) & pl.col("realised_edge").is_not_null())
 
     fallback = {
+        "primary_exec_sources": list(PRIMARY_EXEC_SOURCES),
         "skilled_acted_rows": hold_s.height,
-        "skilled_fallback_rows": hold_s.filter(~pl.col("fresh").fill_null(False)).height,
+        "skilled_fallback_rows": hold_s.filter(~_in_sources("exec_source", PRIMARY_EXEC_SOURCES)).height,
         "placebo_acted_rows": hold_p.height,
-        "placebo_fallback_rows": hold_p.filter(~pl.col("fresh").fill_null(False)).height,
+        "placebo_fallback_rows": hold_p.filter(~_in_sources("exec_source", PRIMARY_EXEC_SOURCES)).height,
+        "skilled_quiet_rows": hold_s.filter(_in_sources("exec_source", ("book_quiet",))).height,
     }
     fallback["skilled_fallback_rate"] = (
         fallback["skilled_fallback_rows"] / hold_s.height if hold_s.height else None
@@ -379,29 +433,11 @@ def _evaluate(
         tests[name] = {"verdict": verdict, "n_matches": n_matches, "n_decisions": n_dec,
                        "ci": _ci_dict(ci), "details": details}
 
-    # T0: skilled acted holds, fresh book only.
-    if skilled_ids == 0:
-        emit("T0", "no_skilled_set", None, 0, 0, {"reason": "no skilled event in test months"})
-    else:
-        v, ci, det = _verdict_t(fresh_s, "realised_edge", rule_note="mean > 0 and match-cluster bootstrap lower bound > 0")
-        emit("T0", v, ci, ci.n_clusters if ci else 0, ci.n_rows if ci else 0, {**det, **fallback})
+    # T0 and T3: primary verdict rows; the same two rules on the fresh-only rows are the sensitivity.
+    tests.update(_t0_t3(prim_s, prim_p, skilled_ids, source="primary", extra=fallback))
+    fresh_only = _t0_t3(fresh_only_s, fresh_only_p, skilled_ids, source="fresh_only", extra=None)
 
-    # T3: skilled minus placebo, per-match means of acted fresh holds, match-cluster bootstrap.
-    ms = fresh_s.group_by("match_key").agg(pl.col("realised_edge").mean().alias("s"))
-    mp = fresh_p.group_by("match_key").agg(pl.col("realised_edge").mean().alias("p"))
-    pairs3 = ms.join(mp, on="match_key", how="inner", validate="1:1").with_columns((pl.col("s") - pl.col("p")).alias("diff"))
-    if pairs3.height < 1:
-        emit("T3", "not_available", None, 0, 0, {"reason": "no match with both skilled and placebo fresh holds"})
-    else:
-        ci3 = H.cluster_bootstrap(pairs3, "diff", cluster_col="match_key")
-        passed3 = ci3.mean is not None and ci3.mean > 0 and ci3.lo is not None and ci3.lo > 0
-        emit("T3", "pass" if passed3 else "fail", ci3, ci3.n_clusters, ci3.n_rows, {
-            "rule": "per-match mean(skilled) - mean(placebo), acted fresh holds; match-cluster bootstrap lower bound > 0",
-            "mean_skilled": _mean(fresh_s, "realised_edge"), "mean_placebo": _mean(fresh_p, "realised_edge"),
-            "n_placebo_rows": fresh_p.height, "n_skilled_rows": fresh_s.height,
-        })
-
-    # T1: skilled acted fresh holds minus matched random entries (same token, phase, band; fresh only).
+    # T1: skilled acted primary holds minus matched random entries (same token, phase, band; verdict books only).
     cand = (
         ev_all.filter(~pl.col("is_skilled").fill_null(False) & pl.col("entry_price").is_not_null())
         .select("token_key", "match_key", pl.col("t0_s").alias("ts_s"), "phase",
@@ -410,7 +446,7 @@ def _evaluate(
     )
     timing = costs.select("event_id", "delay_s", "t_s", "league")
     acted_t1 = (
-        fresh_s.select("event_id", "token_key", "match_key", "delay_s", "realised_edge", "fill_price")
+        prim_s.select("event_id", "token_key", "match_key", "delay_s", "realised_edge", "fill_price")
         .join(timing, on=["event_id", "delay_s"], how="left", validate="1:1")
         .join(ev_y.select("event_id", "y", "phase"), on="event_id", how="left", validate="1:1")
         .with_columns(pl.col("fill_price").alias("price"))
@@ -418,16 +454,17 @@ def _evaluate(
     )
     t1_rows = _matched_random_realised(acted_t1, cand, per, test_months, price_fn=price_fn)
     if t1_rows.height == 0:
-        emit("T1", "not_available", None, 0, 0, {"reason": "no matched random entry with a fresh book"})
+        emit("T1", "not_available", None, 0, 0, {"reason": "no matched random entry on a verdict book"})
     else:
         v1, ci1, det1 = _verdict_t(t1_rows, "diff", rule_note="mean(skilled - matched random) > 0 and lower bound > 0")
         emit("T1", v1, ci1, ci1.n_clusters if ci1 else 0, ci1.n_rows if ci1 else 0,
              {**det1, "matched_random_priced": True, "unmatched_acted_rows": acted_t1.height - t1_rows.height})
 
-    # T2a: policy minus copy-all (take_hold at delay 5 s for each skilled event, fresh only).
+    # T2a: policy minus copy-all (take_hold at delay 5 s for each skilled event, verdict books only).
     copy_src = costs.filter(
         ~pl.col("is_placebo").fill_null(False) & (pl.col("delay_s") == COPY_ALL_DELAY_S)
-        & pl.col("fresh").fill_null(False) & pl.col("fill_price").is_not_null() & pl.col("fee").is_not_null()
+        & _in_sources("exec_source", PRIMARY_EXEC_SOURCES)
+        & pl.col("fill_price").is_not_null() & pl.col("fee").is_not_null()
     ).join(ev_y.select("event_id", "y"), on="event_id", how="left", validate="1:1")
     arm_copy = (
         copy_src.with_columns((pl.col("y") - pl.col("fill_price") - pl.col("fee")).alias("copy_realised"))
@@ -436,10 +473,10 @@ def _evaluate(
     )
     arms["copy_all_delay5"] = {"n_rows": arm_copy.height, "mean_realised": _mean(arm_copy, "copy_realised")}
     if skilled_ids == 0 or arm_copy.height == 0:
-        emit("T2a:copy_all_delay5", "not_available", None, 0, 0, {"reason": "no fresh copy-all row at delay 5 s"})
+        emit("T2a:copy_all_delay5", "not_available", None, 0, 0, {"reason": "no verdict-book copy-all row at delay 5 s"})
     else:
         base = arm_copy.select("event_id", "match_key", "copy_realised")
-        policy = fresh_s.select("event_id", "match_key", "realised_edge")
+        policy = prim_s.select("event_id", "match_key", "realised_edge")
         pairs2 = policy.join(base, on=["event_id", "match_key"], how="inner", validate="1:1").with_columns(
             (pl.col("realised_edge") - pl.col("copy_realised")).alias("diff"))
         if pairs2.height == 0:
@@ -453,7 +490,8 @@ def _evaluate(
             })
 
     # Descriptive arms: take_exit and maker_bid on skilled events.
-    arms["take_hold_skilled"] = {"n_fresh": fresh_s.height, "mean_realised": _mean(fresh_s, "realised_edge"),
+    arms["take_hold_skilled"] = {"n_primary": prim_s.height, "mean_realised": _mean(prim_s, "realised_edge"),
+                                 "n_fresh_only": fresh_only_s.height,
                                  "fallback_rows": fallback["skilled_fallback_rows"]}
     ex = resp.filter((pl.col("action") == "take_exit") & pl.col("acted").fill_null(False)
                      & ~pl.col("is_placebo").fill_null(False))
@@ -461,7 +499,7 @@ def _evaluate(
     arms["take_exit_skilled"] = {
         "n_rows": ex.height, "fill_rate": (ex_f.height / ex.height) if ex.height else None,
         "mean_realised_filled": _mean(ex_f, "realised_edge"),
-        "fallback_rows": ex.filter(~pl.col("fresh").fill_null(False)).height,
+        "fallback_rows": ex.filter(~_in_sources("exec_source", PRIMARY_EXEC_SOURCES)).height,
     }
     mk = resp.filter((pl.col("action") == "maker_bid") & ~pl.col("is_placebo").fill_null(False)) \
         .join(ev_y.select("event_id", "y", "entry_price", "is_skilled"), on="event_id", how="left", validate="1:1") \
@@ -499,7 +537,7 @@ def _evaluate(
         })
     arms["gap_curve"] = gap_rows
 
-    return {"tests": tests, "arms": arms, "fallback": fallback, "reg_hash": reg_hash,
+    return {"tests": tests, "fresh_only": fresh_only, "arms": arms, "fallback": fallback, "reg_hash": reg_hash,
             "_ledger_inputs": {"ev": ev_all, "picture": pic_all, "response": resp}}
 
 
@@ -515,7 +553,8 @@ def _matched_random_realised(
 
     ``acted`` carries event_id, token_key, match_key, delay_s, t_s, phase, price, y, league,
     realised_edge.  Returns one row per matched acted event: event_id, match_key, diff =
-    realised(skilled) - realised(random entry), random entries on the fresh book only.
+    realised(skilled) - realised(random entry), random entries on a verdict book only
+    (``PRIMARY_EXEC_SOURCES``; fallback-priced random entries are dropped, never pooled).
     """
 
     empty = pl.DataFrame(schema={"event_id": pl.Utf8, "match_key": pl.Utf8, "diff": pl.Float64})
@@ -548,12 +587,13 @@ def _matched_random_realised(
             continue
         grp = rows.filter(pl.col("event_id").is_in([e for e in rows["event_id"].to_list() if month_of.get(e) == m]))
         priced = price_fn(grp.select("event_id", "token_key", "match_key", "is_placebo", "league", "delay_s", "t_s"), m)
-        parts.append(grp.join(priced.select("event_id", "delay_s", "fill_price", "fee", "fresh"),
+        parts.append(grp.join(priced.select("event_id", "delay_s", "fill_price", "fee", "exec_source"),
                               on=["event_id", "delay_s"], how="left", validate="1:1"))
     if not parts:
         return empty
     priced_all = pl.concat(parts, how="vertical_relaxed").filter(
-        pl.col("fresh").fill_null(False) & pl.col("fill_price").is_not_null() & pl.col("fee").is_not_null()
+        _in_sources("exec_source", PRIMARY_EXEC_SOURCES)
+        & pl.col("fill_price").is_not_null() & pl.col("fee").is_not_null()
         & pl.col("y").is_not_null() & pl.col("realised_edge").is_not_null()
     )
     return priced_all.with_columns(
@@ -654,13 +694,15 @@ def _note(results: dict[str, Any], manifest: dict[str, Any]) -> str:
         E.DISCLAIMER, "",
         f"Registration {manifest['registration_hash']}; variant {manifest['variant']}; "
         f"code {manifest['code']['sha']} (dirty={manifest['code']['dirty']}).", "",
-        "## Tests (fresh-book rows only)", "",
+        "## Tests (verdict rows: exec_source in " + ", ".join(PRIMARY_EXEC_SOURCES) + ")", "",
         "| test | verdict | matches | decisions | mean | lo | hi |", "|---|---|---|---|---|---|---|",
     ]
     for name, t in results["tests"].items():
-        ci = t.get("ci") or {}
-        lines.append(f"| {name} | {t['verdict']} | {t['n_matches']} | {t['n_decisions']} | "
-                     f"{_fmt(ci.get('mean'))} | {_fmt(ci.get('lo'))} | {_fmt(ci.get('hi'))} |")
+        lines.append(_test_row(name, t))
+    lines += ["", "## Sensitivity: fresh-only rows (exec_source in " + ", ".join(FRESH_ONLY_EXEC_SOURCES) + ")", "",
+              "| test | verdict | matches | decisions | mean | lo | hi |", "|---|---|---|---|---|---|---|"]
+    for name, t in (results.get("fresh_only") or {}).items():
+        lines.append(_test_row(name, t))
     lines += ["", "## Thresholds theta by month", ""]
     for m, th in manifest["theta"].items():
         lines.append(f"- {m}: {_fmt(th)} (placebo statistics used: {manifest['prior_placebo_n'][m]})")
@@ -673,6 +715,12 @@ def _note(results: dict[str, Any], manifest: dict[str, Any]) -> str:
 
 def _fmt(value: Any) -> str:
     return "n/a" if value is None else f"{float(value):.4f}"
+
+
+def _test_row(name: str, t: dict[str, Any]) -> str:
+    ci = t.get("ci") or {}
+    return (f"| {name} | {t['verdict']} | {t['n_matches']} | {t['n_decisions']} | "
+            f"{_fmt(ci.get('mean'))} | {_fmt(ci.get('lo'))} | {_fmt(ci.get('hi'))} |")
 
 
 def run_r6(
@@ -755,6 +803,9 @@ def run_r6(
         "skipped_months": skipped,
         "theta": theta,
         "tests": ev_out["tests"],
+        "fresh_only": ev_out.get("fresh_only", {}),
+        "verdict_exec_sources": list(PRIMARY_EXEC_SOURCES),
+        "fresh_only_exec_sources": list(FRESH_ONLY_EXEC_SOURCES),
         "arms": ev_out["arms"],
         "fallback": ev_out["fallback"],
         "attribution_components": list(_COMPONENTS),

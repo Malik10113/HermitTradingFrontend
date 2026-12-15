@@ -1,0 +1,274 @@
+"""R6 driver on a synthetic R5 directory with injected cost, quote and print seams.
+
+Nothing here reads the sibling repository, the network or real data.  The cost, quote and print
+functions are injected; the response policy itself (decide, calibrate_theta, simulate_actions,
+ledger_rows) is the merged code under test.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import polars as pl
+import pytest
+
+from backend.data.copy_trade.edge import contracts as C
+from backend.data.copy_trade.edge import ledger as L
+from backend.data.copy_trade.edge import response as R
+from backend.data.copy_trade.edge import run_r6 as R6
+
+NOW = "2026-12-15T00:00:00Z"
+MONTHS = ("2026-01", "2026-02", "2026-03")
+UNSEEN = "2026-10"
+FAR_PLACEBO_PRED = {
+    "2026-01": (0.05, 0.03, 0.09), "2026-02": (0.10, 0.10, 0.10), "2026-03": (0.05, 0.03, 0.09),
+    "2026-10": (0.05, 0.03, 0.09),
+}
+FALLBACK_EVENT = "2026-03-e0"
+SKILLED_Y = 1.0
+PLACEBO_Y = 0.0
+FRESH_FILL = 0.51
+FEE = 0.01
+SKILLED_PRED = 0.2
+PRICE_AT = 0.52
+PRICE_BEFORE = 0.5
+CLOCK_DRIFT = 0.01
+
+
+def _start_s(month: str) -> int:
+    return int(datetime(int(month[:4]), int(month[5:7]), 1, tzinfo=timezone.utc).timestamp())
+
+
+def _events(month: str) -> pl.DataFrame:
+    start = _start_s(month)
+    rows = []
+    for j in range(6):
+        skilled = j < 3
+        rows.append({
+            "event_id": f"{month}-e{j}", "month": month, "wallet": f"w{'s' if skilled else 'p'}{j}",
+            "token_key": f"{month}-tok{j}", "match_key": f"{month}-match{j % 3}", "league": "epl",
+            "t0_s": start + 3600 + 100 * j, "entry_price": 0.5, "size_usd": 10.0,
+            "p_skilled": 0.9 if skilled else 0.1, "own_edge_shrunk": 0.1, "is_skilled": skilled,
+            "is_placebo": not skilled, "phase": "pre_match", "secs_to_kickoff": 3600, "goal_diff": 0,
+            "price_band": "0.50", "y": SKILLED_Y if skilled else PLACEBO_Y,
+        })
+    return pl.DataFrame(rows, schema=C.SKILL_EVENT_SCHEMA)
+
+
+def _distortion(month: str, events: pl.DataFrame) -> pl.DataFrame:
+    placebo_pred = dict(zip(range(3, 6), FAR_PLACEBO_PRED[month]))
+    rows = []
+    for row in events.iter_rows(named=True):
+        j = int(row["event_id"][-1])
+        pred = SKILLED_PRED if row["is_skilled"] else placebo_pred[j]
+        for label in [str(d) for d in C.RESPONSE_DELAYS_S] + [C.PICTURE_KICKOFF_LABEL]:
+            rows.append({
+                "event_id": row["event_id"], "delay_label": label, "pred_gap_mean": pred,
+                "pred_gap_lo90": pred - 0.01, "pred_gap_hi90": pred + 0.01, "pit": None,
+                "absorption": None, "moment_type": "quiet",
+            })
+    return pl.DataFrame(rows, schema=C.DISTORTION_SCHEMA)
+
+
+def _picture(events: pl.DataFrame) -> pl.DataFrame:
+    rows = []
+    for row in events.iter_rows(named=True):
+        t0 = row["t0_s"]
+        gap = row["y"] - PRICE_AT
+        for label, delay in [(str(d), d) for d in C.PICTURE_DELAYS_S] + [(C.PICTURE_KICKOFF_LABEL, None)]:
+            rows.append({
+                "event_id": row["event_id"], "delay_label": label, "delay_s": delay,
+                "t_s": t0 + (delay or 0), "price_before": PRICE_BEFORE, "price_at": PRICE_AT,
+                "price_source": "book_mid", "book_age_s": 1.0, "clock_drift": CLOCK_DRIFT,
+                "news_jump": 0.0, "footprint": 0.0,
+                "residual": PRICE_AT - PRICE_BEFORE - CLOCK_DRIFT, "gap_left": gap,
+                "moment_type": "quiet", "n_news_events": 0,
+            })
+    return pl.DataFrame(rows, schema=C.PICTURE_SCHEMA)
+
+
+def _write_r5(root: Path, months: tuple[str, ...] = MONTHS + (UNSEEN,)) -> Path:
+    for m in months:
+        ev = _events(m)
+        for kind, frame in (("events", ev), ("picture", _picture(ev)), ("distortion", _distortion(m, ev))):
+            (root / kind).mkdir(parents=True, exist_ok=True)
+            frame.write_parquet(root / kind / f"{m}.parquet")
+    return root
+
+
+def _cost(rows: pl.DataFrame) -> pl.DataFrame:
+    fresh = pl.col("event_id") != FALLBACK_EVENT
+    return rows.with_columns(
+        pl.when(fresh).then(pl.lit(FRESH_FILL)).otherwise(pl.lit(0.55)).cast(pl.Float64).alias("fill_price"),
+        pl.lit(FEE).cast(pl.Float64).alias("fee"),
+        fresh.alias("fresh"),
+    ).with_columns(
+        (pl.col("fill_price") - 0.5 + pl.col("fee")).alias("cost"),
+        pl.when(pl.col("fresh")).then(pl.lit("book")).otherwise(pl.lit("conservative_fallback")).alias("exec_source"),
+    )
+
+
+def _quotes(keys: pl.DataFrame) -> pl.DataFrame:
+    stale = pl.col("token_key") == f"{MONTHS[2]}-tok1"
+    return keys.with_columns(
+        pl.when(stale).then(pl.lit(500.0)).otherwise(pl.lit(10.0)).alias("book_age_s"),
+        pl.lit(0.5).alias("best_bid"),
+        pl.lit(None, dtype=pl.Utf8).alias("book_null_reason"),
+    ).select("token_key", "ts_s", "book_age_s", "best_bid", "book_null_reason")
+
+
+def _prints() -> pl.DataFrame:
+    # One taker SELL at 0.49 on the first event's token, 100 s after its entry: a maker fill.
+    start = _start_s(MONTHS[1])
+    return pl.DataFrame({
+        "token_key": [f"{MONTHS[1]}-tok0"], "ts_s": [start + 3700], "role": ["taker"],
+        "side": ["SELL"], "price": [0.49],
+    }, schema={"token_key": pl.Utf8, "ts_s": pl.Int64, "role": pl.Utf8, "side": pl.Utf8, "price": pl.Float64})
+
+
+def _bindings(month: str) -> R6.MonthBindings:
+    return R6.MonthBindings(prints=_prints(), quotes_fn=_quotes, fills_fn=lambda q: q, prints_fn=lambda q: q)
+
+
+@pytest.fixture()
+def r5(tmp_path: Path) -> Path:
+    return _write_r5(tmp_path / "r5")
+
+
+@pytest.fixture()
+def reg(tmp_path: Path) -> Path:
+    path = tmp_path / "R6_registration.json"
+    path.write_text(json.dumps({"registration": "R6 synthetic test"}), encoding="utf-8")
+    return path
+
+
+def _run(tmp_path: Path, r5: Path, reg: Path, **kw) -> dict:
+    kw.setdefault("cost_fn", _cost)
+    kw.setdefault("bindings_fn", _bindings)
+    return R6.run_r6(
+        r5_dir=r5, registration_path=reg, out_root=tmp_path / "out",
+        ledger_path=tmp_path / "holdout.jsonl", now_utc=NOW, **kw,
+    )
+
+
+def test_theta_uses_only_prior_month_placebo_statistics(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg)
+    theta = results["theta"]
+    assert theta["2026-01"] is None, "first month has no prior placebo statistic: no action"
+    prior_02 = [0.03, 0.01, 0.07]  # 2026-01 placebo statistics: predicted gap minus cost 0.02
+    assert theta["2026-02"] == pytest.approx(R.calibrate_theta(pl.Series(prior_02)))
+    own_02 = R.calibrate_theta(pl.Series([0.08, 0.08, 0.08]))
+    assert theta["2026-02"] != pytest.approx(own_02), "theta must not use the month's own placebos"
+    prior_03 = [0.03, 0.01, 0.07, 0.08, 0.08, 0.08]
+    assert theta["2026-03"] == pytest.approx(R.calibrate_theta(pl.Series(prior_03)))
+
+
+def test_only_fresh_rows_are_acted_and_fallback_is_excluded_from_verdicts(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg)
+    resp = pl.read_parquet(tmp_path / "out" / "response" / "2026-03.parquet")
+    fb = resp.filter((pl.col("event_id") == FALLBACK_EVENT) & (pl.col("action") == "none"))
+    assert fb.height == 1 and fb["acted"][0] is False, "a stale-priced decision never acts"
+    assert fb["realised_edge"][0] is None
+    assert resp.filter(pl.col("action") == "take_hold").filter(pl.col("acted")).filter(~pl.col("fresh")).height == 0
+    acted_fresh_s = (
+        pl.concat([pl.read_parquet(p) for p in sorted((tmp_path / "out" / "response").glob("*.parquet"))])
+        .filter((pl.col("action") == "take_hold") & pl.col("acted") & ~pl.col("is_placebo") & pl.col("fresh")
+                & pl.col("realised_edge").is_not_null())
+    )
+    assert results["tests"]["T0"]["n_decisions"] == acted_fresh_s.height
+    assert results["tests"]["T0"]["verdict"] == "pass", "every skilled realised edge is +0.48 on a fresh book"
+    assert results["tests"]["T0"]["ci"]["mean"] == pytest.approx(1.0 - FRESH_FILL - FEE)
+
+
+def test_t3_skilled_minus_placebo_is_computed_on_matches(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg)
+    t3 = results["tests"]["T3"]
+    assert t3["verdict"] == "pass"
+    assert t3["n_matches"] >= 1
+    assert t3["ci"]["mean"] == pytest.approx((1.0 - FRESH_FILL - FEE) - (0.0 - FRESH_FILL - FEE))
+    assert t3["ci"]["lo"] > 0.0
+
+
+def test_fixed_instant_summary_is_copied(tmp_path: Path, r5: Path, reg: Path) -> None:
+    fixed = tmp_path / "fixed"
+    fixed.mkdir()
+    (fixed / "summary.json").write_text(json.dumps({"instants": {"kickoff": {"verdict": "not_available"}}}),
+                                        encoding="utf-8")
+    results = _run(tmp_path, r5, reg, fixed_instant_dir=fixed)
+    assert results["fixed_instant"]["summary"]["instants"]["kickoff"]["verdict"] == "not_available"
+    assert (tmp_path / "out" / "fixed_instant_summary.json").is_file()
+
+
+def test_g4_not_available_without_unseen_settled_matches_and_no_reveal(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg, settled_fn=lambda: 0)
+    assert results["g4"]["g4_verdict"] == "not_available"
+    assert results["g4"]["n_unseen_settled_matches"] == 0
+    records = L.read_ledger(tmp_path / "holdout.jsonl")
+    assert {r.split for r in records} == set(MONTHS), "reveals only for the registered test months"
+    assert UNSEEN not in {r.split for r in records}
+    assert UNSEEN in results["skipped_months"]
+    assert UNSEEN not in results["predicted_months"]
+
+
+def test_g4_underpowered_with_few_settled_unseen_matches(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg, settled_fn=lambda: 3)
+    assert results["g4"]["g4_verdict"] == "underpowered"
+    assert results["g4"]["power"]["mde"] > C.EFFECT_SIZE_PER_SHARE
+    assert UNSEEN not in {r.split for r in L.read_ledger(tmp_path / "holdout.jsonl")}
+
+
+def test_g4_without_base_layer_is_not_available(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg)
+    assert results["g4"]["g4_verdict"] == "not_available"
+    assert results["g4"]["n_unseen_settled_matches"] is None
+
+
+def test_results_manifest_note_and_ledger_are_written(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg)
+    out = tmp_path / "out"
+    for name in ("results.json", "manifest.json", "note.md", "ledger.parquet", "attribution.json"):
+        assert (out / name).is_file(), name
+    assert (out / "response" / "2026-02.parquet").is_file()
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert set(manifest["reveals"]) == set(MONTHS)
+    assert manifest["registration_hash"].startswith("sha256:")
+    for test in results["tests"].values():
+        assert test["verdict"] in C.VERDICTS
+    assert results["g4"]["g4_verdict"] in C.VERDICTS
+    assert "Historical simulation only" in (out / "note.md").read_text(encoding="utf-8")
+    ledger = pl.read_parquet(out / "ledger.parquet")
+    C.check_schema(ledger, C.ATTRIB_LEDGER_SCHEMA)
+    assert ledger.height > 0
+    gap = (ledger["own_edge"] - ledger["absorbed"] - ledger["clock_news"] - ledger["spread_impact"]
+           - ledger["fee"] - ledger["realised_edge"]).abs().max()
+    assert gap <= 1e-9
+
+
+def test_arms_report_fallback_exit_and_maker_fill(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg)
+    assert results["arms"]["take_exit_skilled"]["fallback_rows"] >= 1
+    assert results["arms"]["maker_bid_skilled"]["n_rows"] >= 1
+    assert results["arms"]["maker_bid_skilled"]["fill_rate"] is not None
+    assert results["arms"]["gap_curve"], "realised vs predicted gap per delay is reported"
+
+
+def test_missing_r5_dataset_and_registration_fail_clearly(tmp_path: Path, r5: Path, reg: Path) -> None:
+    (r5 / "picture" / "2026-02.parquet").unlink()
+    with pytest.raises(FileNotFoundError, match="2026-02|no month"):
+        _run(tmp_path, r5, reg)
+    with pytest.raises(FileNotFoundError, match="registration"):
+        _run(tmp_path, _write_r5(tmp_path / "r5b"), tmp_path / "absent.json")
+
+
+def test_cli_help_smoke() -> None:
+    path = Path(__file__).resolve().parents[2] / "scripts" / "edge_r6.py"
+    spec = importlib.util.spec_from_file_location("edge_r6_cli", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with pytest.raises(SystemExit) as exc:
+        module.main(["--help"])
+    assert exc.value.code == 0

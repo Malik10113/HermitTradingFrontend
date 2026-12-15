@@ -33,7 +33,7 @@ LOGIT_CLIP = 1e-4
 RIDGE_C = 1.0
 MOMENTUM_FEATURES = ("chg_60s", "chg_300s")
 
-_IRLS_MAX_ITER = 100
+_IRLS_MAX_ITER = 200
 _IRLS_TOL = 1e-9          # relative to max(1, sum of weights)
 _BAND_EPS = 1e-9
 _MATCHED_COLS = ("token_key", "match_key", "ts_s", "phase", "price")
@@ -206,11 +206,19 @@ def _fit_logistic(X, y, w, offset, c=1.0) -> np.ndarray:
         step = np.linalg.solve(hess, -grad)
         f0 = objective(beta)
         slope = float(grad @ step)
+        # Newton decrement: -grad.step is the predicted objective decrease.  On millions of
+        # rows the absolute gradient can sit on float noise above the tolerance while the
+        # objective change is below float precision (~1e-15 relative); stop there instead of failing.
+        if -slope <= 1e-15 * max(1.0, abs(f0)):
+            return beta
         t = 1.0
         cand = beta + t * step
         while objective(cand) > f0 + 1e-4 * t * slope and t >= 1e-12:
             t *= 0.5
             cand = beta + t * step
+        if t < 1e-12:
+            # Line search cannot improve: the objective is flat to float precision.
+            return beta
         beta = cand
     raise RuntimeError(f"_fit_logistic: no convergence in {_IRLS_MAX_ITER} iterations")
 

@@ -141,10 +141,6 @@ def _events_by_ts(rows: Sequence[Mapping[str, Any]]) -> dict[int, dict[str, list
     return events
 
 
-def _exit_order(row: Mapping[str, Any]) -> tuple[str, str, int]:
-    return (str(row["wallet"]), str(row["token_id"]), int(row["_pos"]))
-
-
 def _walk_ticks(
     rows: Sequence[Mapping[str, Any]],
 ) -> list[tuple[int, list[dict[str, Any]], float, int]]:

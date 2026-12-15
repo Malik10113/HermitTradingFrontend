@@ -15,7 +15,6 @@ Research only: no orders, no venue credentials, no profitability claim.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 from datetime import date as _calendar_date
 from datetime import datetime, time, timezone
 from typing import Any, Collection, Mapping, Sequence
@@ -122,19 +121,6 @@ TOKEN_MAP_COLUMNS: tuple[str, ...] = (
     "outcome",
     "neg_risk",
 )
-
-
-@dataclass(frozen=True)
-class LedgerBalance:
-    """One ``(wallet, token_id)`` balance at a cut, with its provenance."""
-
-    wallet: str
-    token_id: str
-    shares: float
-    trade_shares: float
-    split_shares: float
-    merge_shares: float
-    redeem_shares: float
 
 
 _ACTIVITY_DTYPES: dict[str, pl.DataType] = {

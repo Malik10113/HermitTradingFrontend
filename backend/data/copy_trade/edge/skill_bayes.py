@@ -3,20 +3,23 @@
 Contract (DESIGN_V2 §2).  Units are wallet x match.  Point-in-time: a month uses only
 lots resolved strictly before the month start.
 
-Model (per wallet ``w``, statistic ``x_w`` with standard error ``se_w``):
+Model (per wallet ``w``, statistic ``x_w`` with standard error ``se_w``), one common ``tau``:
 
-* null group:    ``x_w ~ N(0, se_w^2)``            (fair price, no own edge);
-* skilled group: ``x_w ~ N(mu, se_w^2 + tau^2)``    with ``mu > 0``;
+* null group:    ``x_w ~ N(0, se_w^2 + tau^2)``    (fair price; heterogeneous noise-level spread);
+* skilled group: ``x_w ~ N(mu, se_w^2 + tau^2)``    with ``mu >= _MU_FLOOR`` (0.01, one tick);
 * ``pi`` (skilled share) ``~ Beta(prior)``, posterior on a 1001-point grid given the fit.
 
-``mu`` and ``tau`` are maximum-likelihood estimates from EM (deterministic; several fixed
-initialisations, best marginal likelihood kept).  Used for ``p_skilled`` and the shrinkage.
+``mu`` and ``tau`` are maximum-likelihood estimates from EM over both groups (``tau`` on the grid
+``_TAU_GRID``; deterministic; several fixed initialisations, best marginal likelihood kept).  Used
+for ``p_skilled`` and the shrinkage.  A skilled wallet is therefore a positive location shift of
+the null, not a high-dispersion group centred at zero.
 
-The ``pi`` posterior integrates ``mu`` over a uniform grid ``_MU_GRID`` in [0.01, 0.30] (one tick
-lower bound), so a null population is not sharpened by a ``mu`` fitted to noise.  Reported
+The ``pi`` posterior integrates ``mu`` over a uniform grid ``_MU_GRID`` in [0.01, 0.30] and ``tau``
+over ``_TAU_POST_GRID`` (equal weights), so a null population is not sharpened by a ``mu``/``tau``
+fitted to noise.  Reported
 ``pi_lo90`` / ``pi_hi90`` are the bounds of the 90% **highest-posterior-density** set on the
 1001-point grid (not equal-tailed quantiles); ``pi_mean`` is the posterior mean.  Everything is
-evaluated in log space.
+evaluated in log space.  (``_PI_GRID`` is 1001 points, so HPD bounds resolve to 0.001.)
 
 Output ``own_edge_mean`` / ``own_edge_se`` are the **raw** per-share mean of ``y - price - fee``
 over all of a wallet's lots and its standard error from the summed unit variances.  The
@@ -49,7 +52,8 @@ UNITS_SCHEMA: C.Schema = {
 _PI_GRID = np.linspace(0.0, 1.0, 1001)
 _MU_GRID = np.linspace(0.01, 0.30, 30)   # mu values integrated (uniform) in the pi posterior
 _TAU_GRID = np.linspace(0.0, 0.2, 21)
-_MU_FLOOR = 1e-6
+_TAU_POST_GRID = np.array([0.0, 0.025, 0.05, 0.1, 0.2])   # tau values integrated (equal weight) in the pi posterior
+_MU_FLOOR = 0.01                       # == _MU_GRID[0]: the skilled offset is a positive location shift
 _EM_INITS = (0.05, 0.3, 0.6)          # initial pi values; mu0 = 0.05, tau0 = 0
 _EM_MAX_ITER = 1000
 _EM_TOL = 1e-7
@@ -89,10 +93,14 @@ def _logn(x: np.ndarray, mean: float, var: np.ndarray | float) -> np.ndarray:
 
 
 def _components(x: np.ndarray, se2: np.ndarray, mu: float, tau: float) -> tuple[np.ndarray, np.ndarray]:
-    """Per-wallet log densities under the null (f0) and the skilled group (f1)."""
+    """Per-wallet log densities under the null (f0) and the skilled group (f1).
 
-    lf0 = _logn(x, 0.0, se2)
-    lf1 = _logn(x, mu, se2 + tau * tau)
+    Both groups share the same spread ``se2 + tau^2``; they differ only in mean (0 vs ``mu``).
+    """
+
+    s = se2 + tau * tau
+    lf0 = _logn(x, 0.0, s)
+    lf1 = _logn(x, mu, s)
     return lf0, lf1
 
 
@@ -120,7 +128,13 @@ def _em(x: np.ndarray, se2: np.ndarray, a: float, b: float, pi0: float) -> tuple
         wsum = float(np.sum(r / s1))
         mu_ls = float(np.sum(r * x / s1)) / wsum if wsum > 0.0 else mu
         mu_new = max(mu_ls, _MU_FLOOR)
-        ll_tau = np.array([float(np.sum(r * _logn(x, mu_new, se2 + t * t))) for t in _TAU_GRID])
+        # tau is common to both groups: score it over the null and the skilled responsibilities.
+        ll_tau = np.array(
+            [
+                float(np.sum(r * _logn(x, mu_new, se2 + t * t) + (1.0 - r) * _logn(x, 0.0, se2 + t * t)))
+                for t in _TAU_GRID
+            ]
+        )
         tau_new = float(_TAU_GRID[int(np.argmax(ll_tau))])
         delta = max(abs(pi_new - pi), abs(mu_new - mu), abs(tau_new - tau))
         pi, mu, tau = pi_new, mu_new, tau_new
@@ -131,12 +145,14 @@ def _em(x: np.ndarray, se2: np.ndarray, a: float, b: float, pi0: float) -> tuple
 
 
 def _pi_posterior(
-    x: np.ndarray, se2: np.ndarray, mus: np.ndarray, tau: float, a: float, b: float
+    x: np.ndarray, se2: np.ndarray, mus: np.ndarray, taus: np.ndarray, a: float, b: float
 ) -> tuple[float, float, float]:
-    """Posterior (mean, 5%, 95%) of pi on the grid.
+    """Posterior (mean, lo, hi) of pi on the grid, with mu and tau integrated out.
 
-    The skilled offset mu is integrated out over ``mus`` with a uniform weight, so a null
-    population does not get a sharp pi from a mu that was fitted to noise (see module notes).
+    The skilled offset mu over ``mus`` and the common spread tau over ``taus`` are integrated with
+    equal weights, so a null population does not get a sharp pi from (mu, tau) fitted to noise.
+    Per (mu, tau) pair the wallet log densities are computed once; the pi axis is vectorised over
+    the 1001-point grid and wallets are chunked to bound memory.
     """
 
     g = _PI_GRID
@@ -144,16 +160,20 @@ def _pi_posterior(
     lpi = np.log(gc)
     l1m = np.log1p(-gc)
     log_prior = (a - 1.0) * lpi + (b - 1.0) * l1m
-    per_mu = np.empty((mus.size, g.size))
-    for k, mu in enumerate(mus):
-        lf0, lf1 = _components(x, se2, float(mu), tau)
-        ll = np.zeros(g.size)
-        for start in range(0, x.size, _CHUNK):
-            sl = slice(start, start + _CHUNK)
-            ll += np.logaddexp(l1m[:, None] + lf0[None, sl], lpi[:, None] + lf1[None, sl]).sum(axis=1)
-        per_mu[k] = ll
-    top = per_mu.max(axis=0)
-    ll_pi = top + np.log(np.exp(per_mu - top).sum(axis=0)) - math.log(mus.size)
+    n_comb = mus.size * taus.size
+    per_comb = np.empty((n_comb, g.size))
+    k = 0
+    for tau in taus:
+        for mu in mus:
+            lf0, lf1 = _components(x, se2, float(mu), float(tau))
+            ll = np.zeros(g.size)
+            for start in range(0, x.size, _CHUNK):
+                sl = slice(start, start + _CHUNK)
+                ll += np.logaddexp(l1m[:, None] + lf0[None, sl], lpi[:, None] + lf1[None, sl]).sum(axis=1)
+            per_comb[k] = ll
+            k += 1
+    top = per_comb.max(axis=0)
+    ll_pi = top + np.log(np.exp(per_comb - top).sum(axis=0)) - math.log(n_comb)
     post = log_prior + ll_pi
     post -= post.max()
     p = np.exp(post)
@@ -313,7 +333,7 @@ def fit_two_group(units: pl.DataFrame, *, prior: tuple[float, float] = C.SKILL_V
     assert best is not None
     _, mu, tau, _ = best
 
-    pi_mean, pi_lo, pi_hi = _pi_posterior(x, se2, _MU_GRID, tau, a, b)
+    pi_mean, pi_lo, pi_hi = _pi_posterior(x, se2, _MU_GRID, _TAU_POST_GRID, a, b)
     lf0, lf1 = _components(x, se2, mu, tau)
     pm = min(max(pi_mean, 1e-9), 1.0 - 1e-9)
     p_sk = _sigmoid(math.log(pm) + lf1 - math.log1p(-pm) - lf0)

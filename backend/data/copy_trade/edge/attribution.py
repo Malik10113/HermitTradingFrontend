@@ -572,9 +572,113 @@ def rank_candidates(report: dict[str, Any]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+LEDGER_IDENTITY_TOL = 1e-9
+_LEDGER_NUMERIC_INPUTS = (
+    "y", "entry_price", "own_fee", "price_before", "price_at", "footprint", "residual",
+    "clock_drift", "news_jump", "fill_price", "resp_fee", "realised_edge",
+)
+
+
 def ledger_rows(events: pl.DataFrame, picture: pl.DataFrame, response: pl.DataFrame) -> pl.DataFrame:
-    """ATTRIB_LEDGER_SCHEMA rows.  Asserts realised_edge = own_edge - absorbed - clock_news - spread_impact
-    - fee to 1e-9 on every row.
+    """ATTRIB_LEDGER_SCHEMA rows: one per taker hold that was acted, filled and resolved.
+
+    Selection: ``response`` rows with ``action == 'take_hold'``, ``acted`` true and
+    ``realised_edge`` not null, joined to ``picture`` on ``(event_id, delay_s)`` and to
+    ``events`` on ``event_id``.  Per share, with ``own_fee = target.fee_per_share(entry_price,
+    rate)`` where ``rate = fee_regime.historical_sports_rate(t0_s, league)`` (via
+    ``target.attach_fees``):
+
+        own_edge      = y - entry_price - own_fee
+        absorbed      = (price_before - entry_price) + footprint + residual
+        clock_news    = clock_drift + news_jump
+        spread_impact = fill_price - price_at
+        fee           = response.fee - own_fee
+
+    The identity ``realised_edge = own_edge - absorbed - clock_news - spread_impact - fee`` is
+    asserted to ``LEDGER_IDENTITY_TOL`` on every kept row; a violation raises ``AssertionError``
+    naming the offending event_id(s).  ``realised_edge`` is taken from the response, so the check
+    tests the decomposition, not a recomputation of the outcome.
+
+    Missing data is never filled.  A selected response row is DROPPED (not zero-filled and not
+    identity-checked) when it has no picture row at its delay or when any of the twelve numeric
+    inputs in ``_LEDGER_NUMERIC_INPUTS`` is null (including a null t0_s or league, which leaves
+    the fee rate unknown).  The schema is fixed, so no drop count is carried; callers can compare
+    row counts with the selected response count.  Nullable metadata (wallet, p_skilled, phase,
+    price_band, moment_type) is carried as-is.
+
+    Output conforms to ATTRIB_LEDGER_SCHEMA, sorted by (event_id, delay_s).
     """
 
-    raise NotImplementedError("F1-S skeleton")
+    ev = C.conform(events, C.SKILL_EVENT_SCHEMA)
+    pic = C.conform(picture, C.PICTURE_SCHEMA)
+    rsp = C.conform(response, C.RESPONSE_SCHEMA)
+
+    taken = rsp.filter(
+        (pl.col("action") == "take_hold") & pl.col("acted").fill_null(False) & pl.col("realised_edge").is_not_null()
+    ).select(
+        "event_id",
+        "delay_s",
+        pl.col("fee").alias("resp_fee"),
+        "fill_price",
+        "realised_edge",
+    )
+    pic_cols = pic.select(
+        "event_id", "delay_s", "moment_type", "price_before", "price_at",
+        "clock_drift", "news_jump", "footprint", "residual",
+    )
+    ev_cols = ev.select(
+        "event_id", "wallet", "p_skilled", "phase", "price_band", "t0_s", "league", "entry_price", "y",
+    )
+    own_fee = (
+        T.attach_fees(
+            ev_cols.select(
+                "event_id",
+                pl.col("t0_s").alias("exec_ts_s"),
+                pl.col("entry_price").alias("a"),
+                "league",
+            ),
+            league_col="league",
+        )
+        .select("event_id", pl.col("fee").alias("own_fee"))
+    )
+
+    joined = (
+        taken.join(pic_cols, on=["event_id", "delay_s"], how="left", validate="m:1")
+        .join(ev_cols, on="event_id", how="left", validate="m:1")
+        .join(own_fee, on="event_id", how="left", validate="m:1")
+    )
+    kept = joined.filter(pl.all_horizontal([pl.col(c).is_not_null() for c in _LEDGER_NUMERIC_INPUTS]))
+
+    frame = kept.select(
+        "event_id",
+        "wallet",
+        "p_skilled",
+        "moment_type",
+        "phase",
+        "delay_s",
+        "price_band",
+        (pl.col("y") - pl.col("entry_price") - pl.col("own_fee")).alias("own_edge"),
+        (
+            (pl.col("price_before") - pl.col("entry_price")) + pl.col("footprint") + pl.col("residual")
+        ).alias("absorbed"),
+        (pl.col("clock_drift") + pl.col("news_jump")).alias("clock_news"),
+        (pl.col("fill_price") - pl.col("price_at")).alias("spread_impact"),
+        (pl.col("resp_fee") - pl.col("own_fee")).alias("fee"),
+        "realised_edge",
+    )
+    gap = (
+        pl.col("own_edge") - pl.col("absorbed") - pl.col("clock_news") - pl.col("spread_impact")
+        - pl.col("fee") - pl.col("realised_edge")
+    ).abs()
+    broken = frame.with_columns(gap.alias("_gap")).filter(pl.col("_gap") > LEDGER_IDENTITY_TOL)
+    if broken.height:
+        worst = broken.sort("_gap", descending=True)
+        ids = worst["event_id"].head(5).to_list()
+        raise AssertionError(
+            f"attribution identity violated (tol {LEDGER_IDENTITY_TOL}) for {broken.height} rows; "
+            f"event_id {ids[0]} has |gap|={float(worst['_gap'][0]):.3e}; first ids {ids}"
+        )
+
+    out = C.conform(frame, C.ATTRIB_LEDGER_SCHEMA).sort(["event_id", "delay_s"])
+    C.check_schema(out, C.ATTRIB_LEDGER_SCHEMA)
+    return out

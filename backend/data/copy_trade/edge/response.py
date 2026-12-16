@@ -266,6 +266,173 @@ def decide(pred: pl.DataFrame, costs: pl.DataFrame, theta: float) -> pl.DataFram
     return dec.select(_DECISION_COLS).sort("event_id")
 
 
+def _maker_touch_leg(d: pl.DataFrame, prints: pl.DataFrame, fold: str) -> pl.DataFrame:
+    """v2 maker_bid under the touch rule (queue_fn None): filled iff a taker SELL at price <= entry
+    occurs in (t_s, t_s + MAKER_WAIT_S]; realised = y - entry (no fee); fill_frac 1.0 or 0.0."""
+
+    pr = prints.filter((pl.col("role") == "taker") & (pl.col("side") == "SELL")).select(
+        pl.col("token_key"), pl.col("ts_s").cast(pl.Int64).alias("p_ts"), pl.col("price").cast(pl.Float64).alias("p_px")
+    )
+    mk = d.select("event_id", "token_key", "t_s", "entry_price").with_columns(
+        pl.col("entry_price").cast(pl.Float64)
+    )
+    hits = (
+        mk.join(pr, on="token_key", how="inner")
+        .filter(
+            (pl.col("p_ts") > pl.col("t_s"))
+            & (pl.col("p_ts") <= pl.col("t_s") + C.MAKER_WAIT_S)
+            & (pl.col("p_px") <= pl.col("entry_price"))
+        )
+        .select("event_id")
+        .unique()
+        .with_columns(pl.lit(True).alias("_maker_filled"))
+    )
+    maker = d.join(hits, on="event_id", how="left").with_columns(pl.col("_maker_filled").fill_null(False))
+    maker_leg = maker.with_columns(
+        pl.col("_maker_filled").alias("filled"),
+        pl.col("entry_price").alias("fill_price"),
+        pl.lit(0.0).alias("fee"),
+        pl.lit(None, dtype=pl.Float64).alias("cost"),
+        pl.lit(None, dtype=pl.Utf8).alias("exec_source"),
+        pl.lit(None, dtype=pl.Boolean).alias("fresh"),
+        pl.lit(None, dtype=pl.Int64).alias("delay_s"),
+        pl.lit(True).alias("acted"),
+        pl.lit(None, dtype=pl.Float64).alias("exit_price"),
+        pl.when(pl.col("_maker_filled") & pl.col("y").is_not_null())
+        .then(pl.col("y") - pl.col("entry_price"))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("realised_edge"),
+    )
+    maker_leg = maker_leg.with_columns(pl.lit("maker_bid").alias("action"), pl.lit(fold).alias("fold"))
+    return maker_leg.with_columns(
+        pl.when(pl.col("_maker_filled")).then(1.0).otherwise(0.0).cast(pl.Float64).alias("fill_frac")
+    ).select(_RESPONSE_FRAME_COLS)
+
+
+def _maker_queue_leg(d: pl.DataFrame, prints: pl.DataFrame, queue_fn: AsOf, fold: str) -> pl.DataFrame:
+    """v3 maker_bid under the queue rule (contracts.py "Edge v3", MAKER_EXEC_SOURCES).
+
+    One query per event: qrow = row of ``d``, ts_s = t_s, price = entry_price.  An event with null
+    t_s or entry_price is not queried and gets maker_no_book.  queue_fn must answer every queried
+    qrow exactly once (C.MAKER_BOOK_SCHEMA); a missing or extra qrow raises ValueError.
+    Classification, in order: best_ask not null and entry >= best_ask - 1e-9 -> maker_marketable;
+    queue_ahead_shares null -> maker_no_book (book_ts_ms is diagnostics only).  Both are excluded:
+    filled False, fill_frac and realised null.
+    Otherwise, over taker SELL prints in (t_s, t_s + MAKER_WAIT_S]: any print strictly below entry
+    sweeps the level (fill_frac 1); else V = shares at exactly entry and fill_frac =
+    clip((V - Q) / S, 0, 1), Q = queue_ahead_shares, S = STAKE_USD / entry.  filled = fill_frac > 0;
+    realised = y - entry per share when filled and y is known; fee 0.0.
+    """
+
+    if "shares" not in prints.columns:
+        raise ValueError("prints is missing column 'shares', required by maker queue mode (SPINE shares)")
+    tol = 1e-9
+    d_idx = d.with_row_index("qrow").with_columns(pl.col("qrow").cast(pl.Int64))
+    base = d_idx.select(
+        "qrow",
+        "event_id",
+        "token_key",
+        pl.col("y").cast(pl.Float64),
+        pl.col("entry_price").cast(pl.Float64).alias("price"),
+        pl.col("t_s").cast(pl.Int64).alias("ts_s"),
+    )
+    keyed = base.filter(pl.col("ts_s").is_not_null() & pl.col("price").is_not_null())
+    book = pl.DataFrame(schema={"qrow": pl.Int64, "best_ask": pl.Float64, "_q": pl.Float64})
+    if keyed.height > 0:
+        queries = keyed.select("qrow", "token_key", "ts_s", "price")
+        answers = queue_fn(queries)
+        _require(answers, list(C.MAKER_BOOK_SCHEMA), "queue_fn result")
+        _check_unique(answers, ["qrow"], "queue_fn result")
+        want = set(queries.get_column("qrow").to_list())
+        got = set(answers.get_column("qrow").to_list())
+        if want != got:
+            raise ValueError(
+                f"queue_fn result qrow mismatch: {len(want - got)} queried missing, {len(got - want)} extra"
+            )
+        book = answers.select(
+            pl.col("qrow").cast(pl.Int64),
+            pl.col("best_ask").cast(pl.Float64),
+            pl.col("queue_ahead_shares").cast(pl.Float64).alias("_q"),
+        )
+
+    pr = prints.filter((pl.col("role") == "taker") & (pl.col("side") == "SELL")).select(
+        "token_key",
+        pl.col("ts_s").cast(pl.Int64).alias("p_ts"),
+        pl.col("price").cast(pl.Float64).alias("p_px"),
+        pl.col("shares").cast(pl.Float64).alias("p_sh"),
+    )
+    win = keyed.select("qrow", "token_key", "ts_s", "price").join(pr, on="token_key", how="inner").filter(
+        (pl.col("p_ts") > pl.col("ts_s")) & (pl.col("p_ts") <= pl.col("ts_s") + C.MAKER_WAIT_S)
+    )
+    agg = win.group_by("qrow").agg(
+        (pl.col("p_px") < pl.col("price") - tol).any().alias("_sweep"),
+        pl.when((pl.col("p_px") - pl.col("price")).abs() <= tol)
+        .then(pl.col("p_sh"))
+        .otherwise(0.0)
+        .sum()
+        .alias("_v"),
+    )
+
+    q = base.join(book, on="qrow", how="left", validate="1:1").join(agg, on="qrow", how="left", validate="1:1")
+    # Classification order (owner steer 2026-12-16): marketable first on a non-null best ask, then
+    # no snapshot = queue_ahead_shares null.  book_ts_ms is diagnostics only and never classifies.
+    q = q.with_columns(
+        pl.col("_q").is_null().alias("_nobook"),
+        (pl.col("best_ask").is_not_null() & (pl.col("price") >= pl.col("best_ask") - tol)).fill_null(False).alias("_mkt"),
+        pl.col("_sweep").fill_null(False),
+        pl.col("_v").fill_null(0.0),
+    )
+    q = q.with_columns(
+        pl.when(pl.col("_sweep"))
+        .then(pl.lit(1.0))
+        .otherwise(((pl.col("_v") - pl.col("_q")) / (C.STAKE_USD / pl.col("price"))).clip(0.0, 1.0))
+        .cast(pl.Float64)
+        .alias("_frac_raw"),
+    )
+    q = q.with_columns(
+        pl.when(pl.col("_mkt")).then(pl.lit("maker_marketable"))
+        .when(pl.col("_nobook")).then(pl.lit("maker_no_book"))
+        .when(pl.col("_frac_raw") >= 1.0).then(pl.lit("maker_queue_full"))
+        .when(pl.col("_frac_raw") > 0.0).then(pl.lit("maker_queue_partial"))
+        .otherwise(pl.lit("maker_queue_unfilled"))
+        .cast(pl.Utf8)
+        .alias("_mq_src"),
+        pl.when(pl.col("_nobook") | pl.col("_mkt"))
+        .then(pl.lit(None, dtype=pl.Float64))
+        .otherwise(pl.col("_frac_raw"))
+        .cast(pl.Float64)
+        .alias("_mq_frac"),
+    )
+    q = q.with_columns((pl.col("_mq_frac") > 0.0).fill_null(False).alias("_mq_filled"))
+    q = q.with_columns(
+        pl.when(pl.col("_mq_filled") & pl.col("y").is_not_null())
+        .then(pl.col("y") - pl.col("price"))
+        .otherwise(None)
+        .cast(pl.Float64)
+        .alias("_mq_realised"),
+    )
+    res = q.select("qrow", "_mq_src", "_mq_frac", "_mq_filled", "_mq_realised")
+
+    leg = d_idx.join(res, on="qrow", how="left", validate="1:1")
+    leg = leg.with_columns(
+        pl.lit("maker_bid").alias("action"),
+        pl.lit(fold).alias("fold"),
+        pl.col("_mq_filled").fill_null(False).alias("filled"),
+        pl.col("_mq_src").alias("exec_source"),
+        pl.col("_mq_frac").alias("fill_frac"),
+        pl.col("_mq_realised").alias("realised_edge"),
+        pl.col("entry_price").cast(pl.Float64).alias("fill_price"),
+        pl.lit(0.0).alias("fee"),
+        pl.lit(None, dtype=pl.Float64).alias("cost"),
+        pl.lit(None, dtype=pl.Boolean).alias("fresh"),
+        pl.lit(None, dtype=pl.Int64).alias("delay_s"),
+        pl.lit(True).alias("acted"),
+        pl.lit(None, dtype=pl.Float64).alias("exit_price"),
+    )
+    return leg.select(_RESPONSE_FRAME_COLS)
+
+
 def simulate_actions(
     decisions: pl.DataFrame,
     month: str,
@@ -286,6 +453,8 @@ def simulate_actions(
     * every event -> ``maker_bid``: resting bid at the trader's entry price for C.MAKER_WAIT_S;
       filled iff a taker SELL print on the token at price <= entry occurs in (t_s, t_s+MAKER_WAIT_S];
       realised = y - entry (no fee) if filled.  fill_price holds the bid price, fee 0.0.
+      With ``queue_fn`` (v3) the maker leg follows the queue rule instead (fill_frac in (0, 1],
+      exec_source from C.MAKER_EXEC_SOURCES; see _maker_queue_leg); ``prints`` then needs ``shares``.
     * not acted -> ``none`` with realised null.
     ``events`` carries event_id, y, entry_price (and month when several months are passed).
     ``prints`` carries SPINE columns (token_key, ts_s, role, side, price).
@@ -293,10 +462,6 @@ def simulate_actions(
 
     if not _MONTH_RE.match(month):
         raise ValueError(f"month must be YYYY-MM: {month!r}")
-    if queue_fn is not None:
-        # v3 queue mode (C.MAKER_QUEUE_MODES): queue_fn(queries[qrow, token_key, ts_s, price]) returns
-        # C.MAKER_BOOK_SCHEMA rows (book.bid_queue_asof).  None keeps the v2 touch rule.
-        raise NotImplementedError("simulate_actions: queue mode lands in F3-E2")
     _require(decisions, _DECISION_COLS, "decisions")
     _require(events, ["event_id", "y", "entry_price"], "events")
     _require(prints, ["token_key", "ts_s", "role", "side", "price"], "prints")
@@ -359,25 +524,11 @@ def simulate_actions(
             pl.lit(None, dtype=pl.Float64).alias("sell_fee"),
         )
 
-    # Maker leg: a resting bid at the entry price, filled by a taker SELL at or below it.
-    pr = prints.filter((pl.col("role") == "taker") & (pl.col("side") == "SELL")).select(
-        pl.col("token_key"), pl.col("ts_s").cast(pl.Int64).alias("p_ts"), pl.col("price").cast(pl.Float64).alias("p_px")
-    )
-    mk = d.select("event_id", "token_key", "t_s", "entry_price").with_columns(
-        pl.col("entry_price").cast(pl.Float64)
-    )
-    hits = (
-        mk.join(pr, on="token_key", how="inner")
-        .filter(
-            (pl.col("p_ts") > pl.col("t_s"))
-            & (pl.col("p_ts") <= pl.col("t_s") + C.MAKER_WAIT_S)
-            & (pl.col("p_px") <= pl.col("entry_price"))
-        )
-        .select("event_id")
-        .unique()
-        .with_columns(pl.lit(True).alias("_maker_filled"))
-    )
-    maker = d.join(hits, on="event_id", how="left").with_columns(pl.col("_maker_filled").fill_null(False))
+    # Maker leg: v2 touch rule when queue_fn is None; v3 queue rule otherwise (contracts MAKER_EXEC_SOURCES).
+    if queue_fn is not None:
+        maker_out = _maker_queue_leg(d, prints, queue_fn, fold)
+    else:
+        maker_out = _maker_touch_leg(d, prints, fold)
 
     def _common(frame: pl.DataFrame, action: str) -> pl.DataFrame:
         return frame.with_columns(
@@ -423,34 +574,12 @@ def simulate_actions(
     )
     none_leg = _common(none_leg, "none")
 
-    maker_leg = maker.with_columns(
-        pl.col("_maker_filled").alias("filled"),
-        pl.col("entry_price").alias("fill_price"),
-        pl.lit(0.0).alias("fee"),
-        pl.lit(None, dtype=pl.Float64).alias("cost"),
-        pl.lit(None, dtype=pl.Utf8).alias("exec_source"),
-        pl.lit(None, dtype=pl.Boolean).alias("fresh"),
-        pl.lit(None, dtype=pl.Int64).alias("delay_s"),
-        pl.lit(True).alias("acted"),
-        pl.lit(None, dtype=pl.Float64).alias("exit_price"),
-        pl.when(pl.col("_maker_filled") & pl.col("y").is_not_null())
-        .then(pl.col("y") - pl.col("entry_price"))
-        .otherwise(None)
-        .cast(pl.Float64)
-        .alias("realised_edge"),
-    )
-    maker_leg = _common(maker_leg, "maker_bid")
-
     out = pl.concat(
         [
             x.with_columns(pl.lit(None, dtype=pl.Float64).alias("fill_frac")).select(_RESPONSE_FRAME_COLS)
             for x in (hold, exit_leg, none_leg)
         ]
-        + [
-            maker_leg.with_columns(
-                pl.when(pl.col("_maker_filled")).then(1.0).otherwise(0.0).cast(pl.Float64).alias("fill_frac")
-            ).select(_RESPONSE_FRAME_COLS)
-        ],
+        + [maker_out],
         how="vertical_relaxed",
     )
     out = out.sort(["event_id", "action", "delay_s"], nulls_last=True)

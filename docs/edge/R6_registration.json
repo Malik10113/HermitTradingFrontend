@@ -18,6 +18,12 @@
       "date": "2026-12-15",
       "change": "Owner instruction 2026-12-15: run fully autonomously and continue through stop gates (Gate A etc.); any gate that would stop is recorded as tripped and the run continues as exploratory.",
       "reason": "Owner away; the programme must not halt on a gate. A tripped gate is a recorded result, not a stop. This does not apply to G4: G4 opens only when its power condition holds, and a failed condition is a recorded verdict, not a reveal."
+    },
+    {
+      "by": "owner",
+      "date": "2026-12-16",
+      "change": "Register maker arm queue mode (C.MAKER_QUEUE_MODES 'queue'): back of the displayed bid queue in the as-of snapshot; exec sources C.MAKER_EXEC_SOURCES; no-book and marketable events excluded and counted; no fallback to the touch rule; variant r6_maker_queue; still exploratory and descriptive, no verdict.",
+      "reason": "The touch rule (maker_wait variant) assumes a fill whenever the price is touched, which ignores queue position; the queue mode is a descriptive refinement with no confirmatory weight."
     }
   ],
   "holdout": {

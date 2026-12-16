@@ -16,6 +16,12 @@
       "date": "2026-12-15",
       "change": "Owner instruction 2026-12-15: run fully autonomously and continue through stop gates (Gate A etc.); any gate that would stop is recorded as tripped and the run continues as exploratory.",
       "reason": "Owner away; the programme must not halt on a gate. A tripped gate is a recorded result, not a stop."
+    },
+    {
+      "by": "owner",
+      "date": "2026-12-16",
+      "change": "Register v3 variants: r4_skill_v3_exact (exact Bernoulli likelihood per wallet x match x token cell; C.SKILL_LIKELIHOODS 'exact'; delta grid C.SKILL_V3_DELTA_GRID; null keeps v2's definition) and r4_skill_v3_floor (exact likelihood plus floor of >= 20 lots and >= 3 matches; below-floor wallets excluded and counted). Acceptance unchanged (coverage >= 18/20).",
+      "reason": "v2 posterior mean pi of 0.19-0.59 is implausible; attributed to the Gaussian approximation on few longshot lots (R4_note section 7)."
     }
   ],
   "holdout": {

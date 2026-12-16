@@ -54,6 +54,8 @@ REGISTRATION_DEFAULT = Path("docs/edge/R6_registration.json")
 OUT_DEFAULT = Path("var/edge/r6")
 VARIANT_DEFAULT = "r6_response"
 VARIANT_MAKER_QUEUE = "r6_maker_queue"   # registered 2026-12-16; a queue run with the default label is relabelled
+# v4 variants and the input variant each one is registered on (docs/edge/R6_registration.json).
+_V4_INPUT = {"r6_gmodel_bfdr": "r5_gmodel_bfdr"}
 COPY_ALL_DELAY_S = 5
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _LAST_TEST_MONTH = max(C.TEST_MONTHS)
@@ -948,6 +950,21 @@ def run_r6(
     if maker_mode == "queue" and variant == VARIANT_DEFAULT:
         variant = VARIANT_MAKER_QUEUE
     r5 = Path(r5_dir)
+    if variant in _V4_INPUT:
+        # Provenance check before any reveal or ledger write: a v4 variant must read its registered input.
+        expected_input = _V4_INPUT[variant]
+        input_manifest = r5 / "manifest.json"
+        if not input_manifest.is_file():
+            raise ValueError(
+                f"input provenance not available: variant {variant!r} expects input variant "
+                f"{expected_input!r}; no manifest.json under {r5}"
+            )
+        found_input = json.loads(input_manifest.read_text(encoding="utf-8")).get("variant")
+        if found_input != expected_input:
+            raise ValueError(
+                f"input variant mismatch for {variant!r}: expected {expected_input!r}, found {found_input!r} "
+                f"in {input_manifest}"
+            )
     out = Path(out_root)
     reg_path = Path(registration_path)
     reg_hash = RS.registration_hash(reg_path)

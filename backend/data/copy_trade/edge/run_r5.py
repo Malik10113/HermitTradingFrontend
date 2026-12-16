@@ -46,6 +46,9 @@ from backend.data.copy_trade.research.io import atomic_write_json_indent, sha256
 
 BUILDER_VERSION = "edge.run_r5.v1"
 DEFAULT_VARIANT = "r5_picture"
+
+# v4 variants and the input variant each one is registered on (docs/edge/R5_registration.json).
+_V4_INPUT = {"r5_gmodel_bfdr": "r4_skill_v4_gmodel"}
 DEFAULT_REGISTRATION = Path("docs/edge/R5_registration.json")
 DEFAULT_OUT_ROOT = Path("var/edge/r5")
 DELAY_LABELS: tuple[str, ...] = tuple(str(d) for d in C.PICTURE_DELAYS_S) + (C.PICTURE_KICKOFF_LABEL,)
@@ -390,6 +393,23 @@ def run_r5(
     skill_path = Path(skill_v2_path)
     if not skill_path.is_file():
         raise FileNotFoundError(f"skill_v2 file not found: {skill_path}")
+    if variant in _V4_INPUT:
+        # Provenance check before any reveal or ledger write: a v4 variant must read its registered input.
+        if selection != "bfdr":
+            raise ValueError(f"variant {variant!r} requires selection 'bfdr', found {selection!r}")
+        expected_input = _V4_INPUT[variant]
+        input_manifest = skill_path.parent / "manifest.json"
+        if not input_manifest.is_file():
+            raise ValueError(
+                f"input provenance not available: variant {variant!r} expects input variant "
+                f"{expected_input!r}; no manifest.json beside {skill_path}"
+            )
+        found_input = json.loads(input_manifest.read_text(encoding="utf-8")).get("variant")
+        if found_input != expected_input:
+            raise ValueError(
+                f"input variant mismatch for {variant!r}: expected {expected_input!r}, found {found_input!r} "
+                f"in {input_manifest}"
+            )
     month_list = _validate_months(months)
     generated = R._z(now_utc, "now_utc")
     spec = R._load_registration(registration_path)

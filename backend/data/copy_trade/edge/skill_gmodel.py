@@ -131,12 +131,15 @@ def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THR
     g = np.full(n_grid, 1.0 / n_grid)
     n_iter = 0
     converged = False
+    ll = float(np.sum(np.log(E @ g)))   # row-scaled: differs from the true log-lik by a constant
     for it in range(C.SKILL_GMODEL_MAX_ITER):
         g_new = _squarem_cycle(E, g)
         step = float(np.max(np.abs(g_new - g)))
-        g = g_new
+        ll_new = float(np.sum(np.log(E @ g_new)))
+        gain = (ll_new - ll) / n_wallets
+        g, ll = g_new, ll_new
         n_iter = it + 1
-        if step < C.SKILL_GMODEL_TOL:
+        if step < C.SKILL_GMODEL_TOL or gain < C.SKILL_GMODEL_LL_TOL:
             converged = True
             break
 

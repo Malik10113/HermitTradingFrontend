@@ -16,6 +16,21 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-16  Copy-trade edge v3: exact skill likelihood, distortion recalibration, queue-aware maker bid
+
+- **Changed:** `skill_bayes` exact per-cell Bernoulli likelihood (`fit_two_group_exact`, `lot_cells`) and a
+  minimum-lot floor (≥ 20 lots, ≥ 3 matches); R4 `--likelihood exact --floor`. `distortion` fits a prior-mean scale
+  β ≥ 0, κ grid to 21,600 s and flags κ at the grid edge; R5 records both. `book.bid_queue_asof` plus a
+  back-of-queue maker rule in `response.simulate_actions`; R6 `--maker-mode queue`. Contracts `edge.contracts.v3`
+  (`RESPONSE_SCHEMA` gains `fill_frac`).
+- **Why:** v2 μ̂ 0.19–0.59 (Gaussian approximation on few longshot lots) made R5 predict a 0.37 gap against 0.022
+  realised; the maker arm assumed a fill on any touch.
+- **Measured:** exact coverage 19/20, 17/20, 19/20 (π = 0, 0.1, 0.3; acceptance ≥ 18/20 still missed at 0.1).
+  2026 μ̂ 0.04; 4–6 wallets per month skilled. R5 skilled predicted gap 0.012–0.021 vs realised 0.009–0.014;
+  placebo realised ≈ 0.015. Queue maker: 42% of skilled entries marketable; live fill rate 0.42; fill-weighted
+  realised −0.019/share (touch rule had +0.028). See `docs/COPY_TRADE_EDGE_V3_RESULTS.md`.
+- **Notes:** variants r4_skill_v3_exact, r4_skill_v3_floor, r5_recal, r6_maker_queue are counted reveals.
+
 ## 2026-12-15  Copy-trade edge v2: R4–R6 notes, quiet-book probe, programme results
 
 - **Changed:** edge v2 package (`backend/data/copy_trade/edge/`: skill_bayes, fair_value, events, market_picture,

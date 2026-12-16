@@ -118,7 +118,8 @@
     "G2": "calibration checks only; no trading verdict and no decision rule in R5"
   },
   "variants": {
-    "count": 3,
+    "count": 4,
+    "r5_recal": "distortion recalibration on r4_skill_v3_exact: fitted beta, kappa grid to 21600 s, kappa_at_edge (2026-12-16)",
     "r5_base": "delay grid as in picture; ESPN lag 0; all events",
     "r5_lag_p95_proxy": "same with lag 12 s (proxy, see latency)",
     "r5_placebo": "placebo events through the same picture and distortion checks"

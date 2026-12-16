@@ -76,7 +76,9 @@
     "function": "backend.data.copy_trade.edge.skill_bayes.build_skill_v2"
   },
   "variants": {
-    "count": 3,
+    "count": 5,
+    "r4_skill_v3_exact": "exact Bernoulli likelihood per wallet x match x token cell (2026-12-16)",
+    "r4_skill_v3_floor": "exact likelihood plus floor >= 20 lots and >= 3 matches (2026-12-16)",
     "r4_base": "all taker buys, two-group model",
     "r4_wash": "wash/self-trade filter, WASH_WINDOW_S = 60",
     "r4_kyle": "Kyle-style price-sensitive trader test (Bossaerts et al. 2024): per wallet, demand response to the price gap since its last trade; a secondary signal reported beside P(skilled), not a gate"

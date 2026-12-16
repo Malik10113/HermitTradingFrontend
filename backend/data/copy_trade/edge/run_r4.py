@@ -59,6 +59,8 @@ DEFAULT_REGISTRATION = "docs/edge/R4_registration.json"
 DEFAULT_OUT = "var/edge/r4"
 VARIANT_DEFAULT = "r4_skill_v2"
 VARIANT_WASH = "r4_wash"
+VARIANT_V3_EXACT = "r4_skill_v3_exact"   # registered 2026-12-16
+VARIANT_V3_FLOOR = "r4_skill_v3_floor"   # registered 2026-12-16
 GATE_A_TRIPPED = "no_skilled_population_tripped"
 GATE_A_CLEAR = "clear"
 
@@ -564,6 +566,9 @@ def run_r4(
         raise ValueError(f"likelihood must be one of {C.SKILL_LIKELIHOODS}: {likelihood!r}")
     if (min_lots is None) != (min_matches is None):
         raise ValueError("min_lots and min_matches must be given together")
+    # A v3 run under the default label is relabelled to its registered variant (as --wash is).
+    if variant == VARIANT_DEFAULT and likelihood == "exact":
+        variant = VARIANT_V3_FLOOR if min_lots is not None else VARIANT_V3_EXACT
     eff_variant = VARIANT_WASH if wash else variant
     now = datetime.now(timezone.utc).isoformat()
     sha, dirty = R._code_state()
@@ -704,7 +709,7 @@ def run_r4(
         "layer": "r4",
         "version": layer_v,
         "builder_version": BUILDER_VERSION,
-        "contracts_versions": {"v1": C.CONTRACTS_VERSION, "v2": C.CONTRACTS_V2_VERSION},
+        "contracts_versions": {"v1": C.CONTRACTS_VERSION, "v2": C.CONTRACTS_V2_VERSION, "v3": C.CONTRACTS_V3_VERSION},
         "universe": UNIVERSE,
         "registration_hash": reg,
         "registration_path": str(reg_path),

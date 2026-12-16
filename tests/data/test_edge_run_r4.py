@@ -202,7 +202,7 @@ def test_manifest_has_registration_hash_and_git_fields(tmp_path: Path, lots_plan
     sha, dirty = R._code_state()
     assert manifest["git"] == {"sha": sha, "dirty": dirty}
     assert manifest["seed"] == C.SEED
-    assert manifest["contracts_versions"] == {"v1": C.CONTRACTS_VERSION, "v2": C.CONTRACTS_V2_VERSION}
+    assert manifest["contracts_versions"] == {"v1": C.CONTRACTS_VERSION, "v2": C.CONTRACTS_V2_VERSION, "v3": C.CONTRACTS_V3_VERSION}
     assert manifest["inputs"]["kind"] == "injected"
     assert set(manifest["outputs"]) == {"skill_v2.parquet", "pi.parquet", "diagnostics.json", "note.md"}
     assert manifest["row_counts"]["skill_v2"] == pl.read_parquet(_out_dir(result) / "skill_v2.parquet").height
@@ -368,3 +368,11 @@ def test_v3_floor_needs_both_thresholds(tmp_path: Path, lots_planted: pl.DataFra
         _run(tmp_path, lots_planted, min_lots=20)
     with pytest.raises(ValueError):
         _run(tmp_path, lots_planted, likelihood="beta")
+
+
+def test_v3_default_label_is_relabelled_to_registered_variant(tmp_path: Path, lots_planted: pl.DataFrame) -> None:
+    lots = _one_y_per_cell(lots_planted)
+    res = _run(tmp_path, lots, likelihood="exact")
+    assert res["variant"] == R4.VARIANT_V3_EXACT
+    manifest = json.loads((_out_dir(res) / "manifest.json").read_text())
+    assert manifest["contracts_versions"]["v3"] == C.CONTRACTS_V3_VERSION

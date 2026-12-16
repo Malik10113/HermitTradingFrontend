@@ -78,6 +78,7 @@ class TwoGroupFit:
     pi_hi90: float
     mu: float
     wallets: pl.DataFrame  # wallet, n_lots, n_matches, own_edge_mean, own_edge_se, own_edge_shrunk, p_skilled
+    tau: float | None = None  # fitted common tau (the selected grid value); None when not reported
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +390,7 @@ def fit_two_group(units: pl.DataFrame, *, prior: tuple[float, float] = C.SKILL_V
             best = cand
     assert best is not None
     _, mu, tau, _ = best
+    tau = float(tau)
 
     pi_mean, pi_lo, pi_hi = _pi_posterior(x, se2, _MU_GRID, _TAU_POST_GRID, a, b)
     lf0, lf1 = _components(x, se2, mu, tau)
@@ -409,6 +411,7 @@ def fit_two_group(units: pl.DataFrame, *, prior: tuple[float, float] = C.SKILL_V
         pi_hi90=float(pi_hi),
         mu=float(mu),
         wallets=out,
+        tau=tau,
     )
 
 
@@ -615,13 +618,40 @@ def _fit_month(
     units: pl.DataFrame,
     shares: pl.DataFrame,
     cells: pl.DataFrame | None = None,
+    *,
+    model: str = "two_group",
 ) -> dict:
     """Fit one month: per-wallet frame (with month) and the pi summary; keys as in build_skill_v2.
 
     ``cells`` given: exact likelihood; otherwise the v2 Gaussian fit on ``units``.  ``n_units`` is the
     number of wallet x match units (same meaning for both likelihoods).
+
+    ``model="gmodel"`` (requires ``cells``): the g-model of skill_gmodel.  Month summary: ``pi_mean`` is the
+    g mass above the edge threshold, ``mu`` its conditional mean; ``pi_lo90``, ``pi_hi90`` and ``tau`` are
+    None (not available under the g-model).
     """
 
+    if model not in C.SKILL_MODELS:
+        raise ValueError(f"_fit_month: model must be one of {C.SKILL_MODELS}: {model!r}")
+    if model == "gmodel":
+        if cells is None:
+            raise ValueError("_fit_month: model='gmodel' requires exact-likelihood cells")
+        # Function-local import: skill_gmodel imports this module at top level, so a module-level import
+        # here would be circular.
+        from backend.data.copy_trade.edge import skill_gmodel
+
+        gfit = skill_gmodel.fit_gmodel_exact(cells)
+        wallets = gfit.wallets.join(shares, on="wallet", how="left")
+        return {
+            "n_wallets": gfit.wallets.height,
+            "n_units": units.height,
+            "pi_mean": gfit.share_above,
+            "pi_lo90": None,
+            "pi_hi90": None,
+            "mu": gfit.mean_above,
+            "tau": None,
+            "skill": wallets.with_columns(pl.lit(m).alias("month")),
+        }
     if cells is None:
         fit = fit_two_group(units, prior=C.SKILL_V2_PI_PRIOR)
     else:
@@ -634,6 +664,7 @@ def _fit_month(
         "pi_lo90": fit.pi_lo90,
         "pi_hi90": fit.pi_hi90,
         "mu": fit.mu,
+        "tau": fit.tau,
         "skill": wallets.with_columns(pl.lit(m).alias("month")),
     }
 
@@ -645,12 +676,18 @@ def _ipc(frame: pl.DataFrame) -> bytes:
 
 
 def _fit_month_worker(
-    m: str, units_ipc: bytes, shares_ipc: bytes, cells_ipc: bytes | None = None
+    m: str,
+    units_ipc: bytes,
+    shares_ipc: bytes,
+    cells_ipc: bytes | None = None,
+    model: str = "two_group",
 ) -> dict:
     """Process-pool task: decode one month's inputs, fit it, return the skill frame as IPC bytes."""
 
     cells = None if cells_ipc is None else pl.read_ipc(io.BytesIO(cells_ipc))
-    res = _fit_month(m, pl.read_ipc(io.BytesIO(units_ipc)), pl.read_ipc(io.BytesIO(shares_ipc)), cells)
+    res = _fit_month(
+        m, pl.read_ipc(io.BytesIO(units_ipc)), pl.read_ipc(io.BytesIO(shares_ipc)), cells, model=model
+    )
     res["skill"] = _ipc(res["skill"])
     return res
 
@@ -663,6 +700,7 @@ def _fit_months_parallel(
     likelihood: str = "gaussian",
     min_lots: int | None = None,
     min_matches: int | None = None,
+    model: str = "two_group",
 ) -> list[tuple[str, dict | None]]:
     """Fit months in ``workers`` spawned processes; results come back in ``months`` order.
 
@@ -683,7 +721,7 @@ def _fit_months_parallel(
             out.append((job.month, None))
             cells_ipc = None if job.cells is None else _ipc(job.cells)
             fut = pool.submit(
-                _fit_month_worker, job.month, _ipc(job.units), _ipc(job.shares), cells_ipc
+                _fit_month_worker, job.month, _ipc(job.units), _ipc(job.shares), cells_ipc, model
             )
             inflight.append((len(out) - 1, fut))
             while len(inflight) > window:
@@ -994,6 +1032,7 @@ def fit_two_group_exact(
             k += 1
     assert best is not None
     _, mu, tau = best
+    tau = float(tau)
     pi_mean, pi_lo, pi_hi = _pi_posterior_from(per_comb, a, b)
 
     logw0 = _log_grid_weights(0.0, tau, grid)
@@ -1016,6 +1055,7 @@ def fit_two_group_exact(
         pi_hi90=float(pi_hi),
         mu=float(mu),
         wallets=out,
+        tau=tau,
     )
 
 
@@ -1027,6 +1067,7 @@ def build_skill_v2(
     likelihood: str = "gaussian",
     min_lots: int | None = None,
     min_matches: int | None = None,
+    model: str = "two_group",
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Return (SKILL_V2_SCHEMA rows, SKILL_PI_SCHEMA rows); month m uses lots with resolved_ts_s < month start.
 
@@ -1035,8 +1076,16 @@ def build_skill_v2(
 
     ``workers`` (keyword-only) fits months in that many spawned processes.  The output is identical for
     every value of ``workers``: results are reassembled in ``months`` order.
+
+    ``model`` (keyword-only): ``"two_group"`` (default, the v2/v3 mixture) or ``"gmodel"`` (the g-model of
+    skill_gmodel; requires ``likelihood="exact"``).  Under ``"gmodel"`` the SKILL_PI rows have null
+    ``pi_lo90``, ``pi_hi90``, ``tau`` and ``near_zero``.
     """
 
+    if model not in C.SKILL_MODELS:
+        raise ValueError(f"build_skill_v2: model must be one of {C.SKILL_MODELS}: {model!r}")
+    if model == "gmodel" and likelihood != "exact":
+        raise ValueError(f"build_skill_v2: model='gmodel' requires likelihood='exact': {likelihood!r}")
     if likelihood not in C.SKILL_LIKELIHOODS:
         raise ValueError(f"build_skill_v2: likelihood must be one of {C.SKILL_LIKELIHOODS}: {likelihood!r}")
     if (min_lots is None) != (min_matches is None):
@@ -1056,12 +1105,18 @@ def build_skill_v2(
             res = (
                 None
                 if job.units is None or job.shares is None
-                else _fit_month(job.month, job.units, job.shares, job.cells)
+                else _fit_month(job.month, job.units, job.shares, job.cells, model=model)
             )
             fits.append((job.month, res))
     else:
         fits = _fit_months_parallel(
-            lots, months, workers, likelihood=likelihood, min_lots=min_lots, min_matches=min_matches
+            lots,
+            months,
+            workers,
+            likelihood=likelihood,
+            min_lots=min_lots,
+            min_matches=min_matches,
+            model=model,
         )
 
     skill_parts: list[pl.DataFrame] = []
@@ -1092,8 +1147,8 @@ def build_skill_v2(
                 "pi_lo90": res["pi_lo90"],
                 "pi_hi90": res["pi_hi90"],
                 "mu": res["mu"],
-                "near_zero": res["pi_hi90"] < C.PI_NEAR_ZERO_UPPER,
-                "tau": res.get("tau"),  # skeleton 2026-12-16: filled by F3-E1 (TwoGroupFit.tau)
+                "near_zero": None if res["pi_hi90"] is None else res["pi_hi90"] < C.PI_NEAR_ZERO_UPPER,
+                "tau": res.get("tau"),
             }
         )
 

@@ -110,18 +110,21 @@ def test_joint_beta_gamma_solve_matches_lstsq() -> None:
     assert np.allclose(r, obs - design @ coef, atol=1e-12)
 
 
+@pytest.mark.slow  # ~50-180 s each: full grid fit on synthetic data
 def test_beta_recovered_within_0_03() -> None:
     train = _synth(MU_KAPPA, beta=0.1, seed=1)
     fit = D.fit_distortion(train)
     assert abs(fit.beta - 0.1) <= 0.03, fit.beta
 
 
+@pytest.mark.slow  # ~50-180 s each: full grid fit on synthetic data
 def test_beta_floored_at_zero_for_negative_effect() -> None:
     train = _synth(MU_KAPPA, beta=-0.3, seed=2)
     fit = D.fit_distortion(train)
     assert fit.beta == 0.0
 
 
+@pytest.mark.slow  # ~50-180 s each: full grid fit on synthetic data
 def test_kappa_7200_recovered_and_not_flagged() -> None:
     kappa = {"quiet": 7200.0, "news": 600.0, "crowd": 30.0}
     train = _synth(kappa, beta=1.0, seed=3)
@@ -132,6 +135,7 @@ def test_kappa_7200_recovered_and_not_flagged() -> None:
     assert fit.kappa_at_edge == ()
 
 
+@pytest.mark.slow  # ~50-180 s each: full grid fit on synthetic data
 def test_kappa_far_above_max_is_flagged() -> None:
     # Noise-free so that the absorption curvature, not noise, decides the kappa on the beta-kappa ridge.
     kappa = {"quiet": 1e5, "news": 600.0, "crowd": 30.0}

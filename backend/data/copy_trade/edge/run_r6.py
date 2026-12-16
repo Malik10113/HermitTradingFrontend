@@ -53,6 +53,7 @@ DRIVER_VERSION = "edge.run_r6.v1"
 REGISTRATION_DEFAULT = Path("docs/edge/R6_registration.json")
 OUT_DEFAULT = Path("var/edge/r6")
 VARIANT_DEFAULT = "r6_response"
+VARIANT_MAKER_QUEUE = "r6_maker_queue"   # registered 2026-12-16; a queue run with the default label is relabelled
 COPY_ALL_DELAY_S = 5
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _LAST_TEST_MONTH = max(C.TEST_MONTHS)
@@ -944,6 +945,8 @@ def run_r6(
         raise ValueError(f"maker_mode must be one of {C.MAKER_QUEUE_MODES}: {maker_mode!r}")
     if maker_mode == "queue" and bindings_fn is None and base_dir is None:
         raise ValueError("maker_mode 'queue' needs bindings_fn or base_dir (the queue lookup comes from the bindings)")
+    if maker_mode == "queue" and variant == VARIANT_DEFAULT:
+        variant = VARIANT_MAKER_QUEUE
     r5 = Path(r5_dir)
     out = Path(out_root)
     reg_path = Path(registration_path)

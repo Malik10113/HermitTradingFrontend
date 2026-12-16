@@ -340,6 +340,9 @@ def _one_y_per_cell(lots: pl.DataFrame) -> pl.DataFrame:
 
 def test_v3_exact_with_floor_records_params_and_floor_counts(tmp_path: Path, lots_planted: pl.DataFrame) -> None:
     lots = _one_y_per_cell(lots_planted)
+    # One wallet with a single early lot: below the floor in every skill month.
+    thin = lots.sort("resolved_ts_s").head(1).with_columns(pl.lit("thin-wallet").alias("wallet"))
+    lots = pl.concat([lots, thin])
     res = _run(tmp_path, lots, variant="r4_skill_v3_floor", likelihood="exact",
                min_lots=C.SKILL_V3_MIN_LOTS, min_matches=C.SKILL_V3_MIN_MATCHES)
     out = _out_dir(res)
@@ -355,6 +358,10 @@ def test_v3_exact_with_floor_records_params_and_floor_counts(tmp_path: Path, lot
         c = counts[row["month"]]
         assert 0 <= c["n_excluded"] <= c["n_wallets"]
         assert row["n_wallets"] == c["n_wallets"] - c["n_excluded"]
+    assert sum(c["n_excluded"] for c in counts.values()) >= 1, "fixture must exercise the floor"
+    skill = pl.read_parquet(out / "skill_v2.parquet")
+    assert skill.height > 0
+    assert skill.filter(pl.col("wallet") == "thin-wallet").height == 0, "below-floor wallet is not fitted"
 
 
 def test_v2_params_unchanged_by_v3_options(tmp_path: Path, lots_planted: pl.DataFrame) -> None:

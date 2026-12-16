@@ -266,7 +266,8 @@ def fit_distortion(train: pl.DataFrame) -> DistortionFit:
         sorted(
             m
             for i, m in enumerate(C.MOMENT_TYPES)
-            if group_of_type[i] >= 0 and float(kg_best[group_of_type[i]]) >= kmax
+            # Only types with training rows are flagged: a zero-row type inherits a pooled value it did not fit.
+            if counts[i] > 0 and group_of_type[i] >= 0 and float(kg_best[group_of_type[i]]) >= kmax
         )
     )
     return DistortionFit(

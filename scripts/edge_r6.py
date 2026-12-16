@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from backend.data.copy_trade.edge import contracts as C  # noqa: E402
 from backend.data.copy_trade.edge import run_r6 as R6  # noqa: E402
 
 
@@ -39,6 +40,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--variant", default=R6.VARIANT_DEFAULT, help="reveal variant label recorded in the ledger")
     parser.add_argument("--base", type=Path, default=Path("var/edge"),
                         help="base layer directory (book snapshots, tokens, matches) for production lookups")
+    parser.add_argument("--maker-mode", choices=C.MAKER_QUEUE_MODES, default="touch",
+                        help="maker arm rule: touch (v2 taker-sell touch) or queue (v3 displayed-bid queue)")
     args = parser.parse_args(argv)
 
     for label, path in (("R5 events", args.r5_dir / "events"), ("registration", args.registration)):
@@ -58,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
             variant=args.variant,
             now_utc=now_utc,
             base_dir=args.base,
+            maker_mode=args.maker_mode,
         )
     except (FileNotFoundError, KeyError, ValueError, AssertionError) as exc:
         print(f"edge_r6: {exc}", file=sys.stderr)

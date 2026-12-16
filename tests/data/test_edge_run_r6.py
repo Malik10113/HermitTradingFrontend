@@ -400,3 +400,135 @@ def test_distortion_month_without_events_still_fails(tmp_path: Path, r5: Path, r
     (src / "distortion" / "2026-06.parquet").write_bytes((src / "distortion" / f"{MONTHS[2]}.parquet").read_bytes())
     with pytest.raises(FileNotFoundError, match=r"events missing for months \['2026-06'\]"):
         _run(tmp_path, src, reg)
+
+
+# ---------------------------------------------------------------------------
+# maker arm, queue mode (v3): injected queue_fn, prints carry shares
+# ---------------------------------------------------------------------------
+
+
+def _prints_with_shares() -> pl.DataFrame:
+    """_prints() plus, for each month's queued skilled token, one 1-share SELL at exactly the entry every
+    5 s.  Every maker window (t_s, t_s + MAKER_WAIT_S] then holds 60 shares at the entry price, so the
+    queue rule gives fill_frac (60 - 50) / (STAKE_USD / 0.5) = 0.5 for that token."""
+
+    base = _prints().with_columns(pl.lit(1.0).cast(pl.Float64).alias("shares"))
+    rows = [
+        {"token_key": f"{m}-tok2", "ts_s": _start_s(m) + 3600 + k, "role": "taker", "side": "SELL",
+         "price": 0.5, "shares": 1.0}
+        for m in MONTHS for k in range(0, 1800, 5)
+    ]
+    extra = pl.DataFrame(rows, schema=base.schema)
+    return pl.concat([base, extra], how="vertical")
+
+
+def _fake_queue(queries: pl.DataFrame) -> pl.DataFrame:
+    """Deterministic queue answers by skilled token: tok0 no snapshot, tok1 marketable, tok2 queued
+    behind 50 shares (partial fill, see _prints_with_shares)."""
+
+    rows = []
+    for row in queries.iter_rows(named=True):
+        tok = row["token_key"]
+        if tok.endswith("-tok0"):
+            best_ask, queue_ahead = None, None
+        elif tok.endswith("-tok1"):
+            best_ask, queue_ahead = 0.5, 0.0
+        else:
+            best_ask, queue_ahead = 0.6, 50.0
+        rows.append({
+            "qrow": row["qrow"], "book_ts_ms": int(row["ts_s"]) * 1000 - 1000, "book_age_s": 1.0,
+            "best_bid": 0.49, "best_ask": best_ask, "queue_ahead_shares": queue_ahead,
+        })
+    return pl.DataFrame(rows, schema=C.MAKER_BOOK_SCHEMA)
+
+
+def _bindings_queue(month: str) -> R6.MonthBindings:
+    return R6.MonthBindings(prints=_prints_with_shares(), quotes_fn=_quotes, fills_fn=lambda q: q,
+                            prints_fn=lambda q: q, queue_fn=_fake_queue)
+
+
+def _maker_rows(out: Path) -> pl.DataFrame:
+    resp = pl.concat([pl.read_parquet(p) for p in sorted((out / "response").glob("*.parquet"))])
+    return resp.filter((pl.col("action") == "maker_bid") & ~pl.col("is_placebo").fill_null(False))
+
+
+def test_queue_mode_manifest_exec_source_counts_and_weighted_mean(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg, bindings_fn=_bindings_queue, maker_mode="queue")
+    out = tmp_path / "out"
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["maker_mode"] == "queue"
+    assert "maker mode queue" in (out / "note.md").read_text(encoding="utf-8")
+
+    mk = _maker_rows(out)
+    arm = results["arms"]["maker_bid_skilled"]
+    counts = {src: mk.filter(pl.col("exec_source") == src).height for src in C.MAKER_EXEC_SOURCES}
+    assert arm["n_by_exec_source"] == counts, "zeros included for every maker exec source"
+    assert set(arm["n_by_exec_source"]) == set(C.MAKER_EXEC_SOURCES)
+    assert sum(counts.values()) == arm["n_rows"] == mk.height
+    assert counts["maker_no_book"] >= 1 and counts["maker_marketable"] >= 1
+    assert arm["n_excluded"] == counts["maker_no_book"] + counts["maker_marketable"]
+
+    live = mk.filter(~pl.col("exec_source").is_in(["maker_no_book", "maker_marketable"]))
+    assert live.height >= 1
+    assert arm["fill_rate"] == pytest.approx((live["fill_frac"] > 0).sum() / live.height)
+    assert arm["mean_fill_frac"] == pytest.approx(0.5), "queued token: 60 shares ahead-adjusted to 0.5 fill"
+    weighted = live.filter(pl.col("realised_edge").is_not_null())
+    expected = float((weighted["fill_frac"] * weighted["realised_edge"]).sum() / weighted["fill_frac"].sum())
+    assert arm["mean_realised_filled"] == pytest.approx(expected)
+    filled = live.filter(pl.col("fill_frac") > 0)
+    unfilled = live.filter(pl.col("fill_frac") <= 0)
+    if filled.height and unfilled.height:
+        adverse = (filled["y"] - filled["entry_price"]).mean() - (unfilled["y"] - unfilled["entry_price"]).mean()
+        assert arm["adverse_selection"] == pytest.approx(adverse)
+
+
+def test_touch_mode_summary_keys_unchanged_and_manifest_records_touch(tmp_path: Path, r5: Path, reg: Path) -> None:
+    results = _run(tmp_path, r5, reg)
+    assert set(results["arms"]["maker_bid_skilled"]) == {
+        "n_rows", "fill_rate", "mean_realised_filled", "adverse_selection", "adverse_selection_def",
+    }
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["maker_mode"] == "touch"
+
+
+def test_invalid_maker_mode_raises_before_any_reveal(tmp_path: Path, r5: Path, reg: Path) -> None:
+    with pytest.raises(ValueError, match="maker_mode"):
+        _run(tmp_path, r5, reg, maker_mode="bogus")
+    assert not (tmp_path / "holdout.jsonl").exists(), "validation precedes the reveal"
+
+
+def test_queue_mode_without_queue_fn_raises(tmp_path: Path, r5: Path, reg: Path) -> None:
+    with pytest.raises(ValueError, match="queue_fn"):
+        _run(tmp_path, r5, reg, bindings_fn=_bindings, maker_mode="queue")
+
+
+def test_cli_rejects_unknown_maker_mode(capsys: pytest.CaptureFixture[str]) -> None:
+    path = Path(__file__).resolve().parents[2] / "scripts" / "edge_r6.py"
+    spec = importlib.util.spec_from_file_location("edge_r6_cli_mode", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with pytest.raises(SystemExit) as exc:
+        module.main(["--r5-dir", "unused", "--maker-mode", "bogus"])
+    assert exc.value.code == 2
+    assert "--maker-mode" in capsys.readouterr().err
+
+
+def test_maker_queue_summary_weights_by_fill_frac_and_leaves_out_excluded_rows() -> None:
+    mk = pl.DataFrame({
+        "exec_source": ["maker_queue_full", "maker_queue_partial", "maker_queue_unfilled",
+                        "maker_no_book", "maker_marketable"],
+        "fill_frac": [1.0, 0.25, 0.0, None, None],
+        "realised_edge": [0.2, 0.6, None, None, None],
+        "y": [1.0, 1.0, 0.0, 1.0, 0.0],
+        "entry_price": [0.8, 0.4, 0.5, 0.5, 0.5],
+    }).with_columns((pl.col("y") - pl.col("entry_price")).alias("y_minus_entry"))
+    arm = R6._maker_queue_summary(mk)
+    assert arm["n_rows"] == 5 and arm["n_excluded"] == 2
+    assert arm["n_by_exec_source"] == {src: 1 for src in C.MAKER_EXEC_SOURCES}
+    assert arm["fill_rate"] == pytest.approx(2 / 3)
+    assert arm["mean_fill_frac"] == pytest.approx(1.25 / 3)
+    # weighted by fill_frac: (1.0 * 0.2 + 0.25 * 0.6) / 1.25 = 0.28 (unweighted would be 0.4)
+    assert arm["mean_realised_filled"] == pytest.approx(0.28)
+    # filled mean(y - entry) = 0.4 (full 0.2, partial 0.6); unfilled live row = -0.5; excluded rows ignored
+    assert arm["adverse_selection"] == pytest.approx(0.9)

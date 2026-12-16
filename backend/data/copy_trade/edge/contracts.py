@@ -628,6 +628,7 @@ SKILL_PI_SCHEMA: Schema = {
     "pi_hi90": pl.Float64,
     "mu": pl.Float64,
     "near_zero": pl.Boolean,
+    "tau": pl.Float64,            # v4 (2026-12-16): fitted common tau (two-group); null for the g-model
 }
 
 # One row per taker BUY of a month.  event_id = sha256(wallet|token_key|ts_s|log_index)[:16].
@@ -834,3 +835,27 @@ SKILL_CELLS_SCHEMA: Schema = {
     "p_eff": pl.Float64,          # share-weighted price + fee, in (0, 1)
     "y": pl.Float64,              # 0/1
 }
+
+
+# ---------------------------------------------------------------------------
+# Edge v4 (2026-12-16): continuous skill distribution (g-model), Bayes-FDR selection, fit diagnostics.
+# Appended; names and values above are unchanged except SKILL_PI_SCHEMA gains a trailing nullable "tau".
+# ---------------------------------------------------------------------------
+
+CONTRACTS_V4_VERSION = "edge.contracts.v4"
+
+SKILL_MODELS = ("two_group", "gmodel")
+# gmodel: same exact per-cell Bernoulli likelihood as v3 (y ~ Bern(clip(p_eff + delta))), but the wallet
+# shift delta has a nonparametric prior g on SKILL_V3_DELTA_GRID, fitted by EM (NPMLE, Koenker-Mizera /
+# Efron g-modelling).  Per wallet: p_skilled = P(delta > SKILL_EDGE_THRESHOLD | cells) under g-hat,
+# own_edge_shrunk = E[delta | cells] under g-hat.  Month row: pi_mean = g-hat mass above the threshold,
+# mu = E_g[delta | delta > threshold], pi_lo90 / pi_hi90 / tau / near_zero null (not available).
+SKILL_EDGE_THRESHOLD = 0.01                     # owner 2026-12-16: one tick per share, net of fee
+SKILL_GMODEL_MAX_ITER = 5000                    # orchestrator default 2026-12-16
+SKILL_GMODEL_TOL = 1e-8                         # orchestrator default 2026-12-16 (max abs change in g)
+
+SKILL_SELECTIONS = ("floor", "bfdr")
+# floor: is_skilled = p_skilled >= P_SKILLED_FLOOR (v2/v3).  bfdr: per month, sort wallets by p_skilled
+# descending (ties by wallet ascending) and take the largest prefix whose mean (1 - p_skilled) is
+# <= SKILL_BFDR_Q (Bayesian FDR).  Null p_skilled is never selected.
+SKILL_BFDR_Q = 0.2                              # owner 2026-12-16

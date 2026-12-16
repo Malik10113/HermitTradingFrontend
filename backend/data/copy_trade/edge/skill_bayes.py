@@ -1078,6 +1078,7 @@ def build_skill_v2(
                     "pi_hi90": None,
                     "mu": None,
                     "near_zero": None,
+                    "tau": None,
                 }
             )
             continue
@@ -1092,6 +1093,7 @@ def build_skill_v2(
                 "pi_hi90": res["pi_hi90"],
                 "mu": res["mu"],
                 "near_zero": res["pi_hi90"] < C.PI_NEAR_ZERO_UPPER,
+                "tau": res.get("tau"),  # skeleton 2026-12-16: filled by F3-E1 (TwoGroupFit.tau)
             }
         )
 

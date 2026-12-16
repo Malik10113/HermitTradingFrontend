@@ -41,7 +41,7 @@ SCHEMA_COLUMNS = {
         "month", "wallet", "n_lots", "n_matches", "own_edge_mean", "own_edge_se", "own_edge_shrunk",
         "p_skilled", "maker_share", "wash_share",
     ],
-    "SKILL_PI_SCHEMA": ["month", "n_wallets", "n_units", "pi_mean", "pi_lo90", "pi_hi90", "mu", "near_zero"],
+    "SKILL_PI_SCHEMA": ["month", "n_wallets", "n_units", "pi_mean", "pi_lo90", "pi_hi90", "mu", "near_zero", "tau"],
     "SKILL_EVENT_SCHEMA": [
         "event_id", "month", "wallet", "token_key", "match_key", "league", "t0_s", "entry_price",
         "size_usd", "p_skilled", "own_edge_shrunk", "is_skilled", "is_placebo", "phase",

@@ -17,6 +17,12 @@
       "date": "2026-12-15",
       "change": "Owner instruction 2026-12-15: run fully autonomously and continue through stop gates (Gate A etc.); any gate that would stop is recorded as tripped and the run continues as exploratory.",
       "reason": "Owner away; the programme must not halt on a gate. A tripped gate is a recorded result, not a stop."
+    },
+    {
+      "by": "orchestrator",
+      "date": "2026-12-16",
+      "change": "Owner-approved (2026-12-16) variant r5_recal: input skill = the R4 v3 variant chosen by the coverage check; kappa grid widened to C.DISTORTION_KAPPA_MAX_S (6 h; v2 grid stopped at 3600 s) with kappa_at_edge flags; fitted prior-mean scale beta >= 0 (closed form with gamma); prior_sd from training residuals as before.",
+      "reason": "Owner approval recorded by the orchestrator. Widening the kappa grid lets a fit reach a longer decay; kappa_at_edge flags any fit that lands on the grid bound."
     }
   ],
   "holdout": {

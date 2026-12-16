@@ -3,8 +3,8 @@
 Model: each cell is one Bernoulli, ``y ~ Bern(clip(p_eff + delta))``, with the same clip as v3.  A wallet's
 shift ``delta`` lies on ``np.linspace(*C.SKILL_V3_DELTA_GRID)``.  Its prior ``g`` is a free probability
 vector on that grid, not a two-group mixture, so a large edge scores above a small one.  ``g`` is the
-NPMLE, found by EM from a uniform start (Koenker-Mizera / Efron g-modelling) and stopped at
-``C.SKILL_GMODEL_TOL`` or ``C.SKILL_GMODEL_MAX_ITER``.  Per wallet, ``p_skilled`` is the posterior mass
+NPMLE (Koenker-Mizera / Efron g-modelling), found by SQUAREM-accelerated EM (Varadhan & Roland 2008) from a
+uniform start and stopped at ``C.SKILL_GMODEL_TOL`` or ``C.SKILL_GMODEL_MAX_ITER`` SQUAREM cycles.  Per wallet, ``p_skilled`` is the posterior mass
 with ``delta > threshold`` and ``own_edge_shrunk`` the full posterior mean of ``delta``.  The fit is
 deterministic: no randomness, no seeds.  Missing data stays null; ``share_above`` and ``mean_above`` are
 computed from ``g`` alone.
@@ -54,6 +54,57 @@ def _row_scaled_likelihood(L: np.ndarray) -> np.ndarray:
     return np.exp(L - m)
 
 
+_SQUAREM_BACKOFFS = 8   # candidate tries per cycle; alpha halves its distance to -1 after each rejection
+
+
+def _em_map(E: np.ndarray, g: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """One EM step T(g) on the row-scaled likelihood E; returns (T(g), s) with s = E @ g.
+
+    T(g)_k = g_k / W * sum_w E[w, k] / s_w.  T preserves total mass 1 and the marginal log-likelihood
+    ``sum_w log s_w(g)`` is non-decreasing under T (up to a constant that does not depend on g).
+    """
+
+    s = E @ g
+    return g * (E.T @ (1.0 / s)) / E.shape[0], s
+
+
+def _project_simplex(x: np.ndarray) -> np.ndarray:
+    """Clip at zero and renormalise to total mass 1 (deterministic)."""
+
+    x = np.maximum(x, 0.0)
+    return x / x.sum()
+
+
+def _squarem_cycle(E: np.ndarray, g: np.ndarray) -> np.ndarray:
+    """One SQUAREM (Varadhan & Roland 2008, scheme S3) cycle around the EM map T.
+
+    r = T(g) - g; v = T(T(g)) - 2 T(g) + g; alpha = min(-||r|| / ||v||, -1);
+    g' = project(g - 2 alpha r + alpha^2 v); candidate g'' = T(g').  g'' is kept when its marginal
+    log-likelihood is at least that of T(T(g)).  If it is not, alpha is backed off toward -1
+    (alpha <- (alpha - 1) / 2) and the candidate re-tried, up to _SQUAREM_BACKOFFS times; if every
+    try fails, T(T(g)) is kept (the alpha = -1 limit).  Every kept iterate therefore has marginal
+    log-likelihood >= that of T(T(g)) >= that of g.  If ||v|| == 0 the extrapolation is undefined and
+    the plain EM step T(g) is returned.
+    """
+
+    g1, _ = _em_map(E, g)
+    g2, _ = _em_map(E, g1)
+    r = g1 - g
+    v = g2 - 2.0 * g1 + g
+    nv = float(np.linalg.norm(v))
+    if nv == 0.0:
+        return g1
+    ll2 = float(np.sum(np.log(E @ g2)))
+    alpha = min(-float(np.linalg.norm(r)) / nv, -1.0)
+    for _ in range(_SQUAREM_BACKOFFS):
+        gp = _project_simplex(g - 2.0 * alpha * r + alpha * alpha * v)
+        g3, s3 = _em_map(E, gp)
+        if np.all(np.isfinite(g3)) and float(np.sum(np.log(s3))) >= ll2:
+            return g3
+        alpha = (alpha - 1.0) / 2.0
+    return g2
+
+
 def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THRESHOLD) -> GModelFit:
     """NPMLE of the wallet-shift prior g on C.SKILL_V3_DELTA_GRID from SKILL_CELLS_SCHEMA cells.
 
@@ -72,16 +123,16 @@ def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THR
     stats, L = _cell_grid_loglik(cells, grid)
     n_wallets, n_grid = L.shape
 
-    # EM in probability space on the row-scaled likelihood E (see _row_scaled_likelihood):
+    # NPMLE by SQUAREM-accelerated EM on the row-scaled likelihood E (see _row_scaled_likelihood and _em_map):
     #   posterior P[w, k] = E[w, k] g_k / s_w with s_w = sum_k E[w, k] g_k
     #   g_new_k = (1 / W) sum_w P[w, k] = g_k / W * sum_w E[w, k] / s_w
+    # One loop iteration is one SQUAREM cycle (about four EM maps); n_iter counts cycles.
     E = _row_scaled_likelihood(L)
     g = np.full(n_grid, 1.0 / n_grid)
     n_iter = 0
     converged = False
     for it in range(C.SKILL_GMODEL_MAX_ITER):
-        s = E @ g
-        g_new = g * (E.T @ (1.0 / s)) / n_wallets
+        g_new = _squarem_cycle(E, g)
         step = float(np.max(np.abs(g_new - g)))
         g = g_new
         n_iter = it + 1

@@ -237,6 +237,8 @@ def _walk_forward(
                 "rho_s": fit.rho_s,
                 "sigma": fit.sigma,
                 "prior_sd": fit.prior_sd,
+                "beta": fit.beta,
+                "kappa_at_edge": list(fit.kappa_at_edge),
                 "n_train": fit.n_train,
                 "n_train_rows": train.height,
                 "n_predict_rows": test_rows.height,
@@ -326,7 +328,8 @@ def _render_note(manifest: dict[str, Any], calibration: dict[str, Any], curve: d
         lines.append(
             f"- {m}: train {', '.join(fit['train_months'])}; n_train {_fmt(fit['n_train'])} "
             f"(rows {fit['n_train_rows']}); gamma {_fmt(fit['gamma'])}; rho_s {_fmt(fit['rho_s'])}; "
-            f"sigma {_fmt(fit['sigma'])}; prior_sd {_fmt(fit['prior_sd'])}; kappa_s {json.dumps(fit['kappa_s'], sort_keys=True)}"
+            f"sigma {_fmt(fit['sigma'])}; prior_sd {_fmt(fit['prior_sd'])}; beta {_fmt(fit.get('beta'))}; "
+            f"kappa_s {json.dumps(fit['kappa_s'], sort_keys=True)}; kappa at grid max {fit.get('kappa_at_edge', [])}"
         )
     lines += ["", "## Realised vs predicted gap by delay (skilled / placebo)", "",
               "| delay | group | n | mean predicted | mean realised |", "|---|---|---|---|---|"]

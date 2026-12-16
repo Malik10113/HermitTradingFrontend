@@ -277,7 +277,7 @@ def test_manifest_fields(env):
         assert {"events_digest", "picture_digest", "counts", "picture_rows", "reveal"} <= set(manifest["per_month"][m])
     for m in MONTHS[1:]:
         fit = manifest["fits"][m]
-        assert {"kappa_s", "gamma", "rho_s", "sigma", "prior_sd", "n_train", "train_months"} <= set(fit)
+        assert {"kappa_s", "gamma", "rho_s", "sigma", "prior_sd", "beta", "kappa_at_edge", "n_train", "train_months"} <= set(fit)
         assert set(fit["kappa_s"]) == set(C.MOMENT_TYPES)
     assert "events/2026-01.parquet" in manifest["outputs"]
     assert "distortion/2026-03.parquet" in manifest["outputs"]

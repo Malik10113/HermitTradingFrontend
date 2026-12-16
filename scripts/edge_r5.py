@@ -45,6 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lag-s", type=int, default=C.ESPN_OBSERVATION_LAG_S, help="observation lag in seconds (>= 0)")
     parser.add_argument("--months", type=_parse_months, default=C.TEST_MONTHS, help="comma-separated YYYY-MM months")
     parser.add_argument("--max-events-per-month", type=int, default=None, help="deterministic hash cap for smoke runs")
+    parser.add_argument("--selection", choices=("floor", "bfdr"), default="floor", help="skilled-flag rule: floor (p_skilled >= floor) or bfdr (Bayes-FDR at q=%s)" % C.SKILL_BFDR_Q)
     args = parser.parse_args(argv)
 
     for label, path in (("skill_v2", args.skill_v2), ("registration", args.registration)):
@@ -63,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
             lag_s=args.lag_s,
             months=args.months,
             max_events_per_month=args.max_events_per_month,
+            selection=args.selection,
             now_utc=now_utc,
         )
     except (FileNotFoundError, KeyError, ValueError) as exc:

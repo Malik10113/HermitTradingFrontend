@@ -307,6 +307,7 @@ def _render_note(manifest: dict[str, Any], calibration: dict[str, Any], curve: d
         f"- Lag: {manifest['lag_s']} s; months: {', '.join(manifest['months'])}",
         f"- Code: `{manifest['code']['sha']}` (dirty: {manifest['code']['dirty']})",
         f"- Layer version: `{manifest['layer_version']}`",
+        f"- Selection: `{manifest['selection']}`" + (f" (bfdr_q {manifest['bfdr_q']})" if manifest["bfdr_q"] is not None else ""),
         "",
         "## Event counts per month",
         "",
@@ -359,6 +360,7 @@ def run_r5(
     lag_s: int = C.ESPN_OBSERVATION_LAG_S,
     months: Sequence[str] = C.TEST_MONTHS,
     max_events_per_month: int | None = None,
+    selection: str = "floor",
     now_utc: str,
     events_fn: EventsFn | None = None,
     picture_fn: PictureFn | None = None,
@@ -368,14 +370,19 @@ def run_r5(
 ) -> dict[str, Any]:
     """Build the R5 event table and picture per month, run the walk-forward and the checks.
 
-    ``events_fn(month, skill_v2)``, ``picture_fn(kept, month, lag_s=...)``, ``fit_fn``, ``predict_fn``
-    and ``calibration_fn`` default to the merged module functions; keyword injection is for tests.
+    ``selection`` (``floor`` or ``bfdr``, see ``C.SKILL_SELECTIONS``) is passed to the default
+    ``events.build_events_month`` as the skilled-flag rule; ``bfdr`` uses ``C.SKILL_BFDR_Q``.
+    An injected ``events_fn(month, skill_v2)`` is used as given, so it owns its own selection.
+    ``picture_fn(kept, month, lag_s=...)``, ``fit_fn``, ``predict_fn`` and ``calibration_fn`` default to
+    the merged module functions; keyword injection is for tests.
     ``now_utc`` (ISO-8601 with offset or ``Z``) is required because a new reveal record needs a timestamp.
     Returns the manifest dict (also written as ``out_root/manifest.json``).
     """
 
     if max_events_per_month is not None and max_events_per_month < 1:
         raise ValueError("max_events_per_month must be >= 1")
+    if selection not in C.SKILL_SELECTIONS:
+        raise ValueError(f"selection must be one of {C.SKILL_SELECTIONS}: {selection!r}")
     if not isinstance(lag_s, int) or lag_s < 0:
         raise ValueError(f"lag_s must be a non-negative int: {lag_s!r}")
     if not variant:
@@ -390,7 +397,11 @@ def run_r5(
     out = Path(out_root)
 
     skill_v2 = C.conform(pl.read_parquet(skill_path), C.SKILL_V2_SCHEMA)
-    ev_fn: EventsFn = events_fn if events_fn is not None else (lambda month, skill: EV.build_events_month(month, skill))
+    ev_fn: EventsFn = (
+        events_fn
+        if events_fn is not None
+        else (lambda month, skill: EV.build_events_month(month, skill, selection=selection, q=C.SKILL_BFDR_Q))
+    )
     pic_fn: PictureFn = picture_fn if picture_fn is not None else MP.build_picture_month
     fit: FitFn = fit_fn if fit_fn is not None else D.fit_distortion
     pred: PredictFn = predict_fn if predict_fn is not None else D.predict_gap
@@ -423,20 +434,25 @@ def run_r5(
     )
 
     sha, dirty = R._code_state()
+    layer_params: dict[str, Any] = {
+        "variant": variant,
+        "lag_s": lag_s,
+        "months": month_list,
+        "max_events_per_month": max_events_per_month,
+        "delays_s": list(C.PICTURE_DELAYS_S),
+        "kickoff_label": C.PICTURE_KICKOFF_LABEL,
+        "seed": C.SEED,
+        "moment_types": list(C.MOMENT_TYPES),
+    }
+    # floor keeps the pre-v4 params, so existing floor runs keep their layer hash.
+    if selection != "floor":
+        layer_params["selection"] = selection
+        layer_params["bfdr_q"] = C.SKILL_BFDR_Q
     layer_version = C.layer_version(
         "r5",
         builder_version=BUILDER_VERSION,
         inputs={"skill_v2": sha256_file(skill_path), "registration": reg},
-        params={
-            "variant": variant,
-            "lag_s": lag_s,
-            "months": month_list,
-            "max_events_per_month": max_events_per_month,
-            "delays_s": list(C.PICTURE_DELAYS_S),
-            "kickoff_label": C.PICTURE_KICKOFF_LABEL,
-            "seed": C.SEED,
-            "moment_types": list(C.MOMENT_TYPES),
-        },
+        params=layer_params,
     )
     manifest = _jsonable(
         {
@@ -452,6 +468,9 @@ def run_r5(
             "lag_s": lag_s,
             "months": month_list,
             "max_events_per_month": max_events_per_month,
+            "selection": selection,
+            "bfdr_q": C.SKILL_BFDR_Q if selection == "bfdr" else None,
+            "contracts_v4_version": C.CONTRACTS_V4_VERSION,
             "reveals": reveals,
             "code": {"sha": sha, "dirty": dirty},
             "data_versions": {"skill_v2_sha256": sha256_file(skill_path)},

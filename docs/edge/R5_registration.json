@@ -23,6 +23,12 @@
       "date": "2026-12-16",
       "change": "Owner-approved (2026-12-16) variant r5_recal: input skill = the R4 v3 variant chosen by the coverage check; kappa grid widened to C.DISTORTION_KAPPA_MAX_S (6 h; v2 grid stopped at 3600 s) with kappa_at_edge flags; fitted prior-mean scale beta >= 0 (closed form with gamma); prior_sd from training residuals as before.",
       "reason": "Owner approval recorded by the orchestrator. Widening the kappa grid lets a fit reach a longer decay; kappa_at_edge flags any fit that lands on the grid bound."
+    },
+    {
+      "by": "owner",
+      "date": "2026-12-16",
+      "change": "Register variant r5_gmodel_bfdr: input skill = r4_skill_v4_gmodel (R4 g-model); events selection = Bayes FDR q = 0.2 (C.SKILL_BFDR_Q) via events.build_events_month(selection='bfdr'), which replaces is_skilled = p_skilled >= P_SKILLED_FLOOR for this variant only; everything else as r5_recal (kappa grid to C.DISTORTION_KAPPA_MAX_S with kappa_at_edge flags, fitted beta >= 0, prior_sd from training residuals). Counted variant; run on the revealed months; exploratory.",
+      "reason": "Owner decisions 2026-12-16: the v4 chain selects skilled wallets by Bayes FDR q = 0.2 on the g-model posterior instead of the 0.5 posterior floor. Only the selection and its input skill change, so the distortion checks remain comparable with r5_recal."
     }
   ],
   "holdout": {
@@ -118,11 +124,12 @@
     "G2": "calibration checks only; no trading verdict and no decision rule in R5"
   },
   "variants": {
-    "count": 4,
+    "count": 5,
     "r5_recal": "distortion recalibration on r4_skill_v3_exact: fitted beta, kappa grid to 21600 s, kappa_at_edge (2026-12-16)",
     "r5_base": "delay grid as in picture; ESPN lag 0; all events",
     "r5_lag_p95_proxy": "same with lag 12 s (proxy, see latency)",
-    "r5_placebo": "placebo events through the same picture and distortion checks"
+    "r5_placebo": "placebo events through the same picture and distortion checks",
+    "r5_gmodel_bfdr": "r4_skill_v4_gmodel input; events selected by Bayes FDR q = 0.2; otherwise as r5_recal (2026-12-16)"
   },
   "tests": {
     "bootstrap_n": 2000,

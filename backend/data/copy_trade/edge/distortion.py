@@ -45,6 +45,8 @@ class DistortionFit:
     sigma: float
     n_train: int
     prior_sd: float = 0.0  # s0: prior SD of δ in log-odds, estimated from training residual dispersion
+    beta: float = 1.0  # v3: fitted scale on the skill prior mean mu0 (1.0 = v2 behaviour)
+    kappa_at_edge: tuple[str, ...] = ()  # v3: moment types whose kappa sits at the grid maximum
 
 
 _MIDX = {m: i for i, m in enumerate(C.MOMENT_TYPES)}

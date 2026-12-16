@@ -274,6 +274,7 @@ def simulate_actions(
     prints: pl.DataFrame,
     quotes_fn: AsOf,
     fold: str = "",
+    queue_fn: AsOf | None = None,
 ) -> pl.DataFrame:
     """RESPONSE_SCHEMA rows for each action in C.RESPONSE_ACTIONS over the month.
 
@@ -292,6 +293,10 @@ def simulate_actions(
 
     if not _MONTH_RE.match(month):
         raise ValueError(f"month must be YYYY-MM: {month!r}")
+    if queue_fn is not None:
+        # v3 queue mode (C.MAKER_QUEUE_MODES): queue_fn(queries[qrow, token_key, ts_s, price]) returns
+        # C.MAKER_BOOK_SCHEMA rows (book.bid_queue_asof).  None keeps the v2 touch rule.
+        raise NotImplementedError("simulate_actions: queue mode lands in F3-E2")
     _require(decisions, _DECISION_COLS, "decisions")
     _require(events, ["event_id", "y", "entry_price"], "events")
     _require(prints, ["token_key", "ts_s", "role", "side", "price"], "prints")
@@ -437,7 +442,15 @@ def simulate_actions(
     maker_leg = _common(maker_leg, "maker_bid")
 
     out = pl.concat(
-        [x.select(_RESPONSE_FRAME_COLS) for x in (hold, exit_leg, none_leg, maker_leg)],
+        [
+            x.with_columns(pl.lit(None, dtype=pl.Float64).alias("fill_frac")).select(_RESPONSE_FRAME_COLS)
+            for x in (hold, exit_leg, none_leg)
+        ]
+        + [
+            maker_leg.with_columns(
+                pl.when(pl.col("_maker_filled")).then(1.0).otherwise(0.0).cast(pl.Float64).alias("fill_frac")
+            ).select(_RESPONSE_FRAME_COLS)
+        ],
         how="vertical_relaxed",
     )
     out = out.sort(["event_id", "action", "delay_s"], nulls_last=True)
@@ -447,5 +460,5 @@ def simulate_actions(
 _RESPONSE_FRAME_COLS = [
     "event_id", "token_key", "match_key", "fold", "is_placebo", "action", "delay_s",
     "decision_stat", "theta", "acted", "fill_price", "fee", "cost", "exec_source", "fresh",
-    "filled", "exit_price", "realised_edge",
+    "filled", "exit_price", "realised_edge", "fill_frac",
 ]

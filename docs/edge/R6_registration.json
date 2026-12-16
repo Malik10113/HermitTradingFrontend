@@ -119,7 +119,8 @@
   },
   "verdicts": ["pass", "fail", "underpowered", "no_skilled_set", "not_available"],
   "variants": {
-    "count": 4,
+    "count": 5,
+    "r6_maker_queue": "maker_bid with the back-of-queue rule on the as-of book, on r5_recal (2026-12-16)",
     "r6_base": "all four actions across RESPONSE_DELAYS_S, fresh-book pricing for G4, Conservative fallback reported separately in G3",
     "r6_fixed_instant": "fixed-instant state strategy (§7.2)",
     "r6_maker_wait": "maker_bid with MAKER_WAIT_S = 300 as the only maker variant",

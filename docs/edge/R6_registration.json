@@ -24,6 +24,12 @@
       "date": "2026-12-16",
       "change": "Register maker arm queue mode (C.MAKER_QUEUE_MODES 'queue'): back of the displayed bid queue in the as-of snapshot; exec sources C.MAKER_EXEC_SOURCES; no-book and marketable events excluded and counted; no fallback to the touch rule; variant r6_maker_queue; still exploratory and descriptive, no verdict.",
       "reason": "The touch rule (maker_wait variant) assumes a fill whenever the price is touched, which ignores queue position; the queue mode is a descriptive refinement with no confirmatory weight."
+    },
+    {
+      "by": "owner",
+      "date": "2026-12-16",
+      "change": "Register variant r6_gmodel_bfdr: input = r5_gmodel_bfdr (R5 g-model with Bayes FDR q = 0.2 selection); maker mode queue (C.MAKER_QUEUE_MODES 'queue': back of the displayed bid queue in the as-of snapshot; exec sources C.MAKER_EXEC_SOURCES; no-book and marketable events excluded and counted; no fallback to the touch rule); otherwise as r6_maker_queue. Counted G3 variant; exploratory and descriptive, no verdict; not a G4 candidate.",
+      "reason": "Owner decisions 2026-12-16 chain the v4 selection (Bayes FDR q = 0.2) through R5 into the maker-queue response policy, so the queue-mode result can be compared with r6_maker_queue on the same revealed months."
     }
   ],
   "holdout": {
@@ -119,12 +125,13 @@
   },
   "verdicts": ["pass", "fail", "underpowered", "no_skilled_set", "not_available"],
   "variants": {
-    "count": 5,
+    "count": 6,
     "r6_maker_queue": "maker_bid with the back-of-queue rule on the as-of book, on r5_recal (2026-12-16)",
     "r6_base": "all four actions across RESPONSE_DELAYS_S, fresh-book pricing for G4, Conservative fallback reported separately in G3",
     "r6_fixed_instant": "fixed-instant state strategy (§7.2)",
     "r6_maker_wait": "maker_bid with MAKER_WAIT_S = 300 as the only maker variant",
-    "r6_lag_p95_proxy": "lag 12 s (proxy, see latency)"
+    "r6_lag_p95_proxy": "lag 12 s (proxy, see latency)",
+    "r6_gmodel_bfdr": "maker_bid with the back-of-queue rule on r5_gmodel_bfdr input; otherwise as r6_maker_queue (2026-12-16)"
   },
   "power": {
     "effect_size_per_share": 0.05,

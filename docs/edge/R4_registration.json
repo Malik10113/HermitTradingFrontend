@@ -22,6 +22,12 @@
       "date": "2026-12-16",
       "change": "Register v3 variants: r4_skill_v3_exact (exact Bernoulli likelihood per wallet x match x token cell; C.SKILL_LIKELIHOODS 'exact'; delta grid C.SKILL_V3_DELTA_GRID; null keeps v2's definition) and r4_skill_v3_floor (exact likelihood plus floor of >= 20 lots and >= 3 matches; below-floor wallets excluded and counted). Acceptance unchanged (coverage >= 18/20).",
       "reason": "v2 posterior mean pi of 0.19-0.59 is implausible; attributed to the Gaussian approximation on few longshot lots (R4_note section 7)."
+    },
+    {
+      "by": "owner",
+      "date": "2026-12-16",
+      "change": "Register v4 variant r4_skill_v4_gmodel: exact per-cell Bernoulli likelihood (as v3); nonparametric prior g on the delta grid C.SKILL_V3_DELTA_GRID fitted by EM (NPMLE), max 5000 iterations, tolerance 1e-8 on max abs change in g, uniform start (orchestrator defaults 2026-12-16). Owner decisions 2026-12-16: skill threshold c = 0.01 per share net of fee (C.SKILL_EDGE_THRESHOLD); selection = Bayes FDR q = 0.2 (C.SKILL_BFDR_Q) replacing p_skilled >= 0.5 for the v4 chain. Per wallet: p_skilled = P(delta > 0.01 | cells); own_edge_shrunk = E[delta | cells]. Per month: pi_mean = g mass above 0.01; mu = E_g[delta | delta > 0.01]; diagnostics add expected_skilled = sum of p_skilled, n_p_skilled_ge_0_5, n_bfdr_q0_2. pi_lo90, pi_hi90, tau and near_zero are null (not available), so Gate A is not evaluated for this variant. Two-group runs now also record per-month tau. Counted variant; run on the revealed months; exploratory.",
+      "reason": "The v3 exact likelihood with a two-group prior still imposes a two-point skill distribution. A nonparametric g-model estimates the continuous distribution of wallet edge without that assumption, and Bayes FDR selects wallets by expected false discovery rather than a fixed posterior cut. Both are owner-decided on 2026-12-16."
     }
   ],
   "holdout": {
@@ -76,12 +82,13 @@
     "function": "backend.data.copy_trade.edge.skill_bayes.build_skill_v2"
   },
   "variants": {
-    "count": 5,
+    "count": 6,
     "r4_skill_v3_exact": "exact Bernoulli likelihood per wallet x match x token cell (2026-12-16)",
     "r4_skill_v3_floor": "exact likelihood plus floor >= 20 lots and >= 3 matches (2026-12-16)",
     "r4_base": "all taker buys, two-group model",
     "r4_wash": "wash/self-trade filter, WASH_WINDOW_S = 60",
-    "r4_kyle": "Kyle-style price-sensitive trader test (Bossaerts et al. 2024): per wallet, demand response to the price gap since its last trade; a secondary signal reported beside P(skilled), not a gate"
+    "r4_kyle": "Kyle-style price-sensitive trader test (Bossaerts et al. 2024): per wallet, demand response to the price gap since its last trade; a secondary signal reported beside P(skilled), not a gate",
+    "r4_skill_v4_gmodel": "g-model: exact per-cell likelihood with nonparametric NPMLE prior g on the delta grid; p_skilled = P(delta > 0.01 | cells); selection downstream = Bayes FDR q = 0.2 (2026-12-16)"
   },
   "diagnostics": [
     "pi over time: posterior mean and 90% interval per test month",

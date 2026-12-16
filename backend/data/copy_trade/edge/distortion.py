@@ -11,10 +11,12 @@ Model, in log-odds (z = logit of the clipped price, clip to [0.005, 0.995]):
 * ``clocknews`` = logit(fair_at) - logit(fair_before) when both fair values are present, else 0.
   Rows without fair values are counted in ``calibration_report["clocknews_missing_share"]``.
 * ``mu0`` = logit(clip(price_before + own_edge_shrunk)) - z_before; a null own edge gives mu0 = 0.
-* ``fit_distortion`` replaces delta by its prior mean mu0.  kappa is chosen per moment type on a
-  log grid of 1..3600 s; moment types with fewer than 30 rows share one pooled kappa; types with no
-  rows take the geometric mean of the free kappas.  rho is chosen on a log grid of 1..900 s.  Each
-  (kappa, rho) candidate is scored by the sum of squared residuals, with gamma in closed form.
+* ``fit_distortion`` replaces delta by its prior mean beta * mu0 (v3: beta is fitted jointly with gamma
+  by closed-form least squares, floored at 0; beta = 1 is v2).  kappa is chosen per moment type on a
+  log grid of 1..C.DISTORTION_KAPPA_MAX_S s (v3; v2 was 1..3600); a moment type whose kappa sits at the
+  grid maximum is listed in ``kappa_at_edge``.  Moment types with fewer than 30 rows share one pooled
+  kappa; types with no rows take the geometric mean of the free kappas.  rho is chosen on a log grid of
+  1..900 s.  Each (kappa, rho) candidate is scored by the sum of squared residuals of the (beta, gamma) fit.
 * sigma and s0 come from a method-of-moments split of the final residuals r: regress r^2 on
   [1, A^2].  The intercept is sigma^2 (floored at 1e-8) and the slope is s0^2 (floored at 0).
 * ``predict_gap`` computes the normal-normal posterior of delta given the observed move and
@@ -52,7 +54,9 @@ class DistortionFit:
 _MIDX = {m: i for i, m in enumerate(C.MOMENT_TYPES)}
 _CLIP_LO = 0.005
 _CLIP_HI = 0.995
-_KAPPA_GRID = np.geomspace(1.0, 3600.0, 41)
+# Upper bound is C.DISTORTION_KAPPA_MAX_S (6 h; v2 stopped at 3600 s, where most fits sat).  50 points
+# over 1..21600 s keep the log spacing at 0.0885 decades, the same as v2's 41 points over 1..3600 s.
+_KAPPA_GRID = np.geomspace(1.0, float(C.DISTORTION_KAPPA_MAX_S), 50)
 _RHO_GRID = np.geomspace(1.0, 900.0, 31)
 _MIN_TYPE_ROWS = 30
 _KAPPA_INIT_S = 60.0
@@ -145,15 +149,36 @@ def _residual(
     size: np.ndarray,
     mu0: np.ndarray,
     obs: np.ndarray,
-) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
-    """Residual of the mean model (delta = mu0) with gamma in closed form."""
+) -> tuple[np.ndarray, float, float, np.ndarray, np.ndarray]:
+    """Residual of obs ~ beta * mu0 * a + gamma * g, with (beta, gamma) solved jointly.
+
+    Returns ``(residual, beta, gamma, a, g)``.  The 2-variable least squares is closed form.  If the
+    unconstrained beta is negative, beta is floored at 0 and gamma is refit alone (g.obs / g.g).  A
+    singular or near-singular design (mu0*a and g collinear, including mu0*a all zero) keeps beta = 1.0
+    and fits gamma alone, as in v2.  A zero ripple vector gives gamma = 0.
+    """
 
     a = 1.0 - np.exp(-x / kappa_row)
     g = size * np.exp(-x / rho)
-    t = obs - mu0 * a
+    u = mu0 * a
+    uu = float(u @ u)
+    ug = float(u @ g)
     gg = float(g @ g)
-    gamma = float(g @ t) / gg if gg > 0.0 else 0.0
-    return t - gamma * g, gamma, a, g
+    uo = float(u @ obs)
+    go = float(g @ obs)
+    det = uu * gg - ug * ug
+    if det <= 1e-12 * uu * gg:
+        beta = 1.0
+        t = obs - u
+        gamma = float(g @ t) / gg if gg > 0.0 else 0.0
+    else:
+        beta = (gg * uo - ug * go) / det
+        gamma = (uu * go - ug * uo) / det
+        if beta < 0.0:
+            beta = 0.0
+            gamma = go / gg if gg > 0.0 else 0.0
+    resid = obs - beta * u - gamma * g
+    return resid, float(beta), float(gamma), a, g
 
 
 def fit_distortion(train: pl.DataFrame) -> DistortionFit:
@@ -193,9 +218,9 @@ def fit_distortion(train: pl.DataFrame) -> DistortionFit:
     n_groups = k
     row_group = group_of_type[midx]
 
-    def sse_for(kg: np.ndarray, rho: float) -> tuple[float, float]:
-        r, gamma, _, _ = _residual(kg[row_group], rho, x, size, mu0, obs)
-        return float(r @ r), gamma
+    def sse_for(kg: np.ndarray, rho: float) -> float:
+        r, _, _, _, _ = _residual(kg[row_group], rho, x, size, mu0, obs)
+        return float(r @ r)
 
     best: tuple[float, float, np.ndarray] | None = None
     for rho in _RHO_GRID:
@@ -206,15 +231,15 @@ def fit_distortion(train: pl.DataFrame) -> DistortionFit:
                 for kv in _KAPPA_GRID:
                     trial = kg.copy()
                     trial[gi] = kv
-                    sses.append(sse_for(trial, float(rho))[0])
+                    sses.append(sse_for(trial, float(rho)))
                 kg[gi] = _KAPPA_GRID[int(np.argmin(sses))]
-        sse, _ = sse_for(kg, float(rho))
+        sse = sse_for(kg, float(rho))
         if best is None or sse < best[0]:
             best = (sse, float(rho), kg.copy())
     assert best is not None
     _, rho_best, kg_best = best
 
-    r, gamma, a, _ = _residual(kg_best[row_group], rho_best, x, size, mu0, obs)
+    r, beta, gamma, a, _ = _residual(kg_best[row_group], rho_best, x, size, mu0, obs)
     a2 = a * a
     y2 = r * r
     if float(np.ptp(a2)) < 1e-12:
@@ -236,6 +261,14 @@ def fit_distortion(train: pl.DataFrame) -> DistortionFit:
         else:
             assert fallback is not None
             kappa_s[m] = fallback
+    kmax = float(_KAPPA_GRID[-1])
+    kappa_at_edge = tuple(
+        sorted(
+            m
+            for i, m in enumerate(C.MOMENT_TYPES)
+            if group_of_type[i] >= 0 and float(kg_best[group_of_type[i]]) >= kmax
+        )
+    )
     return DistortionFit(
         kappa_s=kappa_s,
         gamma=float(gamma),
@@ -243,6 +276,8 @@ def fit_distortion(train: pl.DataFrame) -> DistortionFit:
         sigma=float(np.sqrt(sigma2)),
         n_train=n,
         prior_sd=float(np.sqrt(s0_sq)),
+        beta=float(beta),
+        kappa_at_edge=kappa_at_edge,
     )
 
 
@@ -280,12 +315,13 @@ def predict_gap(fit: DistortionFit, rows: pl.DataFrame) -> pl.DataFrame:
         sig2 = max(fit.sigma**2, _SIGMA2_FLOOR)
         s0_sq = fit.prior_sd**2
         u = obs - fit.gamma * g
+        prior_mu = fit.beta * mu0
         if s0_sq > 0.0:
             var = 1.0 / (1.0 / s0_sq + a * a / sig2)
-            mean = (mu0 / s0_sq + a * u / sig2) * var
+            mean = (prior_mu / s0_sq + a * u / sig2) * var
         else:
             var = np.zeros(n)
-            mean = mu0.copy()
+            mean = prior_mu.copy()
         base = z_b + clock
         nodes = mean[:, None] + np.sqrt(var)[:, None] * _GH_NODES[None, :]
         q = _sigmoid(base[:, None] + nodes)

@@ -136,6 +136,24 @@ def test_gmodel_month_values_come_from_the_g_fit_and_probabilities_are_in_range(
     assert list(skill.columns) == list(C.SKILL_V2_SCHEMA)
 
 
+def test_gmodel_convergence_flag_and_iterations_reach_pi_rows(monkeypatch):
+    """S1-002: with a one-cycle cap the g-model cannot converge; the pi row must say so."""
+    lots = _exact_lots(pi=0.2, mu=0.1, n_wallets=40, lots_per_wallet=20, seed=35)
+    monkeypatch.setattr(C, "SKILL_GMODEL_MAX_ITER", 1)
+    _, pi = S.build_skill_v2(lots, ["2026-02"], likelihood="exact", model="gmodel")
+    C.check_schema(pi, C.SKILL_PI_SCHEMA)
+    row = pi.row(0, named=True)
+    assert row["fit_converged"] is False
+    assert row["fit_iter"] == 1
+
+
+def test_two_group_and_empty_months_leave_fit_flags_null():
+    lots = F.synthetic_lots(pi=0.2, mu=0.1, n_wallets=60, lots_per_wallet=20, seed=3)
+    _, pi = S.build_skill_v2(lots, ["2026-02", "2026-03", "2025-01"])
+    assert pi["fit_converged"].null_count() == pi.height
+    assert pi["fit_iter"].null_count() == pi.height
+
+
 def test_gmodel_rejects_non_exact_likelihood():
     lots = F.synthetic_lots(pi=0.2, mu=0.1, n_wallets=10, lots_per_wallet=10, seed=33)
     with pytest.raises(ValueError, match="exact"):

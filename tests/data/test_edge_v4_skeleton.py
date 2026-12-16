@@ -10,7 +10,7 @@ def test_v4_contracts():
     assert C.SKILL_SELECTIONS == ("floor", "bfdr")
     assert C.SKILL_EDGE_THRESHOLD == 0.01
     assert C.SKILL_BFDR_Q == 0.2
-    assert list(C.SKILL_PI_SCHEMA)[-1] == "tau"
+    assert list(C.SKILL_PI_SCHEMA)[-3:] == ["tau", "fit_converged", "fit_iter"]
 
 
 def test_v4_stubs_import():

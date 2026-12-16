@@ -46,12 +46,15 @@ class GModelFit:
 def _row_scaled_likelihood(L: np.ndarray) -> np.ndarray:
     """E[w, k] = exp(L[w, k] - max_k L[w, k]); each row has a 1.0 entry, so the EM needs no logs.
 
-    Entries that underflow to 0 are negligible against the row maximum.  Overwrites nothing; returns a
-    new array (the caller's L is kept for the final pass).
+    Entries that underflow to 0 are negligible against the row maximum.  Computed in place: the
+    returned array is ``L``'s own storage, so ``L`` must not be used afterwards (one full-size array
+    at peak, not three; S1-004).
     """
 
     m = np.max(L, axis=1, keepdims=True)
-    return np.exp(L - m)
+    np.subtract(L, m, out=L)
+    np.exp(L, out=L)
+    return L
 
 
 _SQUAREM_BACKOFFS = 8   # candidate tries per cycle; alpha halves its distance to -1 after each rejection
@@ -128,14 +131,20 @@ def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THR
     #   g_new_k = (1 / W) sum_w P[w, k] = g_k / W * sum_w E[w, k] / s_w
     # One loop iteration is one SQUAREM cycle (about four EM maps); n_iter counts cycles.
     E = _row_scaled_likelihood(L)
+    del L   # consumed by E (in place); the final pass uses E only
     g = np.full(n_grid, 1.0 / n_grid)
     n_iter = 0
     converged = False
     ll = float(np.sum(np.log(E @ g)))   # row-scaled: differs from the true log-lik by a constant
     for it in range(C.SKILL_GMODEL_MAX_ITER):
         g_new = _squarem_cycle(E, g)
+        s_new = E @ g_new
+        if not (np.all(np.isfinite(g_new)) and np.all(np.isfinite(s_new)) and np.all(s_new > 0.0)):
+            raise ValueError(
+                f"fit_gmodel_exact: g is not finite or a wallet marginal is not positive at iteration {it + 1}"
+            )
         step = float(np.max(np.abs(g_new - g)))
-        ll_new = float(np.sum(np.log(E @ g_new)))
+        ll_new = float(np.sum(np.log(s_new)))
         gain = (ll_new - ll) / n_wallets
         g, ll = g_new, ll_new
         n_iter = it + 1
@@ -155,6 +164,8 @@ def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THR
         post /= post.sum(axis=1, keepdims=True)
         p_skilled[s0 : s0 + _CHUNK] = post[:, above].sum(axis=1)
         own_edge_shrunk[s0 : s0 + _CHUNK] = post @ grid
+    if not (np.all(np.isfinite(p_skilled)) and np.all(np.isfinite(own_edge_shrunk))):
+        raise ValueError("fit_gmodel_exact: p_skilled or own_edge_shrunk is not finite in the posterior")
 
     wallets = stats.with_columns(
         pl.Series("own_edge_shrunk", own_edge_shrunk, dtype=pl.Float64),

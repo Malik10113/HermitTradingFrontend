@@ -2,6 +2,9 @@
 
 Cells are built directly in C.SKILL_CELLS_SCHEMA: one Bernoulli cell per (wallet, match, token).
 Randomness is confined to these fixtures and uses a fixed seed.
+
+Reference computations (plain EM, the oracle posterior under a known prior, and the marginal
+log-likelihood) are implemented here with plain numpy, independent of the SQUAREM code under test.
 """
 
 from __future__ import annotations
@@ -19,22 +22,27 @@ N_CELLS = 40
 PLANTED_FRACTION = 0.20
 PLANTED_DELTA = 0.10
 
+POWERED_WALLETS = 1000
+POWERED_CELLS = 200
+PLAIN_EM_REFERENCE_ITERS = 200_000
+PLAIN_EM_MONOTONE_ITERS = 5000
 
-def _make_cells(deltas: np.ndarray, rng: np.random.Generator) -> pl.DataFrame:
+
+def _make_cells(deltas: np.ndarray, rng: np.random.Generator, n_cells: int = N_CELLS) -> pl.DataFrame:
     """One cell per wallet x match x token; p_eff ~ U(0.2, 0.8); y ~ Bern(p_eff + delta)."""
 
     n = deltas.size
-    p = rng.uniform(0.2, 0.8, size=(n, N_CELLS))
-    y = (rng.random((n, N_CELLS)) < np.clip(p + deltas[:, None], 0.0, 1.0)).astype(float)
-    wallet = np.repeat(np.array([f"0x{i:05d}" for i in range(n)]), N_CELLS)
-    match = np.tile(np.array([f"m{j:03d}" for j in range(N_CELLS)]), n)
+    p = rng.uniform(0.2, 0.8, size=(n, n_cells))
+    y = (rng.random((n, n_cells)) < np.clip(p + deltas[:, None], 0.0, 1.0)).astype(float)
+    wallet = np.repeat(np.array([f"0x{i:05d}" for i in range(n)]), n_cells)
+    match = np.tile(np.array([f"m{j:03d}" for j in range(n_cells)]), n)
     return pl.DataFrame(
         {
             "wallet": wallet,
             "match_key": match,
-            "token_key": np.full(n * N_CELLS, "YES"),
-            "n_lots": np.ones(n * N_CELLS, dtype=np.int64),
-            "n_shares": np.full(n * N_CELLS, 10.0),
+            "token_key": np.full(n * n_cells, "YES"),
+            "n_lots": np.ones(n * n_cells, dtype=np.int64),
+            "n_shares": np.full(n * n_cells, 10.0),
             "p_eff": p.reshape(-1),
             "y": y.reshape(-1),
         },
@@ -42,12 +50,71 @@ def _make_cells(deltas: np.ndarray, rng: np.random.Generator) -> pl.DataFrame:
     )
 
 
-def _planted_deltas(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+def _planted_deltas(rng: np.random.Generator, n_wallets: int = N_WALLETS) -> tuple[np.ndarray, np.ndarray]:
     """(deltas, planted_mask): 20% of wallets at delta = 0.10, the rest at 0."""
 
-    planted = np.zeros(N_WALLETS, dtype=bool)
-    planted[rng.permutation(N_WALLETS)[: int(N_WALLETS * PLANTED_FRACTION)]] = True
+    planted = np.zeros(n_wallets, dtype=bool)
+    planted[rng.permutation(n_wallets)[: int(n_wallets * PLANTED_FRACTION)]] = True
     return np.where(planted, PLANTED_DELTA, 0.0), planted
+
+
+def _loglik_matrix(cells: pl.DataFrame, grid: np.ndarray) -> np.ndarray:
+    """L[w, k] = sum over the wallet's cells of y log q + (1 - y) log(1 - q), q = clip(p_eff + grid_k).
+
+    Written independently of the production code.  Requires balanced wallets (equal cells per wallet,
+    rows grouped by wallet), which the fixtures satisfy.
+    """
+
+    wallets = cells["wallet"].to_numpy()
+    n_w = len(np.unique(wallets))
+    n_c = cells.height // n_w
+    assert n_w * n_c == cells.height
+    assert np.all(wallets.reshape(n_w, n_c) == wallets.reshape(n_w, n_c)[:, :1])
+    p = cells["p_eff"].to_numpy().reshape(n_w, n_c)
+    y = cells["y"].to_numpy().reshape(n_w, n_c)
+    clip = C.SKILL_V3_P_CLIP
+    L = np.zeros((n_w, grid.size))
+    for j in range(n_c):
+        q = np.clip(p[:, j : j + 1] + grid[None, :], clip, 1.0 - clip)
+        yy = y[:, j : j + 1]
+        L += yy * np.log(q) + (1.0 - yy) * np.log1p(-q)
+    return L
+
+
+def _marginal_ll(L: np.ndarray, g: np.ndarray) -> float:
+    """sum_w log sum_k exp(L[w, k]) g_k, evaluated stably."""
+
+    m = L.max(axis=1, keepdims=True)
+    return float(np.sum(np.log(np.exp(L - m) @ g) + m[:, 0]))
+
+
+def _plain_em(L: np.ndarray, iters: int) -> np.ndarray:
+    """Reference plain EM for the NPMLE from a uniform start, ``iters`` steps (no acceleration)."""
+
+    E = np.exp(L - L.max(axis=1, keepdims=True))
+    n_w, n_k = E.shape
+    g = np.full(n_k, 1.0 / n_k)
+    for _ in range(iters):
+        g = g * (E.T @ (1.0 / (E @ g))) / n_w
+    return g
+
+
+def _share_above(g: np.ndarray, grid: np.ndarray, threshold: float) -> float:
+    return float(g[grid > threshold + 1e-12].sum())
+
+
+def _oracle_posterior(cells: pl.DataFrame, grid: np.ndarray, prior: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Posterior p_skilled and shrunk edge per wallet under a FIXED prior (no NPMLE, no fitting)."""
+
+    L = _loglik_matrix(cells, grid)
+    logw = np.log(np.where(prior > 0.0, prior, 1.0))
+    logw = np.where(prior > 0.0, logw, -np.inf)
+    lp = L + logw[None, :]
+    lp -= lp.max(axis=1, keepdims=True)
+    post = np.exp(lp)
+    post /= post.sum(axis=1, keepdims=True)
+    above = grid > C.SKILL_EDGE_THRESHOLD + 1e-12
+    return post[:, above].sum(axis=1), post @ grid
 
 
 @pytest.fixture(scope="module")
@@ -71,6 +138,14 @@ def null_fit():
     return skill_gmodel.fit_gmodel_exact(cells)
 
 
+@pytest.fixture(scope="module")
+def powered_setup():
+    rng = np.random.default_rng(20261216)
+    deltas, planted = _planted_deltas(rng, POWERED_WALLETS)
+    cells = _make_cells(deltas, rng, POWERED_CELLS)
+    return cells, planted
+
+
 @pytest.mark.slow
 def test_planted_shift_is_detected_in_direction(planted_fit, planted_setup):
     _, planted = planted_setup
@@ -81,24 +156,78 @@ def test_planted_shift_is_detected_in_direction(planted_fit, planted_setup):
     assert shrunk[planted].mean() > shrunk[~planted].mean()
 
 
+@pytest.fixture(scope="module")
+def powered_fit(powered_setup):
+    cells, _ = powered_setup
+    return skill_gmodel.fit_gmodel_exact(cells)
+
+
+@pytest.mark.slow
+def test_known_answer_planted_shift_powered(powered_setup, powered_fit):
+    cells, planted = powered_setup
+    grid = np.linspace(*C.SKILL_V3_DELTA_GRID)
+    prior_true = np.zeros(grid.size)
+    prior_true[int(np.argmin(np.abs(grid - 0.0)))] = 0.8
+    prior_true[int(np.argmin(np.abs(grid - PLANTED_DELTA)))] = 0.2
+
+    oracle_p, oracle_shrunk = _oracle_posterior(cells, grid, prior_true)
+    print(
+        "\nORACLE (true prior, no NPMLE): "
+        f"share_above={_share_above(prior_true, grid, C.SKILL_EDGE_THRESHOLD):.4f} "
+        f"planted_p_skilled={oracle_p[planted].mean():.4f} "
+        f"null_p_skilled={oracle_p[~planted].mean():.4f} "
+        f"planted_shrunk={oracle_shrunk[planted].mean():.4f}"
+    )
+    assert oracle_p[planted].mean() > 0.8
+    assert oracle_p[~planted].mean() < 0.15
+    assert abs(oracle_shrunk[planted].mean() - PLANTED_DELTA) <= 0.03
+
+    fit = powered_fit
+    print(f"\nNPMLE fit: n_iter={fit.n_iter} converged={fit.converged} share_above={fit.share_above:.4f}")
+    assert 0.15 <= fit.share_above <= 0.27
+    w = fit.wallets
+    p = w["p_skilled"].to_numpy()
+    shrunk = w["own_edge_shrunk"].to_numpy()
+    assert p[planted].mean() > 0.8
+    assert p[~planted].mean() < 0.15
+    assert abs(shrunk[planted].mean() - PLANTED_DELTA) <= 0.03
+
+
 @pytest.mark.slow
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "spec targets not reachable on this fixture: the oracle posterior under the TRUE prior "
-        "(0.8 at 0, 0.2 at 0.10) gives planted mean p_skilled 0.42 and planted mean shrunk edge 0.042; "
-        "the NPMLE gives share_above 0.315 at 5000 EM iterations (0.304 at 200k), not in [0.10, 0.30]"
+        "SQUAREM with the frozen C.SKILL_GMODEL_TOL=1e-8 / C.SKILL_GMODEL_MAX_ITER=5000 does not converge on "
+        "this 1000x200 fixture: step stalls near 3e-6 at cycle 5000 (literal fallback: 5.5e-7); plain EM "
+        "reaches 6.8e-8 only after 100k iterations. Owner decision needed on the cap/tolerance."
     ),
 )
-def test_known_answer_planted_shift_spec_targets(planted_fit, planted_setup):
-    _, planted = planted_setup
-    w = planted_fit.wallets
-    assert 0.10 <= planted_fit.share_above <= 0.30
-    p = w["p_skilled"].to_numpy()
-    assert p[planted].mean() > 0.5
-    assert p[~planted].mean() < 0.2
-    shrunk = w["own_edge_shrunk"].to_numpy()
-    assert abs(shrunk[planted].mean() - PLANTED_DELTA) <= 0.04
+def test_powered_fit_converges_within_frozen_cap(powered_fit):
+    assert powered_fit.converged is True
+
+
+@pytest.mark.slow
+def test_squarem_matches_plain_em_reference(planted_setup):
+    cells, _ = planted_setup
+    grid = np.linspace(*C.SKILL_V3_DELTA_GRID)
+    fit = skill_gmodel.fit_gmodel_exact(cells)
+    assert fit.converged is True
+    g_ref = _plain_em(_loglik_matrix(cells, grid), PLAIN_EM_REFERENCE_ITERS)
+    share_ref = _share_above(g_ref, grid, C.SKILL_EDGE_THRESHOLD)
+    assert abs(fit.share_above - share_ref) <= 0.01
+
+
+@pytest.mark.slow
+def test_monotone_marginal_likelihood(planted_setup):
+    cells, _ = planted_setup
+    grid = np.linspace(*C.SKILL_V3_DELTA_GRID)
+    L = _loglik_matrix(cells, grid)
+    fit = skill_gmodel.fit_gmodel_exact(cells)
+    ll_fit = _marginal_ll(L, fit.g)
+    ll_uniform = _marginal_ll(L, np.full(grid.size, 1.0 / grid.size))
+    ll_plain = _marginal_ll(L, _plain_em(L, PLAIN_EM_MONOTONE_ITERS))
+    assert ll_fit >= ll_uniform
+    assert ll_fit >= ll_plain
 
 
 def test_null_no_shift(null_fit):
@@ -119,6 +248,7 @@ def test_ordering_follows_realised_edge(planted_fit):
     assert spearman > 0.5
 
 
+@pytest.mark.slow
 def test_determinism(planted_setup):
     cells, _ = planted_setup
     a = skill_gmodel.fit_gmodel_exact(cells)

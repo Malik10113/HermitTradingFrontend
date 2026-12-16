@@ -629,6 +629,8 @@ SKILL_PI_SCHEMA: Schema = {
     "mu": pl.Float64,
     "near_zero": pl.Boolean,
     "tau": pl.Float64,            # v4 (2026-12-16): fitted common tau (two-group); null for the g-model
+    "fit_converged": pl.Boolean,  # S1-002 (2026-12-16): g-model only; null for two_group
+    "fit_iter": pl.Int64,         # S1-002 (2026-12-16): g-model SQUAREM cycles run; null for two_group
 }
 
 # One row per taker BUY of a month.  event_id = sha256(wallet|token_key|ts_s|log_index)[:16].

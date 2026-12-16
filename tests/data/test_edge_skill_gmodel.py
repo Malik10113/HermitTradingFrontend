@@ -183,14 +183,48 @@ def test_known_answer_planted_shift_powered(powered_setup, powered_fit):
     assert abs(oracle_shrunk[planted].mean() - PLANTED_DELTA) <= 0.03
 
     fit = powered_fit
-    print(f"\nNPMLE fit: n_iter={fit.n_iter} converged={fit.converged} share_above={fit.share_above:.4f}")
+    print(f"\nNPMLE fit: n_iter={fit.n_iter} converged={fit.converged} share_above={fit.share_above:.4f} "
+          f"mean_above={fit.mean_above}")
     assert 0.15 <= fit.share_above <= 0.27
+    # S1-001: the month mu (mean_above) has its own check against the planted shift, and it is not the
+    # unconditional prior mean: g @ grid sits near 0.02 here, far from the conditional 0.10.
+    assert fit.mean_above is not None
+    assert abs(fit.mean_above - PLANTED_DELTA) <= 0.03
+    unconditional = float(fit.g @ grid)
+    assert abs(unconditional - fit.mean_above) > 0.02
     w = fit.wallets
     p = w["p_skilled"].to_numpy()
     shrunk = w["own_edge_shrunk"].to_numpy()
     assert p[planted].mean() > 0.8
     assert p[~planted].mean() < 0.15
     assert abs(shrunk[planted].mean() - PLANTED_DELTA) <= 0.03
+
+
+def test_extreme_wallet_keeps_fit_finite():
+    """S1-003: one wallet of 5000 cells (y = 1, p_eff = 0.2) among 50 ordinary wallets stays finite."""
+    rng = np.random.default_rng(SEED + 2)
+    ordinary = _make_cells(np.zeros(50), rng, n_cells=40)
+    n_extreme = 5000
+    extreme = pl.DataFrame(
+        {
+            "wallet": np.full(n_extreme, "0xextreme"),
+            "match_key": np.array([f"x{j:05d}" for j in range(n_extreme)]),
+            "token_key": np.full(n_extreme, "YES"),
+            "n_lots": np.ones(n_extreme, dtype=np.int64),
+            "n_shares": np.full(n_extreme, 10.0),
+            "p_eff": np.full(n_extreme, 0.2),
+            "y": np.ones(n_extreme),
+        },
+        schema=C.SKILL_CELLS_SCHEMA,
+    )
+    fit = skill_gmodel.fit_gmodel_exact(pl.concat([ordinary, extreme]))
+    assert np.all(np.isfinite(fit.g))
+    assert abs(float(fit.g.sum()) - 1.0) <= 1e-9
+    w = fit.wallets
+    assert w["p_skilled"].null_count() == 0
+    assert w["own_edge_shrunk"].null_count() == 0
+    assert not np.isnan(w["p_skilled"].to_numpy()).any()
+    assert not np.isnan(w["own_edge_shrunk"].to_numpy()).any()
 
 
 @pytest.mark.slow

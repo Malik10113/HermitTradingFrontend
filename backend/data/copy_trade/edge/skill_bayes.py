@@ -650,6 +650,8 @@ def _fit_month(
             "pi_hi90": None,
             "mu": gfit.mean_above,
             "tau": None,
+            "fit_converged": gfit.converged,
+            "fit_iter": gfit.n_iter,
             "skill": wallets.with_columns(pl.lit(m).alias("month")),
         }
     if cells is None:
@@ -665,6 +667,8 @@ def _fit_month(
         "pi_hi90": fit.pi_hi90,
         "mu": fit.mu,
         "tau": fit.tau,
+        "fit_converged": None,
+        "fit_iter": None,
         "skill": wallets.with_columns(pl.lit(m).alias("month")),
     }
 
@@ -1079,7 +1083,8 @@ def build_skill_v2(
 
     ``model`` (keyword-only): ``"two_group"`` (default, the v2/v3 mixture) or ``"gmodel"`` (the g-model of
     skill_gmodel; requires ``likelihood="exact"``).  Under ``"gmodel"`` the SKILL_PI rows have null
-    ``pi_lo90``, ``pi_hi90``, ``tau`` and ``near_zero``.
+    ``pi_lo90``, ``pi_hi90``, ``tau`` and ``near_zero``, and carry ``fit_converged`` / ``fit_iter`` (the g-model's
+    convergence flag and SQUAREM cycle count); both are null for ``"two_group"`` and for empty months.
     """
 
     if model not in C.SKILL_MODELS:
@@ -1134,6 +1139,8 @@ def build_skill_v2(
                     "mu": None,
                     "near_zero": None,
                     "tau": None,
+                    "fit_converged": None,
+                    "fit_iter": None,
                 }
             )
             continue
@@ -1149,6 +1156,8 @@ def build_skill_v2(
                 "mu": res["mu"],
                 "near_zero": None if res["pi_hi90"] is None else res["pi_hi90"] < C.PI_NEAR_ZERO_UPPER,
                 "tau": res.get("tau"),
+                "fit_converged": res.get("fit_converged"),
+                "fit_iter": res.get("fit_iter"),
             }
         )
 

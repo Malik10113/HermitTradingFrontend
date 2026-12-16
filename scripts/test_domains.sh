@@ -359,7 +359,7 @@ run_domain() {
       fi
       ;;
     *)
-      if [[ -d "tests/$domain" ]] && find "tests/$domain" -name 'test_*.py' -o -name '*_test.py' | grep -q .; then
+      if [[ -d "tests/$domain" ]] && find "tests/$domain" \( -name 'test_*.py' -o -name '*_test.py' \) -print -quit | grep -q .; then
         if [[ $FAST -eq 1 ]]; then
           pytest_domain "tests/$domain" -q -x --no-header -m 'not slow' || failed=1
         else

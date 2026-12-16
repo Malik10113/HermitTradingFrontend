@@ -1,16 +1,32 @@
 """Skill v4: continuous skill distribution (g-model) on the exact per-cell Bernoulli likelihood.
 
-Contract: ``C.SKILL_MODELS`` 'gmodel' (contracts.py, Edge v4).  Skeleton 2026-12-16; bodies land in F1-E1.
+Model: each cell is one Bernoulli, ``y ~ Bern(clip(p_eff + delta))``, with the same clip as v3.  A wallet's
+shift ``delta`` lies on ``np.linspace(*C.SKILL_V3_DELTA_GRID)``.  Its prior ``g`` is a free probability
+vector on that grid, not a two-group mixture, so a large edge scores above a small one.  ``g`` is the
+NPMLE, found by EM from a uniform start (Koenker-Mizera / Efron g-modelling) and stopped at
+``C.SKILL_GMODEL_TOL`` or ``C.SKILL_GMODEL_MAX_ITER``.  Per wallet, ``p_skilled`` is the posterior mass
+with ``delta > threshold`` and ``own_edge_shrunk`` the full posterior mean of ``delta``.  The fit is
+deterministic: no randomness, no seeds.  Missing data stays null; ``share_above`` and ``mean_above`` are
+computed from ``g`` alone.
+
+Contract: ``C.SKILL_MODELS`` 'gmodel' (contracts.py, Edge v4).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
 import polars as pl
 
 from backend.data.copy_trade.edge import contracts as C
+from backend.data.copy_trade.edge.skill_bayes import (
+    _CHUNK,
+    _cell_grid_loglik,
+    _delta_grid,
+    _validate_cells,
+)
 
 
 @dataclass(frozen=True)
@@ -27,7 +43,78 @@ class GModelFit:
     wallets: pl.DataFrame  # wallet, n_lots, n_matches, own_edge_mean, own_edge_se, own_edge_shrunk, p_skilled
 
 
-def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THRESHOLD) -> GModelFit:
-    """NPMLE of the wallet-shift prior g on C.SKILL_V3_DELTA_GRID from SKILL_CELLS_SCHEMA cells."""
+def _row_scaled_likelihood(L: np.ndarray) -> np.ndarray:
+    """E[w, k] = exp(L[w, k] - max_k L[w, k]); each row has a 1.0 entry, so the EM needs no logs.
 
-    raise NotImplementedError
+    Entries that underflow to 0 are negligible against the row maximum.  Overwrites nothing; returns a
+    new array (the caller's L is kept for the final pass).
+    """
+
+    m = np.max(L, axis=1, keepdims=True)
+    return np.exp(L - m)
+
+
+def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THRESHOLD) -> GModelFit:
+    """NPMLE of the wallet-shift prior g on C.SKILL_V3_DELTA_GRID from SKILL_CELLS_SCHEMA cells.
+
+    ``threshold`` must be finite and strictly inside the grid.  ``share_above`` is the g mass with
+    ``delta > threshold`` (strict, with a 1e-12 float guard).  Per-wallet ``p_skilled`` and
+    ``own_edge_shrunk`` use the final g.
+    """
+
+    _validate_cells(cells, "fit_gmodel_exact")
+    grid = _delta_grid()
+    thr = float(threshold)
+    if not (math.isfinite(thr) and grid[0] < thr < grid[-1]):
+        raise ValueError(
+            f"fit_gmodel_exact: threshold must be finite and inside ({grid[0]}, {grid[-1]}), got {threshold!r}"
+        )
+    stats, L = _cell_grid_loglik(cells, grid)
+    n_wallets, n_grid = L.shape
+
+    # EM in probability space on the row-scaled likelihood E (see _row_scaled_likelihood):
+    #   posterior P[w, k] = E[w, k] g_k / s_w with s_w = sum_k E[w, k] g_k
+    #   g_new_k = (1 / W) sum_w P[w, k] = g_k / W * sum_w E[w, k] / s_w
+    E = _row_scaled_likelihood(L)
+    g = np.full(n_grid, 1.0 / n_grid)
+    n_iter = 0
+    converged = False
+    for it in range(C.SKILL_GMODEL_MAX_ITER):
+        s = E @ g
+        g_new = g * (E.T @ (1.0 / s)) / n_wallets
+        step = float(np.max(np.abs(g_new - g)))
+        g = g_new
+        n_iter = it + 1
+        if step < C.SKILL_GMODEL_TOL:
+            converged = True
+            break
+
+    above = grid > thr + 1e-12
+    share_above = float(g[above].sum())
+    mean_above = float(g[above] @ grid[above]) / share_above if share_above > 0.0 else None
+
+    p_skilled = np.empty(n_wallets)
+    own_edge_shrunk = np.empty(n_wallets)
+    for s0 in range(0, n_wallets, _CHUNK):
+        Ec = E[s0 : s0 + _CHUNK]
+        post = Ec * g[None, :]
+        post /= post.sum(axis=1, keepdims=True)
+        p_skilled[s0 : s0 + _CHUNK] = post[:, above].sum(axis=1)
+        own_edge_shrunk[s0 : s0 + _CHUNK] = post @ grid
+
+    wallets = stats.with_columns(
+        pl.Series("own_edge_shrunk", own_edge_shrunk, dtype=pl.Float64),
+        pl.Series("p_skilled", np.clip(p_skilled, 0.0, 1.0), dtype=pl.Float64),
+    ).select(
+        "wallet", "n_lots", "n_matches", "own_edge_mean", "own_edge_se", "own_edge_shrunk", "p_skilled"
+    )
+    return GModelFit(
+        grid=grid,
+        g=g,
+        threshold=thr,
+        share_above=share_above,
+        mean_above=mean_above,
+        n_iter=n_iter,
+        converged=converged,
+        wallets=wallets,
+    )

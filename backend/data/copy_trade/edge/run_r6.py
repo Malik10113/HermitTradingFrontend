@@ -69,24 +69,32 @@ AsOf = Callable[[pl.DataFrame], pl.DataFrame]
 class MonthBindings:
     """Per-month book and print lookups (production: from the base layer; tests: injected)."""
 
-    prints: pl.DataFrame      # SPINE print columns for simulate_actions (token_key, ts_s, role, side, price)
+    prints: pl.DataFrame      # SPINE print columns for simulate_actions (token_key, ts_s, role, side, price, shares)
     quotes_fn: AsOf
     fills_fn: AsOf
     prints_fn: AsOf
+    queue_fn: AsOf | None = None   # maker queue lookup (bid_queue_asof); required by maker_mode 'queue'
 
 
 BindingsFn = Callable[[str], MonthBindings]
 CostFn = Callable[[pl.DataFrame], pl.DataFrame]
+# simulate_fn(decisions, month, *, events, prints, fold[, queue_fn]); queue_fn is passed only in queue mode.
 SimulateFn = Callable[..., pl.DataFrame]
 
 
-def production_bindings(base_dir: Path | str) -> BindingsFn:
-    """Bind book and last-print lookups to the base layer at ``base_dir`` (as ``pipeline`` does)."""
+def production_bindings(base_dir: Path | str, *, maker_queue: bool = False) -> BindingsFn:
+    """Bind book and last-print lookups to the base layer at ``base_dir`` (as ``pipeline`` does).
+
+    ``maker_queue`` also binds the displayed-bid queue lookup (``book.bid_queue_asof``) for maker_mode 'queue'.
+    """
 
     base = Path(base_dir)
     manifest = P._read_manifest(base)
     token_map = P._read_table(base / "token_map.parquet", BK.TOKEN_MAP_SCHEMA)
     books_dir = Path(manifest["books_dir"])
+
+    def queue_lookup(q: pl.DataFrame) -> pl.DataFrame:
+        return BK.bid_queue_asof(q, token_map=token_map, books_dir=books_dir, max_age_s=C.BOOK_QUIET_MAX_S)
 
     def bind(month: str) -> MonthBindings:
         prints, cov = P._window(base, manifest, month)
@@ -102,6 +110,7 @@ def production_bindings(base_dir: Path | str) -> BindingsFn:
                 max_age_s=C.BOOK_QUIET_MAX_S,
             ),
             prints_fn=lambda q: P._last_prints(prints, cov, q),
+            queue_fn=queue_lookup if maker_queue else None,
         )
 
     return bind
@@ -269,25 +278,52 @@ def _decision_schema() -> C.Schema:
     }
 
 
+def _queue_for(bindings: MonthBindings | None, maker_mode: str) -> AsOf | None:
+    """The queue lookup for simulate_actions: None in touch mode; the month's queue_fn in queue mode."""
+
+    if maker_mode == "touch":
+        return None
+    if maker_mode != "queue":
+        raise ValueError(f"maker_mode must be one of {C.MAKER_QUEUE_MODES}: {maker_mode!r}")
+    if bindings is None or bindings.queue_fn is None:
+        raise ValueError("maker_mode 'queue' needs a queue_fn on the month bindings (production: maker_queue=True)")
+    return bindings.queue_fn
+
+
 def _simulate_month(
     dec: pl.DataFrame, month: str, pop: pl.DataFrame, *, bindings: MonthBindings | None,
-    simulate_fn: SimulateFn | None,
+    simulate_fn: SimulateFn | None, queue_fn: AsOf | None = None,
 ) -> pl.DataFrame:
     if dec.height == 0:
         return C.empty_frame(C.RESPONSE_SCHEMA)
     events = pop.select("event_id", "y", "entry_price", "month")
     if simulate_fn is not None:
-        return simulate_fn(dec, month, events=events, prints=bindings.prints if bindings else None, fold=month)
+        prints = bindings.prints if bindings else None
+        if queue_fn is None:
+            return simulate_fn(dec, month, events=events, prints=prints, fold=month)
+        return simulate_fn(dec, month, events=events, prints=prints, fold=month, queue_fn=queue_fn)
     assert bindings is not None
     return R.simulate_actions(
-        dec, month, events=events, prints=bindings.prints, quotes_fn=bindings.quotes_fn, fold=month
+        dec, month, events=events, prints=bindings.prints, quotes_fn=bindings.quotes_fn, fold=month,
+        queue_fn=queue_fn,
     )
+
+
+def _resolve_bindings(
+    month: str, *, cost_fn: CostFn | None, simulate_fn: SimulateFn | None, bindings_fn: BindingsFn | None,
+    maker_mode: str,
+) -> MonthBindings | None:
+    """Month bindings for simulation; skipped only when cost and simulate are both injected in touch mode."""
+
+    if simulate_fn is not None and cost_fn is not None and maker_mode == "touch":
+        return None
+    return _need_bindings(bindings_fn)(month)
 
 
 def _walk_forward(
     r5_dir: Path, months: list[str], cache_dir: Path, out_dir: Path, *,
     cost_fn: CostFn | None, simulate_fn: SimulateFn | None, bindings_fn: BindingsFn | None,
-    no_prediction: frozenset[str] = frozenset(),
+    no_prediction: frozenset[str] = frozenset(), maker_mode: str = "touch",
 ) -> dict[str, dict[str, Any]]:
     """Run the walk-forward; returns per-month frames keyed by month.
 
@@ -319,9 +355,11 @@ def _walk_forward(
         if d["pop"].height == 0 or not d["has_prediction"]:
             resp = C.empty_frame(C.RESPONSE_SCHEMA)
         else:
-            bindings = None if simulate_fn is not None and cost_fn is not None else _need_bindings(bindings_fn)(m)
+            bindings = _resolve_bindings(m, cost_fn=cost_fn, simulate_fn=simulate_fn, bindings_fn=bindings_fn,
+                                         maker_mode=maker_mode)
             dec = _decide_split(d["dist"], d["costs"], d["theta"])
-            resp = _simulate_month(dec, m, d["pop"], bindings=bindings, simulate_fn=simulate_fn)
+            resp = _simulate_month(dec, m, d["pop"], bindings=bindings, simulate_fn=simulate_fn,
+                                   queue_fn=_queue_for(bindings, maker_mode))
         d["response"] = resp
         out_dir.joinpath("response").mkdir(parents=True, exist_ok=True)
         resp.write_parquet(out_dir / "response" / f"{m}.parquet")
@@ -428,12 +466,49 @@ def _mean(frame: pl.DataFrame, col: str) -> float | None:
     return None if v.len() == 0 else float(v.mean())
 
 
+_MAKER_EXCLUDED_SOURCES = ("maker_no_book", "maker_marketable")   # excluded from fill and adverse rates
+
+
+def _maker_queue_summary(mk: pl.DataFrame) -> dict[str, Any]:
+    """Maker arm in queue mode.  ``mk``: skilled maker_bid rows with y and y_minus_entry.
+
+    Excluded rows (no_book, marketable) are counted and left out of every rate.  filled = fill_frac > 0.
+    mean_realised_filled is weighted by fill_frac over live rows with a realised edge.
+    """
+
+    counts = {src: mk.filter(pl.col("exec_source") == src).height for src in C.MAKER_EXEC_SOURCES}
+    excluded = mk.filter(pl.col("exec_source").is_in(list(_MAKER_EXCLUDED_SOURCES)))
+    live = mk.filter(~pl.col("exec_source").is_in(list(_MAKER_EXCLUDED_SOURCES)))
+    filled = live.filter(pl.col("fill_frac") > 0)
+    unfilled = live.filter(pl.col("fill_frac") <= 0)
+    weighted = live.filter(pl.col("fill_frac").is_not_null() & pl.col("realised_edge").is_not_null())
+    wsum = float(weighted["fill_frac"].sum()) if weighted.height else 0.0
+    mean_realised = (
+        float((weighted["fill_frac"] * weighted["realised_edge"]).sum()) / wsum if wsum > 0 else None
+    )
+    adverse = (_mean(filled, "y_minus_entry") - _mean(unfilled, "y_minus_entry")) \
+        if filled.height and unfilled.height else None
+    return {
+        "n_rows": mk.height,
+        "n_excluded": excluded.height,
+        "n_by_exec_source": counts,
+        "fill_rate": (filled.height / live.height) if live.height else None,
+        "fill_rate_def": "live rows with fill_frac > 0 / live rows (live = not excluded)",
+        "mean_fill_frac": _mean(live, "fill_frac"),
+        "mean_realised_filled": mean_realised,
+        "mean_realised_filled_def": "sum(fill_frac * realised) / sum(fill_frac) over live rows with realised",
+        "adverse_selection": adverse,
+        "adverse_selection_def": "mean(y - entry | filled) - mean(y - entry | unfilled), live rows",
+    }
+
+
 def _evaluate(
     per: dict[str, dict[str, Any]],
     test_months: list[str],
     reg_hash: str,
     *,
     price_fn: Callable[[pl.DataFrame, str], pl.DataFrame],
+    maker_mode: str = "touch",
 ) -> dict[str, Any]:
     ev_all = pl.concat([per[m]["ev"] for m in test_months], how="vertical_relaxed") if test_months else None
     resp = _concat_nonempty([per[m]["response"] for m in test_months], C.RESPONSE_SCHEMA) if test_months else None
@@ -542,16 +617,19 @@ def _evaluate(
         .join(ev_y.select("event_id", "y", "entry_price", "is_skilled"), on="event_id", how="left", validate="1:1") \
         .filter(pl.col("is_skilled").fill_null(False) & pl.col("y").is_not_null())
     mk = mk.with_columns((pl.col("y") - pl.col("entry_price")).alias("y_minus_entry"))
-    mk_f = mk.filter(pl.col("filled").fill_null(False))
-    mk_u = mk.filter(~pl.col("filled").fill_null(False))
-    adverse = (_mean(mk_f, "y_minus_entry") - _mean(mk_u, "y_minus_entry")) \
-        if mk_f.height and mk_u.height else None
-    arms["maker_bid_skilled"] = {
-        "n_rows": mk.height, "fill_rate": (mk_f.height / mk.height) if mk.height else None,
-        "mean_realised_filled": _mean(mk_f, "realised_edge"),
-        "adverse_selection": adverse,
-        "adverse_selection_def": "mean(y - entry | filled) - mean(y - entry | unfilled)",
-    }
+    if maker_mode == "queue":
+        arms["maker_bid_skilled"] = _maker_queue_summary(mk)
+    else:
+        mk_f = mk.filter(pl.col("filled").fill_null(False))
+        mk_u = mk.filter(~pl.col("filled").fill_null(False))
+        adverse = (_mean(mk_f, "y_minus_entry") - _mean(mk_u, "y_minus_entry")) \
+            if mk_f.height and mk_u.height else None
+        arms["maker_bid_skilled"] = {
+            "n_rows": mk.height, "fill_rate": (mk_f.height / mk.height) if mk.height else None,
+            "mean_realised_filled": _mean(mk_f, "realised_edge"),
+            "adverse_selection": adverse,
+            "adverse_selection_def": "mean(y - entry | filled) - mean(y - entry | unfilled)",
+        }
 
     # Realised vs predicted gap per delay (skilled events; gap_left resolved only).
     gap_rows = []
@@ -581,6 +659,7 @@ def _evaluate(
 def _per_delay(
     per: dict[str, dict[str, Any]], months: list[str], test_months: list[str], *,
     cost_fn: CostFn | None, simulate_fn: SimulateFn | None, bindings_fn: BindingsFn | None,
+    maker_mode: str = "touch",
 ) -> dict[str, Any]:
     """Fixed-delay arms: every event is decided at one response delay x only (sensitivity, not verdict).
 
@@ -597,8 +676,8 @@ def _per_delay(
     def bindings_for(month: str) -> MonthBindings | None:
         # Read once per month, shared by all delay arms (production bindings are not cheap).
         if month not in bind_cache:
-            bind_cache[month] = (None if simulate_fn is not None and cost_fn is not None
-                                 else _need_bindings(bindings_fn)(month))
+            bind_cache[month] = _resolve_bindings(month, cost_fn=cost_fn, simulate_fn=simulate_fn,
+                                                  bindings_fn=bindings_fn, maker_mode=maker_mode)
         return bind_cache[month]
 
     arms: dict[str, Any] = {}
@@ -621,7 +700,9 @@ def _per_delay(
             if d["pop"].height == 0 or not d["has_prediction"]:
                 continue
             dec = _decide_split(d["dist"], costs_x[m], theta)
-            resp_parts.append(_simulate_month(dec, m, d["pop"], bindings=bindings_for(m), simulate_fn=simulate_fn))
+            bindings = bindings_for(m)
+            resp_parts.append(_simulate_month(dec, m, d["pop"], bindings=bindings, simulate_fn=simulate_fn,
+                                              queue_fn=_queue_for(bindings, maker_mode)))
         resp = (pl.concat(resp_parts, how="vertical_relaxed") if resp_parts
                 else C.empty_frame(C.RESPONSE_SCHEMA))
         hold = resp.filter((pl.col("action") == "take_hold") & pl.col("acted").fill_null(False))
@@ -790,6 +871,7 @@ def _note(results: dict[str, Any], manifest: dict[str, Any]) -> str:
         "# R6 response policy: numbers only", "",
         E.DISCLAIMER, "",
         f"Registration {manifest['registration_hash']}; variant {manifest['variant']}; "
+        f"maker mode {manifest['maker_mode']}; "
         f"code {manifest['code']['sha']} (dirty={manifest['code']['dirty']}).", "",
         "## Tests (verdict rows: exec_source in " + ", ".join(PRIMARY_EXEC_SOURCES) + ")", "",
         "| test | verdict | matches | decisions | mean | lo | hi |", "|---|---|---|---|---|---|---|",
@@ -847,20 +929,27 @@ def run_r6(
     simulate_fn: SimulateFn | None = None,
     bindings_fn: BindingsFn | None = None,
     settled_fn: Callable[[], int] | None = None,
+    maker_mode: str = "touch",
 ) -> dict[str, Any]:
     """Run the registered R6 procedure; writes results.json, manifest.json and note.md under out_root.
 
     ``cost_fn(rows)`` and ``simulate_fn(decisions, month, *, events, prints, fold)`` are optional
     injections; when absent, ``bindings_fn`` (or ``production_bindings(base_dir)``) supplies the
-    month's book and print lookups.  Returns the results dict.
+    month's book and print lookups.  ``maker_mode`` 'touch' is the v2 maker rule; 'queue' (v3) passes
+    the month's ``queue_fn`` to ``simulate_actions`` (and to ``simulate_fn`` as ``queue_fn=``).
+    Returns the results dict.
     """
 
+    if maker_mode not in C.MAKER_QUEUE_MODES:
+        raise ValueError(f"maker_mode must be one of {C.MAKER_QUEUE_MODES}: {maker_mode!r}")
+    if maker_mode == "queue" and bindings_fn is None and base_dir is None:
+        raise ValueError("maker_mode 'queue' needs bindings_fn or base_dir (the queue lookup comes from the bindings)")
     r5 = Path(r5_dir)
     out = Path(out_root)
     reg_path = Path(registration_path)
     reg_hash = RS.registration_hash(reg_path)
     if bindings_fn is None and base_dir is not None:
-        bindings_fn = production_bindings(base_dir)
+        bindings_fn = production_bindings(base_dir, maker_queue=maker_mode == "queue")
     months_all = _r5_months(r5)
     skipped: dict[str, str] = {}
     months: list[str] = []
@@ -891,10 +980,11 @@ def run_r6(
     price_fn = _cost_seam(cost_fn, bindings_fn)
     months_no_prediction = [m for m in months if not _has_prediction(r5, m)]
     per = _walk_forward(r5, months, cache_dir, out, cost_fn=cost_fn, simulate_fn=simulate_fn,
-                        bindings_fn=bindings_fn, no_prediction=frozenset(months_no_prediction))
-    ev_out = _evaluate(per, test_months, reg_hash, price_fn=price_fn)
+                        bindings_fn=bindings_fn, no_prediction=frozenset(months_no_prediction),
+                        maker_mode=maker_mode)
+    ev_out = _evaluate(per, test_months, reg_hash, price_fn=price_fn, maker_mode=maker_mode)
     per_delay = _per_delay(per, months, test_months, cost_fn=cost_fn, simulate_fn=simulate_fn,
-                           bindings_fn=bindings_fn)
+                           bindings_fn=bindings_fn, maker_mode=maker_mode)
 
     inputs = ev_out.pop("_ledger_inputs")
     ledger, attribution = _attribution(
@@ -933,6 +1023,7 @@ def run_r6(
     manifest = {
         "driver": DRIVER_VERSION,
         "variant": variant,
+        "maker_mode": maker_mode,
         "registration_hash": reg_hash,
         "registration_path": str(reg_path),
         "code": {"sha": code_sha, "dirty": code_dirty},

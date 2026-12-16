@@ -649,8 +649,41 @@ def _decoded(m: str, res: dict) -> tuple[str, dict]:
     return m, res
 
 
+def lot_cells(lots: pl.DataFrame) -> pl.DataFrame:
+    """Collapse lots (LOTS_SCHEMA + ``fee``) to C.SKILL_CELLS_SCHEMA wallet x match x token cells.
+
+    (v3 skeleton: body lands in F1-E1.)"""
+
+    raise NotImplementedError("lot_cells lands in F1-E1")
+
+
+def floor_wallets(cells: pl.DataFrame, *, min_lots: int, min_matches: int) -> pl.DataFrame:
+    """Wallets meeting the floor: columns wallet, n_lots, n_matches, kept (Boolean).
+
+    (v3 skeleton: body lands in F1-E1.)"""
+
+    raise NotImplementedError("floor_wallets lands in F1-E1")
+
+
+def fit_two_group_exact(
+    cells: pl.DataFrame, *, prior: tuple[float, float] = C.SKILL_V2_PI_PRIOR
+) -> TwoGroupFit:
+    """Two-group mixture with the exact per-cell Bernoulli likelihood (C.SKILL_LIKELIHOODS 'exact').
+
+    Same TwoGroupFit fields as fit_two_group; own_edge_mean/own_edge_se keep v2 definitions.
+    (v3 skeleton: body lands in F1-E1.)"""
+
+    raise NotImplementedError("fit_two_group_exact lands in F1-E1")
+
+
 def build_skill_v2(
-    lots: pl.DataFrame, months: Sequence[str], *, workers: int = 1
+    lots: pl.DataFrame,
+    months: Sequence[str],
+    *,
+    workers: int = 1,
+    likelihood: str = "gaussian",
+    min_lots: int | None = None,
+    min_matches: int | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Return (SKILL_V2_SCHEMA rows, SKILL_PI_SCHEMA rows); month m uses lots with resolved_ts_s < month start.
 
@@ -661,6 +694,8 @@ def build_skill_v2(
     every value of ``workers``: results are reassembled in ``months`` order.
     """
 
+    if likelihood != "gaussian" or min_lots is not None or min_matches is not None:
+        raise NotImplementedError("build_skill_v2: exact likelihood and floor land in F1-E1")
     _check_columns(
         lots,
         ("wallet", "match_key", "price", "usd", "y", "resolved_ts_s", "fee"),

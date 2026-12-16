@@ -392,6 +392,22 @@ def _frame(rows: list[dict[str, Any]], schema: C.Schema) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 
 
+def bid_queue_asof(
+    queries: pl.DataFrame,
+    *,
+    token_map: pl.DataFrame,
+    books_dir: Path | None = None,
+    max_age_s: int = C.BOOK_QUIET_MAX_S,
+) -> pl.DataFrame:
+    """C.MAKER_BOOK_SCHEMA for each query row (qrow, token_key, ts_s, price): displayed bid size at
+    exactly ``price`` in the latest snapshot with ts_ms <= ts_s*1000 and age <= max_age_s.
+
+    No usable snapshot -> book fields and queue_ahead_shares null.  Never reads a snapshot after the
+    query.  (v3 skeleton: body lands in F3-E1.)"""
+
+    raise NotImplementedError("bid_queue_asof lands in F3-E1")
+
+
 def quotes_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, books_dir: Path | None = None, strict: bool = False, max_age_s: int = C.BOOK_STALENESS_S) -> pl.DataFrame:
     """BOOK_QUOTE_SCHEMA for each QUERY row: latest snapshot with ts_ms <= ts_s*1000 (``strict``: <).
 

@@ -60,7 +60,7 @@ SCHEMA_COLUMNS = {
     "RESPONSE_SCHEMA": [
         "event_id", "token_key", "match_key", "fold", "is_placebo", "action", "delay_s", "decision_stat",
         "theta", "acted", "fill_price", "fee", "cost", "exec_source", "fresh", "filled", "exit_price",
-        "realised_edge",
+        "realised_edge", "fill_frac",
     ],
     "ATTRIB_LEDGER_SCHEMA": [
         "event_id", "wallet", "p_skilled", "moment_type", "phase", "delay_s", "price_band", "own_edge",

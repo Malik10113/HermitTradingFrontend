@@ -714,6 +714,7 @@ RESPONSE_SCHEMA: Schema = {
     "filled": pl.Boolean,
     "exit_price": pl.Float64,
     "realised_edge": pl.Float64,
+    "fill_frac": pl.Float64,      # v3: maker_bid share of intended shares filled; null for other actions
 }
 
 # Attribution ledger.  Exact identity (1e-9):
@@ -777,4 +778,59 @@ LATENCY_SCHEMA: Schema = {
     "market_jump_s": pl.Int64,
     "lag_s": pl.Float64,
     "method": pl.Utf8,
+}
+
+# ---------------------------------------------------------------------------
+# Edge v3 (2026-12-16): exact skill likelihood, minimum-lot floor, distortion recalibration,
+# queue-aware maker bid.  Appended; names and values above are unchanged.
+# ---------------------------------------------------------------------------
+
+CONTRACTS_V3_VERSION = "edge.contracts.v3"
+
+SKILL_LIKELIHOODS = ("gaussian", "exact")
+# exact: one Bernoulli per wallet x match x token cell, y ~ Bern(clip(p_eff + delta)), where p_eff is
+# the share-weighted (price + fee) of the cell's lots; delta ~ N(0, tau^2) (null) or N(mu, tau^2)
+# (skilled), integrated on SKILL_V3_DELTA_GRID.  The null keeps v2's definition (mean edge 0 after fee).
+SKILL_V3_DELTA_GRID = (-0.5, 0.5, 201)          # orchestrator default 2026-12-16 (lo, hi, n points)
+SKILL_V3_P_CLIP = 1e-4                          # orchestrator default 2026-12-16
+SKILL_V3_MIN_LOTS = 20                          # owner 2026-12-16 (floor sensitivity variant)
+SKILL_V3_MIN_MATCHES = 3                        # owner 2026-12-16 (floor sensitivity variant)
+
+DISTORTION_KAPPA_MAX_S = 6 * 3600               # orchestrator default 2026-12-16 (v2 grid stopped at 3600 s)
+
+MAKER_QUEUE_MODES = ("touch", "queue")
+# queue: join the back of the displayed bid queue at the entry price in the latest snapshot with
+# ts <= t_s (age <= BOOK_QUIET_MAX_S).  Taker SELL shares at exactly the entry price within
+# (t_s, t_s + MAKER_WAIT_S] first consume queue_ahead_shares, then ours; any taker SELL strictly below
+# the entry price sweeps the level (fill_frac = 1).  Our shares = STAKE_USD / entry_price.
+# No snapshot -> maker_no_book; entry >= best ask in the snapshot -> maker_marketable.  Both are
+# excluded (filled False, fill_frac null, realised null) and counted; there is no fallback to touch.
+MAKER_EXEC_SOURCES = (
+    "maker_queue_full",
+    "maker_queue_partial",
+    "maker_queue_unfilled",
+    "maker_no_book",
+    "maker_marketable",
+)
+
+# One row per query (bid_queue_asof).  queue_ahead_shares = displayed bid size at exactly the query
+# price (0.0 when the level is absent and price < best ask); null when there is no usable snapshot.
+MAKER_BOOK_SCHEMA: Schema = {
+    "qrow": pl.Int64,
+    "book_ts_ms": pl.Int64,
+    "book_age_s": pl.Float64,
+    "best_bid": pl.Float64,
+    "best_ask": pl.Float64,
+    "queue_ahead_shares": pl.Float64,
+}
+
+# wallet x match x token cells for the exact skill likelihood (skill_bayes.lot_cells).
+SKILL_CELLS_SCHEMA: Schema = {
+    "wallet": pl.Utf8,
+    "match_key": pl.Utf8,
+    "token_key": pl.Utf8,
+    "n_lots": pl.Int64,
+    "n_shares": pl.Float64,
+    "p_eff": pl.Float64,          # share-weighted price + fee, in (0, 1)
+    "y": pl.Float64,              # 0/1
 }

@@ -447,6 +447,25 @@ def _r2_comparison(skill: pl.DataFrame, spec: dict[str, Any], months: Sequence[s
     return out
 
 
+def _floor_counts(
+    fit_lots: pl.DataFrame, months: Sequence[str], *, min_lots: int, min_matches: int
+) -> dict[str, dict[str, int]]:
+    """Per skill month: wallets with usable lots, and how many the floor excluded (point-in-time)."""
+
+    out: dict[str, dict[str, int]] = {}
+    for m in months:
+        start = K._month_start_s(m)
+        usable = fit_lots.filter(
+            pl.col("y").is_not_null() & pl.col("resolved_ts_s").is_not_null() & (pl.col("resolved_ts_s") < start)
+        )
+        if usable.height == 0:
+            out[m] = {"n_wallets": 0, "n_excluded": 0}
+            continue
+        fw = SB.floor_wallets(SB.lot_cells(usable), min_lots=min_lots, min_matches=min_matches)
+        out[m] = {"n_wallets": fw.height, "n_excluded": int((~fw["kept"]).sum())}
+    return out
+
+
 def _gate_a(near_zero_flags: Sequence[Any]) -> str:
     """Gate A: tripped iff there is at least one skill month and every one is ``near_zero`` true.
 
@@ -526,6 +545,9 @@ def run_r4(
     max_lots: int | None = None,
     lots: pl.DataFrame | None = None,
     workers: int = 1,
+    likelihood: str = "gaussian",
+    min_lots: int | None = None,
+    min_matches: int | None = None,
 ) -> dict[str, Any]:
     """Run the skill v2 layer over the tape (or an injected lots frame) and write all R4 artifacts.
 
@@ -538,6 +560,10 @@ def run_r4(
     reg = R.registration_hash(reg_path)
     if not isinstance(variant, str) or not variant:
         raise ValueError("variant must be a non-empty string")
+    if likelihood not in C.SKILL_LIKELIHOODS:
+        raise ValueError(f"likelihood must be one of {C.SKILL_LIKELIHOODS}: {likelihood!r}")
+    if (min_lots is None) != (min_matches is None):
+        raise ValueError("min_lots and min_matches must be given together")
     eff_variant = VARIANT_WASH if wash else variant
     now = datetime.now(timezone.utc).isoformat()
     sha, dirty = R._code_state()
@@ -588,7 +614,14 @@ def run_r4(
     first_skill = _shift(selected[0], C.SKILL_BURNIN_MONTHS)
     skill_months = [m for m in selected if m >= first_skill]
     # workers is forwarded only when it is not the default: test stubs that replace build_skill_v2 take two arguments.
-    build_kwargs = {} if workers == 1 else {"workers": workers}
+    build_kwargs: dict[str, Any] = {} if workers == 1 else {"workers": workers}
+    # v3 options are forwarded only when set, so v2 calls (and two-argument test stubs) are unchanged.
+    v3_params: dict[str, Any] = {}
+    if likelihood != "gaussian":
+        v3_params["likelihood"] = likelihood
+    if min_lots is not None:
+        v3_params.update(min_lots=min_lots, min_matches=min_matches)
+    build_kwargs.update(v3_params)
     skill, pi = SB.build_skill_v2(fit_lots, skill_months, **build_kwargs)
     pit = _pit_shares(skill, lots_all, fill_agg)
     skill = (
@@ -600,6 +633,11 @@ def run_r4(
     pi_rows = pi.sort("month").to_dicts()
     gate_a = _gate_a([r["near_zero"] for r in pi_rows])
     calib = _calibration(skill, fit_lots, skill_months)
+    floor_counts = (
+        _floor_counts(fit_lots, skill_months, min_lots=min_lots, min_matches=min_matches)
+        if min_lots is not None
+        else None
+    )
     r2_cmp = _r2_comparison(skill, spec, skill_months)
 
     if kyle:
@@ -620,6 +658,7 @@ def run_r4(
         "max_lots": max_lots,
         "seed": C.SEED,
         "skill_builder": K.BUILDER_VERSION,
+        **v3_params,
     }
     layer_v = C.layer_version(
         "r4",
@@ -654,6 +693,9 @@ def run_r4(
             "r2_skilled_set_comparison": r2_cmp,
             "gate": gate,
             "kyle_status": kyle_status,
+            "likelihood": likelihood,
+            "floor": None if min_lots is None else {"min_lots": min_lots, "min_matches": min_matches},
+            "floor_counts_by_month": floor_counts,
         }
     )
     atomic_write_json_indent(files["diagnostics.json"], diagnostics)

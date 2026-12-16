@@ -329,3 +329,42 @@ def test_cli_help_smoke() -> None:
     assert proc.returncode == 0, proc.stderr
     for flag in ("--registration", "--out", "--ledger", "--variant", "--wash", "--kyle", "--months", "--max-lots"):
         assert flag in proc.stdout
+
+
+def _one_y_per_cell(lots: pl.DataFrame) -> pl.DataFrame:
+    # The exact likelihood needs one outcome per wallet x match x token cell: give every lot its own token.
+    return lots.with_row_index("_i").with_columns(
+        pl.format("{}#{}", pl.col("token_key"), pl.col("_i")).alias("token_key")
+    ).drop("_i")
+
+
+def test_v3_exact_with_floor_records_params_and_floor_counts(tmp_path: Path, lots_planted: pl.DataFrame) -> None:
+    lots = _one_y_per_cell(lots_planted)
+    res = _run(tmp_path, lots, variant="r4_skill_v3_floor", likelihood="exact",
+               min_lots=C.SKILL_V3_MIN_LOTS, min_matches=C.SKILL_V3_MIN_MATCHES)
+    out = _out_dir(res)
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["params"]["likelihood"] == "exact"
+    assert manifest["params"]["min_lots"] == C.SKILL_V3_MIN_LOTS
+    diag = json.loads((out / "diagnostics.json").read_text())
+    assert diag["likelihood"] == "exact"
+    counts = diag["floor_counts_by_month"]
+    assert set(counts) == set(res["skill_months"])
+    pi = pl.read_parquet(out / "pi.parquet")
+    for row in pi.to_dicts():
+        c = counts[row["month"]]
+        assert 0 <= c["n_excluded"] <= c["n_wallets"]
+        assert row["n_wallets"] == c["n_wallets"] - c["n_excluded"]
+
+
+def test_v2_params_unchanged_by_v3_options(tmp_path: Path, lots_planted: pl.DataFrame) -> None:
+    res = _run(tmp_path, lots_planted, max_lots=200)
+    manifest = json.loads((_out_dir(res) / "manifest.json").read_text())
+    assert not {"likelihood", "min_lots", "min_matches"} & set(manifest["params"])
+
+
+def test_v3_floor_needs_both_thresholds(tmp_path: Path, lots_planted: pl.DataFrame) -> None:
+    with pytest.raises(ValueError):
+        _run(tmp_path, lots_planted, min_lots=20)
+    with pytest.raises(ValueError):
+        _run(tmp_path, lots_planted, likelihood="beta")

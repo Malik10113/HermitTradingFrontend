@@ -64,6 +64,7 @@ _EM_TOL = 1e-7
 _CHUNK = 4096                          # wallets per block in the grid posterior (memory bound)
 _PI_BINS = 4096                        # opt-in d-bins (bins=_PI_BINS); off by default: on real 2026 data equal-width bins moved pi by up to 0.010 and flipped near_zero in 5/19 months
 _BIN_CHUNK = 512                       # bins per block in the binned likelihood (memory bound)
+_CELL_BLOCK = 8192                     # cells per block when filling the exact grid log-likelihood (memory bound); orchestrator default 2026-12-16
 _SIDES = ("BUY", "SELL")
 _LOG_2PI = math.log(2.0 * math.pi)
 
@@ -566,11 +567,24 @@ class _MonthJob:
     month: str
     units: pl.DataFrame | None
     shares: pl.DataFrame | None
+    cells: pl.DataFrame | None = None   # set only for the exact likelihood
 
 
-def _month_jobs(lots: pl.DataFrame, months: Sequence[str]) -> Iterator[_MonthJob]:
-    """Yield per-month fit inputs in ``months`` order (point-in-time filter, then units and shares)."""
+def _month_jobs(
+    lots: pl.DataFrame,
+    months: Sequence[str],
+    *,
+    likelihood: str = "gaussian",
+    min_lots: int | None = None,
+    min_matches: int | None = None,
+) -> Iterator[_MonthJob]:
+    """Yield per-month fit inputs in ``months`` order (point-in-time filter, then units and shares).
 
+    With a floor, wallets below it are removed from units, shares and cells before the fit.
+    """
+
+    exact = likelihood == "exact"
+    floor = min_lots is not None
     for m in months:
         start = _month_start_s(m)
         usable = lots.filter(
@@ -581,14 +595,37 @@ def _month_jobs(lots: pl.DataFrame, months: Sequence[str]) -> Iterator[_MonthJob
         units = lot_units(usable)
         if units.height == 0:
             yield _MonthJob(m, None, None)
-        else:
-            yield _MonthJob(m, units, _lot_shares(usable))
+            continue
+        shares = _lot_shares(usable)
+        cells = lot_cells(usable) if (exact or floor) else None
+        if floor:
+            kept = floor_wallets(cells, min_lots=min_lots, min_matches=min_matches)  # type: ignore[arg-type]
+            kept_wallets = kept.filter(pl.col("kept")).select("wallet")
+            units = units.join(kept_wallets, on="wallet", how="semi")
+            shares = shares.join(kept_wallets, on="wallet", how="semi")
+            cells = cells.join(kept_wallets, on="wallet", how="semi")
+            if units.height == 0:
+                yield _MonthJob(m, None, None)
+                continue
+        yield _MonthJob(m, units, shares, cells if exact else None)
 
 
-def _fit_month(m: str, units: pl.DataFrame, shares: pl.DataFrame) -> dict:
-    """Fit one month: per-wallet frame (with month) and the pi summary; keys as in build_skill_v2."""
+def _fit_month(
+    m: str,
+    units: pl.DataFrame,
+    shares: pl.DataFrame,
+    cells: pl.DataFrame | None = None,
+) -> dict:
+    """Fit one month: per-wallet frame (with month) and the pi summary; keys as in build_skill_v2.
 
-    fit = fit_two_group(units, prior=C.SKILL_V2_PI_PRIOR)
+    ``cells`` given: exact likelihood; otherwise the v2 Gaussian fit on ``units``.  ``n_units`` is the
+    number of wallet x match units (same meaning for both likelihoods).
+    """
+
+    if cells is None:
+        fit = fit_two_group(units, prior=C.SKILL_V2_PI_PRIOR)
+    else:
+        fit = fit_two_group_exact(cells, prior=C.SKILL_V2_PI_PRIOR)
     wallets = fit.wallets.join(shares, on="wallet", how="left")
     return {
         "n_wallets": fit.wallets.height,
@@ -607,15 +644,26 @@ def _ipc(frame: pl.DataFrame) -> bytes:
     return buf.getvalue()
 
 
-def _fit_month_worker(m: str, units_ipc: bytes, shares_ipc: bytes) -> dict:
+def _fit_month_worker(
+    m: str, units_ipc: bytes, shares_ipc: bytes, cells_ipc: bytes | None = None
+) -> dict:
     """Process-pool task: decode one month's inputs, fit it, return the skill frame as IPC bytes."""
 
-    res = _fit_month(m, pl.read_ipc(io.BytesIO(units_ipc)), pl.read_ipc(io.BytesIO(shares_ipc)))
+    cells = None if cells_ipc is None else pl.read_ipc(io.BytesIO(cells_ipc))
+    res = _fit_month(m, pl.read_ipc(io.BytesIO(units_ipc)), pl.read_ipc(io.BytesIO(shares_ipc)), cells)
     res["skill"] = _ipc(res["skill"])
     return res
 
 
-def _fit_months_parallel(lots: pl.DataFrame, months: Sequence[str], workers: int) -> list[tuple[str, dict | None]]:
+def _fit_months_parallel(
+    lots: pl.DataFrame,
+    months: Sequence[str],
+    workers: int,
+    *,
+    likelihood: str = "gaussian",
+    min_lots: int | None = None,
+    min_matches: int | None = None,
+) -> list[tuple[str, dict | None]]:
     """Fit months in ``workers`` spawned processes; results come back in ``months`` order.
 
     Only one month's units and shares are sent to a worker, and at most ``2 * workers`` months are in
@@ -626,13 +674,17 @@ def _fit_months_parallel(lots: pl.DataFrame, months: Sequence[str], workers: int
     inflight: deque[tuple[int, Future]] = deque()
     window = 2 * workers
     ctx = multiprocessing.get_context("spawn")
+    jobs = _month_jobs(lots, months, likelihood=likelihood, min_lots=min_lots, min_matches=min_matches)
     with ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
-        for job in _month_jobs(lots, months):
+        for job in jobs:
             if job.units is None or job.shares is None:
                 out.append((job.month, None))
                 continue
             out.append((job.month, None))
-            fut = pool.submit(_fit_month_worker, job.month, _ipc(job.units), _ipc(job.shares))
+            cells_ipc = None if job.cells is None else _ipc(job.cells)
+            fut = pool.submit(
+                _fit_month_worker, job.month, _ipc(job.units), _ipc(job.shares), cells_ipc
+            )
             inflight.append((len(out) - 1, fut))
             while len(inflight) > window:
                 i, done = inflight.popleft()
@@ -652,17 +704,254 @@ def _decoded(m: str, res: dict) -> tuple[str, dict]:
 def lot_cells(lots: pl.DataFrame) -> pl.DataFrame:
     """Collapse lots (LOTS_SCHEMA + ``fee``) to C.SKILL_CELLS_SCHEMA wallet x match x token cells.
 
-    (v3 skeleton: body lands in F1-E1.)"""
+    Per cell: ``n_lots`` = count, ``n_shares`` = sum of usd / price, ``p_eff`` = sum(shares * (price + fee))
+    / sum(shares), ``y`` = the cell's outcome.  Lots of one token share one outcome, so a cell with two
+    distinct ``y`` is a ValueError.  ``p_eff`` outside (0, 1) is a ValueError (not clipped here; the
+    likelihood clips with C.SKILL_V3_P_CLIP).  Same null/price/usd validation as ``lot_units``; ``y`` must
+    be 0 or 1 and ``token_key`` must be present.  Output sorted by wallet, match_key, token_key.
+    """
 
-    raise NotImplementedError("lot_cells lands in F1-E1")
+    _check_columns(lots, ("wallet", "match_key", "token_key", "price", "usd", "y", "fee"), "lot_cells")
+    if lots.height == 0:
+        return pl.DataFrame(schema=C.SKILL_CELLS_SCHEMA)
+    for c in ("wallet", "match_key", "token_key", "price", "usd", "y", "fee"):
+        nulls = lots[c].null_count()
+        if nulls:
+            raise ValueError(f"lot_cells: {nulls} null {c} values")
+    if lots.select(((pl.col("price") <= 0) | (pl.col("price") >= 1)).any()).item():
+        raise ValueError("lot_cells: price must lie strictly in (0, 1)")
+    if lots.select((pl.col("usd") <= 0).any()).item():
+        raise ValueError("lot_cells: usd must be positive")
+    if lots.select(((pl.col("y") != 0.0) & (pl.col("y") != 1.0)).any()).item():
+        raise ValueError("lot_cells: y must be 0 or 1")
+    lot = lots.select(
+        "wallet",
+        "match_key",
+        "token_key",
+        (pl.col("usd") / pl.col("price")).alias("_shares"),
+        ((pl.col("usd") / pl.col("price")) * (pl.col("price") + pl.col("fee"))).alias("_spe"),
+        pl.col("y").alias("_y"),
+    )
+    cells = lot.group_by(["wallet", "match_key", "token_key"]).agg(
+        pl.len().cast(pl.Int64).alias("n_lots"),
+        pl.col("_shares").sum().alias("n_shares"),
+        pl.col("_spe").sum().alias("_spe_sum"),
+        pl.col("_y").min().alias("_ymin"),
+        pl.col("_y").max().alias("_ymax"),
+    )
+    if cells.select((pl.col("_ymin") != pl.col("_ymax")).any()).item():
+        raise ValueError("lot_cells: a cell has more than one distinct y")
+    cells = cells.with_columns(
+        (pl.col("_spe_sum") / pl.col("n_shares")).alias("p_eff"),
+        pl.col("_ymin").alias("y"),
+    )
+    if cells.select(((pl.col("p_eff") <= 0) | (pl.col("p_eff") >= 1)).any()).item():
+        raise ValueError("lot_cells: p_eff (share-weighted price + fee) must lie strictly in (0, 1)")
+    return cells.sort(["wallet", "match_key", "token_key"]).select(list(C.SKILL_CELLS_SCHEMA))
+
+
+def _check_thresholds(min_lots: int, min_matches: int, what: str) -> None:
+    for name, v in (("min_lots", min_lots), ("min_matches", min_matches)):
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ValueError(f"{what}: {name} must be a non-negative int: {v!r}")
 
 
 def floor_wallets(cells: pl.DataFrame, *, min_lots: int, min_matches: int) -> pl.DataFrame:
     """Wallets meeting the floor: columns wallet, n_lots, n_matches, kept (Boolean).
 
-    (v3 skeleton: body lands in F1-E1.)"""
+    ``n_lots`` = sum of cell n_lots; ``n_matches`` = distinct match_key per wallet; ``kept`` =
+    ``n_lots >= min_lots and n_matches >= min_matches`` (both bounds inclusive).  Sorted by wallet.
+    """
 
-    raise NotImplementedError("floor_wallets lands in F1-E1")
+    _check_columns(cells, ("wallet", "match_key", "n_lots"), "floor_wallets")
+    _check_thresholds(min_lots, min_matches, "floor_wallets")
+    out_schema = {"wallet": pl.Utf8, "n_lots": pl.Int64, "n_matches": pl.Int64, "kept": pl.Boolean}
+    if cells.height == 0:
+        return pl.DataFrame(schema=out_schema)
+    for c in ("wallet", "match_key", "n_lots"):
+        if cells[c].null_count():
+            raise ValueError(f"floor_wallets: null {c} values")
+    return (
+        cells.group_by("wallet")
+        .agg(
+            pl.col("n_lots").sum().cast(pl.Int64).alias("n_lots"),
+            pl.col("match_key").n_unique().cast(pl.Int64).alias("n_matches"),
+        )
+        .with_columns(
+            ((pl.col("n_lots") >= min_lots) & (pl.col("n_matches") >= min_matches)).alias("kept")
+        )
+        .sort("wallet")
+        .select(list(out_schema))
+    )
+
+
+def _validate_cells(cells: pl.DataFrame, what: str) -> None:
+    _check_columns(cells, tuple(C.SKILL_CELLS_SCHEMA), what)
+    if cells.height == 0:
+        raise ValueError(f"{what}: no cells")
+    if sum(cells.null_count().row(0)):
+        raise ValueError(f"{what}: null values in cells")
+    if cells.select(((pl.col("n_shares") <= 0) | (pl.col("n_lots") <= 0)).any()).item():
+        raise ValueError(f"{what}: cells need n_lots > 0 and n_shares > 0")
+    if cells.select(((pl.col("p_eff") <= 0) | (pl.col("p_eff") >= 1)).any()).item():
+        raise ValueError(f"{what}: p_eff must lie strictly in (0, 1)")
+    if cells.select(((pl.col("y") != 0.0) & (pl.col("y") != 1.0)).any()).item():
+        raise ValueError(f"{what}: y must be 0 or 1")
+
+
+def _delta_grid() -> np.ndarray:
+    lo, hi, n = C.SKILL_V3_DELTA_GRID
+    return np.linspace(lo, hi, int(n))
+
+
+def _lse(a: np.ndarray, axis: int) -> np.ndarray:
+    """Numerically stable log-sum-exp along ``axis`` (``-inf`` entries contribute zero)."""
+
+    m = np.max(a, axis=axis, keepdims=True)
+    m = np.where(np.isfinite(m), m, 0.0)
+    with np.errstate(divide="ignore"):
+        s = np.log(np.sum(np.exp(a - m), axis=axis, keepdims=True))
+    return np.squeeze(m + s, axis=axis)
+
+
+def _log_grid_weights(mean: float, tau: float, grid: np.ndarray) -> np.ndarray:
+    """log of normalised N(mean, tau^2) weights on ``grid``.
+
+    tau == 0 gives a point mass at the grid node nearest to ``mean`` (documented discretisation).
+    The weights are normalised over the grid, so mass beyond the grid edges is redistributed.
+    """
+
+    if tau <= 0.0:
+        w = np.zeros(grid.size)
+        w[int(np.argmin(np.abs(grid - mean)))] = 1.0
+    else:
+        z2 = ((grid - mean) / tau) ** 2
+        w = np.exp(-0.5 * (z2 - z2.min()))
+        w = w / w.sum()
+    with np.errstate(divide="ignore"):
+        return np.log(w)
+
+
+def _cell_wallet_stats(cells: pl.DataFrame) -> pl.DataFrame:
+    """Per-wallet frame sorted by wallet: n_lots, n_matches, own_edge_mean, own_edge_se, _wi (row index).
+
+    own_edge_mean = sum(n_shares * (y - p_eff)) / sum(n_shares): the raw per-share mean of y - price - fee
+    over all of the wallet's lots (identical to v2, since n_shares * (y - p_eff) summed over a cell's
+    lots equals the lots' sum of shares * (y - price - fee)).
+    own_edge_se = sqrt(sum(n_shares^2 * p_eff * (1 - p_eff))) / sum(n_shares), with p = p_eff for the
+    whole cell.  v2 uses each lot's own price; the cell schema does not carry it, so this differs from
+    v2 by the within-cell price spread.  Only the variance term uses p_eff; the mean is exact.
+    """
+
+    stats = (
+        cells.group_by("wallet")
+        .agg(
+            pl.col("n_lots").sum().cast(pl.Int64).alias("n_lots"),
+            pl.col("match_key").n_unique().cast(pl.Int64).alias("n_matches"),
+            pl.col("n_shares").sum().alias("_sn"),
+            (pl.col("n_shares") * (pl.col("y") - pl.col("p_eff"))).sum().alias("_edge_sum"),
+            (pl.col("n_shares") ** 2 * pl.col("p_eff") * (1.0 - pl.col("p_eff"))).sum().alias("_var_sum"),
+        )
+        .sort("wallet")
+        .with_columns(
+            (pl.col("_edge_sum") / pl.col("_sn")).alias("own_edge_mean"),
+            (pl.col("_var_sum").sqrt() / pl.col("_sn")).alias("own_edge_se"),
+        )
+        .with_row_index("_wi")
+    )
+    return stats.select("wallet", "n_lots", "n_matches", "own_edge_mean", "own_edge_se", "_wi")
+
+
+def _cell_grid_loglik(cells: pl.DataFrame, grid: np.ndarray) -> tuple[pl.DataFrame, np.ndarray]:
+    """Wallet stats and L[w, k] = sum over the wallet's cells of y*log q + (1-y)*log(1-q), q = clip(p_eff + delta_k).
+
+    Rows of L follow the wallet order of the returned stats frame.  Filled in cell blocks of
+    ``_CELL_BLOCK`` (cells sorted by wallet index; per-block sums by ``reduceat``), so memory is bounded
+    by the block, not by the number of cells.
+    """
+
+    stats = _cell_wallet_stats(cells)
+    idx = (
+        cells.select("wallet", "p_eff", "y")
+        .join(stats.select("wallet", "_wi"), on="wallet", how="left")
+        .sort("_wi", maintain_order=True)
+    )
+    p = idx["p_eff"].to_numpy().astype(float)
+    y = idx["y"].to_numpy().astype(float)
+    widx = idx["_wi"].to_numpy().astype(np.int64)
+    clip = C.SKILL_V3_P_CLIP
+    L = np.zeros((stats.height, grid.size))
+    for s in range(0, p.size, _CELL_BLOCK):
+        e = min(s + _CELL_BLOCK, p.size)
+        q = np.clip(p[s:e, None] + grid[None, :], clip, 1.0 - clip)
+        yy = y[s:e, None]
+        m = yy * np.log(q) + (1.0 - yy) * np.log1p(-q)
+        wi = widx[s:e]
+        starts = np.flatnonzero(np.concatenate(([True], wi[1:] != wi[:-1])))
+        L[wi[starts]] += np.add.reduceat(m, starts, axis=0)
+    return stats.drop("_wi"), L
+
+
+def _grid_marginals(L: np.ndarray, logw: np.ndarray) -> np.ndarray:
+    """Per-wallet log marginal under a group: log sum_k exp(L[w, k]) * w_k, chunked over wallets."""
+
+    out = np.empty(L.shape[0])
+    for s in range(0, L.shape[0], _CHUNK):
+        out[s : s + _CHUNK] = _lse(L[s : s + _CHUNK] + logw[None, :], axis=1)
+    return out
+
+
+def _posterior_delta_mean(L: np.ndarray, logw1: np.ndarray, grid: np.ndarray) -> np.ndarray:
+    """E[delta | skilled, cells] per wallet under the skilled-group weights, chunked over wallets."""
+
+    out = np.empty(L.shape[0])
+    for s in range(0, L.shape[0], _CHUNK):
+        a = L[s : s + _CHUNK] + logw1[None, :]
+        post = np.exp(a - _lse(a, axis=1)[:, None])
+        out[s : s + _CHUNK] = post @ grid
+    return out
+
+
+def _em_pi_exact(f0: np.ndarray, f1: np.ndarray, a: float, b: float) -> tuple[float, float]:
+    """(pi, marginal log-lik) at the best of ``_EM_INITS`` for fixed group log-marginals f0, f1."""
+
+    n = f0.size
+    best: tuple[float, float] | None = None
+    for pi0 in _EM_INITS:
+        pi = pi0
+        for _ in range(_EM_MAX_ITER):
+            t0 = math.log1p(-pi) + f0
+            t1 = math.log(pi) + f1
+            r = np.exp(t1 - np.logaddexp(t0, t1))
+            pi_new = min(max((float(r.sum()) + a - 1.0) / (n + a + b - 2.0), 1e-9), 1.0 - 1e-9)
+            done = abs(pi_new - pi) < _EM_TOL
+            pi = pi_new
+            if done:
+                break
+        ll = float(np.sum(np.logaddexp(math.log1p(-pi) + f0, math.log(pi) + f1)))
+        if best is None or ll > best[1]:
+            best = (pi, ll)
+    assert best is not None
+    return best
+
+
+def _pi_posterior_from(per_comb: np.ndarray, a: float, b: float) -> tuple[float, float, float]:
+    """Posterior (mean, lo, hi) of pi on ``_PI_GRID`` from per-(mu, tau) log-likelihoods (equal weights)."""
+
+    g = _PI_GRID
+    gc = np.clip(g, 1e-9, 1.0 - 1e-9)
+    lpi = np.log(gc)
+    l1m = np.log1p(-gc)
+    log_prior = (a - 1.0) * lpi + (b - 1.0) * l1m
+    n_comb = per_comb.shape[0]
+    top = per_comb.max(axis=0)
+    ll_pi = top + np.log(np.exp(per_comb - top).sum(axis=0)) - math.log(n_comb)
+    post = log_prior + ll_pi
+    post -= post.max()
+    p = np.exp(post)
+    p /= p.sum()
+    lo, hi = _hpd90(p, g)
+    return float(np.sum(p * g)), lo, hi
 
 
 def fit_two_group_exact(
@@ -670,10 +959,64 @@ def fit_two_group_exact(
 ) -> TwoGroupFit:
     """Two-group mixture with the exact per-cell Bernoulli likelihood (C.SKILL_LIKELIHOODS 'exact').
 
-    Same TwoGroupFit fields as fit_two_group; own_edge_mean/own_edge_se keep v2 definitions.
-    (v3 skeleton: body lands in F1-E1.)"""
+    Model: each cell is one Bernoulli, ``y ~ Bern(clip(p_eff + delta, P_CLIP, 1 - P_CLIP))``.  A wallet's
+    shift ``delta`` is on ``np.linspace(*C.SKILL_V3_DELTA_GRID)``; null wallets have ``delta ~ N(0, tau^2)``,
+    skilled ones ``delta ~ N(mu, tau^2)`` with ``mu`` on ``_MU_GRID`` and ``tau`` on ``_TAU_POST_GRID``.
+    Per (mu, tau) the group log-marginals are exact sums over the grid; ``pi`` is fitted by EM (fixed
+    mu, tau) and the (mu, tau) with the best marginal log-likelihood is reported as ``mu``.  The ``pi``
+    posterior integrates the (mu, tau) grid with equal weights, as in v2.  ``p_skilled`` is the posterior
+    at the ``pi`` mean; ``own_edge_shrunk = p_skilled * E[delta | skilled, data]``.
 
-    raise NotImplementedError("fit_two_group_exact lands in F1-E1")
+    Same TwoGroupFit fields as fit_two_group; own_edge_mean/own_edge_se follow v2 (see _cell_wallet_stats).
+    ``cells`` must be unique per (wallet, match_key, token_key), as produced by ``lot_cells``.
+    """
+
+    _validate_cells(cells, "fit_two_group_exact")
+    a, b = float(prior[0]), float(prior[1])
+    if a <= 0 or b <= 0:
+        raise ValueError(f"fit_two_group_exact: Beta prior parameters must be positive: {prior!r}")
+    grid = _delta_grid()
+    stats, L = _cell_grid_loglik(cells, grid)
+
+    per_comb = np.empty((len(_TAU_POST_GRID) * len(_MU_GRID), _PI_GRID.size))
+    best: tuple[float, float, float] | None = None   # (marginal ll, mu, tau)
+    k = 0
+    lpi = np.log(np.clip(_PI_GRID, 1e-9, 1.0 - 1e-9))
+    l1m = np.log1p(-np.clip(_PI_GRID, 1e-9, 1.0 - 1e-9))
+    for tau in _TAU_POST_GRID:
+        f0 = _grid_marginals(L, _log_grid_weights(0.0, float(tau), grid))
+        for mu in _MU_GRID:
+            f1 = _grid_marginals(L, _log_grid_weights(float(mu), float(tau), grid))
+            _, ll_ml = _em_pi_exact(f0, f1, a, b)
+            if best is None or ll_ml > best[0]:
+                best = (ll_ml, float(mu), float(tau))
+            per_comb[k] = _pi_ll_exact(f0, f1, lpi, l1m)
+            k += 1
+    assert best is not None
+    _, mu, tau = best
+    pi_mean, pi_lo, pi_hi = _pi_posterior_from(per_comb, a, b)
+
+    logw0 = _log_grid_weights(0.0, tau, grid)
+    logw1 = _log_grid_weights(mu, tau, grid)
+    f0 = _grid_marginals(L, logw0)
+    f1 = _grid_marginals(L, logw1)
+    pm = min(max(pi_mean, 1e-9), 1.0 - 1e-9)
+    p_sk = _sigmoid(math.log(pm) + f1 - math.log1p(-pm) - f0)
+    shrunk = p_sk * _posterior_delta_mean(L, logw1, grid)
+
+    out = stats.with_columns(
+        pl.Series("own_edge_shrunk", shrunk, dtype=pl.Float64),
+        pl.Series("p_skilled", p_sk, dtype=pl.Float64),
+    ).select(
+        "wallet", "n_lots", "n_matches", "own_edge_mean", "own_edge_se", "own_edge_shrunk", "p_skilled"
+    )
+    return TwoGroupFit(
+        pi_mean=float(pi_mean),
+        pi_lo90=float(pi_lo),
+        pi_hi90=float(pi_hi),
+        mu=float(mu),
+        wallets=out,
+    )
 
 
 def build_skill_v2(
@@ -694,8 +1037,12 @@ def build_skill_v2(
     every value of ``workers``: results are reassembled in ``months`` order.
     """
 
-    if likelihood != "gaussian" or min_lots is not None or min_matches is not None:
-        raise NotImplementedError("build_skill_v2: exact likelihood and floor land in F1-E1")
+    if likelihood not in C.SKILL_LIKELIHOODS:
+        raise ValueError(f"build_skill_v2: likelihood must be one of {C.SKILL_LIKELIHOODS}: {likelihood!r}")
+    if (min_lots is None) != (min_matches is None):
+        raise ValueError("build_skill_v2: min_lots and min_matches must be both None or both set")
+    if min_lots is not None:
+        _check_thresholds(min_lots, min_matches, "build_skill_v2")  # type: ignore[arg-type]
     _check_columns(
         lots,
         ("wallet", "match_key", "price", "usd", "y", "resolved_ts_s", "fee"),
@@ -705,11 +1052,17 @@ def build_skill_v2(
         raise ValueError(f"build_skill_v2: workers must be a positive int: {workers!r}")
     if workers == 1:
         fits: list[tuple[str, dict | None]] = []
-        for job in _month_jobs(lots, months):
-            res = None if job.units is None or job.shares is None else _fit_month(job.month, job.units, job.shares)
+        for job in _month_jobs(lots, months, likelihood=likelihood, min_lots=min_lots, min_matches=min_matches):
+            res = (
+                None
+                if job.units is None or job.shares is None
+                else _fit_month(job.month, job.units, job.shares, job.cells)
+            )
             fits.append((job.month, res))
     else:
-        fits = _fit_months_parallel(lots, months, workers)
+        fits = _fit_months_parallel(
+            lots, months, workers, likelihood=likelihood, min_lots=min_lots, min_matches=min_matches
+        )
 
     skill_parts: list[pl.DataFrame] = []
     pi_rows: list[dict] = []

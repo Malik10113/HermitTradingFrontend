@@ -853,6 +853,10 @@ SKILL_MODELS = ("two_group", "gmodel")
 SKILL_EDGE_THRESHOLD = 0.01                     # owner 2026-12-16: one tick per share, net of fee
 SKILL_GMODEL_MAX_ITER = 5000                    # orchestrator default 2026-12-16
 SKILL_GMODEL_TOL = 1e-8                         # orchestrator default 2026-12-16 (max abs change in g)
+# Converged when max |delta g| < SKILL_GMODEL_TOL OR the mean per-wallet marginal log-likelihood gain of one SQUAREM cycle
+# is < SKILL_GMODEL_LL_TOL.  Orchestrator amendment 2026-12-16: the g step alone plateaus near 3e-6 on a 1000 x 200 fixture
+# (mass drifting between neighbouring grid points) while share_above is stable to < 0.01 against 200k plain-EM steps.
+SKILL_GMODEL_LL_TOL = 1e-11                     # orchestrator default 2026-12-16 (per-wallet log-lik gain per cycle)
 
 SKILL_SELECTIONS = ("floor", "bfdr")
 # floor: is_skilled = p_skilled >= P_SKILLED_FLOOR (v2/v3).  bfdr: per month, sort wallets by p_skilled

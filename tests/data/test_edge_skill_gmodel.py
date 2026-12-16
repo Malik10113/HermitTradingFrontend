@@ -194,14 +194,6 @@ def test_known_answer_planted_shift_powered(powered_setup, powered_fit):
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "SQUAREM with the frozen C.SKILL_GMODEL_TOL=1e-8 / C.SKILL_GMODEL_MAX_ITER=5000 does not converge on "
-        "this 1000x200 fixture: step stalls near 3e-6 at cycle 5000 (literal fallback: 5.5e-7); plain EM "
-        "reaches 6.8e-8 only after 100k iterations. Owner decision needed on the cap/tolerance."
-    ),
-)
 def test_powered_fit_converges_within_frozen_cap(powered_fit):
     assert powered_fit.converged is True
 

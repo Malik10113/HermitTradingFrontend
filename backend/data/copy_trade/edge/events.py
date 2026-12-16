@@ -30,6 +30,7 @@ import polars as pl
 from backend.data.copy_trade.edge import baselines as B
 from backend.data.copy_trade.edge import contracts as C
 from backend.data.copy_trade.edge import match_events as ME
+from backend.data.copy_trade.edge import skill_select as SS
 from backend.data.copy_trade.edge import spine as S
 
 _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -84,6 +85,8 @@ def build_events_month(
     skill_v2: pl.DataFrame,
     *,
     floor: float = C.P_SKILLED_FLOOR,
+    selection: str = "floor",
+    q: float = C.SKILL_BFDR_Q,
     spine: pl.DataFrame | None = None,
     tokens: pl.DataFrame | None = None,
     matches: pl.DataFrame | None = None,
@@ -91,7 +94,8 @@ def build_events_month(
     covered: pl.DataFrame | None = None,
     events_state: Callable[..., pl.DataFrame] | None = None,
 ) -> pl.DataFrame:
-    """All taker BUYs of ``month`` as SKILL_EVENT_SCHEMA; is_skilled = p_skilled >= floor.
+    """All taker BUYs of ``month`` as SKILL_EVENT_SCHEMA; is_skilled per wallet from ``selection``
+    (``floor``: p_skilled >= floor, the default; ``bfdr``: Bayesian-FDR set at ``q``, see skill_select).
 
     Keyword-only inputs default to the production loaders (``spine.load_spine`` for the month,
     ``spine.build_tokens``, ``spine.build_matches`` with the lifecycle, ``match_events``
@@ -107,6 +111,9 @@ def build_events_month(
     if skill["wallet"].is_duplicated().any():
         raise ValueError(f"skill_v2 has duplicate wallets for month {month}")
     skill = skill.select("wallet", "p_skilled", "own_edge_shrunk")
+    skill = skill.with_columns(
+        SS.select_skilled(skill, selection=selection, floor=floor, q=q).alias("is_skilled")
+    )
 
     all_rows = C.conform(spine if spine is not None else S.load_spine(months=[month]), C.SPINE_SCHEMA)
     all_rows = all_rows.filter(pl.col("month") == month)
@@ -136,7 +143,7 @@ def build_events_month(
         .join(skill, on="wallet", how="left")
         .join(mat, on="match_key", how="left")
         .with_columns(
-            (pl.col("p_skilled") >= floor).fill_null(False).alias("is_skilled"),
+            pl.col("is_skilled").fill_null(False).alias("is_skilled"),
             (pl.col("kickoff_s") - pl.col("ts_s")).alias("secs_to_kickoff"),
             _phase_expr().alias("phase"),
             _price_band_label(pl.col("price")).alias("price_band"),

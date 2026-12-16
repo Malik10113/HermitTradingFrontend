@@ -392,6 +392,22 @@ def _frame(rows: list[dict[str, Any]], schema: C.Schema) -> pl.DataFrame:
 # ---------------------------------------------------------------------------
 
 
+_QUEUE_PRICE_TOL = 1e-9
+_QUEUE_QUERY_COLUMNS = ("qrow", "token_key", "ts_s", "price")
+
+
+def _queue_ahead(bids: list[tuple[float, float]], asks: list[tuple[float, float]], price: float) -> float | None:
+    """Displayed bid size at ``price``; None when ``price`` is marketable (>= best ask).
+
+    ``bids``/``asks`` are all valid levels, best first.  Levels whose price equals ``price`` within
+    ``_QUEUE_PRICE_TOL`` are summed (a duplicated price level is one displayed level in total).
+    """
+
+    if asks and price >= asks[0][0] - _QUEUE_PRICE_TOL:
+        return None
+    return float(sum(s for p, s in bids if abs(p - price) <= _QUEUE_PRICE_TOL))
+
+
 def bid_queue_asof(
     queries: pl.DataFrame,
     *,
@@ -402,10 +418,57 @@ def bid_queue_asof(
     """C.MAKER_BOOK_SCHEMA for each query row (qrow, token_key, ts_s, price): displayed bid size at
     exactly ``price`` in the latest snapshot with ts_ms <= ts_s*1000 and age <= max_age_s.
 
-    No usable snapshot -> book fields and queue_ahead_shares null.  Never reads a snapshot after the
-    query.  (v3 skeleton: body lands in F3-E1.)"""
+    * Snapshot selection is ``_resolve`` (non-strict, same store, coverage and winner rules as
+      ``quotes_asof``); a snapshot after the query is never read.
+    * All valid bid levels are considered, not only the first ``BOOK_MAX_LEVELS``.
+    * ``queue_ahead_shares``: 0.0 when no bid level sits at ``price`` and ``price`` < best ask (or
+      there are no asks); the displayed size otherwise.  Null when ``price`` >= best ask
+      (marketable; the caller classifies it).
+    * ``book_ts_ms`` / ``book_age_s`` are kept for a stale snapshot (diagnostic, as in
+      ``quotes_asof``); ``best_bid``, ``best_ask`` and ``queue_ahead_shares`` are null for it.
+    * No snapshot, outside coverage, unmapped token -> every book field and the queue are null.
+    * Output rows follow the query's qrow order (queries are not re-sorted).
+    """
 
-    raise NotImplementedError("bid_queue_asof lands in F3-E1")
+    missing = [c for c in _QUEUE_QUERY_COLUMNS if c not in queries.columns]
+    if missing:
+        raise ValueError(f"bid_queue_asof queries missing columns: {missing}")
+    if queries.height == 0:
+        return _frame([], C.MAKER_BOOK_SCHEMA)
+    qrows = queries.get_column("qrow").to_list()
+    if any(q is None for q in qrows) or len(set(qrows)) != len(qrows):
+        raise ValueError("bid_queue_asof queries: qrow must be non-null and unique")
+    prices: list[float] = []
+    for row, raw in enumerate(queries.get_column("price").to_list()):
+        if raw is None or not math.isfinite(float(raw)):
+            raise ValueError(f"bid_queue_asof query row {row} has null or non-finite price")
+        prices.append(float(raw))
+    max_age = float(max_age_s)
+
+    recs = _resolve(
+        queries.select(["token_key", "ts_s"]), token_map=token_map, books_dir=books_dir, strict=False
+    )
+    out: list[dict[str, Any]] = []
+    for rec, qrow, price in zip(recs, qrows, prices):
+        row: dict[str, Any] = {
+            "qrow": int(qrow),
+            "book_ts_ms": None,
+            "book_age_s": None,
+            "best_bid": None,
+            "best_ask": None,
+            "queue_ahead_shares": None,
+        }
+        if rec["reason"] is None:
+            row["book_ts_ms"] = rec["book_ts_ms"]
+            row["book_age_s"] = _age_s(rec)
+            if row["book_age_s"] <= max_age:
+                bids = _bids_best_first(rec["bids"])
+                asks = _asks_best_first(rec["asks"])
+                row["best_bid"] = bids[0][0] if bids else None
+                row["best_ask"] = asks[0][0] if asks else None
+                row["queue_ahead_shares"] = _queue_ahead(bids, asks, price)
+        out.append(row)
+    return _frame(out, C.MAKER_BOOK_SCHEMA)
 
 
 def quotes_asof(queries: pl.DataFrame, *, token_map: pl.DataFrame, books_dir: Path | None = None, strict: bool = False, max_age_s: int = C.BOOK_STALENESS_S) -> pl.DataFrame:

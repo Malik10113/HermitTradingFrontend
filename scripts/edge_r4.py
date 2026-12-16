@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from backend.data.copy_trade.edge import contracts as C  # noqa: E402
 from backend.data.copy_trade.edge import run_r4 as R4  # noqa: E402
 
 
@@ -47,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
         help="parallel processes for the per-month skill fits (default 1; output is identical for any value; "
         "4 fits in 11 GB)",
     )
+    parser.add_argument("--likelihood", choices=list(C.SKILL_LIKELIHOODS), default="gaussian",
+                        help="skill likelihood (v3: exact per-cell Bernoulli; default gaussian = v2)")
+    parser.add_argument("--floor", action="store_true",
+                        help=f"v3 floor: fit only wallets with >= {C.SKILL_V3_MIN_LOTS} lots and >= {C.SKILL_V3_MIN_MATCHES} matches")
     args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error("--workers must be >= 1")
@@ -61,6 +66,9 @@ def main(argv: list[str] | None = None) -> int:
             months=args.months,
             max_lots=args.max_lots,
             workers=args.workers,
+            likelihood=args.likelihood,
+            min_lots=C.SKILL_V3_MIN_LOTS if args.floor else None,
+            min_matches=C.SKILL_V3_MIN_MATCHES if args.floor else None,
         )
     except (FileNotFoundError, PermissionError, ValueError, RuntimeError, KeyError) as exc:
         print(f"edge_r4: {exc}", file=sys.stderr)

@@ -52,6 +52,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="skill likelihood (v3: exact per-cell Bernoulli; default gaussian = v2)")
     parser.add_argument("--floor", action="store_true",
                         help=f"v3 floor: fit only wallets with >= {C.SKILL_V3_MIN_LOTS} lots and >= {C.SKILL_V3_MIN_MATCHES} matches")
+    parser.add_argument("--model", choices=list(C.SKILL_MODELS), default="two_group",
+                        help="skill model: two_group (default) or gmodel (v4; needs --likelihood exact, no --floor)")
     args = parser.parse_args(argv)
     if args.workers < 1:
         parser.error("--workers must be >= 1")
@@ -69,6 +71,7 @@ def main(argv: list[str] | None = None) -> int:
             likelihood=args.likelihood,
             min_lots=C.SKILL_V3_MIN_LOTS if args.floor else None,
             min_matches=C.SKILL_V3_MIN_MATCHES if args.floor else None,
+            model=args.model,
         )
     except (FileNotFoundError, PermissionError, ValueError, RuntimeError, KeyError) as exc:
         print(f"edge_r4: {exc}", file=sys.stderr)

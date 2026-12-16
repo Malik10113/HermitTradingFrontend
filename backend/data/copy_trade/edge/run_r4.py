@@ -49,6 +49,7 @@ from backend.data.copy_trade.edge import pipeline as P
 from backend.data.copy_trade.edge import run_skill as R
 from backend.data.copy_trade.edge import skill as K
 from backend.data.copy_trade.edge import skill_bayes as SB
+from backend.data.copy_trade.edge import skill_select as SSEL
 from backend.data.copy_trade.edge import spine as S
 from backend.data.copy_trade.edge import target as T
 from backend.data.copy_trade.research.io import atomic_write_json_indent, sha256_file
@@ -61,8 +62,11 @@ VARIANT_DEFAULT = "r4_skill_v2"
 VARIANT_WASH = "r4_wash"
 VARIANT_V3_EXACT = "r4_skill_v3_exact"   # registered 2026-12-16
 VARIANT_V3_FLOOR = "r4_skill_v3_floor"   # registered 2026-12-16
+VARIANT_V4_GMODEL = "r4_skill_v4_gmodel"  # registered 2026-12-16 (F4-DOC)
 GATE_A_TRIPPED = "no_skilled_population_tripped"
 GATE_A_CLEAR = "clear"
+GATE_A_NOT_AVAILABLE = "not_available"
+GATE_A_NOT_AVAILABLE_REASON = "g-model has no pi interval"
 
 _MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 _LOT_KEYS = ["wallet", "token_key", "ts_s", "price", "usd"]
@@ -485,7 +489,40 @@ def _fmt(x: Any) -> str:
     return "not available" if x is None else f"{float(x):.4f}"
 
 
-def _render_note(manifest: dict[str, Any], pi_rows: list[dict[str, Any]], calib: list[dict[str, Any]]) -> str:
+def _fit_summary_by_month(
+    skill: pl.DataFrame, pi_rows: list[dict[str, Any]], *, q: float = C.SKILL_BFDR_Q
+) -> dict[str, dict[str, Any]]:
+    """Per skill month with rows: tau (pi row, null for the g-model), the expected skilled count, the
+    number of wallets with p_skilled >= 0.5, and the Bayes-FDR selected count at ``q``.
+
+    Null p_skilled is never counted and never summed; a month whose p_skilled are all null gets a null
+    expected count (no 0 for missing).
+    """
+
+    tau_by_month = {r["month"]: r.get("tau") for r in pi_rows}
+    out: dict[str, dict[str, Any]] = {}
+    for m in sorted(skill["month"].unique().to_list()):
+        rows = skill.filter(pl.col("month") == m).select("wallet", "p_skilled")
+        if rows.height == 0:
+            continue
+        p = rows["p_skilled"]
+        selected = SSEL.bayes_fdr_select(rows, q=q)
+        out[m] = {
+            "tau": tau_by_month.get(m),
+            "expected_skilled": float(p.sum()) if p.drop_nulls().len() else None,
+            "n_p_skilled_ge_0_5": int((p >= 0.5).sum()),
+            "n_bfdr_q0_2": int(selected.sum()),
+            "bfdr_q": q,
+        }
+    return out
+
+
+def _render_note(
+    manifest: dict[str, Any],
+    pi_rows: list[dict[str, Any]],
+    calib: list[dict[str, Any]],
+    fit_summary: dict[str, dict[str, Any]] | None = None,
+) -> str:
     lines = [
         f"# R4 skill v2 run ({manifest['variant']})",
         "",
@@ -496,7 +533,8 @@ def _render_note(manifest: dict[str, Any], pi_rows: list[dict[str, Any]], calib:
         f"Test months revealed in this run: {', '.join(manifest['test_months']) or 'none'}.",
         f"Gate A: {manifest['gate']['gate_a']} (continue-through; recorded, not a stop).",
         "",
-        "## Skilled share by month (two-group fit)",
+        "## Skilled share by month (two-group fit)" if manifest.get("model", "two_group") == "two_group"
+        else "## Skilled share by month (g-model: no pi interval, no near-zero flag)",
         "",
         "| month | wallets | units | pi mean | pi 90% HPD lo | pi 90% HPD hi | mu | near zero |",
         "|---|---|---|---|---|---|---|---|",
@@ -518,10 +556,29 @@ def _render_note(manifest: dict[str, Any], pi_rows: list[dict[str, Any]], calib:
                 f"| {r['month']} | {r['p_skilled_decile']} | {r['n_lots']} | {r['n_clusters']} | "
                 f"{_fmt(r['own_edge_mean'])} | {ci} |"
             )
+    if fit_summary is not None:
+        lines += [
+            "",
+            "## Selection diagnostics by month (fit summary)",
+            "",
+            "| month | tau | expected skilled | n p_skilled >= 0.5 | n Bayes-FDR (q) | q |",
+            "|---|---|---|---|---|---|",
+        ]
+        for m, s in fit_summary.items():
+            lines.append(
+                f"| {m} | {_fmt(s['tau'])} | {_fmt(s['expected_skilled'])} | "
+                f"{'not available' if s['n_p_skilled_ge_0_5'] is None else s['n_p_skilled_ge_0_5']} | "
+                f"{'not available' if s['n_bfdr_q0_2'] is None else s['n_bfdr_q0_2']} | {_fmt(s['bfdr_q'])} |"
+            )
+    lines += ["", "## Notes", ""]
+    if manifest.get("model", "two_group") == "gmodel":
+        lines.append(
+            f"Skill model: gmodel (NPMLE prior on the wallet shift). Edge threshold: {_fmt(manifest['edge_threshold'])}. "
+            f"Selection diagnostics use Bayes-FDR at q = {_fmt(C.SKILL_BFDR_Q)}."
+        )
+    else:
+        lines.append("Skill model: two_group (mixture fit).")
     lines += [
-        "",
-        "## Notes",
-        "",
         f"Variant: {manifest['variant']}. Wash-flagged lots dropped before the fit: {manifest['wash']}. "
         f"Kyle output: {manifest['kyle_status']}.",
         "This is a historical simulation diagnostic. It does not show that any wallet or strategy will be profitable.",
@@ -550,6 +607,7 @@ def run_r4(
     likelihood: str = "gaussian",
     min_lots: int | None = None,
     min_matches: int | None = None,
+    model: str = "two_group",
 ) -> dict[str, Any]:
     """Run the skill v2 layer over the tape (or an injected lots frame) and write all R4 artifacts.
 
@@ -566,8 +624,17 @@ def run_r4(
         raise ValueError(f"likelihood must be one of {C.SKILL_LIKELIHOODS}: {likelihood!r}")
     if (min_lots is None) != (min_matches is None):
         raise ValueError("min_lots and min_matches must be given together")
+    if model not in C.SKILL_MODELS:
+        raise ValueError(f"model must be one of {C.SKILL_MODELS}: {model!r}")
+    # Checked before any reveal is recorded: no silent switch of likelihood or variant.
+    if model == "gmodel" and likelihood != "exact":
+        raise ValueError(f"run_r4: model='gmodel' requires likelihood='exact': {likelihood!r}")
+    if model == "gmodel" and min_lots is not None:
+        raise ValueError("run_r4: model='gmodel' with the v3 floor has no registered variant")
     # A v3 run under the default label is relabelled to its registered variant (as --wash is).
-    if variant == VARIANT_DEFAULT and likelihood == "exact":
+    if variant == VARIANT_DEFAULT and model == "gmodel":
+        variant = VARIANT_V4_GMODEL
+    elif variant == VARIANT_DEFAULT and likelihood == "exact":
         variant = VARIANT_V3_FLOOR if min_lots is not None else VARIANT_V3_EXACT
     eff_variant = VARIANT_WASH if wash else variant
     now = datetime.now(timezone.utc).isoformat()
@@ -627,6 +694,9 @@ def run_r4(
     if min_lots is not None:
         v3_params.update(min_lots=min_lots, min_matches=min_matches)
     build_kwargs.update(v3_params)
+    # model is forwarded only for the g-model, so two_group calls (and their params) are unchanged.
+    if model != "two_group":
+        build_kwargs["model"] = model
     skill, pi = SB.build_skill_v2(fit_lots, skill_months, **build_kwargs)
     pit = _pit_shares(skill, lots_all, fill_agg)
     skill = (
@@ -637,6 +707,11 @@ def run_r4(
 
     pi_rows = pi.sort("month").to_dicts()
     gate_a = _gate_a([r["near_zero"] for r in pi_rows])
+    gate_a_reason: str | None = None
+    if model == "gmodel" and pi_rows and all(r["near_zero"] is None for r in pi_rows):
+        gate_a = GATE_A_NOT_AVAILABLE
+        gate_a_reason = GATE_A_NOT_AVAILABLE_REASON
+    fit_summary = _fit_summary_by_month(skill, pi_rows)
     calib = _calibration(skill, fit_lots, skill_months)
     floor_counts = (
         _floor_counts(fit_lots, skill_months, min_lots=min_lots, min_matches=min_matches)
@@ -665,6 +740,8 @@ def run_r4(
         "skill_builder": K.BUILDER_VERSION,
         **v3_params,
     }
+    if model == "gmodel":
+        params.update(model="gmodel", edge_threshold=C.SKILL_EDGE_THRESHOLD)
     layer_v = C.layer_version(
         "r4",
         builder_version=BUILDER_VERSION,
@@ -691,9 +768,13 @@ def run_r4(
         "gate_a_rule": "tripped iff every skill month has near_zero true (pi 90% HPD upper < PI_NEAR_ZERO_UPPER)",
         "near_zero_by_month": {r["month"]: r["near_zero"] for r in pi_rows},
     }
+    if gate_a_reason is not None:
+        gate["gate_a_reason"] = gate_a_reason
     diagnostics = _jsonable(
         {
+            "model": model,
             "pi_by_month": pi_rows,
+            "fit_summary_by_month": fit_summary,
             "calibration_p_skilled": calib,
             "r2_skilled_set_comparison": r2_cmp,
             "gate": gate,
@@ -705,12 +786,18 @@ def run_r4(
     )
     atomic_write_json_indent(files["diagnostics.json"], diagnostics)
 
+    # v4 is recorded only by the g-model run: default manifests keep the v1-v3 dict (test-pinned).
+    contracts_versions = {"v1": C.CONTRACTS_VERSION, "v2": C.CONTRACTS_V2_VERSION, "v3": C.CONTRACTS_V3_VERSION}
+    if model == "gmodel":
+        contracts_versions["v4"] = C.CONTRACTS_V4_VERSION
     manifest_base = {
         "layer": "r4",
         "version": layer_v,
         "builder_version": BUILDER_VERSION,
-        "contracts_versions": {"v1": C.CONTRACTS_VERSION, "v2": C.CONTRACTS_V2_VERSION, "v3": C.CONTRACTS_V3_VERSION},
+        "contracts_versions": contracts_versions,
         "universe": UNIVERSE,
+        "model": model,
+        "edge_threshold": C.SKILL_EDGE_THRESHOLD if model == "gmodel" else None,
         "registration_hash": reg,
         "registration_path": str(reg_path),
         "requested_variant": variant,
@@ -738,7 +825,9 @@ def run_r4(
         "generated_utc": now,
     }
     # The note is written before the manifest so the manifest can hash every artifact it describes.
-    (out_dir / "note.md").write_text(_render_note(manifest_base, pi_rows, calib), encoding="utf-8")
+    (out_dir / "note.md").write_text(
+        _render_note(manifest_base, pi_rows, calib, fit_summary), encoding="utf-8"
+    )
     manifest = {**manifest_base, "outputs": {name: sha256_file(path) for name, path in files.items()}}
     atomic_write_json_indent(out_dir / "manifest.json", _jsonable(manifest))
 
@@ -748,6 +837,7 @@ def run_r4(
             "out_dir": str(out_dir),
             "variant": eff_variant,
             "gate_a": gate_a,
+            "model": model,
             "months_processed": selected,
             "skill_months": skill_months,
             "test_months": test_months,

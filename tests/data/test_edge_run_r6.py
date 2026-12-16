@@ -457,6 +457,7 @@ def test_queue_mode_manifest_exec_source_counts_and_weighted_mean(tmp_path: Path
     out = tmp_path / "out"
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["maker_mode"] == "queue"
+    assert manifest["variant"] == R6.VARIANT_MAKER_QUEUE, "queue run with the default label is relabelled"
     assert "maker mode queue" in (out / "note.md").read_text(encoding="utf-8")
 
     mk = _maker_rows(out)

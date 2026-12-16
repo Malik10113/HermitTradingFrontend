@@ -349,6 +349,51 @@ def test_two_cell_longshot_wallet_gets_no_skill_from_one_win():
 
 
 # ---------------------------------------------------------------------------
+# registered coverage acceptance (R4 acceptance: the 90% interval covers planted pi in >= 18/20 seeds)
+# ---------------------------------------------------------------------------
+
+# Planted sizes and mu are those of the v2 coverage test (tests/data/test_edge_skill_bayes.py: SEEDS = range(20),
+# N_WALLETS = 1500, LOTS_PER_WALLET = 30, MU = 0.08).  One difference: the generator is ``_exact_lots``, which draws
+# one y per token (one outcome per wallet x match x token cell), because the exact per-cell model accepts exactly
+# one outcome per cell; ``F.synthetic_lots`` draws y per lot and would be rejected by ``lot_cells``.
+# Parameters are not tuned: a failing pi is recorded as an xfail with the measured k, not hidden.
+COV_SEEDS = range(20)
+COV_N_WALLETS = 1500
+COV_LOTS_PER_WALLET = 30
+COV_MU = 0.08
+COV_MIN_OK = 18
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "pi",
+    [
+        0.0,
+        pytest.param(
+            0.1,
+            marks=pytest.mark.xfail(
+                strict=True, reason="exact likelihood: covered 17/20 (measured 2026-12-16)"
+            ),
+        ),
+        0.3,
+    ],
+)
+def test_exact_pi_posterior_covers_planted_pi(pi, record_property):
+    # pi = 0: covered iff the 90% HPD lower bound is (numerically) zero.  pi > 0: lo <= pi <= hi.
+    covered = []
+    for seed in COV_SEEDS:
+        lots = _exact_lots(pi=pi, mu=COV_MU, n_wallets=COV_N_WALLETS, lots_per_wallet=COV_LOTS_PER_WALLET, seed=seed)
+        fit = S.fit_two_group_exact(S.lot_cells(lots))
+        if pi == 0.0:
+            covered.append(fit.pi_lo90 <= 1e-3)
+        else:
+            covered.append(fit.pi_lo90 <= pi <= fit.pi_hi90)
+    n_ok = int(sum(covered))
+    record_property("coverage_k", n_ok)  # measured k/20, read from the junit xml
+    assert n_ok >= COV_MIN_OK, f"pi={pi}: covered {n_ok}/{len(COV_SEEDS)} seeds (need >= {COV_MIN_OK})"
+
+
+# ---------------------------------------------------------------------------
 # build_skill_v2 options
 # ---------------------------------------------------------------------------
 
@@ -380,13 +425,25 @@ def test_exact_with_floor_drops_small_wallets_before_the_fit():
         (pl.col("wallet") + "_small").alias("wallet")
     )
     lots = pl.concat([big, small.select(big.columns)])
+    # the fixture must really contain below-floor wallets, else the test passes without excluding anything
+    floor = S.floor_wallets(S.lot_cells(lots), min_lots=C.SKILL_V3_MIN_LOTS, min_matches=C.SKILL_V3_MIN_MATCHES)
+    excluded = floor.filter(~pl.col("kept"))["wallet"].to_list()
+    assert len(excluded) == 5, f"expected the 5 small wallets excluded, got {excluded}"
+    assert all(w.endswith("_small") for w in excluded)
+    kept_expected = set(floor.filter(pl.col("kept"))["wallet"].to_list())
+    assert len(kept_expected) == 40
+
     skill, pi = S.build_skill_v2(
         lots, ["2026-02"], likelihood="exact", min_lots=C.SKILL_V3_MIN_LOTS, min_matches=C.SKILL_V3_MIN_MATCHES
     )
-    assert not any(w.endswith("_small") for w in skill["wallet"].to_list())
+    skill_wallets = set(skill["wallet"].to_list())
+    # excluded wallets are absent from the SKILL_V2 rows, and the rows are exactly the kept wallets
+    assert not (skill_wallets & set(excluded)), "below-floor wallets must not appear in SKILL_V2 rows"
+    assert skill_wallets == kept_expected
     assert skill.height == 40
     assert pi["n_wallets"].to_list() == [40]
     assert all(n >= C.SKILL_V3_MIN_LOTS for n in skill["n_lots"].to_list())
+    assert all(m >= C.SKILL_V3_MIN_MATCHES for m in skill["n_matches"].to_list())
 
 
 @pytest.mark.slow

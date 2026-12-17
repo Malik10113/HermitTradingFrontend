@@ -628,7 +628,9 @@ def _fit_month(
 
     ``model="gmodel"`` (requires ``cells``): the g-model of skill_gmodel.  Month summary: ``pi_mean`` is the
     g mass above the edge threshold, ``mu`` its conditional mean; ``pi_lo90``, ``pi_hi90`` and ``tau`` are
-    None (not available under the g-model).
+    None (not available under the g-model).  An unconverged g-model fit (``fit_converged`` False) is not an
+    estimate: ``pi_mean``, ``mu`` and the wallets' ``p_skilled`` and ``own_edge_shrunk`` are published as None
+    (S5-002); the other wallet columns and ``fit_converged`` / ``fit_iter`` are unchanged.
     """
 
     if model not in C.SKILL_MODELS:
@@ -642,13 +644,23 @@ def _fit_month(
 
         gfit = skill_gmodel.fit_gmodel_exact(cells)
         wallets = gfit.wallets.join(shares, on="wallet", how="left")
+        pi_mean: float | None = gfit.share_above
+        mu: float | None = gfit.mean_above
+        if not gfit.converged:
+            # S5-002: values from a fit that stopped at the cap or unconverged are "not available".
+            pi_mean = None
+            mu = None
+            wallets = wallets.with_columns(
+                pl.lit(None, dtype=pl.Float64).alias("p_skilled"),
+                pl.lit(None, dtype=pl.Float64).alias("own_edge_shrunk"),
+            )
         return {
             "n_wallets": gfit.wallets.height,
             "n_units": units.height,
-            "pi_mean": gfit.share_above,
+            "pi_mean": pi_mean,
             "pi_lo90": None,
             "pi_hi90": None,
-            "mu": gfit.mean_above,
+            "mu": mu,
             "tau": None,
             "fit_converged": gfit.converged,
             "fit_iter": gfit.n_iter,

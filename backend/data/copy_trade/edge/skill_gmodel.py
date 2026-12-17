@@ -35,8 +35,12 @@ from backend.data.copy_trade.edge.skill_bayes import (
 class GModelFit:
     """g-model fit: ``g`` = prior mass on ``grid``; ``share_above`` = g mass with delta > threshold.
 
-    ``n_iter`` counts BFGS iterations; ``converged`` is True when the gradient or the relative change of the
-    penalised log-likelihood met its tolerance within ``C.SKILL_GMODEL_MAX_ITER`` iterations.
+    ``n_iter`` counts BFGS iterations.  ``converged`` is True ONLY when ``max |dm/dalpha| < C.SKILL_GMODEL_GRAD_TOL
+    * N`` holds at the returned ``g`` (a stationary point).  A stop on the relative change of the penalised
+    log-likelihood, a line-search failure or the iteration cap gives ``converged = False`` (S4-002).
+
+    ``mean_above`` is None when ``share_above < C.SKILL_GMODEL_MIN_SHARE``: below that g mass the conditional mean
+    is not available (S4-006).
     """
 
     grid: np.ndarray
@@ -138,8 +142,9 @@ def _fit_prior(E: np.ndarray, Q: np.ndarray) -> tuple[np.ndarray, int, bool]:
     f, gf = -m, -gm
     H = np.eye(p)
     n_iter = 0
-    converged = _grad_ok(gm, n_w)
-    while not converged and n_iter < C.SKILL_GMODEL_MAX_ITER:
+    # the loop stops on a stationary point, on a relative-change stall, on a failed line search or on the cap;
+    # only the first of these is convergence (checked again on the returned point below)
+    while not _grad_ok(gm, n_w) and n_iter < C.SKILL_GMODEL_MAX_ITER:
         d = -H @ gf
         slope = float(gf @ d)
         if not slope < 0.0:
@@ -170,8 +175,10 @@ def _fit_prior(E: np.ndarray, Q: np.ndarray) -> tuple[np.ndarray, int, bool]:
             V = np.eye(p) - rho * np.outer(s_vec, y_vec)
             H = V @ H @ V.T + rho * np.outer(s_vec, s_vec)
         rel_change = abs(m_new - m) <= C.SKILL_GMODEL_TOL * max(abs(m_new), 1.0)
-        converged = _grad_ok(gm_new, n_w) or rel_change
         alpha, m, gm, g, f, gf = a_new, m_new, gm_new, g_new, f_new, -gm_new
+        if rel_change:
+            break   # a stall is not stationarity: the flag stays False (S4-002)
+    converged = _grad_ok(gm, n_w)
     return g, n_iter, converged
 
 
@@ -202,7 +209,10 @@ def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THR
 
     above = grid > thr + 1e-12
     share_above = float(g[above].sum())
-    mean_above = float(g[above] @ grid[above]) / share_above if share_above > 0.0 else None
+    # mean_above is not available when the g mass above the threshold is negligible (S4-006)
+    mean_above = (
+        float(g[above] @ grid[above]) / share_above if share_above >= C.SKILL_GMODEL_MIN_SHARE else None
+    )
 
     p_skilled = np.empty(n_wallets)
     own_edge_shrunk = np.empty(n_wallets)

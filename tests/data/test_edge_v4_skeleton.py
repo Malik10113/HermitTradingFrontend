@@ -20,6 +20,7 @@ def test_v4_gmodel_smooth_constants():
     assert C.SKILL_GMODEL_MAX_ITER == 500
     assert C.SKILL_GMODEL_TOL == 1e-12
     assert C.SKILL_GMODEL_GRAD_TOL == 1e-7
+    assert C.SKILL_GMODEL_MIN_SHARE == 1e-6
     assert not hasattr(C, "SKILL_GMODEL_LL_TOL")
 
 

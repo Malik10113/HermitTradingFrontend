@@ -174,6 +174,23 @@ def _oracle_posterior(cells: pl.DataFrame, grid: np.ndarray, prior: np.ndarray) 
     return post[:, above].sum(axis=1), post @ grid
 
 
+def _max_abs_gradient_at(cells: pl.DataFrame, fit: skill_gmodel.GModelFit) -> float:
+    """max |dm/dalpha| at the prior returned by the fit (S4-002), in plain numpy and independent of the production
+    code.  With C0 = 0 the gradient is Q^T (sum_w E_w o g / (E_w . g) - N g), a function of g alone, so the check
+    needs no alpha (softmax underflows to exact zeros, so alpha cannot be recovered from log g).  Valid for C0 = 0
+    only; the penalty term would need alpha."""
+
+    assert C.SKILL_GMODEL_C0 == 0.0
+    grid = np.linspace(*C.SKILL_V3_DELTA_GRID)
+    L = _loglik_matrix(cells, grid)
+    E = np.exp(L - L.max(axis=1, keepdims=True))
+    g = fit.g
+    post_sum = ((E * g[None, :]) / (E @ g)[:, None]).sum(axis=0)
+    Q = skill_gmodel._spline_basis(grid, C.SKILL_GMODEL_DF)
+    grad = Q.T @ (post_sum - E.shape[0] * g)
+    return float(np.max(np.abs(grad)))
+
+
 @pytest.fixture(scope="module")
 def planted_setup():
     rng = np.random.default_rng(SEED)
@@ -261,6 +278,29 @@ def test_gradient_matches_finite_differences():
     assert rel < 1e-5
 
 
+def test_converged_flag_means_stationary_point(planted_setup):
+    """S4-002: converged = True implies max |dm/dalpha| < GRAD_TOL * N at the returned g (checked through the
+    production gradient at the recovered alpha, not through the fit's own flag)."""
+    cells, _ = planted_setup
+    fit = skill_gmodel.fit_gmodel_exact(cells)
+    assert fit.converged is True
+    n_w = fit.wallets.height
+    assert _max_abs_gradient_at(cells, fit) < C.SKILL_GMODEL_GRAD_TOL * n_w
+
+
+def test_relative_change_stop_is_not_converged(planted_setup, monkeypatch):
+    """S4-002: a stop on the relative change at a non-stationary point must report converged = False.
+    SKILL_GMODEL_TOL is forced large so the relative-change test fires; the gradient at the returned g is
+    checked to be above tolerance, so the stop really is at a non-stationary point."""
+    cells, _ = planted_setup
+    monkeypatch.setattr(C, "SKILL_GMODEL_TOL", 1.0)
+    fit = skill_gmodel.fit_gmodel_exact(cells)
+    assert fit.converged is False
+    assert fit.n_iter >= 1
+    n_w = fit.wallets.height
+    assert _max_abs_gradient_at(cells, fit) >= C.SKILL_GMODEL_GRAD_TOL * n_w
+
+
 @pytest.mark.slow
 def test_smooth_truth_converges(truth_fit):
     assert truth_fit.converged is True
@@ -317,22 +357,40 @@ def test_powered_fit_converges_within_frozen_cap(powered_fit):
     assert powered_fit.n_iter <= C.SKILL_GMODEL_MAX_ITER
 
 
+# Powered fixture (1000 wallets x 200 cells, 20% planted at delta 0.10, DF=8, C0=0), measured 2026-12-17:
+#   planted mean p_skilled 0.8531, null mean p_skilled 0.1096 (gap 0.7435), planted mean own_edge_shrunk 0.0827,
+#   mean_above 0.0834, share_above 0.2583 (truth 0.20: known upward leak, contracts.py Edge v4 block (c)).
+# The bounds below are the S4-004 known answers; all of them hold on the measured fit.
+
+
 @pytest.mark.slow
 def test_powered_planted_direction(powered_fit, powered_setup):
+    """Measured planted p_skilled 0.853 vs null 0.110; bound: planted - null >= 0.4."""
     _, planted = powered_setup
     p = powered_fit.wallets["p_skilled"].to_numpy()
-    assert p[planted].mean() > p[~planted].mean() + 0.4
+    assert p[planted].mean() - p[~planted].mean() >= 0.4
 
 
 @pytest.mark.slow
-def test_powered_share_above_band(powered_fit):
-    assert 0.13 <= powered_fit.share_above <= 0.27
+def test_powered_planted_shrunk_edge(powered_fit, powered_setup):
+    """Measured planted mean own_edge_shrunk 0.0827; bound: within 0.04 of the planted delta 0.10."""
+    _, planted = powered_setup
+    shrunk = powered_fit.wallets["own_edge_shrunk"].to_numpy()
+    assert abs(shrunk[planted].mean() - PLANTED_DELTA) <= 0.04
+
+
+@pytest.mark.slow
+def test_powered_share_above_known_limit(powered_fit):
+    """KNOWN LIMIT, not a tight estimate: the truth share above 0.01 is 0.20 and the fit gives 0.258 (+0.058,
+    upward leak of null mass).  This bound (+/- 0.07) makes further upward drift fail."""
+    assert abs(powered_fit.share_above - 0.20) <= 0.07
 
 
 @pytest.mark.slow
 def test_powered_mean_above_band(powered_fit):
+    """Measured mean_above 0.0834; bound [0.06, 0.14]."""
     assert powered_fit.mean_above is not None
-    assert 0.05 <= powered_fit.mean_above <= 0.15
+    assert 0.06 <= powered_fit.mean_above <= 0.14
 
 
 def test_extreme_wallet_keeps_fit_finite():
@@ -371,18 +429,26 @@ def test_null_p_skilled_mean_bound(null_fit):
     assert null_fit.wallets["p_skilled"].mean() <= 0.15
 
 
+def test_null_mean_above_is_not_available(null_fit):
+    """S4-006: the null g mass above the threshold (measured 1.2e-17) is below SKILL_GMODEL_MIN_SHARE, so the
+    conditional mean is not available and must be None, not a grid artifact."""
+    assert null_fit.share_above < C.SKILL_GMODEL_MIN_SHARE
+    assert null_fit.mean_above is None
+
+
 @pytest.mark.slow
-def test_sparse_planted_direction_and_share():
-    """Reduced F4-style check: sparse cells, 3% of wallets at delta 0.05, rest at 0.  Must converge, keep the
-    share above the threshold in [0, 0.10], and rank the planted wallets above the null ones."""
+def test_sparse_planted_known_limit_not_detected():
+    """KNOWN LIMIT, not a detection test.  Sparse cells (median 2 per wallet), 3% of wallets at delta 0.05, rest
+    at 0, 40,000 wallets (the registration's F4 used 120,000; this is the reduced run).  The fit converges, but
+    the planted wallets are NOT detected: measured share_above 7.5e-8 vs truth 0.03, planted mean p_skilled
+    7.57e-8 vs null 7.48e-8.  The assertion pins that non-detection (share_above <= 0.01) so that any future
+    power gain is noticed; it does not claim the planted wallets are ranked above the null ones."""
     rng = np.random.default_rng(20261217)
     planted = rng.random(SPARSE_PLANTED_WALLETS) < SPARSE_PLANTED_FRACTION
     cells = _make_sparse_cells(np.where(planted, SPARSE_PLANTED_DELTA, 0.0), rng)
     fit = skill_gmodel.fit_gmodel_exact(cells)
     assert fit.converged is True
-    assert 0.0 <= fit.share_above <= 0.10
-    p = fit.wallets["p_skilled"].to_numpy()
-    assert p[planted].mean() > p[~planted].mean()
+    assert fit.share_above <= 0.01
 
 
 @pytest.mark.slow

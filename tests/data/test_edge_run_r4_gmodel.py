@@ -272,6 +272,59 @@ def test_registration_v4_amendments_state_the_current_estimator() -> None:
     assert "NPMLE" not in variant_text and "Efron" in variant_text
 
 
+def test_registration_2026_12_17_attributes_choices_and_lists_known_limits() -> None:
+    # S5-004 / S4-001 / S4-003: DF and C0 and the F1 amendment are the orchestrator's; the owner chose smooth g.
+    spec = json.loads((REPO / "docs" / "edge" / "R4_registration.json").read_text(encoding="utf-8"))
+    (entry,) = [a for a in spec["amendments"] if a["date"] == "2026-12-17"]
+    assert entry["by"] == "orchestrator"
+    assert "smooth g" in entry["owner_decision"] and "did not choose DF" in entry["owner_decision"]
+    text = entry["change"]
+    assert "chosen by the orchestrator" in text
+    assert "no candidate passed" in text and "0.187" in text and "0.411" in text
+    assert "amended F1" in text and "0.003^2" in text
+    limits = " ".join(entry["known_limits"])
+    for phrase in ("0.258", "0.20", "not detected", "(not available)", "[1e-4, 1 - 1e-4]"):
+        assert phrase in limits, phrase
+
+
+def test_two_group_with_v4_label_is_rejected_before_reveal(tmp_path: Path, lots_exact: pl.DataFrame) -> None:
+    # S5-001: the g-model label must not carry a two-group fit; rejected before any reveal is recorded.
+    for likelihood in ("gaussian", "exact"):
+        with pytest.raises(ValueError, match="requires model gmodel"):
+            _run(tmp_path / likelihood, lots_exact, likelihood=likelihood, variant=R4.VARIANT_V4_GMODEL)
+        assert not (tmp_path / likelihood / "ledger.jsonl").exists(), "rejected before any reveal is recorded"
+
+
+def test_gmodel_note_describes_smooth_prior_not_npmle(gmodel_result: dict) -> None:
+    # S5-005 / S4-009: the rendered note names the estimator in force, not the superseded NPMLE EM.
+    note = (_out_dir(gmodel_result) / "note.md").read_text(encoding="utf-8")
+    assert "NPMLE" not in note
+    assert "smooth log-spline prior" in note and "Efron" in note
+
+
+def test_gmodel_unconverged_run_nulls_all_fit_derived_counts(tmp_path: Path, lots_exact: pl.DataFrame, monkeypatch) -> None:
+    # S5-002: a capped fit publishes no pi_mean, mu, p_skilled-derived counts or expected count.
+    monkeypatch.setattr(C, "SKILL_GMODEL_MAX_ITER", 1)
+    res = _run(tmp_path, lots_exact, likelihood="exact", model="gmodel")
+    out = _out_dir(res)
+    pi = pl.read_parquet(out / "pi.parquet")
+    assert pi["pi_mean"].null_count() == pi.height and pi["mu"].null_count() == pi.height
+    assert pi["fit_converged"].to_list() == [False] * pi.height
+    skill = pl.read_parquet(out / "skill_v2.parquet")
+    assert skill["p_skilled"].null_count() == skill.height
+    assert skill["own_edge_shrunk"].null_count() == skill.height
+    assert skill["own_edge_mean"].null_count() < skill.height, "non-fit wallet columns stay populated"
+    diag = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))
+    for m, s in diag["fit_summary_by_month"].items():
+        assert s["fit_converged"] is False
+        assert s["expected_skilled"] is None
+        assert s["n_p_skilled_ge_0_5"] is None
+        assert s["n_bfdr_q0_2"] is None
+    note = (out / "note.md").read_text(encoding="utf-8")
+    for m in res["skill_months"]:
+        assert f"| {m} | not available | false | 1 | not available | not available | not available |" in note
+
+
 def _load_cli():
     spec = importlib.util.spec_from_file_location(
         "edge_r4_cli_flags", Path(__file__).resolve().parents[2] / "scripts" / "edge_r4.py"

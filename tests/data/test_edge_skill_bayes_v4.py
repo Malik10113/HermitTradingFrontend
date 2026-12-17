@@ -147,6 +147,31 @@ def test_gmodel_convergence_flag_and_iterations_reach_pi_rows(monkeypatch):
     assert row["fit_iter"] == 1
 
 
+def test_gmodel_unconverged_month_publishes_nulls_for_fit_values(monkeypatch):
+    """S5-002: an unconverged (capped) g-model month reports not-available fit values; the converged path does not."""
+    lots = _exact_lots(pi=0.2, mu=0.1, n_wallets=40, lots_per_wallet=20, seed=35)
+    skill_ok, pi_ok = S.build_skill_v2(lots, ["2026-02"], likelihood="exact", model="gmodel")
+    row_ok = pi_ok.row(0, named=True)
+    assert row_ok["fit_converged"] is True
+    assert row_ok["pi_mean"] is not None and row_ok["mu"] is not None
+    assert skill_ok["p_skilled"].null_count() == 0
+
+    monkeypatch.setattr(C, "SKILL_GMODEL_MAX_ITER", 1)
+    skill, pi = S.build_skill_v2(lots, ["2026-02"], likelihood="exact", model="gmodel")
+    C.check_schema(pi, C.SKILL_PI_SCHEMA)
+    C.check_schema(skill, C.SKILL_V2_SCHEMA)
+    row = pi.row(0, named=True)
+    assert row["fit_converged"] is False
+    assert row["fit_iter"] == 1
+    assert row["pi_mean"] is None
+    assert row["mu"] is None
+    assert skill.height == skill_ok.height == 40
+    assert skill["p_skilled"].null_count() == skill.height
+    assert skill["own_edge_shrunk"].null_count() == skill.height
+    for col in ("wallet", "n_lots", "n_matches", "own_edge_mean", "own_edge_se", "month"):
+        assert skill[col].to_list() == skill_ok[col].to_list(), col
+
+
 def test_two_group_and_empty_months_leave_fit_flags_null():
     lots = F.synthetic_lots(pi=0.2, mu=0.1, n_wallets=60, lots_per_wallet=20, seed=3)
     _, pi = S.build_skill_v2(lots, ["2026-02", "2026-03", "2025-01"])

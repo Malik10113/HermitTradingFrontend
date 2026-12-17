@@ -854,21 +854,35 @@ SKILL_MODELS = ("two_group", "gmodel")
 # by BFGS from alpha = 0 (uniform g).  Per wallet: p_skilled = P(delta > SKILL_EDGE_THRESHOLD | cells) under g-hat,
 # own_edge_shrunk = E[delta | cells] under g-hat.  Month row: pi_mean = g-hat mass above the threshold,
 # mu = E_g[delta | delta > threshold], pi_lo90 / pi_hi90 / tau / near_zero null (not available).
-# Converged when max |dm/dalpha| < SKILL_GMODEL_GRAD_TOL * N OR the relative change in the penalised log-likelihood
-# is < SKILL_GMODEL_TOL; capped at SKILL_GMODEL_MAX_ITER BFGS iterations.
+# Converged (``fit_converged``) ONLY when max |dm/dalpha| < SKILL_GMODEL_GRAD_TOL * N at the returned g, i.e. a
+# stationary point.  A stop on the relative change of the penalised log-likelihood (SKILL_GMODEL_TOL), a failed line
+# search or the cap at SKILL_GMODEL_MAX_ITER BFGS iterations all report converged = False (S4-002).
+# mean_above (mu) is None when the g mass above the threshold is below SKILL_GMODEL_MIN_SHARE (S4-006).
 SKILL_EDGE_THRESHOLD = 0.01                     # owner 2026-12-16: one tick per share, net of fee
-# (DF, C0) chosen 2026-12-17 by the pre-declared synthetic known-answer rule (GTUNE): candidates DF in {8,10,12,16,20}
-# x C0 in {0.0,0.1,1.0}; fixtures F1-F5 (F1 dense truth, F2 dense null, F3 sparse null, F4 sparse planted,
-# F5 powered two-point); pass all five, then smallest DF, then largest C0.  Amendment 2026-12-17 (orchestrator):
-# F1 truth became 0.85 N(0, 0.003^2) + 0.15 N(0.06, 0.02^2) (same size and seed; the earlier 0.02-sd null bulk put
-# ~26% of the truth share in 0.01-0.03, which 30 cells cannot identify).  Only DF=8, C0=0.0 passes F1-F5: F1 share
-# 0.165 vs analytic truth 0.149; F2 1e-17; F3 share and mean p_skilled 2.7e-6; F4 6e-5 vs true 0.03 (planted mean p
-# 6.1e-5 > null 6.0e-5); F5 0.258.  DF 12 and 20 at C0=0 leak F3 (share 0.077 and 0.063); C0 > 0 leaks at every DF.
+# (DF, C0) selection record, 2026-12-17.  Read this before relying on the constants below.
+#
+# (a) The pre-declared rule did NOT pass.  The rule: candidates DF in {8,10,12,16,20} x C0 in {0.0,0.1,1.0}; fixtures
+#     F1-F5 (F1 dense truth, F2 dense null, F3 sparse null, F4 sparse planted, F5 powered two-point); a candidate must
+#     pass all five, then smallest DF, then largest C0.  With the ORIGINAL F1 (truth 0.85 N(0,0.02^2)+0.15 N(0.06,0.02^2),
+#     analytic truth share 0.411) no candidate passed: the grid returned BLOCKED (GTUNE; DF=8, C0=0 gave F1 share 0.187).
+# (b) F1 was then AMENDED after the grid: truth became 0.85 N(0, 0.003^2) + 0.15 N(0.06, 0.02^2) (same size and seed;
+#     the 0.02-sd null bulk put ~26% of the truth share in 0.01-0.03, which 30 cells cannot identify; analytic truth
+#     share 0.149).  Only C0 = 0 candidates were re-run.  Under the amended F1 only DF=8, C0=0.0 passes F1-F5:
+#     F1 share 0.165; F2 1e-17; F3 share and mean p_skilled 2.7e-6; F4 6e-5 vs true 0.03 (planted mean p 6.1e-5 >
+#     null 6.0e-5); F5 0.258.  DF 12 and 20 at C0=0 leak F3 (share 0.077 and 0.063); C0 > 0 leaks at every DF.
+#     The amendment is a post-hoc change of the fixture; the owner has not yet ratified it in AGENTS s12.
+# (c) Known limits, measured on synthetic data (not on the real tape):
+#     - powered two-point (F5): share_above 0.258 vs truth 0.20 (+0.058, upward leak of null mass past the 0.01
+#       threshold through the 8-df spline); F1 leaks upward too (0.165 vs 0.149).  pi_mean is biased upward.
+#     - sparse 3% planted at delta = 0.05 (F4, ~median 2 cells per wallet): NOT detected; share ~6e-5 vs true 0.03.
+#     - C0 > 0 leaks 0.26-0.38 of the share onto null fixtures at every DF, so C0 = 0 is the only candidate kept.
 SKILL_GMODEL_DF = 8                             # GTUNE 2026-12-17: rule (F1-F5) + F1 amendment; see block above
 SKILL_GMODEL_C0 = 0.0                           # GTUNE 2026-12-17: rule (F1-F5) + F1 amendment; see block above
 SKILL_GMODEL_MAX_ITER = 500                     # orchestrator default 2026-12-17 (owner chose smooth g); BFGS iterations
 SKILL_GMODEL_TOL = 1e-12                        # orchestrator default 2026-12-17 (owner chose smooth g; relative change in m)
 SKILL_GMODEL_GRAD_TOL = 1e-7                    # orchestrator default 2026-12-17 (owner chose smooth g; per wallet)
+# below this g mass above the threshold, mean_above is not available (None), never a number (S4-006)
+SKILL_GMODEL_MIN_SHARE = 1e-6
 
 SKILL_SELECTIONS = ("floor", "bfdr")
 # floor: is_skilled = p_skilled >= P_SKILLED_FLOOR (v2/v3).  bfdr: per month, sort wallets by p_skilled

@@ -847,18 +847,21 @@ SKILL_CELLS_SCHEMA: Schema = {
 CONTRACTS_V4_VERSION = "edge.contracts.v4"
 
 SKILL_MODELS = ("two_group", "gmodel")
-# gmodel: same exact per-cell Bernoulli likelihood as v3 (y ~ Bern(clip(p_eff + delta))), but the wallet
-# shift delta has a nonparametric prior g on SKILL_V3_DELTA_GRID, fitted by EM (NPMLE, Koenker-Mizera /
-# Efron g-modelling).  Per wallet: p_skilled = P(delta > SKILL_EDGE_THRESHOLD | cells) under g-hat,
+# gmodel (Efron g-modelling, smooth prior; owner chose smooth g 2026-12-17, replacing the free NPMLE EM of
+# 2026-12-16): same exact per-cell Bernoulli likelihood as v3 (y ~ Bern(clip(p_eff + delta))), but the wallet
+# shift delta has a smooth prior g = softmax(Q alpha) on SKILL_V3_DELTA_GRID, where Q is a natural cubic spline
+# basis with SKILL_GMODEL_DF degrees of freedom.  alpha maximises the log-likelihood minus SKILL_GMODEL_C0 * ||alpha||
+# by BFGS from alpha = 0 (uniform g).  Per wallet: p_skilled = P(delta > SKILL_EDGE_THRESHOLD | cells) under g-hat,
 # own_edge_shrunk = E[delta | cells] under g-hat.  Month row: pi_mean = g-hat mass above the threshold,
 # mu = E_g[delta | delta > threshold], pi_lo90 / pi_hi90 / tau / near_zero null (not available).
+# Converged when max |dm/dalpha| < SKILL_GMODEL_GRAD_TOL * N OR the relative change in the penalised log-likelihood
+# is < SKILL_GMODEL_TOL; capped at SKILL_GMODEL_MAX_ITER BFGS iterations.
 SKILL_EDGE_THRESHOLD = 0.01                     # owner 2026-12-16: one tick per share, net of fee
-SKILL_GMODEL_MAX_ITER = 5000                    # orchestrator default 2026-12-16
-SKILL_GMODEL_TOL = 1e-8                         # orchestrator default 2026-12-16 (max abs change in g)
-# Converged when max |delta g| < SKILL_GMODEL_TOL OR the mean per-wallet marginal log-likelihood gain of one SQUAREM cycle
-# is < SKILL_GMODEL_LL_TOL.  Orchestrator amendment 2026-12-16: the g step alone plateaus near 3e-6 on a 1000 x 200 fixture
-# (mass drifting between neighbouring grid points) while share_above is stable to < 0.01 against 200k plain-EM steps.
-SKILL_GMODEL_LL_TOL = 1e-11                     # orchestrator default 2026-12-16 (per-wallet log-lik gain per cycle)
+SKILL_GMODEL_DF = 5                             # orchestrator default 2026-12-17 (owner chose smooth g)
+SKILL_GMODEL_C0 = 1.0                           # orchestrator default 2026-12-17 (owner chose smooth g; deconvolveR default)
+SKILL_GMODEL_MAX_ITER = 500                     # orchestrator default 2026-12-17 (owner chose smooth g); BFGS iterations
+SKILL_GMODEL_TOL = 1e-12                        # orchestrator default 2026-12-17 (owner chose smooth g; relative change in m)
+SKILL_GMODEL_GRAD_TOL = 1e-7                    # orchestrator default 2026-12-17 (owner chose smooth g; per wallet)
 
 SKILL_SELECTIONS = ("floor", "bfdr")
 # floor: is_skilled = p_skilled >= P_SKILLED_FLOOR (v2/v3).  bfdr: per month, sort wallets by p_skilled

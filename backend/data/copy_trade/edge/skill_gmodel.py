@@ -1,13 +1,15 @@
-"""Skill v4: continuous skill distribution (g-model) on the exact per-cell Bernoulli likelihood.
+"""Skill v4: smooth log-spline prior g (Efron g-modelling) on the exact per-cell Bernoulli likelihood.
 
 Model: each cell is one Bernoulli, ``y ~ Bern(clip(p_eff + delta))``, with the same clip as v3.  A wallet's
-shift ``delta`` lies on ``np.linspace(*C.SKILL_V3_DELTA_GRID)``.  Its prior ``g`` is a free probability
-vector on that grid, not a two-group mixture, so a large edge scores above a small one.  ``g`` is the
-NPMLE (Koenker-Mizera / Efron g-modelling), found by SQUAREM-accelerated EM (Varadhan & Roland 2008) from a
-uniform start and stopped at ``C.SKILL_GMODEL_TOL`` or ``C.SKILL_GMODEL_MAX_ITER`` SQUAREM cycles.  Per wallet, ``p_skilled`` is the posterior mass
-with ``delta > threshold`` and ``own_edge_shrunk`` the full posterior mean of ``delta``.  The fit is
-deterministic: no randomness, no seeds.  Missing data stays null; ``share_above`` and ``mean_above`` are
-computed from ``g`` alone.
+shift ``delta`` lies on ``np.linspace(*C.SKILL_V3_DELTA_GRID)``.  Its prior is ``g = softmax(Q alpha)``, where
+``Q`` is a natural cubic spline basis on the grid with ``C.SKILL_GMODEL_DF`` degrees of freedom (Efron 2016,
+"Empirical Bayes deconvolution estimates"; R package deconvolveR).  ``alpha`` maximises the penalised marginal
+log-likelihood ``sum_w log(sum_k E[w, k] g_k) - C.SKILL_GMODEL_C0 * ||alpha||_2`` by BFGS with Armijo
+backtracking, from ``alpha = 0`` (uniform prior).  The fit is smooth by construction: it is not the free NPMLE.
+
+Per wallet, ``p_skilled`` is the posterior mass with ``delta > threshold`` and ``own_edge_shrunk`` the posterior
+mean of ``delta``, both under the fitted ``g``.  The fit is deterministic: no randomness, no seeds.  Missing data
+stays null; ``share_above`` and ``mean_above`` are computed from ``g`` alone.
 
 Contract: ``C.SKILL_MODELS`` 'gmodel' (contracts.py, Edge v4).
 """
@@ -31,7 +33,11 @@ from backend.data.copy_trade.edge.skill_bayes import (
 
 @dataclass(frozen=True)
 class GModelFit:
-    """g-model fit: ``g`` = prior mass on ``grid``; ``share_above`` = g mass with delta > threshold."""
+    """g-model fit: ``g`` = prior mass on ``grid``; ``share_above`` = g mass with delta > threshold.
+
+    ``n_iter`` counts BFGS iterations; ``converged`` is True when the gradient or the relative change of the
+    penalised log-likelihood met its tolerance within ``C.SKILL_GMODEL_MAX_ITER`` iterations.
+    """
 
     grid: np.ndarray
     g: np.ndarray
@@ -44,7 +50,7 @@ class GModelFit:
 
 
 def _row_scaled_likelihood(L: np.ndarray) -> np.ndarray:
-    """E[w, k] = exp(L[w, k] - max_k L[w, k]); each row has a 1.0 entry, so the EM needs no logs.
+    """E[w, k] = exp(L[w, k] - max_k L[w, k]); each row has a 1.0 entry, so the fit needs no logs.
 
     Entries that underflow to 0 are negligible against the row maximum.  Computed in place: the
     returned array is ``L``'s own storage, so ``L`` must not be used afterwards (one full-size array
@@ -57,59 +63,120 @@ def _row_scaled_likelihood(L: np.ndarray) -> np.ndarray:
     return L
 
 
-_SQUAREM_BACKOFFS = 8   # candidate tries per cycle; alpha halves its distance to -1 after each rejection
+_ARMIJO_C1 = 1e-4        # sufficient-decrease constant of the backtracking line search
+_MAX_BACKTRACKS = 60     # step halvings per BFGS iteration before the fit stops (not converged)
 
 
-def _em_map(E: np.ndarray, g: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """One EM step T(g) on the row-scaled likelihood E; returns (T(g), s) with s = E @ g.
+def _spline_basis(grid: np.ndarray, df: int) -> np.ndarray:
+    """Natural cubic spline basis on ``grid`` with ``df`` columns, each standardised (mean 0, sd 1).
 
-    T(g)_k = g_k / W * sum_w E[w, k] / s_w.  T preserves total mass 1 and the marginal log-likelihood
-    ``sum_w log s_w(g)`` is non-decreasing under T (up to a constant that does not depend on g).
+    Truncated-power form (Hastie, Tibshirani & Friedman, ESL eq. 5.4-5.5) with ``df + 1`` knots equally spaced
+    over ``[grid[0], grid[-1]]``; the boundary knots are the ends of the grid.  The constant column is dropped
+    (softmax is invariant to it), leaving ``df`` columns.  Deterministic; numpy only.
     """
 
-    s = E @ g
-    return g * (E.T @ (1.0 / s)) / E.shape[0], s
+    if df < 2:
+        raise ValueError(f"_spline_basis: df must be at least 2: {df!r}")
+    x = np.asarray(grid, dtype=float)
+    knots = np.linspace(x[0], x[-1], df + 1)
+    last = knots[-1]
+
+    def d(j: int) -> np.ndarray:
+        return (np.maximum(x - knots[j], 0.0) ** 3 - np.maximum(x - last, 0.0) ** 3) / (last - knots[j])
+
+    cols = [x] + [d(j) - d(df - 1) for j in range(df - 1)]
+    Q = np.column_stack(cols)
+    Q = Q - Q.mean(axis=0)
+    sd = Q.std(axis=0)
+    if not np.all(sd > 0.0):
+        raise ValueError("_spline_basis: a basis column is constant on the grid")
+    return Q / sd
 
 
-def _project_simplex(x: np.ndarray) -> np.ndarray:
-    """Clip at zero and renormalise to total mass 1 (deterministic)."""
+def _objective(E: np.ndarray, Q: np.ndarray, alpha: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
+    """Penalised marginal log-likelihood m(alpha), its gradient, and g = softmax(Q alpha).
 
-    x = np.maximum(x, 0.0)
-    return x / x.sum()
-
-
-def _squarem_cycle(E: np.ndarray, g: np.ndarray) -> np.ndarray:
-    """One SQUAREM (Varadhan & Roland 2008, scheme S3) cycle around the EM map T.
-
-    r = T(g) - g; v = T(T(g)) - 2 T(g) + g; alpha = min(-||r|| / ||v||, -1);
-    g' = project(g - 2 alpha r + alpha^2 v); candidate g'' = T(g').  g'' is kept when its marginal
-    log-likelihood is at least that of T(T(g)).  If it is not, alpha is backed off toward -1
-    (alpha <- (alpha - 1) / 2) and the candidate re-tried, up to _SQUAREM_BACKOFFS times; if every
-    try fails, T(T(g)) is kept (the alpha = -1 limit).  Every kept iterate therefore has marginal
-    log-likelihood >= that of T(T(g)) >= that of g.  If ||v|| == 0 the extrapolation is undefined and
-    the plain EM step T(g) is returned.
+    ``grad = Q^T (sum_w post_w - N g) - C0 alpha / ||alpha||`` with ``post_w = E_w o g / s_w`` and
+    ``s_w = E_w . g``; the penalty gradient is 0 at alpha = 0.  Sums run in wallet chunks.  A prior that makes
+    some wallet marginal non-positive or non-finite returns ``m = -inf`` so the line search backs off.
     """
 
-    g1, _ = _em_map(E, g)
-    g2, _ = _em_map(E, g1)
-    r = g1 - g
-    v = g2 - 2.0 * g1 + g
-    nv = float(np.linalg.norm(v))
-    if nv == 0.0:
-        return g1
-    ll2 = float(np.sum(np.log(E @ g2)))
-    alpha = min(-float(np.linalg.norm(r)) / nv, -1.0)
-    for _ in range(_SQUAREM_BACKOFFS):
-        gp = _project_simplex(g - 2.0 * alpha * r + alpha * alpha * v)
-        g3, s3 = _em_map(E, gp)
-        if np.all(np.isfinite(g3)) and float(np.sum(np.log(s3))) >= ll2:
-            return g3
-        alpha = (alpha - 1.0) / 2.0
-    return g2
+    n_w = E.shape[0]
+    eta = Q @ alpha
+    eta -= eta.max()
+    g = np.exp(eta)
+    g /= g.sum()
+    post_sum = np.zeros(g.size)
+    ll = 0.0
+    for s0 in range(0, n_w, _CHUNK):
+        Ec = E[s0 : s0 + _CHUNK]
+        sc = Ec @ g
+        if not (np.all(np.isfinite(sc)) and np.all(sc > 0.0)):
+            return -math.inf, np.zeros(g.size), g
+        ll += float(np.sum(np.log(sc)))
+        post_sum += Ec.T @ (1.0 / sc)
+    post_sum *= g
+    norm_a = float(np.linalg.norm(alpha))
+    m = ll - C.SKILL_GMODEL_C0 * norm_a
+    grad = Q.T @ (post_sum - n_w * g)
+    if norm_a > 0.0:
+        grad = grad - C.SKILL_GMODEL_C0 * alpha / norm_a
+    return m, grad, g
+
+
+def _grad_ok(grad: np.ndarray, n_w: int) -> bool:
+    return float(np.max(np.abs(grad))) < C.SKILL_GMODEL_GRAD_TOL * n_w
+
+
+def _fit_prior(E: np.ndarray, Q: np.ndarray) -> tuple[np.ndarray, int, bool]:
+    """BFGS on f = -m(alpha) from alpha = 0 with Armijo backtracking; returns (g, n_iter, converged)."""
+
+    n_w = E.shape[0]
+    p = Q.shape[1]
+    alpha = np.zeros(p)
+    m, gm, g = _objective(E, Q, alpha)
+    f, gf = -m, -gm
+    H = np.eye(p)
+    n_iter = 0
+    converged = _grad_ok(gm, n_w)
+    while not converged and n_iter < C.SKILL_GMODEL_MAX_ITER:
+        d = -H @ gf
+        slope = float(gf @ d)
+        if not slope < 0.0:
+            H = np.eye(p)
+            d = -gf
+            slope = float(gf @ d)
+        t = 1.0
+        if n_iter == 0:
+            # the first direction is the raw gradient, which can be large in wallet units; scale it to unit length
+            t = min(1.0, 1.0 / max(float(np.linalg.norm(d)), 1e-300))
+        accepted = False
+        for _ in range(_MAX_BACKTRACKS):
+            a_new = alpha + t * d
+            m_new, gm_new, g_new = _objective(E, Q, a_new)
+            f_new = -m_new
+            if math.isfinite(f_new) and f_new <= f + _ARMIJO_C1 * t * slope:
+                accepted = True
+                break
+            t *= 0.5
+        if not accepted:
+            break
+        n_iter += 1
+        s_vec = a_new - alpha
+        y_vec = -gm_new - gf
+        sy = float(s_vec @ y_vec)
+        if sy > 0.0:
+            rho = 1.0 / sy
+            V = np.eye(p) - rho * np.outer(s_vec, y_vec)
+            H = V @ H @ V.T + rho * np.outer(s_vec, s_vec)
+        rel_change = abs(m_new - m) <= C.SKILL_GMODEL_TOL * max(abs(m_new), 1.0)
+        converged = _grad_ok(gm_new, n_w) or rel_change
+        alpha, m, gm, g, f, gf = a_new, m_new, gm_new, g_new, f_new, -gm_new
+    return g, n_iter, converged
 
 
 def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THRESHOLD) -> GModelFit:
-    """NPMLE of the wallet-shift prior g on C.SKILL_V3_DELTA_GRID from SKILL_CELLS_SCHEMA cells.
+    """Smooth log-spline prior g on C.SKILL_V3_DELTA_GRID from SKILL_CELLS_SCHEMA cells.
 
     ``threshold`` must be finite and strictly inside the grid.  ``share_above`` is the g mass with
     ``delta > threshold`` (strict, with a 1e-12 float guard).  Per-wallet ``p_skilled`` and
@@ -126,31 +193,12 @@ def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THR
     stats, L = _cell_grid_loglik(cells, grid)
     n_wallets, n_grid = L.shape
 
-    # NPMLE by SQUAREM-accelerated EM on the row-scaled likelihood E (see _row_scaled_likelihood and _em_map):
-    #   posterior P[w, k] = E[w, k] g_k / s_w with s_w = sum_k E[w, k] g_k
-    #   g_new_k = (1 / W) sum_w P[w, k] = g_k / W * sum_w E[w, k] / s_w
-    # One loop iteration is one SQUAREM cycle (about four EM maps); n_iter counts cycles.
     E = _row_scaled_likelihood(L)
     del L   # consumed by E (in place); the final pass uses E only
-    g = np.full(n_grid, 1.0 / n_grid)
-    n_iter = 0
-    converged = False
-    ll = float(np.sum(np.log(E @ g)))   # row-scaled: differs from the true log-lik by a constant
-    for it in range(C.SKILL_GMODEL_MAX_ITER):
-        g_new = _squarem_cycle(E, g)
-        s_new = E @ g_new
-        if not (np.all(np.isfinite(g_new)) and np.all(np.isfinite(s_new)) and np.all(s_new > 0.0)):
-            raise ValueError(
-                f"fit_gmodel_exact: g is not finite or a wallet marginal is not positive at iteration {it + 1}"
-            )
-        step = float(np.max(np.abs(g_new - g)))
-        ll_new = float(np.sum(np.log(s_new)))
-        gain = (ll_new - ll) / n_wallets
-        g, ll = g_new, ll_new
-        n_iter = it + 1
-        if step < C.SKILL_GMODEL_TOL or gain < C.SKILL_GMODEL_LL_TOL:
-            converged = True
-            break
+    Q = _spline_basis(grid, C.SKILL_GMODEL_DF)
+    g, n_iter, converged = _fit_prior(E, Q)
+    if not np.all(np.isfinite(g)):
+        raise ValueError("fit_gmodel_exact: g is not finite after the fit")
 
     above = grid > thr + 1e-12
     share_above = float(g[above].sum())

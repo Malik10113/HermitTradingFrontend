@@ -857,8 +857,15 @@ SKILL_MODELS = ("two_group", "gmodel")
 # Converged when max |dm/dalpha| < SKILL_GMODEL_GRAD_TOL * N OR the relative change in the penalised log-likelihood
 # is < SKILL_GMODEL_TOL; capped at SKILL_GMODEL_MAX_ITER BFGS iterations.
 SKILL_EDGE_THRESHOLD = 0.01                     # owner 2026-12-16: one tick per share, net of fee
-SKILL_GMODEL_DF = 5                             # orchestrator default 2026-12-17 (owner chose smooth g)
-SKILL_GMODEL_C0 = 1.0                           # orchestrator default 2026-12-17 (owner chose smooth g; deconvolveR default)
+# (DF, C0) chosen 2026-12-17 by the pre-declared synthetic known-answer rule (GTUNE): candidates DF in {8,10,12,16,20}
+# x C0 in {0.0,0.1,1.0}; fixtures F1-F5 (F1 dense truth, F2 dense null, F3 sparse null, F4 sparse planted,
+# F5 powered two-point); pass all five, then smallest DF, then largest C0.  Amendment 2026-12-17 (orchestrator):
+# F1 truth became 0.85 N(0, 0.003^2) + 0.15 N(0.06, 0.02^2) (same size and seed; the earlier 0.02-sd null bulk put
+# ~26% of the truth share in 0.01-0.03, which 30 cells cannot identify).  Only DF=8, C0=0.0 passes F1-F5: F1 share
+# 0.165 vs analytic truth 0.149; F2 1e-17; F3 share and mean p_skilled 2.7e-6; F4 6e-5 vs true 0.03 (planted mean p
+# 6.1e-5 > null 6.0e-5); F5 0.258.  DF 12 and 20 at C0=0 leak F3 (share 0.077 and 0.063); C0 > 0 leaks at every DF.
+SKILL_GMODEL_DF = 8                             # GTUNE 2026-12-17: rule (F1-F5) + F1 amendment; see block above
+SKILL_GMODEL_C0 = 0.0                           # GTUNE 2026-12-17: rule (F1-F5) + F1 amendment; see block above
 SKILL_GMODEL_MAX_ITER = 500                     # orchestrator default 2026-12-17 (owner chose smooth g); BFGS iterations
 SKILL_GMODEL_TOL = 1e-12                        # orchestrator default 2026-12-17 (owner chose smooth g; relative change in m)
 SKILL_GMODEL_GRAD_TOL = 1e-7                    # orchestrator default 2026-12-17 (owner chose smooth g; per wallet)

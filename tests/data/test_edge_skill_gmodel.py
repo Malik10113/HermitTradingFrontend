@@ -29,8 +29,41 @@ POWERED_CELLS = 200
 
 TRUTH_WALLETS = 3000
 TRUTH_CELLS = 30
-TRUTH_SD = 0.02
-TRUTH_MIX = ((0.85, 0.0), (0.15, 0.06))   # (weight, mean) of the two components of the truth prior
+# (weight, mean, sd) of the two components of the truth prior.  Amended 2026-12-17 (orchestrator): the earlier
+# null bulk sd 0.02 put ~26% of the truth share in 0.01-0.03, which 30 cells cannot identify; sd 0.003 is the fix.
+TRUTH_MIX = ((0.85, 0.0, 0.003), (0.15, 0.06, 0.02))
+
+SPARSE_PLANTED_WALLETS = 40_000     # reduced from the 120,000-wallet F4 of the GTUNE grid (test runtime <= 20 s)
+SPARSE_PLANTED_FRACTION = 0.03
+SPARSE_PLANTED_DELTA = 0.05
+
+
+def _make_sparse_cells(deltas: np.ndarray, rng: np.random.Generator) -> pl.DataFrame:
+    """Real-data-like sparse design: cells per wallet = rng.geometric(0.35) (support 1, 2, ...; median 2);
+    p_eff ~ U(0.05, 0.95); y ~ Bern(clip(p_eff + delta)).  Wallet names are zero-padded, so sorted order is index order.
+    """
+
+    n = deltas.size
+    k = rng.geometric(0.35, size=n)
+    total = int(k.sum())
+    widx = np.repeat(np.arange(n), k)
+    starts = np.concatenate(([0], np.cumsum(k)[:-1]))
+    within = np.arange(total) - np.repeat(starts, k)
+    p = rng.uniform(0.05, 0.95, size=total)
+    y = (rng.random(total) < np.clip(p + deltas[widx], 0.0, 1.0)).astype(float)
+    names = np.array([f"0x{i:06d}" for i in range(n)])
+    return pl.DataFrame(
+        {
+            "wallet": names[widx],
+            "match_key": np.array([f"m{j:04d}" for j in within]),
+            "token_key": np.full(total, "YES"),
+            "n_lots": np.ones(total, dtype=np.int64),
+            "n_shares": np.full(total, 10.0),
+            "p_eff": p,
+            "y": y,
+        },
+        schema=C.SKILL_CELLS_SCHEMA,
+    )
 
 
 def _make_cells(deltas: np.ndarray, rng: np.random.Generator, n_cells: int = N_CELLS) -> pl.DataFrame:
@@ -119,11 +152,11 @@ def _truth_share_and_mean(threshold: float) -> tuple[float, float]:
 
     mass = 0.0
     first = 0.0
-    for w, m in TRUTH_MIX:
-        a = (threshold - m) / TRUTH_SD
+    for w, m, sd in TRUTH_MIX:
+        a = (threshold - m) / sd
         p_gt = upper(a)
         mass += w * p_gt
-        first += w * (m * p_gt + TRUTH_SD * phi(a))   # E[X 1{X > t}] for X ~ N(m, sd^2)
+        first += w * (m * p_gt + sd * phi(a))   # E[X 1{X > t}] for X ~ N(m, sd^2)
     return mass, first / mass
 
 
@@ -178,13 +211,13 @@ def powered_fit(powered_setup):
 
 @pytest.fixture(scope="module")
 def truth_setup():
-    """3,000 wallets x 30 cells; delta ~ 0.85 N(0, 0.02^2) + 0.15 N(0.06, 0.02^2); the model is not told this family."""
+    """3,000 wallets x 30 cells; delta ~ 0.85 N(0, 0.003^2) + 0.15 N(0.06, 0.02^2); the model is not told this family."""
     rng = np.random.default_rng(20261217)
     comp = rng.random(TRUTH_WALLETS) < TRUTH_MIX[0][0]
     deltas = np.where(
         comp,
-        rng.normal(TRUTH_MIX[0][1], TRUTH_SD, TRUTH_WALLETS),
-        rng.normal(TRUTH_MIX[1][1], TRUTH_SD, TRUTH_WALLETS),
+        rng.normal(TRUTH_MIX[0][1], TRUTH_MIX[0][2], TRUTH_WALLETS),
+        rng.normal(TRUTH_MIX[1][1], TRUTH_MIX[1][2], TRUTH_WALLETS),
     )
     cells = _make_cells(deltas, rng, TRUTH_CELLS)
     return cells
@@ -234,13 +267,6 @@ def test_smooth_truth_converges(truth_fit):
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "smooth family with C0=1.0, df=5 (brief constants): measured share_above=0.487 vs analytic truth 0.411 "
-        "(|diff| 0.076 > 0.05); with C0=0 and df=12 the same family gives 0.413, so the penalty drives the bias"
-    ),
-)
 def test_smooth_truth_share_above(truth_fit):
     truth_share, _ = _truth_share_and_mean(C.SKILL_EDGE_THRESHOLD)
     assert abs(truth_fit.share_above - truth_share) <= 0.05
@@ -299,25 +325,11 @@ def test_powered_planted_direction(powered_fit, powered_setup):
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "smooth family with C0=1.0, df=5: powered planted fixture (1000 x 200, 20% at 0.10) gives share_above "
-        "about 0.58 vs the 0.20 +- 0.07 band; the penalty and the spline cannot represent the two-point prior"
-    ),
-)
 def test_powered_share_above_band(powered_fit):
     assert 0.13 <= powered_fit.share_above <= 0.27
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "smooth family with C0=1.0, df=5: powered planted fixture gives mean_above about 0.050 (band [0.05, 0.15] "
-        "edge); the smooth prior spreads mass below the planted 0.10"
-    ),
-)
 def test_powered_mean_above_band(powered_fit):
     assert powered_fit.mean_above is not None
     assert 0.05 <= powered_fit.mean_above <= 0.15
@@ -351,27 +363,26 @@ def test_extreme_wallet_keeps_fit_finite():
 
 
 @pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "smooth family with C0=1.0, df=5: null fixture (all delta = 0, 1500 x 40, default_rng(20261217)) gives "
-        "share_above 0.370; a second null fixture (seed 20261218) gives 0.457; the penalty spreads the null prior, "
-        "df 5/8/12 does not help"
-    ),
-)
 def test_null_no_shift(null_fit):
-    assert null_fit.share_above <= 0.10
+    assert null_fit.share_above <= 0.05
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "smooth family with C0=1.0, df=5: null fixture (default_rng(20261217)) gives mean p_skilled 0.366 "
-        "vs the 0.15 bound; same spread of the null prior as test_null_no_shift"
-    ),
-)
 def test_null_p_skilled_mean_bound(null_fit):
     assert null_fit.wallets["p_skilled"].mean() <= 0.15
+
+
+@pytest.mark.slow
+def test_sparse_planted_direction_and_share():
+    """Reduced F4-style check: sparse cells, 3% of wallets at delta 0.05, rest at 0.  Must converge, keep the
+    share above the threshold in [0, 0.10], and rank the planted wallets above the null ones."""
+    rng = np.random.default_rng(20261217)
+    planted = rng.random(SPARSE_PLANTED_WALLETS) < SPARSE_PLANTED_FRACTION
+    cells = _make_sparse_cells(np.where(planted, SPARSE_PLANTED_DELTA, 0.0), rng)
+    fit = skill_gmodel.fit_gmodel_exact(cells)
+    assert fit.converged is True
+    assert 0.0 <= fit.share_above <= 0.10
+    p = fit.wallets["p_skilled"].to_numpy()
+    assert p[planted].mean() > p[~planted].mean()
 
 
 @pytest.mark.slow

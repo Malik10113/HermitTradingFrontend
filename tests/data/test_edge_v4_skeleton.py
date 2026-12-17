@@ -15,8 +15,8 @@ def test_v4_contracts():
 
 def test_v4_gmodel_smooth_constants():
     """Owner chose a smooth g (2026-12-17): log-spline basis, penalised BFGS; the NPMLE EM constants are gone."""
-    assert C.SKILL_GMODEL_DF == 5
-    assert C.SKILL_GMODEL_C0 == 1.0
+    assert C.SKILL_GMODEL_DF == 8
+    assert C.SKILL_GMODEL_C0 == 0.0
     assert C.SKILL_GMODEL_MAX_ITER == 500
     assert C.SKILL_GMODEL_TOL == 1e-12
     assert C.SKILL_GMODEL_GRAD_TOL == 1e-7

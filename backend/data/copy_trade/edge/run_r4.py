@@ -492,14 +492,15 @@ def _fmt(x: Any) -> str:
 def _fit_summary_by_month(
     skill: pl.DataFrame, pi_rows: list[dict[str, Any]], *, q: float = C.SKILL_BFDR_Q
 ) -> dict[str, dict[str, Any]]:
-    """Per skill month with rows: tau (pi row, null for the g-model), the expected skilled count, the
-    number of wallets with p_skilled >= 0.5, and the Bayes-FDR selected count at ``q``.
+    """Per skill month with rows: tau (pi row, null for the g-model), the g-model fit convergence
+    (``fit_converged`` / ``fit_iter`` copied from the pi row; null for two_group), the expected skilled
+    count, the number of wallets with p_skilled >= 0.5, and the Bayes-FDR selected count at ``q``.
 
     Null p_skilled is never counted and never summed; a month whose p_skilled are all null gets a null
     expected count (no 0 for missing).
     """
 
-    tau_by_month = {r["month"]: r.get("tau") for r in pi_rows}
+    pi_by_month = {r["month"]: r for r in pi_rows}
     out: dict[str, dict[str, Any]] = {}
     for m in sorted(skill["month"].unique().to_list()):
         rows = skill.filter(pl.col("month") == m).select("wallet", "p_skilled")
@@ -507,8 +508,11 @@ def _fit_summary_by_month(
             continue
         p = rows["p_skilled"]
         selected = SSEL.bayes_fdr_select(rows, q=q)
+        pi_row = pi_by_month.get(m, {})
         out[m] = {
-            "tau": tau_by_month.get(m),
+            "tau": pi_row.get("tau"),
+            "fit_converged": pi_row.get("fit_converged"),
+            "fit_iter": pi_row.get("fit_iter"),
             "expected_skilled": float(p.sum()) if p.drop_nulls().len() else None,
             "n_p_skilled_ge_0_5": int((p >= 0.5).sum()),
             "n_bfdr_q0_2": int(selected.sum()),
@@ -561,12 +565,14 @@ def _render_note(
             "",
             "## Selection diagnostics by month (fit summary)",
             "",
-            "| month | tau | expected skilled | n p_skilled >= 0.5 | n Bayes-FDR (q) | q |",
-            "|---|---|---|---|---|---|",
+            "| month | tau | fit converged | fit iter | expected skilled | n p_skilled >= 0.5 | n Bayes-FDR (q) | q |",
+            "|---|---|---|---|---|---|---|---|",
         ]
         for m, s in fit_summary.items():
+            converged = "not available" if s.get("fit_converged") is None else str(s["fit_converged"]).lower()
+            n_iter = "not available" if s.get("fit_iter") is None else s["fit_iter"]
             lines.append(
-                f"| {m} | {_fmt(s['tau'])} | {_fmt(s['expected_skilled'])} | "
+                f"| {m} | {_fmt(s['tau'])} | {converged} | {n_iter} | {_fmt(s['expected_skilled'])} | "
                 f"{'not available' if s['n_p_skilled_ge_0_5'] is None else s['n_p_skilled_ge_0_5']} | "
                 f"{'not available' if s['n_bfdr_q0_2'] is None else s['n_bfdr_q0_2']} | {_fmt(s['bfdr_q'])} |"
             )
@@ -631,6 +637,13 @@ def run_r4(
         raise ValueError(f"run_r4: model='gmodel' requires likelihood='exact': {likelihood!r}")
     if model == "gmodel" and min_lots is not None:
         raise ValueError("run_r4: model='gmodel' with the v3 floor has no registered variant")
+    # S3-001: the g-model is registered only as r4_skill_v4_gmodel (or the default label, relabelled below).
+    # A wash run or any other explicit label has no registered variant and is rejected before any reveal.
+    if model == "gmodel" and (wash or variant not in (VARIANT_DEFAULT, VARIANT_V4_GMODEL)):
+        raise ValueError(
+            f"run_r4: model='gmodel' has no registered variant for variant={variant!r} wash={wash} "
+            f"(registered: {VARIANT_V4_GMODEL})"
+        )
     # A v3 run under the default label is relabelled to its registered variant (as --wash is).
     if variant == VARIANT_DEFAULT and model == "gmodel":
         variant = VARIANT_V4_GMODEL

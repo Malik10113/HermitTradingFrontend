@@ -4,6 +4,7 @@ two_group parameters unchanged.  Synthetic lots only: no tape, no network, no va
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,8 +15,10 @@ import pytest
 from backend.data.copy_trade.edge import contracts as C
 from backend.data.copy_trade.edge import ledger as L
 from backend.data.copy_trade.edge import run_r4 as R4
+from backend.data.copy_trade.edge import skill_select as SSEL
 from tests.data.edge_v2_fixtures import synthetic_lots
 
+REPO = Path(__file__).resolve().parents[2]
 MONTHS = ["2026-01", "2026-02", "2026-03", "2026-04", "2026-05", "2026-06"]  # burn-in 3 -> skill Apr-Jun
 
 
@@ -123,12 +126,40 @@ def test_gmodel_fit_summary_keys_and_integer_counts(gmodel_result: dict) -> None
     skill = pl.read_parquet(out / "skill_v2.parquet")
     assert set(summary) == set(skill["month"].unique().to_list()) == set(gmodel_result["skill_months"])
     for m, s in summary.items():
-        assert set(s) == {"tau", "expected_skilled", "n_p_skilled_ge_0_5", "n_bfdr_q0_2", "bfdr_q"}
+        assert set(s) == {
+            "tau", "fit_converged", "fit_iter", "expected_skilled", "n_p_skilled_ge_0_5", "n_bfdr_q0_2", "bfdr_q",
+        }
         assert s["tau"] is None, "g-model fit reports no tau"
         assert isinstance(s["n_p_skilled_ge_0_5"], int)
         assert isinstance(s["n_bfdr_q0_2"], int)
         assert 0 <= s["n_bfdr_q0_2"] <= skill.filter(pl.col("month") == m).height
         assert s["bfdr_q"] == C.SKILL_BFDR_Q
+        # S3-002: convergence of the g-model fit is recorded per month (copied from the pi row).
+        assert isinstance(s["fit_converged"], bool)
+        assert isinstance(s["fit_iter"], int) and not isinstance(s["fit_iter"], bool) and s["fit_iter"] > 0
+
+
+def test_gmodel_fit_convergence_in_pi_and_note(gmodel_result: dict) -> None:
+    out = _out_dir(gmodel_result)
+    pi = pl.read_parquet(out / "pi.parquet").sort("month")
+    summary = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))["fit_summary_by_month"]
+    for row in pi.to_dicts():
+        assert summary[row["month"]]["fit_converged"] == row["fit_converged"]
+        assert summary[row["month"]]["fit_iter"] == row["fit_iter"]
+    note = (out / "note.md").read_text(encoding="utf-8")
+    assert "| fit converged | fit iter |" in note
+
+
+def test_gmodel_iteration_cap_is_recorded_not_raised(tmp_path: Path, lots_exact: pl.DataFrame, monkeypatch) -> None:
+    monkeypatch.setattr(C, "SKILL_GMODEL_MAX_ITER", 1)
+    res = _run(tmp_path, lots_exact, likelihood="exact", model="gmodel")
+    out = _out_dir(res)
+    summary = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))["fit_summary_by_month"]
+    assert set(summary) == set(res["skill_months"])
+    for m, s in summary.items():
+        assert s["fit_converged"] is False, f"capped fit must record fit_converged False for {m}"
+        assert s["fit_iter"] == 1
+    assert res["gate_a"] == "not_available"
 
 
 def test_gmodel_expected_skilled_is_sum_of_p_skilled(gmodel_result: dict) -> None:
@@ -186,6 +217,122 @@ def test_floor_with_gmodel_is_rejected(tmp_path: Path, lots_exact: pl.DataFrame)
 def test_unknown_model_is_rejected(tmp_path: Path, lots_exact: pl.DataFrame) -> None:
     with pytest.raises(ValueError, match="model must be one of"):
         _run(tmp_path, lots_exact, likelihood="exact", model="beta")
+
+
+def test_gmodel_with_wash_is_rejected_before_reveal(tmp_path: Path, lots_exact: pl.DataFrame) -> None:
+    # S3-001: wash=True would label the run r4_wash, which has no registered g-model variant.
+    with pytest.raises(ValueError, match="no registered variant"):
+        _run(tmp_path, lots_exact, likelihood="exact", model="gmodel", wash=True)
+    assert not (tmp_path / "ledger.jsonl").exists(), "rejected before any reveal is recorded"
+
+
+@pytest.mark.parametrize("label", ["r4_skill_v3_exact", "r4_skill_v2_other"])
+def test_gmodel_with_unregistered_explicit_variant_is_rejected_before_reveal(
+    tmp_path: Path, lots_exact: pl.DataFrame, label: str
+) -> None:
+    with pytest.raises(ValueError, match="no registered variant"):
+        _run(tmp_path, lots_exact, likelihood="exact", model="gmodel", variant=label)
+    assert not (tmp_path / "ledger.jsonl").exists(), "rejected before any reveal is recorded"
+
+
+def test_gmodel_with_explicit_registered_label_is_accepted(tmp_path: Path, lots_exact: pl.DataFrame) -> None:
+    res = _run(tmp_path, lots_exact, likelihood="exact", model="gmodel", variant=R4.VARIANT_V4_GMODEL)
+    assert res["variant"] == R4.VARIANT_V4_GMODEL
+    assert (tmp_path / "ledger.jsonl").exists()
+
+
+def test_bfdr_count_matches_skill_select_and_differs_from_half_cut(gmodel_result: dict) -> None:
+    # S3-006: the diagnostics' Bayes-FDR count is the one from skill_select, and it is not just the p >= 0.5 cut.
+    out = _out_dir(gmodel_result)
+    summary = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))["fit_summary_by_month"]
+    skill = pl.read_parquet(out / "skill_v2.parquet")
+    for m, s in summary.items():
+        rows = skill.filter(pl.col("month") == m).select("wallet", "p_skilled")
+        assert s["n_bfdr_q0_2"] == int(SSEL.bayes_fdr_select(rows, q=C.SKILL_BFDR_Q).sum())
+    assert any(s["n_bfdr_q0_2"] != s["n_p_skilled_ge_0_5"] for s in summary.values()), (
+        "fixture must have a month where the Bayes-FDR count and the p >= 0.5 count differ"
+    )
+
+
+def test_registration_v4_amendments_state_the_current_estimator() -> None:
+    # S3-003: the registered text describes the smooth log-spline g-model and the constants in force.
+    spec = json.loads((REPO / "docs" / "edge" / "R4_registration.json").read_text(encoding="utf-8"))
+    v4_2026_12_16 = [a for a in spec["amendments"] if a["date"] == "2026-12-16" and "r4_skill_v4_gmodel" in a["change"]]
+    amend_2026_12_17 = [a for a in spec["amendments"] if a["date"] == "2026-12-17"]
+    assert len(v4_2026_12_16) == 1 and len(amend_2026_12_17) == 1
+    for entry in (v4_2026_12_16[0], amend_2026_12_17[0]):
+        text = entry["change"]
+        assert str(C.SKILL_GMODEL_DF) in text
+        assert str(C.SKILL_GMODEL_C0) in text
+        assert str(C.SKILL_GMODEL_GRAD_TOL) in text
+    assert "fitted by EM" not in v4_2026_12_16[0]["change"], "the v4 text must not describe the superseded NPMLE EM"
+    assert "Efron" in v4_2026_12_16[0]["change"] and "Efron" in amend_2026_12_17[0]["change"]
+    assert "not detected" in amend_2026_12_17[0]["change"], "known limit must be recorded"
+    variant_text = spec["variants"]["r4_skill_v4_gmodel"]
+    assert "NPMLE" not in variant_text and "Efron" in variant_text
+
+
+def _load_cli():
+    spec = importlib.util.spec_from_file_location(
+        "edge_r4_cli_flags", Path(__file__).resolve().parents[2] / "scripts" / "edge_r4.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_cli_gmodel_flags_reach_run_r4(monkeypatch) -> None:
+    # S3-005: the CLI forwards --likelihood exact --model gmodel; run_r4 is replaced so nothing is read.
+    captured: dict = {}
+
+    def fake_run_r4(**kwargs):
+        captured.update(kwargs)
+        return {"variant": R4.VARIANT_V4_GMODEL}
+
+    monkeypatch.setattr(R4, "run_r4", fake_run_r4)
+    rc = _load_cli().main(["--likelihood", "exact", "--model", "gmodel"])
+    assert rc == 0
+    assert captured["model"] == "gmodel"
+    assert captured["likelihood"] == "exact"
+    assert captured["min_lots"] is None and captured["min_matches"] is None
+
+
+def test_cli_rejects_unknown_model_with_exit_2(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(R4, "run_r4", lambda **kwargs: pytest.fail("run_r4 must not be called"))
+    with pytest.raises(SystemExit) as exc:
+        _load_cli().main(["--model", "beta"])
+    assert exc.value.code == 2
+    assert "beta" in capsys.readouterr().err
+
+
+@pytest.mark.slow
+def test_gmodel_output_is_identical_for_one_and_two_workers(tmp_path: Path, lots_exact: pl.DataFrame) -> None:
+    # S3-007: the per-month fits are independent, so the worker count must not change any artifact.
+    # Known deviation (recorded in the S3-FIX report): own_edge_mean / own_edge_se, computed inside the
+    # worker process by a polars group_by float sum, differ by about 1e-16 between workers=1 and
+    # workers=2.  Every other column, and every pi column, must be exactly equal; float sums get a
+    # 1e-12 relative tolerance and must have the same null pattern.
+    one = _run(tmp_path / "w1", lots_exact, likelihood="exact", model="gmodel", workers=1)
+    two = _run(tmp_path / "w2", lots_exact, likelihood="exact", model="gmodel", workers=2)
+    import numpy as np
+
+    a = pl.read_parquet(_out_dir(one) / "pi.parquet")
+    b = pl.read_parquet(_out_dir(two) / "pi.parquet")
+    assert a.equals(b), "pi.parquet differs between workers=1 and workers=2"
+
+    a = pl.read_parquet(_out_dir(one) / "skill_v2.parquet")
+    b = pl.read_parquet(_out_dir(two) / "skill_v2.parquet")
+    assert a.schema == b.schema and a.height == b.height
+    for col in a.columns:
+        x, y = a[col], b[col]
+        assert x.is_null().to_list() == y.is_null().to_list(), f"null pattern of {col} differs"
+        if x.dtype == pl.Float64:
+            xv = x.drop_nulls().to_numpy()
+            yv = y.drop_nulls().to_numpy()
+            np.testing.assert_allclose(xv, yv, rtol=1e-12, atol=1e-14, err_msg=f"skill_v2.{col}")
+        else:
+            assert x.equals(y), f"skill_v2.{col} differs between workers=1 and workers=2"
 
 
 @pytest.mark.slow

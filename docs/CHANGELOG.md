@@ -16,6 +16,19 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-18  Challenge engine: FP 10K rules (C1), path simulator and convention grid (C2)
+
+- **Changed:** Added `backend/data/challenge/`, a pure-Python engine with a sourced firm-rules loader, a path
+  simulator, reference policies, closed forms and a convention grid. Added `scripts/challenge_grid.py`,
+  `docs/challenge/firms/fundingpredicts_10k.json`, `docs/challenge/README.md`, and DRAFT C3 and C6
+  pre-registrations.
+- **Why:** These are the pivot plan's next steps 4 and 5. The owner confirmed the OFF-SPEC locations in chat.
+- **Measured:** The frozen acceptance oracles pass: gambler's ruin on a lattice, the strict-breach shift and the
+  optional-stopping identity. The `--all` run is green, with e2e skipped. In the FP 10K zero-edge grid, the
+  target-capped 84¢ policy passes 33.7–34.2% and small even-money bets pass 18–21%, against a 40% ceiling.
+- **Notes:** The tape has no fee column, so 1× against 2× is unsettled. The pivot doc's five-win illustration
+  needs six wins. See `docs/SESSION_MASTER_2026-12-18_CHALLENGE_ENGINE.md`.
+
 ## 2026-12-18  Pivot: funded-challenge pass modelling (research and plan only)
 
 - **Changed:** Added `docs/research/polymarket_prop_challenges/`, which holds the report and five research

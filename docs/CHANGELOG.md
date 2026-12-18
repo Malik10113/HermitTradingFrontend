@@ -16,6 +16,22 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-18  C4 policy search; books.py month window
+
+- **Changed:**
+  - `backend/data/challenge/optimiser.py` and `scripts/challenge_optimise.py` search kind × price × risk ×
+    bets/day across the convention grid and pick the best worst-case P(pass).
+  - The edge is a scenario input only.
+  - `backend/data/books.py` now also reads the month after the event month.
+- **Why:** this is C4 of the challenge plan. Separately, in-play book snapshots after a month end were missed.
+- **Measured:**
+  - The `challenge` group passes.
+  - FP 10K zero-edge search, 96 candidates: the robust choice is fixed 30¢ at $150 risk, 1/day, with 27.0%
+    worst-case P(pass), below the 40% ceiling.
+  - See `docs/SESSION_MASTER_2026-12-18_CHALLENGE_C4.md`.
+- **Notes:**
+  - No staleness or quiet cap was added to books.py: staleness is enforced at `backend/engine/execution.py:715`.
+
 ## 2026-12-18  Test suite 2.7x faster; slices; watchdog with LLM diagnosis; g-model divergence flagged
 
 - **Changed:**

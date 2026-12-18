@@ -37,8 +37,10 @@ def test_binned_posterior_matches_exact_on_20000_wallets(pi):
     lots = F.synthetic_lots(pi=pi, mu=0.08, n_wallets=20_000, lots_per_wallet=2, seed=7)
     x, se2 = _wallet_x_se2(lots)
     assert x.size == 20_000
-    exact = S._pi_posterior(x, se2, S._MU_GRID, S._TAU_POST_GRID, 1.0, 1.0, bins=None)
-    binned = S._pi_posterior(x, se2, S._MU_GRID, S._TAU_POST_GRID, 1.0, 1.0, bins=S._PI_BINS)
+    # Same sub-grid for both calls so the comparison is like-for-like and the test fits the default gate.
+    mus, taus = S._MU_GRID[::5], S._TAU_POST_GRID[::2]
+    exact = S._pi_posterior(x, se2, mus, taus, 1.0, 1.0, bins=None)
+    binned = S._pi_posterior(x, se2, mus, taus, 1.0, 1.0, bins=S._PI_BINS)
     assert abs(binned[0] - exact[0]) <= 1e-3
     assert abs(binned[1] - exact[1]) <= 2 * GRID_STEP + 1e-12
     assert abs(binned[2] - exact[2]) <= 2 * GRID_STEP + 1e-12

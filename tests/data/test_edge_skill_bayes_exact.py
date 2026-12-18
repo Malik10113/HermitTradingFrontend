@@ -378,6 +378,7 @@ COV_MIN_OK = 18
         0.3,
     ],
 )
+@pytest.mark.stats_mc
 def test_exact_pi_posterior_covers_planted_pi(pi, record_property):
     # pi = 0: covered iff the 90% HPD lower bound is (numerically) zero.  pi > 0: lo <= pi <= hi.
     covered = []

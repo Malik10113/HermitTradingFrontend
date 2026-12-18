@@ -35,4 +35,5 @@ markers = [
   "e2e: end-to-end tests that need a built frontend",
   "slow: tests over ~5 s wall; skipped by scripts/test_domains.sh --fast; watchdog budget HTF_TEST_SLOW_TIMEOUT_S (1200 s)",
   "timeout_s(seconds): wall-clock budget for one test (tests/_watchdog.py); <= 0 disables",
+  "stats_mc: planted-parameter Monte Carlo coverage/recovery tests (minutes each); excluded from scripts/test_domains.sh --all/--domain, run with --slice edge-stats or --with-stats",
 ]

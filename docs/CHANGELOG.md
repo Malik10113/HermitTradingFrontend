@@ -16,6 +16,14 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-18  books.py month window
+
+- **Changed:** `backend/data/books.py` now also reads the month after the event month.
+- **Why:** in-play book snapshots after a month end were missed.
+- **Notes:** No staleness or quiet cap was added to books.py: staleness is enforced at `backend/engine/execution.py`.
+
+---
+
 ## 2026-12-18  Test suite 2.7x faster; slices; watchdog with LLM diagnosis; g-model divergence flagged
 
 - **Changed:**

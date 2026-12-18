@@ -27,8 +27,8 @@ One line per module, taken from the frozen docstrings.
 | `backend/data/challenge/closed_forms.py` | Oracles: `zero_edge_ceiling` (L/(T+L)), `gamblers_ruin_pass`, `taker_fee_usd`. |
 | `backend/data/challenge/loader.py` | Firm-rule JSON loader (C1): `load_rules`, `load_conflicts`, `rules_hash`, `RulesError`. |
 | `backend/data/challenge/grid.py` | Convention grid (C2 output): `default_convention_grid`, `run_grid`. |
-| `backend/data/challenge/optimiser.py` | Policy search (C4): `Candidate`, `SearchSpace`, `candidates`, `search`, `robust_choice`. Signatures are frozen; bodies are pending (F1-E1). |
-| `scripts/challenge_optimise.py` | Policy search CLI (C4): `build_parser`, `run`, `main`. Frozen shape; body is pending (F1-E2). See "Policy search (C4)". |
+| `backend/data/challenge/optimiser.py` | Policy search (C4): `Candidate`, `SearchSpace`, `candidates`, `search`, `robust_choice`. Implemented. |
+| `scripts/challenge_optimise.py` | Policy search CLI (C4): `build_parser`, `run`, `main`. Implemented. See "Policy search (C4)". |
 
 ## Firm JSON schema
 

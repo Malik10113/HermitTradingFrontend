@@ -646,8 +646,10 @@ def test_changed_skill_bayes_runs_the_stats_gate(tmp_path):
     result = _run("--changed", "--since", "master", env=env)
 
     assert STATS_GATE_HEADER in result.stdout
+    assert "form: -m stats_mc" in result.stdout
     assert "stats_mc" in _summary(result.stdout)["passed"]
     assert any("pytest tests/data/test_edge_skill_bayes.py -m stats_mc" in line for line in _argv_lines(log))
+    assert re.search(r"^== stats_mc gate took \d+s$", result.stdout, re.MULTILINE)
 
 
 def test_changed_with_stats_does_not_add_a_gate(tmp_path):
@@ -665,6 +667,83 @@ def test_changed_with_stats_does_not_add_a_gate(tmp_path):
     assert STATS_GATE_HEADER not in result.stdout
     assert "-m stats_mc" not in log.read_text(encoding="utf-8")
     assert "stats_mc" not in _summary(result.stdout)["passed"]
+
+
+def test_changed_non_skill_bayes_path_makes_no_gate_call(tmp_path):
+    repo, env, log = _data_repo(tmp_path)
+    (repo / "backend" / "data" / "probe.py").write_text("X = 1\n", encoding="utf-8")
+
+    # Exit is not asserted: the fixture's dependent domains have no tests (blocked).
+    result = _run("--changed", "--since", "master", env=env)
+
+    assert STATS_GATE_HEADER not in result.stdout
+    assert "stats_mc" not in _summary(result.stdout)["passed"]
+    calls = log.read_text(encoding="utf-8")
+    assert "test_edge_skill_bayes" not in calls
+    assert "-m stats_mc" not in calls
+
+
+def test_changed_test_only_skill_bayes_runs_gate_without_marker(tmp_path):
+    """A test-only edit routes to no domain, so the gate runs every test in the file."""
+    repo, env, log = _data_repo(tmp_path)
+    (repo / "tests" / "data" / "test_edge_skill_bayes_exact.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+
+    result = _run("--changed", "--since", "master", env=env)
+
+    assert result.returncode == 0
+    assert "data" not in _selected(result.stdout, SELECTED_PREFIX)
+    assert STATS_GATE_HEADER in result.stdout
+    assert "form: no marker filter" in result.stdout
+    assert "stats_mc" in _summary(result.stdout)["passed"]
+    gate_line = next(line for line in _argv_lines(log) if "test_edge_skill_bayes_exact.py" in line)
+    assert "-m" not in gate_line.split()
+
+
+def test_changed_fast_skips_the_stats_gate(tmp_path):
+    repo, env, log = _data_repo(tmp_path)
+    (repo / "tests" / "data" / "test_edge_skill_bayes.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    (repo / "backend" / "data" / "copy_trade" / "edge").mkdir(parents=True)
+    (repo / "backend" / "data" / "copy_trade" / "edge" / "skill_bayes.py").write_text(
+        "X = 1\n", encoding="utf-8"
+    )
+
+    # Exit is not asserted: the fixture's dependent domains have no tests (blocked).
+    result = _run("--changed", "--since", "master", "--fast", env=env)
+
+    assert (
+        "== stats_mc gate: skipped under --fast (run --slice edge-stats or --with-stats)"
+        in result.stdout
+    )
+    summary = _summary(result.stdout)
+    assert "stats_mc" in summary["skipped"]
+    assert "stats_mc" not in summary["passed"]
+    calls = log.read_text(encoding="utf-8")
+    assert "test_edge_skill_bayes" not in calls
+    assert "-m stats_mc" not in calls
+
+
+def test_group_and_module_runs_exclude_stats_mc(tmp_path):
+    repo = _make_group_repo(tmp_path)
+    env, log = _sandbox_env(repo, tmp_path)
+    assert _run("--group", "feature", env=env).returncode == 0
+    group_line = next(line for line in _argv_lines(log) if "test_feature.py" in line)
+    assert "-m not stats_mc" in group_line
+
+    repo = _make_repo(tmp_path / "module")
+    (repo / "tests" / "data").mkdir(parents=True)
+    (repo / "tests" / "data" / "test_tape.py").write_text(
+        "from backend.data.factors.tape import VALUE\n\n\ndef test_value():\n    assert VALUE == 1\n",
+        encoding="utf-8",
+    )
+    env, log = _sandbox_env(repo, tmp_path / "module")
+    # Exit is not asserted: dependent domains have no tests in this fixture (blocked).
+    _run("--module", "backend/data/factors/tape.py", env=env)
+    module_line = next(line for line in _argv_lines(log) if "tests/data" in line)
+    assert "-m not stats_mc" in module_line
 
 
 def test_each_domain_reports_its_wall_time(tmp_path):

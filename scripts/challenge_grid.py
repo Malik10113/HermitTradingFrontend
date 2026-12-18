@@ -99,16 +99,18 @@ def parse_policy(text: str) -> tuple[str, dict[str, Any], Policy]:
         raise CliError(f"{name}.bets_per_day: expected a positive integer, got {parts[4]!r}")
     bets_per_day = int(parts[4])
     half_spread = _finite(parts[5], f"{name}.half_spread") if len(parts) == 6 else 0.0
-    if not 0.0 <= price <= 1.0:
-        raise CliError(f"{name}.price must be in [0, 1]: {price}")
+    # Mirrors the engine's BetSpec validation; the bid mark (price - half_spread)
+    # must stay non-negative (review grid-002).
+    if not 0.0 < price < 1.0:
+        raise CliError(f"{name}.price must be in (0, 1): {price}")
     if not 0.0 <= win_prob <= 1.0:
         raise CliError(f"{name}.win_prob must be in [0, 1]: {win_prob}")
-    if shares < 0.0:
-        raise CliError(f"{name}.shares must be >= 0: {shares}")
-    if half_spread < 0.0:
-        raise CliError(f"{name}.half_spread must be >= 0: {half_spread}")
-    if price + half_spread > 1.0:
-        raise CliError(f"{name}: price + half_spread must be <= 1")
+    if shares <= 0.0:
+        raise CliError(f"{name}.shares must be > 0: {shares}")
+    if not 0.0 <= half_spread <= price:
+        raise CliError(f"{name}.half_spread must be in [0, price]: {half_spread}")
+    if price + half_spread >= 1.0:
+        raise CliError(f"{name}: price + half_spread must be < 1")
 
     policy: Policy
     if kind == "fixed":
@@ -204,8 +206,8 @@ def run(argv: Sequence[str] | None = None) -> Path:
     args = build_parser().parse_args(argv)
     if args.n_paths < 1:
         raise CliError(f"--n-paths must be >= 1: {args.n_paths}")
-    if args.seed < 0:
-        raise CliError(f"--seed must be >= 0: {args.seed}")
+    if not 0 <= args.seed < 2**63:
+        raise CliError(f"--seed must be in [0, 2**63): {args.seed}")  # review grid-001
 
     names: set[str] = set()
     parsed: list[tuple[str, dict[str, Any], Policy]] = []

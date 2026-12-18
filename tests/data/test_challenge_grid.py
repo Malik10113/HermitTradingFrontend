@@ -256,12 +256,25 @@ def test_cli_is_deterministic_for_same_seed(tmp_path: Path):
         "fair=fixed:0.5:0.5:200",
         "bad name=fixed:0.5:0.5:200:1",
         "fair=fixed:0.5:nan:200:1",
+        "fair=fixed:0.05:0.05:200:1:0.06",  # grid-002: negative bid mark
+        "fair=fixed:0.0:0.5:200:1",
+        "fair=fixed:0.5:0.5:0:1",
     ],
 )
 def test_cli_rejects_bad_policy(bad: str, tmp_path: Path):
     cli = _load_cli()
     code = cli.main(
         ["--firm", str(FP_FILE), "--policy", bad, "--seed", "1", "--n-paths", "10", "--out", str(tmp_path / "x")]
+    )
+    assert code == 2
+    assert not (tmp_path / "x").exists()
+
+
+@pytest.mark.parametrize("seed", ["-1", str(2**63)])
+def test_cli_rejects_out_of_range_seed(seed: str, tmp_path: Path):  # grid-001
+    cli = _load_cli()
+    code = cli.main(
+        ["--firm", str(FP_FILE), "--policy", "fair=fixed:0.5:0.5:200:1", "--seed", seed, "--n-paths", "10", "--out", str(tmp_path / "x")]
     )
     assert code == 2
     assert not (tmp_path / "x").exists()

@@ -16,6 +16,27 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-19  stats_mc Monte Carlo gate and --with-stats
+
+- **Changed:**
+  - The planted-parameter Monte Carlo tests in `tests/data/test_edge_skill_bayes.py` and
+    `tests/data/test_edge_skill_bayes_exact.py` carry the `stats_mc` marker.
+  - `scripts/test_domains.sh` excludes `stats_mc` from `--all`, `--domain`, `--group`, `--module` and
+    `--changed`, and from `--fast` runs.
+  - `--slice edge-stats` includes it, and the new `--with-stats` flag includes it everywhere.
+  - `--changed` runs an extra `-m stats_mc` pass when skill_bayes code or its tests change.
+  - Each domain prints `== domain: <d> took <N>s`.
+  - `TESTING.md` gets a "Monte Carlo gate (`stats_mc`)" section.
+- **Why:** those tests took about 2,700 of the suite's 3,228 CPU-seconds. The target is `--all` in 300 s
+  or less on 6 cores.
+- **Measured:** not measured by this docs change. The runtime target is the design goal; the actual
+  timings come from the `== domain: … took` lines of each run.
+- **Notes:**
+  - Run `scripts/test_domains.sh --slice edge-stats --jobs auto` or `--all --with-stats` before merging
+    anything that touches skill_bayes or its tests.
+
+---
+
 ## 2026-12-18  books.py month window
 
 - **Changed:** `backend/data/books.py` now also reads the month after the event month.

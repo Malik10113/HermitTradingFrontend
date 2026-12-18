@@ -6,7 +6,7 @@
 ## Status and OFF-SPEC
 
 - **OFF-SPEC (declared 2026-12-18).** The challenge engine and firm-rule files are outside `docs/BRIEF.md`.
-  The owner confirmed these locations on 2026-12-18:
+  The owner confirmed these locations on 2026-12-18 in session chat (the repo holds no written record of it):
   - engine: `backend/data/challenge/` (pure Python, no `nautilus_trader` import);
   - firm rules: `docs/challenge/firms/`;
   - outputs: `var/challenge/` (gitignored, generated).
@@ -41,12 +41,17 @@ Each file lives at `docs/challenge/firms/<firm>_<plan>.json`. This copy is from 
 
 Rules for the file:
 
-- Every key in `fields` must be a `FirmRules` field. Unknown keys are errors.
+- Every key in `fields` must be one of the 13 rule-value fields in `RULE_FIELDS` (`loader.py`). `firm`, `plan`,
+  `rules_hash` and `sources` are not accepted under `fields`. Any other key is an error (`RulesError`).
 - A non-null `value` needs `source_url` and `read_date`.
 - `"value": null` means not disclosed (ND). The engine then turns that rule off, and the grid must say so.
+  Exception: `max_days: null` does not switch the limit off. The engine applies a hard cap of 10,000 days
+  (`HARD_CAP_DAYS` in `engine.py`), and a path that reaches it ends as `timeout`.
 - Required fields: `start_balance_usd`, `target_usd`, `max_drawdown_usd`, `drawdown_kind`,
   `drawdown_lock_at_start`, `fee_rate`. A violation raises `RulesError` and names the field.
-- `conflicts` lists values that sources disagree on. The grid varies these as conventions. It does not pick one.
+- `conflicts` lists values that sources disagree on. The loader does not pick one. The frozen grid spec
+  (`default_convention_grid` docstring) varies only the `entry_cap` conflict values (as `entry_cap_override`). The other conflicts (`consistency_best_day_share`,
+  `fee_rate`, `max_days`, `drawdown_lock_at_start`) are reported but not varied yet; see *Not yet modelled*.
 - `tier` uses the research report's tags: 1P (firm or Polymarket first-party), AFF, 3P, IND, USER, CALC, SIM.
 
 ## Convention axes (grid dimensions)
@@ -62,8 +67,28 @@ the research moved results on it.
 | `fee_multiplier` | 1.0, 2.0 | REPORT.md, "Fill rules are undisclosed" and conventions table: a third party says realised taker fees are twice the published formula. Unverified (3P). |
 | `entry_cap_override` | `None` or a conflict value | REPORT.md, "Eight firms publish rules" and conventions table: FP's entry cap is 85¢ in its FAQ and 10–90¢ in a third-party reading. |
 
-Other conventions (drawdown reference and lock, fill model, caps, consistency, settlement, live hold) are
-firm fields or are listed in the conventions table in REPORT.md. They enter through `FirmRules` and the conflicts list.
+Mark mapping (`rules.py`, `Mark`): `bid` = price − half_spread; `mid` = price; `last` = the fill price
+(price + half_spread, the ask side for a buy). Here `last` is not the last traded price.
+
+`fee_multiplier` 2.0 is an unverified stress (3P), not a measured fee: DATA_REGISTER records no realised-fee
+field for the football tape, and the fee check is pending (SESSION_MASTER, open question 5).
+
+Firm-level conventions (drawdown reference and lock, caps, consistency, fee rate) are `FirmRules` fields.
+The fill price is the caller's `half_spread` in `BetSpec`.
+
+## Not yet modelled
+
+These conventions are **not modelled** yet, in the engine or the grid. No output here applies them, so any
+result for a firm that uses one is incomplete on that point:
+
+- Settlement and LFMP: every share settles at $1 or $0 (`engine.py`); no other settlement convention.
+- Live-sports hold: no hold window.
+- Daily reset timezone: a day ends when the policy returns `None` or after `MAX_BETS_PER_DAY`. There is no clock.
+- Inactivity and minimum-days rules: not modelled.
+- Entry-only vs whole-position price band: the engine checks the entry price only. A band on the open position
+  is not modelled.
+- Conflicts not varied by the grid: `consistency_best_day_share`, `fee_rate`, `max_days` and
+  `drawdown_lock_at_start`. Each is reported from the firm file, not varied.
 
 ## Acceptance oracles
 

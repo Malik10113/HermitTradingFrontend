@@ -38,7 +38,7 @@ class FirmRules:
     max_drawdown_usd: float  # L
     drawdown_kind: DrawdownKind
     drawdown_lock_at_start: bool  # trailing floor never rises above start
-    fee_rate: float  # taker fee: fee_rate * shares * p * (1 - p), cash
+    fee_rate: float  # taker fee: fee_rate * shares * p * (1 - p); engine charges cash at entry (FP: shares on buys)
     challenge_fee_usd: float | None = None
     daily_loss_usd: float | None = None
     max_days: int | None = None

@@ -52,7 +52,13 @@ Rules for the file:
 - `conflicts` lists values that sources disagree on. The loader does not pick one. The frozen grid spec
   (`default_convention_grid` docstring) varies only the `entry_cap` conflict values (as `entry_cap_override`). The other conflicts (`consistency_best_day_share`,
   `fee_rate`, `max_days`, `drawdown_lock_at_start`) are reported but not varied yet; see *Not yet modelled*.
-- `tier` uses the research report's tags: 1P (firm or Polymarket first-party), AFF, 3P, IND, USER, CALC, SIM.
+- Optional top-level `unmodelled_conflicts` (`{"topic", "values", "sources", "note"}`, free-text topic) records
+  disagreements that are not `FirmRules` fields (execution environment, minimum trading days, open-position cap).
+  Read them with `load_unmodelled_conflicts`; the engine and grid ignore them.
+- `tier` uses the research report's tags: 1P (firm or Polymarket first-party), AFF, 3P, IND, USER, CALC, SIM,
+  plus `ND` for a field whose source page was only partly captured, so absence is not established.
+- Fee collection: the engine charges the fee in cash at entry; FP collects it in shares on buys and in cash
+  on sells. The expected cost at the entry price is the same; the variance differs. Logged as a convention.
 
 ## Convention axes (grid dimensions)
 

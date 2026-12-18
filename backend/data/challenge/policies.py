@@ -31,7 +31,8 @@ class FixedSharesPolicy:
 @dataclass(frozen=True)
 class TargetCappedPolicy:
     """Lever 1: like FixedSharesPolicy, but shares are cut so a win lands
-    exactly on the target equity (never overshoots T, ignoring fees).
+    exactly on the target equity (ignoring fees), except when the pass is
+    withheld by the consistency cap, as below.
 
     Once equity is at or above the target, the pass can still be delayed by the
     consistency cap (best-day share). If the target is reached during the

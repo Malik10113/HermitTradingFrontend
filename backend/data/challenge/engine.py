@@ -13,8 +13,8 @@ start when drawdown_lock_at_start. Daily limit reference: day-start equity.
 Entry outside [entry_floor, cap] is rejected (counted, not placed, but it
 still increments bets_today); shares above max_shares_per_event are clipped
 (counted). A day ends when the policy returns None or after MAX_BETS_PER_DAY;
-the path times out after max_days days (None: no limit; a hard cap of
-10_000 days then applies and also yields ``timeout``). A day truncated at
+the path times out after max_days days (None: a hard cap of 10_000 days
+applies instead and also yields ``timeout``). A day truncated at
 MAX_BETS_PER_DAY ends silently: the truncation is not counted in PathResult or
 SimSummary, and rejected bets consume that budget.
 
@@ -30,6 +30,12 @@ Not modelled (declared; each is a simplification or an open item):
   queue position.
 - The fee is charged in cash at entry. FP collects it in shares on buys: same
   expected cost, different variance.
+- Each bet is opened and settled within one step, so a position is marked
+  (bid/mid/last) only once, at entry, under ``continuous``; there are no
+  overnight or multi-step open positions and no concurrency.
+- The entry band applies to entries only; there is no whole-position band.
+- ``continuous`` checks run at bet steps only, not on a wallclock or a price
+  path between steps.
 """
 
 from __future__ import annotations

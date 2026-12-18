@@ -135,7 +135,7 @@ def test_conflicts_load_for_fp():
     by_field = {c["field"]: c for c in conflicts}
     assert by_field["entry_cap"]["values"] == [0.85, 0.9]
     assert by_field["consistency_best_day_share"]["values"] == [0.5, 0.35]
-    assert by_field["fee_rate"]["values"] == [0.05, 0.1]
+    assert by_field["fee_rate"]["values"] == [0.05, 0.1, 0.03]
     assert by_field["max_days"]["values"] == [45, 30]
     assert all(c["field"] in RULE_FIELDS for c in conflicts)
     assert all(c["sources"] for c in conflicts)
@@ -275,7 +275,7 @@ def test_zero_is_allowed_for_non_positive_money_fields(tmp_path):
 
 def test_fp_fee_conflict_marks_the_010_value_as_derived():
     fee = [c for c in load_conflicts(FP_PATH) if c["field"] == "fee_rate"][0]
-    assert fee["values"] == [0.05, 0.1]
+    assert fee["values"] == [0.05, 0.1, 0.03]
     assert "2x stress of the published formula; unverified 3P claim" in fee["note"]
 
 

@@ -609,21 +609,23 @@ describe("FactorsPage top-trader workflow", () => {
     await screen.findByRole("button", { name: `Inspect trader ${walletOne}` });
     const input = screen.getByLabelText("Custom as-of snapshot");
 
+    // Values are pasted, not typed: per-key typing re-rendered the page ~50
+    // times (2.5 s unloaded, 5.4 s under load). Only the final value matters here.
     await user.clear(input);
-    await user.type(input, "not-a-date");
+    await user.paste("not-a-date");
     await user.click(screen.getByRole("button", { name: "Apply as-of" }));
     expect(screen.getByRole("alert")).toHaveTextContent(/ISO-8601/);
     expect(input).toHaveAttribute("aria-invalid", "true");
 
     // A naive local timestamp is rejected: the API and the chart are UTC only.
     await user.clear(input);
-    await user.type(input, "2026-03-15T12:00:00");
+    await user.paste("2026-03-15T12:00:00");
     await user.click(screen.getByRole("button", { name: "Apply as-of" }));
     expect(screen.getByRole("alert")).toHaveTextContent(/explicit Z or ±HH:MM/);
     expect(input).toHaveAttribute("aria-invalid", "true");
 
     await user.clear(input);
-    await user.type(input, "2026-03-15T12:00:00Z");
+    await user.paste("2026-03-15T12:00:00Z");
     await user.click(screen.getByRole("button", { name: "Apply as-of" }));
     await waitForCall(
       calls,

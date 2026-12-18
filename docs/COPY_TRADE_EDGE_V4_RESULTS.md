@@ -1,5 +1,18 @@
 # Copy-trade edge v4 results: smooth skill distribution (g-model) and Bayes-FDR selection
 
+> **2026-12-18 — g-model numbers are not estimates.** With `C0 = 0` the g-model has no finite best fit on
+> these data. Its parameters run to infinity, so where the fit stops is arbitrary. On one fixture, the stopping
+> point, and `share_above` with it, changed with the BLAS thread count alone: 0.165–0.213 against a truth of
+> 0.149. Every test fixture diverges.
+>
+> `fit_gmodel_exact` now flags `diverged` whenever the fitted prior has grid mass exactly 0. A diverged fit is
+> never converged, so its month publishes nulls. The free NPMLE alternative was already found not to converge
+> on the tape (learning 2026-12-17).
+>
+> The g-model rows below are kept for the record; read them as not identified. Re-running v4 under the new rule
+> is open.
+
+
 > Historical simulation research only. Nothing here says a wallet or strategy is or will be profitable.
 > Months 2026-01..05, 08 and 09 are revealed. `r4_skill_v4_gmodel` is a counted variant: 7 reveal rows in
 > `var/edge/holdout_ledger.jsonl`. Every number here is exploratory.

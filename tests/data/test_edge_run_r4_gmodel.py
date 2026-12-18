@@ -15,6 +15,7 @@ import pytest
 from backend.data.copy_trade.edge import contracts as C
 from backend.data.copy_trade.edge import ledger as L
 from backend.data.copy_trade.edge import run_r4 as R4
+from backend.data.copy_trade.edge import skill_gmodel as G
 from backend.data.copy_trade.edge import skill_select as SSEL
 from tests.data.edge_v2_fixtures import synthetic_lots
 
@@ -80,8 +81,13 @@ def lots_exact() -> pl.DataFrame:
 
 @pytest.fixture(scope="module")
 def gmodel_result(tmp_path_factory, lots_exact: pl.DataFrame) -> dict:
+    """Wiring fixture: the divergence check (2026-12-18) is switched off so converged-fit values flow through the
+    run's outputs; these fixtures' fits diverge otherwise and every month would publish nulls.  The divergence
+    rule itself is pinned in tests/data/test_edge_skill_bayes_v4.py and test_edge_skill_gmodel.py."""
     tmp = tmp_path_factory.mktemp("gmodel")
-    return _run(tmp, lots_exact, likelihood="exact", model="gmodel")
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(G, "_diverged", lambda g: False)
+        return _run(tmp, lots_exact, likelihood="exact", model="gmodel")
 
 
 def test_gmodel_run_writes_outputs_with_v4_label_and_gate_not_available(gmodel_result: dict) -> None:

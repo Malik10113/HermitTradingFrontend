@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -536,3 +537,139 @@ def test_module_in_a_group_uses_the_group(tmp_path):
     calls = log.read_text(encoding="utf-8")
     assert "test_feature.py" in calls
     assert "test_other.py" not in calls
+
+
+# ---------------------------------------------------------------------------
+# `stats_mc` Monte Carlo tests leave the default gate; `--with-stats` brings
+# them back; `--slice` keeps them; a skill_bayes change under `--changed` runs
+# them as a gate; every selected domain reports its wall time.
+# ---------------------------------------------------------------------------
+
+STATS_GATE_HEADER = "== stats_mc gate"
+
+
+def _data_repo(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
+    repo = _make_repo(tmp_path)
+    (repo / "tests" / "data").mkdir(parents=True)
+    (repo / "tests" / "data" / "test_probe.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    env, log = _sandbox_env(repo, tmp_path)
+    return repo, env, log
+
+
+def _argv_lines(log: Path) -> list[str]:
+    return [line for line in log.read_text(encoding="utf-8").split("\n") if line]
+
+
+def test_default_gate_excludes_stats_mc(tmp_path):
+    _repo, env, log = _data_repo(tmp_path)
+
+    result = _run("--domain", "data", env=env)
+
+    assert result.returncode == 0
+    assert "pytest tests/data -q -m not stats_mc" in _argv_lines(log)[0]
+
+
+def test_fast_gate_uses_one_combined_marker_expression(tmp_path):
+    _repo, env, log = _data_repo(tmp_path)
+
+    result = _run("--domain", "data", "--fast", env=env)
+
+    assert result.returncode == 0
+    argv = _argv_lines(log)[0]
+    assert "-m not slow and not stats_mc" in argv
+    assert argv.split().count("-m") == 1
+
+
+def test_with_stats_drops_the_exclusion(tmp_path):
+    _repo, env, log = _data_repo(tmp_path)
+
+    assert _run("--domain", "data", "--with-stats", env=env).returncode == 0
+    plain = _argv_lines(log)[-1]
+    assert "stats_mc" not in plain
+    assert "-m" not in plain.split()
+
+    assert _run("--domain", "data", "--with-stats", "--fast", env=env).returncode == 0
+    fast = _argv_lines(log)[-1]
+    assert "stats_mc" not in fast
+    assert "-m not slow" in fast
+
+
+def test_slice_edge_stats_keeps_stats_mc(tmp_path):
+    repo, env, log = _data_repo(tmp_path)
+    (repo / "tests" / "data" / "test_edge_skill_bayes.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    slices = repo / "tests" / "slices.json"
+    slices.write_text(
+        json.dumps(
+            {
+                "schema": "test_slices_v1",
+                "note": "fixture",
+                "slices": {
+                    "edge-stats": {
+                        "about": "fixture",
+                        "globs": ["tests/data/test_edge_skill_bayes.py"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    env["HTF_TEST_SLICES"] = str(slices)
+
+    result = _run("--slice", "edge-stats", env=env)
+
+    assert result.returncode == 0
+    argv = _argv_lines(log)[-1]
+    assert "tests/data/test_edge_skill_bayes.py" in argv
+    assert "stats_mc" not in argv
+    assert "-m" not in argv.split()
+
+    assert _run("--slice", "edge-stats", "--fast", env=env).returncode == 0
+    fast = _argv_lines(log)[-1]
+    assert "-m not slow" in fast
+    assert "stats_mc" not in fast
+
+
+def test_changed_skill_bayes_runs_the_stats_gate(tmp_path):
+    repo, env, log = _data_repo(tmp_path)
+    (repo / "tests" / "data" / "test_edge_skill_bayes.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    (repo / "backend" / "data" / "copy_trade" / "edge").mkdir(parents=True)
+    (repo / "backend" / "data" / "copy_trade" / "edge" / "skill_bayes.py").write_text(
+        "X = 1\n", encoding="utf-8"
+    )
+
+    result = _run("--changed", "--since", "master", env=env)
+
+    assert STATS_GATE_HEADER in result.stdout
+    assert "stats_mc" in _summary(result.stdout)["passed"]
+    assert any("pytest tests/data/test_edge_skill_bayes.py -m stats_mc" in line for line in _argv_lines(log))
+
+
+def test_changed_with_stats_does_not_add_a_gate(tmp_path):
+    repo, env, log = _data_repo(tmp_path)
+    (repo / "tests" / "data" / "test_edge_skill_bayes.py").write_text(
+        "def test_ok():\n    assert True\n", encoding="utf-8"
+    )
+    (repo / "backend" / "data" / "copy_trade" / "edge").mkdir(parents=True)
+    (repo / "backend" / "data" / "copy_trade" / "edge" / "skill_bayes.py").write_text(
+        "X = 1\n", encoding="utf-8"
+    )
+
+    result = _run("--changed", "--since", "master", "--with-stats", env=env)
+
+    assert STATS_GATE_HEADER not in result.stdout
+    assert "-m stats_mc" not in log.read_text(encoding="utf-8")
+    assert "stats_mc" not in _summary(result.stdout)["passed"]
+
+
+def test_each_domain_reports_its_wall_time(tmp_path):
+    _repo, env, _log = _data_repo(tmp_path)
+
+    result = _run("--domain", "data", env=env)
+
+    assert re.search(r"^== domain: data took \d+s$", result.stdout, re.MULTILINE)

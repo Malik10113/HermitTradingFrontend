@@ -27,6 +27,8 @@ One line per module, taken from the frozen docstrings.
 | `backend/data/challenge/closed_forms.py` | Oracles: `zero_edge_ceiling` (L/(T+L)), `gamblers_ruin_pass`, `taker_fee_usd`. |
 | `backend/data/challenge/loader.py` | Firm-rule JSON loader (C1): `load_rules`, `load_conflicts`, `rules_hash`, `RulesError`. |
 | `backend/data/challenge/grid.py` | Convention grid (C2 output): `default_convention_grid`, `run_grid`. |
+| `backend/data/challenge/optimiser.py` | Policy search (C4): `Candidate`, `SearchSpace`, `candidates`, `search`, `robust_choice`. Signatures are frozen; bodies are pending (F1-E1). |
+| `scripts/challenge_optimise.py` | Policy search CLI (C4): `build_parser`, `run`, `main`. Frozen shape; body is pending (F1-E2). See "Policy search (C4)". |
 
 ## Firm JSON schema
 
@@ -93,10 +95,62 @@ The time limit can be extended once (`extension_days`, `extension_window_days`,
 Firm-level conventions (drawdown reference and lock, caps, consistency, fee rate) are `FirmRules` fields.
 The fill price is the caller's `half_spread` in `BetSpec`.
 
+## Policy search (C4)
+
+`backend/data/challenge/optimiser.py` searches a small set of candidate policies. It reports each one across
+the convention grid. This is research only. No output says a policy will pass a challenge.
+
+**What it searches.** Each candidate has five values:
+
+- `kind`: `fixed` or `capped`;
+- `price`: the entry price. It must sit inside the firm's entry band (`entry_floor` to `entry_cap`; a missing
+  bound means no limit);
+- `risk_usd`: cash at risk per bet;
+- `bets_per_day`;
+- `edge`: a scenario input (see below).
+
+The half-spread is one value for the whole run.
+
+**Candidate to policy.** Shares are `risk_usd / (price + half_spread)`. The same figure is passed as
+`max_risk_usd`, so the cash at risk per bet matches the search axis. `fixed` builds `FixedSharesPolicy`.
+`capped` builds `TargetCappedPolicy`. The win probability is `price + edge`.
+
+**Running.** Every candidate runs through `grid.run_grid` on every convention cell, with one shared seed.
+`search` returns one row per candidate and convention cell.
+
+**Robust choice.** For each edge, `robust_choice` ranks candidates by their worst-case P(pass) over the
+convention cells. Ties go to the higher mean P(pass), then the lower risk per bet, then the policy label.
+Rank 1 is the robust choice for that edge. The objective is P(pass) only.
+
+**Edge is a scenario.** The C3 edge map is not built. Its pre-registration is still a draft. Until C3 exists,
+the default edge is 0. A non-zero edge is a value the caller chooses. No output here estimates a real edge.
+The manifest records `edge_basis: "scenario"`.
+
+**Declared, not done:**
+
+- no dynamic programming over account state;
+- no edge posterior (C3 is not built);
+- no P(paid | pass) term.
+
+**Outputs.** `search.parquet`, `robust.parquet` and `manifest.json` (schema `challenge_optimise_manifest_v1`).
+The manifest records `objective: "p_pass"` and a `not_modelled` list. The default output directory is
+`var/challenge/optimise/<firm>_<plan>_<rules_hash[:12]>_<space_hash[:12]>/`.
+
+**Example.** The inputs below are illustrative, not recommendations. No result exists yet. The edge defaults
+to 0.
+
+```bash
+uv run python scripts/challenge_optimise.py \
+    --firm docs/challenge/firms/fundingpredicts_10k.json \
+    --kind fixed --kind capped \
+    --price 0.5 --risk 50 --bets-per-day 1 \
+    --seed 20261218
+```
+
 ## Not yet modelled
 
-These conventions are **not modelled** yet, in the engine or the grid. No output here applies them, so any
-result for a firm that uses one is incomplete on that point:
+These conventions are **not modelled** yet, in the engine, the grid or the policy search. No output here applies
+them, so any result for a firm that uses one is incomplete on that point:
 
 - Settlement and LFMP: every share settles at $1 or $0 (`engine.py`); no other settlement convention.
 - Live-sports hold: no hold window.
@@ -107,6 +161,10 @@ result for a firm that uses one is incomplete on that point:
 - Voided, cancelled or postponed markets (Polymarket's rules apply in reality; the engine settles every share
   at $1 or $0).
 - Maker orders and FP's 30% maker rebate: the engine models takers only.
+- Policy search (C4): no dynamic programming over account state. The searched policies are fixed rules.
+- Policy search (C4): no edge posterior. The edge is a scenario input until C3 (edge map) is built.
+- Policy search (C4): no P(paid | pass) term. The objective is P(pass) only, so payout economics do not
+  affect the robust choice.
 
 ## Acceptance oracles
 
@@ -145,10 +203,36 @@ section "Working loop". In short, after each run write down:
 Then run targeted research on `claude-agent/haiku#high` subagents, append a dated row to the plan log, and
 raise an `OFF-SPEC:` line for any change outside the plan.
 
-## CLI (planned, lands in F1-E3)
+## CLI
 
-`scripts/challenge_grid.py` will load a firm file, build the convention grid, run the policies and write
-`var/challenge/`. It is not in this commit and does not exist yet.
+`scripts/challenge_grid.py` loads a firm file, builds the convention grid (including the firm's entry-cap
+conflict values), runs the named reference policies on every grid row with one seed, and writes
+`grid.parquet` and `manifest.json`. The policy search CLI is in "Policy search (C4)".
+
+```bash
+uv run python scripts/challenge_grid.py --firm docs/challenge/firms/fundingpredicts_10k.json \
+    --policy fair50=fixed:0.5:0.5:200:1 --seed 20261218
+```
+
+Options:
+
+- `--firm PATH` (required): firm-rules JSON.
+- `--policy NAME=KIND:ARGS` (required, repeatable): `KIND` is `fixed` or `capped`. The arguments are
+  `PRICE:WIN_PROB:SHARES:BETS_PER_DAY[:HALF_SPREAD]`. `capped` is `TargetCappedPolicy` (shares are cut so a
+  win lands on target).
+- `--n-paths N`: paths per grid row (default 20000).
+- `--seed S` (required): non-negative integer.
+- `--out DIR`: output directory (default `var/challenge/<firm>_<plan>_<rules_hash[:12]>/`).
+
+Outputs:
+
+- `grid.parquet`: one row per policy and convention. It holds every `Conventions` and `SimSummary` field, plus
+  `zero_edge_ceiling`, `firm`, `plan` and `rules_hash`. Undefined values are null, never 0.
+- `manifest.json`: rules path and hash, conflicts, seed, `n_paths`, the parsed policies, git SHA, UTC
+  `created_at`, row count, sha256 of `grid.parquet`, and the fee convention labels.
+
+Both files are written atomically (temp file, then replace). The only side effect is the output directory.
+Usage errors exit with code 2. The grid CLI takes each policy's win probability explicitly. It assumes no edge.
 
 ## Pre-registrations
 

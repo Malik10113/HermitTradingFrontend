@@ -378,11 +378,27 @@ pytest_domain() {
   return 0
 }
 
+# True when `data` is among the selected domains. The data domain already ran
+# the default-gate tests in these files, so the gate then only needs the
+# Monte Carlo ones (`-m stats_mc`); otherwise the gate runs every test in them.
+data_selected() {
+  local d
+  for d in ${SELECTED[@]+"${SELECTED[@]}"}; do
+    [[ "$d" == data ]] && return 0
+  done
+  return 1
+}
+
 # The stats_mc gate for a changed skill_bayes module: its Monte Carlo tests run
-# even though the default gate excludes them. Runs in the main checkout.
+# even though the default gate excludes them. Runs in the main checkout. Under
+# `--fast` it is skipped (an operator skip, exit 3), not passed.
 run_stats_gate() {
-  local -a files=()
+  local -a files=() marker=()
   local f
+  if [[ $FAST -eq 1 ]]; then
+    echo "== stats_mc gate: skipped under --fast (run --slice edge-stats or --with-stats)"
+    return 3
+  fi
   echo "== stats_mc gate"
   for f in tests/data/test_edge_skill_bayes*.py; do
     [[ -f "$f" ]] && files+=("$f")
@@ -391,7 +407,13 @@ run_stats_gate() {
     echo "   BLOCKED: no tests/data/test_edge_skill_bayes*.py for the stats_mc gate"
     return 2
   fi
-  (uv run pytest "${files[@]}" -m stats_mc ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || return 1
+  if data_selected; then
+    marker=(-m stats_mc)
+    echo "   form: -m stats_mc (data domain selected; its default run covered the rest)"
+  else
+    echo "   form: no marker filter (data domain not selected; every test in the skill_bayes files runs)"
+  fi
+  (uv run pytest "${files[@]}" ${marker[@]+"${marker[@]}"} ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || return 1
   return 0
 }
 
@@ -630,12 +652,15 @@ for d in "${SELECTED[@]}"; do
   esac
 done
 if [[ $STATS_GATE_RUN -eq 1 ]]; then
+  gate_start="$(date +%s)"
   run_stats_gate
   result=$?
+  echo "== stats_mc gate took $(( $(date +%s) - gate_start ))s"
   case "$result" in
     0) PASSED+=("stats_mc") ;;
     1) FAILED+=("stats_mc"); STATUS=1 ;;
     2) BLOCKED+=("stats_mc"); [[ $STATUS -eq 0 ]] && STATUS=2 ;;
+    3) SKIPPED+=("stats_mc") ;;
   esac
 fi
 if compgen -G "$WATCHDOG_RUN_DIR/*.json" >/dev/null; then

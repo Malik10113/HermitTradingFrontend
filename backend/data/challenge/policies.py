@@ -18,7 +18,14 @@ class FixedSharesPolicy:
     half_spread: float = 0.0
 
     def next_bet(self, state: AccountState) -> BetSpec | None:
-        raise NotImplementedError
+        if state.bets_today >= self.bets_per_day:
+            return None
+        return BetSpec(
+            price=self.price,
+            win_prob=self.win_prob,
+            shares=self.shares,
+            half_spread=self.half_spread,
+        )
 
 
 @dataclass(frozen=True)
@@ -33,4 +40,18 @@ class TargetCappedPolicy:
     half_spread: float = 0.0
 
     def next_bet(self, state: AccountState) -> BetSpec | None:
-        raise NotImplementedError
+        if state.bets_today >= self.bets_per_day:
+            return None
+        fill = self.price + self.half_spread
+        denom = 1.0 - fill  # profit per share on a win, ignoring fees
+        if denom <= 0.0:
+            return None  # no winning bet can add profit at this fill
+        cap = (state.target_equity_usd - state.equity_usd) / denom
+        if cap <= 0.0:
+            return None  # equity already at or above target
+        return BetSpec(
+            price=self.price,
+            win_prob=self.win_prob,
+            shares=min(self.shares, cap),
+            half_spread=self.half_spread,
+        )

@@ -16,6 +16,20 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-18  FP 10K rules from archived first-party sources; owner conventions; risk-capped run
+
+- **Changed:** The FP 10K file now cites the full FAQ, read from its JSON-LD, and the terms PDF. Both are
+  archived with hashes in `docs/challenge/firms/sources/`. Added the 30-day limit and the conditional 15-day
+  extension. Added an optional per-bet `max_risk_usd` to the policies. The default grid now uses the bid mark and
+  the published fee only.
+- **Why:** These are owner decisions: worst-case valuation of open positions, Polymarket's published fees, and
+  Polymarket conventions where FP is silent. The earlier research had missed the hidden FAQ answers.
+- **Measured:** At zero edge with a 1¢ half-spread, the all-in 84¢ path passes 34.2%, but FP bans it. Policies
+  with per-bet risk of $100 or less pass 5–19%. The binding rules are the daily loss limit and the trailing
+  EOD floor.
+- **Notes:** FP gives no number for "all-in" sizing; asking FP for one is now the top open question. See
+  `docs/SESSION_MASTER_2026-12-18_CHALLENGE_ENGINE.md` (follow-up).
+
 ## 2026-12-18  Challenge engine: FP 10K rules (C1), path simulator and convention grid (C2)
 
 - **Changed:** Added `backend/data/challenge/`, a pure-Python engine with a sourced firm-rules loader, a path

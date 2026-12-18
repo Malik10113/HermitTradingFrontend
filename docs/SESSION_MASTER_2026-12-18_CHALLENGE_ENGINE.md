@@ -141,3 +141,93 @@ The zero-edge ceiling L/(T+L) is 40%. No cell exceeds it.
 3. Owner: finalise the C3 and C6 pre-registrations, then build C3 (edge map).
 
 **Start a fresh session for the next objective.**
+
+---
+
+## Follow-up (same day): FP rules from first-party sources, owner decisions, second run
+
+### Sources
+
+- The earlier research read only the rendered FAQ, whose answers are hidden. All 88 answers are in the page's
+  `FAQPage` JSON-LD, and the terms PDF downloads normally from `/legal/terms-and-conditions.pdf` (effective
+  21 May 2026).
+- The text, hashes and an item-by-item summary are archived in
+  `docs/challenge/firms/sources/fundingpredicts_2026-12-18/`.
+- Every field in `fundingpredicts_10k.json` now cites the FAQ (tier 1P). All earlier conflicts are resolved.
+
+What the sources settled:
+
+| Question | Answer (FAQ item) |
+|---|---|
+| Trailing floor: end of day or intraday? | End of day. It follows the EOD balance and locks at the start balance [7]. Reset is 12:00 AM ET [9]. |
+| Time limit | **30 days**, not 45. One free 15-day extension if at least breakeven, available with 7 days left [13][14][25]. |
+| Entry cap | ≤ 0.85 [11][48]. No floor. |
+| Consistency at 10K | 50% in evaluation [25]; 35% when funded [38][39]. |
+| Fee | Polymarket's published taker fee, sports 0.05 [26]. The table's "0.75%" contradicts FP's own worked example, so it is treated as a typo. |
+| Big single bets | Banned without a number: "outsized single bets", "all-in trading: concentrating a substantial portion of allowable risk into a single market or event", martingale [49][50]; terms §7.1 "all-or-nothing wagering". |
+
+### Owner decisions (2026-12-18)
+
+- Open positions are valued at the worst price (bid). The default grid uses `mark = bid` only.
+- Polymarket's published fee is correct. The default grid uses `fee_multiplier = 1.0` only; the 2× reading is
+  dropped.
+- Anything FP does not state follows Polymarket:
+  - one match's outcome markets are one "event" for the share cap;
+  - voided or postponed markets settle by Polymarket's rules (not modelled).
+
+### Code (`77e66a4`)
+
+- `FirmRules` gains `extension_days`, `extension_window_days` and `extension_requires_breakeven`. The engine
+  takes the extension at the first eligible day end.
+- Both policies gain an optional `max_risk_usd`, the cash at risk per bet. It is a scenario parameter, not a
+  firm rule, because FP gives no number. The CLI spec takes it as a seventh field.
+- The challenge test group passes, with new tests for the extension, the risk cap and CLI parsing.
+
+### Second run: FP 10K, zero edge, half-spread 1¢, bid mark, published fee
+
+Output: `var/challenge/funding_predicts_standard_10k_0673cf78eea7/`, 6 policies × 4 cells, 10,000 paths, seed
+20261218. The largest standard error is 0.005. Each P(pass) below is a range over breach × monitoring.
+
+| Policy | Max risk per bet | P(pass) | Main failure |
+|---|---|---|---|
+| 84¢, target-capped, 715 sh, 1/day | ~$608 (all-in) | 34.2% | floor 59%, daily 7% |
+| 84¢, target-capped, risk ≤ $200, 1/day | $200 | 4.7% | daily 95% |
+| 84¢, target-capped, risk ≤ $100, 3/day | $100 | 6.5–8.1% | floor or daily; timeout 9–19% |
+| 50¢, 200 sh, 1/day | ~$102 | 18.8–18.9% | floor 78–79% |
+| 50¢, risk ≤ $100, 3/day | $100 | 10.3–16.0% | daily (continuous) or floor and daily (eod) |
+| 30¢, 300 sh, 2/day | ~$93 | 18.7–19.0% | floor 81% |
+
+### What the model is saying (qualitative read)
+
+- **Lever.** The only path above 20% is the all-in favourite, and FP's FAQ and terms prohibit exactly that.
+  Without all-in sizing, zero-edge pass rates are about 19% at best, against a 40% ceiling.
+- **Binding rules.**
+  - The **daily loss limit ($200)** binds as soon as the risk per bet reaches $100 with two or more bets a day,
+    or $200 with one. A single loss then fails the day.
+  - The **trailing EOD floor** binds for one-bet-a-day policies.
+- **Favourites under a risk cap are worse, not safer.** At 84¢ a win pays about 15% of the risk, so reaching
+  $600 takes 17 to 34 consecutive-ish wins.
+- **Conventions.**
+  - Breach inequality makes no difference with spread and fees, because equity leaves the dollar lattice.
+  - Monitoring matters only when several bets are made a day: end-of-day checks pass more often, because a
+    losing bet can be recovered before the check.
+  - The bid mark (1¢ half-spread) does not move one-bet-a-day results.
+- **Plausibility.**
+  - Every cell is below L/(T+L) = 40%.
+  - The 84¢/$200 cell matches arithmetic: about 17 wins needed, 0.84¹⁷ ≈ 5%.
+  - Against the earlier zero-spread run at 1× fee, the 1¢ spread costs about 2 points for the 50¢ and 30¢
+    policies and nothing visible for the capped 84¢ one.
+- **What would make it wrong.**
+  - FP tolerates more concentration than a $100–$200 cap. The threshold is unknown; asking FP for a number is
+    now the single most valuable question.
+  - The daily loss limit counts the bid valuation of open positions.
+  - The extension is taken differently.
+  - A real edge exists: each point of edge adds pass rate roughly in proportion to the total staked.
+- **Break-even (CALC).** At about 19% P(pass), the $85 fee needs about $450 of expected payout per pass, before
+  the 90% split and FP's $600 first-cycle cap.
+
+### Next steps (replaces the list above)
+
+1. Ask FP in writing what risk per event counts as "all-in" or "outsized". This is now the binding unknown.
+2. Optimiser (C4) over risk per bet, bets per day and price band under the daily-limit and floor constraints.
+3. Owner: finalise the C3 and C6 pre-registrations. An edge estimate (C3) is the only lever left above about 19%.

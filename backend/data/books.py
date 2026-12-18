@@ -4,6 +4,10 @@ The compact store is partitioned by ``year_month`` and ``league``.  v1 uses it
 only for the Book execution profile: a run is Book only when the condition has
 snapshots, and each fill uses the latest snapshot at or before the decision
 time.  No queue position is modelled; the walk is a bounded estimate.
+
+For an event with a date, the partitions read are the event month, the month
+after it (in-play snapshots can spill past a month end) and the three months
+before it.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import duckdb
 from backend.config import BOOKS_DIR
 
 _PREVIOUS_MONTHS = 3
+_NEXT_MONTHS = 1
 
 
 def _month_key(value: Any) -> str | None:
@@ -40,7 +45,8 @@ def _files(league: str | None, event_date: Any) -> list[Path]:
     months: list[str] = []
     month = _month_key(event_date)
     if month:
-        months = [_shift_month(month, n) for n in range(_PREVIOUS_MONTHS + 1)]
+        # back=-1 is the month after the event; back=0..3 are the event month and three before.
+        months = [_shift_month(month, n) for n in range(-_NEXT_MONTHS, _PREVIOUS_MONTHS + 1)]
     files: list[Path] = []
     for path in sorted(BOOKS_DIR.glob("year_month=*/league=*/data_*.parquet")):
         year_month = path.parent.parent.name.split("=", 1)[1]

@@ -75,6 +75,22 @@
       "tests": [
         "tests/data/test_copy_trade_risk_sizer.py"
       ]
+    },
+    "challenge": {
+      "owns": [
+        "backend/data/challenge/rules.py",
+        "backend/data/challenge/engine.py",
+        "backend/data/challenge/policies.py",
+        "backend/data/challenge/closed_forms.py",
+        "backend/data/challenge/loader.py",
+        "backend/data/challenge/grid.py"
+      ],
+      "tests": [
+        "tests/data/test_challenge_acceptance.py",
+        "tests/data/test_challenge_engine.py",
+        "tests/data/test_challenge_rules.py",
+        "tests/data/test_challenge_grid.py"
+      ]
     }
   }
 }

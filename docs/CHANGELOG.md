@@ -16,6 +16,19 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-18  Pivot: funded-challenge pass modelling (research and plan only)
+
+- **Changed:** Added `docs/research/polymarket_prop_challenges/`, which holds the report and five research
+  notes on Polymarket-priced prop firms, challenge maths, execution mechanics, reputation and sports edges.
+  Added `docs/SESSION_MASTER_2026-12-18_CHALLENGE_PIVOT.md`, which holds the model design (C1–C6), the
+  qualitative-read and research loop, and the OFF-SPEC declarations. No code changed.
+- **Why:** The owner's end goal is to pass a funded challenge. Wallet-skill persistence is null, both in our
+  data and in the outside literature.
+- **Measured:** Not measured in the repo. The report's simulation was run in a scratchpad and is to be rebuilt
+  with tests as C2.
+- **Notes:** OFF-SPEC: the challenge engine is outside `docs/BRIEF.md`. The owner must confirm its location
+  before code lands.
+
 ## 2026-12-18  Copy-trade edge v4: smooth skill distribution (g-model), Bayes-FDR selection, fit diagnostics
 
 - **Changed:**

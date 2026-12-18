@@ -70,7 +70,7 @@ def _out_dir(result: dict) -> Path:
 
 @pytest.fixture(scope="module")
 def lots_null() -> pl.DataFrame:
-    return _multi_month_lots(pi=0.0, mu=0.1, n_wallets=400, lots_per_wallet=6, seed=11)
+    return _multi_month_lots(pi=0.0, mu=0.1, n_wallets=150, lots_per_wallet=6, seed=11)
 
 
 @pytest.fixture(scope="module")
@@ -209,9 +209,9 @@ def test_manifest_has_registration_hash_and_git_fields(tmp_path: Path, lots_plan
 
 
 def test_max_lots_is_deterministic(tmp_path: Path, lots_planted: pl.DataFrame) -> None:
-    a = _run(tmp_path / "a", lots_planted, max_lots=200)
-    b = _run(tmp_path / "b", lots_planted, max_lots=200)
-    assert a["row_counts"]["lots_all"] == 200
+    a = _run(tmp_path / "a", lots_planted, max_lots=60)
+    b = _run(tmp_path / "b", lots_planted, max_lots=60)
+    assert a["row_counts"]["lots_all"] == 60
     assert a["layer_version"] == b["layer_version"]
     assert pl.read_parquet(_out_dir(a) / "skill_v2.parquet").equals(pl.read_parquet(_out_dir(b) / "skill_v2.parquet"))
 

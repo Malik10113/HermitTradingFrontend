@@ -107,7 +107,15 @@ def test_fit_two_group_returns_selected_tau_as_float():
 # ---------------------------------------------------------------------------
 
 
-def test_gmodel_month_rows_null_the_two_group_only_fields():
+@pytest.fixture
+def no_divergence_check(monkeypatch):
+    """Wiring tests only: these fixtures' fits diverge (prior mass collapses to 0, 2026-12-18), which nulls the
+    month.  To test that a converged fit's values reach the month row, switch the divergence check off; the
+    divergence rule itself is pinned in test_gmodel_diverged_fit_is_not_converged_and_month_is_null."""
+    monkeypatch.setattr(G, "_diverged", lambda g: False)
+
+
+def test_gmodel_month_rows_null_the_two_group_only_fields(no_divergence_check):
     lots = _exact_lots(pi=0.2, mu=0.1, n_wallets=40, lots_per_wallet=20, seed=31)
     skill, pi = S.build_skill_v2(lots, ["2026-02"], likelihood="exact", model="gmodel")
     C.check_schema(pi, C.SKILL_PI_SCHEMA)
@@ -122,7 +130,7 @@ def test_gmodel_month_rows_null_the_two_group_only_fields():
     assert 0.0 <= row["pi_mean"] <= 1.0
 
 
-def test_gmodel_month_values_come_from_the_g_fit_and_probabilities_are_in_range():
+def test_gmodel_month_values_come_from_the_g_fit_and_probabilities_are_in_range(no_divergence_check):
     lots = _exact_lots(pi=0.2, mu=0.1, n_wallets=40, lots_per_wallet=20, seed=32)
     skill, pi = S.build_skill_v2(lots, ["2026-02"], likelihood="exact", model="gmodel")
     direct = G.fit_gmodel_exact(S.lot_cells(lots))  # all lots resolve before 2026-02
@@ -136,6 +144,22 @@ def test_gmodel_month_values_come_from_the_g_fit_and_probabilities_are_in_range(
     assert list(skill.columns) == list(C.SKILL_V2_SCHEMA)
 
 
+def test_gmodel_diverged_fit_is_not_converged_and_month_is_null():
+    """2026-12-18: a fit whose prior has grid mass exactly 0 has run to infinity; it is diverged, never converged,
+    and its month publishes nulls (S5-002)."""
+    lots = _exact_lots(pi=0.2, mu=0.1, n_wallets=40, lots_per_wallet=20, seed=35)
+    direct = G.fit_gmodel_exact(S.lot_cells(lots))
+    assert direct.diverged is True
+    assert bool(np.any(direct.g == 0.0))
+    assert direct.converged is False
+    skill, pi = S.build_skill_v2(lots, ["2026-02"], likelihood="exact", model="gmodel")
+    row = pi.row(0, named=True)
+    assert row["fit_converged"] is False
+    assert row["pi_mean"] is None and row["mu"] is None
+    assert skill["p_skilled"].null_count() == skill.height
+    assert skill["own_edge_shrunk"].null_count() == skill.height
+
+
 def test_gmodel_convergence_flag_and_iterations_reach_pi_rows(monkeypatch):
     """S1-002: with a one-cycle cap the g-model cannot converge; the pi row must say so."""
     lots = _exact_lots(pi=0.2, mu=0.1, n_wallets=40, lots_per_wallet=20, seed=35)
@@ -147,7 +171,7 @@ def test_gmodel_convergence_flag_and_iterations_reach_pi_rows(monkeypatch):
     assert row["fit_iter"] == 1
 
 
-def test_gmodel_unconverged_month_publishes_nulls_for_fit_values(monkeypatch):
+def test_gmodel_unconverged_month_publishes_nulls_for_fit_values(monkeypatch, no_divergence_check):
     """S5-002: an unconverged (capped) g-model month reports not-available fit values; the converged path does not."""
     lots = _exact_lots(pi=0.2, mu=0.1, n_wallets=40, lots_per_wallet=20, seed=35)
     skill_ok, pi_ok = S.build_skill_v2(lots, ["2026-02"], likelihood="exact", model="gmodel")

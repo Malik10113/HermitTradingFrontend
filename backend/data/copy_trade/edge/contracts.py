@@ -858,6 +858,12 @@ SKILL_MODELS = ("two_group", "gmodel")
 # stationary point.  A stop on the relative change of the penalised log-likelihood (SKILL_GMODEL_TOL), a failed line
 # search or the cap at SKILL_GMODEL_MAX_ITER BFGS iterations all report converged = False (S4-002).
 # mean_above (mu) is None when the g mass above the threshold is below SKILL_GMODEL_MIN_SHARE (S4-006).
+# DIVERGENCE (2026-12-18, owner): with C0 = 0 the fit has no finite maximiser on these data; alpha runs to infinity
+# toward the spiky NPMLE limit (|alpha| 3e4-7e5 and 139-167 of 201 grid masses exactly 0 on every test fixture),
+# so the BFGS stopping point, and share_above, are arbitrary (0.165-0.213 on F1 depending only on BLAS threads).
+# A fit whose prior has any grid mass exactly 0 is ``diverged`` and never converged, so its month publishes nulls
+# (S5-002).  The free NPMLE was already found not to converge on the real tape (learning 2026-12-17).  Net: the
+# g-model does not identify share_above on these data; v4 g-model numbers are not estimates.
 SKILL_EDGE_THRESHOLD = 0.01                     # owner 2026-12-16: one tick per share, net of fee
 # (DF, C0) selection record, 2026-12-17.  Read this before relying on the constants below.
 #

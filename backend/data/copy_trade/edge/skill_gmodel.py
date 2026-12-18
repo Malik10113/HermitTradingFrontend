@@ -41,6 +41,12 @@ class GModelFit:
 
     ``mean_above`` is None when ``share_above < C.SKILL_GMODEL_MIN_SHARE``: below that g mass the conditional mean
     is not available (S4-006).
+
+    ``diverged`` (2026-12-18): True when the fitted prior has grid mass that is exactly 0.  A log-spline prior
+    ``softmax(Q alpha)`` is strictly positive for any finite ``alpha``, so a zero means ``alpha`` has run off to
+    infinity: the unpenalised fit (C0 = 0) has no finite maximiser on these data and heads for the spiky NPMLE
+    limit, so where BFGS stops is arbitrary (measured: share_above 0.165-0.213 on one fixture depending only on
+    the BLAS thread count).  A diverged fit is never ``converged``; month summaries then publish nulls (S5-002).
     """
 
     grid: np.ndarray
@@ -51,6 +57,7 @@ class GModelFit:
     n_iter: int
     converged: bool
     wallets: pl.DataFrame  # wallet, n_lots, n_matches, own_edge_mean, own_edge_se, own_edge_shrunk, p_skilled
+    diverged: bool = False
 
 
 def _row_scaled_likelihood(L: np.ndarray) -> np.ndarray:
@@ -128,6 +135,12 @@ def _objective(E: np.ndarray, Q: np.ndarray, alpha: np.ndarray) -> tuple[float, 
     return m, grad, g
 
 
+def _diverged(g: np.ndarray) -> bool:
+    """True when some grid mass of the fitted log-spline prior is exactly 0 (alpha has run to infinity)."""
+
+    return bool(np.any(g == 0.0))
+
+
 def _grad_ok(grad: np.ndarray, n_w: int) -> bool:
     return float(np.max(np.abs(grad))) < C.SKILL_GMODEL_GRAD_TOL * n_w
 
@@ -203,9 +216,11 @@ def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THR
     E = _row_scaled_likelihood(L)
     del L   # consumed by E (in place); the final pass uses E only
     Q = _spline_basis(grid, C.SKILL_GMODEL_DF)
-    g, n_iter, converged = _fit_prior(E, Q)
+    g, n_iter, stationary = _fit_prior(E, Q)
     if not np.all(np.isfinite(g)):
         raise ValueError("fit_gmodel_exact: g is not finite after the fit")
+    diverged = _diverged(g)
+    converged = stationary and not diverged
 
     above = grid > thr + 1e-12
     share_above = float(g[above].sum())
@@ -240,4 +255,5 @@ def fit_gmodel_exact(cells: pl.DataFrame, *, threshold: float = C.SKILL_EDGE_THR
         n_iter=n_iter,
         converged=converged,
         wallets=wallets,
+        diverged=diverged,
     )

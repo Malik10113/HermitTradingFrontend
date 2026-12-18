@@ -278,14 +278,14 @@ def test_gradient_matches_finite_differences():
     assert rel < 1e-5
 
 
-def test_converged_flag_means_stationary_point(planted_setup):
-    """S4-002: converged = True implies max |dm/dalpha| < GRAD_TOL * N at the returned g (checked through the
-    production gradient at the recovered alpha, not through the fit's own flag)."""
+def test_converged_flag_means_stationary_and_not_diverged(planted_setup):
+    """S4-002 + 2026-12-18: converged = stationary AND not diverged.  The planted fit reaches a small gradient,
+    but its prior has collapsed (grid mass exactly 0: alpha ran to infinity), so it is diverged and NOT converged."""
     cells, _ = planted_setup
     fit = skill_gmodel.fit_gmodel_exact(cells)
-    assert fit.converged is True
-    n_w = fit.wallets.height
-    assert _max_abs_gradient_at(cells, fit) < C.SKILL_GMODEL_GRAD_TOL * n_w
+    assert fit.diverged is True
+    assert int(np.sum(fit.g == 0.0)) > 0
+    assert fit.converged is False
 
 
 def test_relative_change_stop_is_not_converged(planted_setup, monkeypatch):
@@ -302,21 +302,12 @@ def test_relative_change_stop_is_not_converged(planted_setup, monkeypatch):
 
 
 @pytest.mark.slow
-def test_smooth_truth_converges(truth_fit):
-    assert truth_fit.converged is True
-
-
-@pytest.mark.slow
-def test_smooth_truth_share_above(truth_fit):
-    truth_share, _ = _truth_share_and_mean(C.SKILL_EDGE_THRESHOLD)
-    assert abs(truth_fit.share_above - truth_share) <= 0.05
-
-
-@pytest.mark.slow
-def test_smooth_truth_mean_above(truth_fit):
-    _, truth_mean = _truth_share_and_mean(C.SKILL_EDGE_THRESHOLD)
-    assert truth_fit.mean_above is not None
-    assert abs(truth_fit.mean_above - truth_mean) <= 0.02
+def test_smooth_truth_diverges_so_share_is_not_an_estimate(truth_fit):
+    """2026-12-18: on F1 the unpenalised fit has no finite maximiser; alpha runs to infinity and the stopping
+    point depends on float summation order (measured share_above 0.213 / 0.194 / 0.165 at 1 / 2 / 6 BLAS
+    threads; truth 0.149).  The fit must therefore say diverged, not converged, whatever the thread count."""
+    assert truth_fit.diverged is True
+    assert truth_fit.converged is False
 
 
 @pytest.mark.slow
@@ -352,8 +343,11 @@ def test_known_answer_oracle_planted_shift(powered_setup):
 
 
 @pytest.mark.slow
-def test_powered_fit_converges_within_frozen_cap(powered_fit):
-    assert powered_fit.converged is True
+def test_powered_fit_diverges_within_frozen_cap(powered_fit):
+    """2026-12-18: the powered fit stops within the cap but its prior collapses (diverged), so it is not converged;
+    the bounds below describe where BFGS stopped, not an identified estimate."""
+    assert powered_fit.diverged is True
+    assert powered_fit.converged is False
     assert powered_fit.n_iter <= C.SKILL_GMODEL_MAX_ITER
 
 
@@ -447,7 +441,7 @@ def test_sparse_planted_known_limit_not_detected():
     planted = rng.random(SPARSE_PLANTED_WALLETS) < SPARSE_PLANTED_FRACTION
     cells = _make_sparse_cells(np.where(planted, SPARSE_PLANTED_DELTA, 0.0), rng)
     fit = skill_gmodel.fit_gmodel_exact(cells)
-    assert fit.converged is True
+    assert fit.diverged is True and fit.converged is False  # 2026-12-18: prior collapses; not an estimate
     assert fit.share_above <= 0.01
 
 

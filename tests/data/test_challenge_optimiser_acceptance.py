@@ -10,7 +10,7 @@ from __future__ import annotations
 import polars as pl
 import pytest
 
-from backend.data.challenge.closed_forms import zero_edge_ceiling
+from backend.data.challenge.closed_forms import gamblers_ruin_pass, zero_edge_ceiling
 from backend.data.challenge.optimiser import (
     CANDIDATE_COLUMNS,
     ROBUST_COLUMNS,
@@ -90,10 +90,14 @@ def test_zero_edge_search_respects_ceiling():
     assert df.height == 2 * len(GRID)
     for col in ("policy", "p_pass", "p_pass_se", *CANDIDATE_COLUMNS):
         assert col in df.columns
+    # L/(T+L) holds for inclusive breach; strict breach moves the floor one lattice
+    # step (risk 100: 5 of 11 steps; risk 200: 3 of 6), as in the C2 harness.
     ceiling = zero_edge_ceiling(600.0, 400.0)
+    strict = {100.0: gamblers_ruin_pass(5, 11, 0.5), 200.0: gamblers_ruin_pass(3, 6, 0.5)}
     for row in df.iter_rows(named=True):
         assert row["edge"] == 0.0
-        assert row["p_pass"] <= ceiling + 4 * row["p_pass_se"]
+        expected = ceiling if row["breach"] == "inclusive" else strict[row["risk_usd"]]
+        assert abs(row["p_pass"] - expected) <= 4 * row["p_pass_se"]
 
 
 def test_positive_edge_raises_pass_rate():

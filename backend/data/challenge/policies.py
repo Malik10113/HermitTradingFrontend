@@ -34,10 +34,13 @@ class TargetCappedPolicy:
     exactly on the target equity (never overshoots T, ignoring fees).
 
     Once equity is at or above the target, the pass can still be delayed by the
-    consistency cap (best-day share). In that case the policy returns the
-    uncapped base bet (``shares``), not None, so the path keeps trading and ends
-    in pass or breach instead of stalling into a timeout. Returns None only when
-    no winning bet can add profit at this fill, or when ``bets_per_day`` is used up.
+    consistency cap (best-day share). If the target is reached during the
+    current day, the policy stops for the day (None) so an end-of-day check is
+    not undone by further bets. If a new day starts at or above the target (the
+    pass was withheld), it returns the uncapped base bet (``shares``) so the path
+    keeps trading and ends in pass or breach instead of stalling into a timeout.
+    Also returns None when no winning bet can add profit at this fill, or when
+    ``bets_per_day`` is used up.
     """
 
     price: float
@@ -55,7 +58,9 @@ class TargetCappedPolicy:
             return None  # no winning bet can add profit at this fill
         remaining = state.target_equity_usd - state.equity_usd
         if remaining <= 0.0:
-            shares = self.shares  # target reached; pass may await the consistency cap
+            if state.bets_today > 0:
+                return None  # reached today: stop and let the day-end check decide
+            shares = self.shares  # at target from a prior day: pass awaits the consistency cap
         else:
             shares = min(self.shares, remaining / denom)
         return BetSpec(

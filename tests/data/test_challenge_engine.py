@@ -188,6 +188,27 @@ def test_target_capped_policy_sizing_and_base_bet_at_target():
     assert pol.next_bet(replace(st, equity_usd=10_600.0, bets_today=1)) is None
 
 
+def test_target_capped_stops_for_the_day_once_target_reached_intraday():
+    pol = TargetCappedPolicy(0.5, 1.0, 10_000.0, bets_per_day=3)
+    st = AccountState(
+        day=2,
+        bets_today=1,
+        equity_usd=10_600.0,
+        start_balance_usd=10_000.0,
+        target_equity_usd=10_600.0,
+        floor_usd=9_600.0,
+        day_start_equity_usd=10_000.0,
+        best_day_profit_usd=600.0,
+        total_profit_usd=600.0,
+    )
+    assert pol.next_bet(st) is None  # reached today: the day-end check decides
+    resumed = pol.next_bet(replace(st, bets_today=0))
+    assert resumed is not None and resumed.shares == 10_000.0
+    # Under eod monitoring a mid-day hit must not be undone by further bets.
+    res = _path(_rules(max_days=3), TargetCappedPolicy(0.5, 1.0, 10_000.0, bets_per_day=3), Conventions(monitoring="eod"))
+    assert res.outcome == "pass" and res.final_equity_usd == 10_600.0 and res.bets == 1
+
+
 def test_timeout_after_max_days_and_hard_cap_when_unlimited():
     silent = FixedSharesPolicy(0.5, 0.5, 200.0, bets_per_day=0)
     res = _path(_rules(max_days=7), silent)

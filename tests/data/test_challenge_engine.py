@@ -340,3 +340,59 @@ def test_valid_fill_just_below_one_is_placed():
     # Boundary: fill 0.99 < 1 is legal; the bet is placed, not rejected.
     res = _path(_rules(max_days=1), FixedSharesPolicy(0.98, 1.0, 100.0, half_spread=0.01))
     assert res.bets == 1 and res.rejected_bets == 0
+
+
+# --- time-limit extension (FP FAQ [13][14]) and per-bet risk cap ----------------
+
+
+@dataclass(frozen=True)
+class _LoseOnceThenWait:
+    """One losing bet on day 0 (win_prob 0), then no bets: equity ends below start."""
+
+    def next_bet(self, state: AccountState) -> BetSpec | None:
+        if state.day == 0 and state.bets_today == 0:
+            return BetSpec(price=0.5, win_prob=0.0, shares=100.0)
+        return None
+
+
+_EXT = dict(max_days=30, extension_days=15, extension_window_days=7)
+
+
+def test_extension_taken_at_breakeven_extends_to_45_days():
+    silent = FixedSharesPolicy(0.5, 0.5, 200.0, bets_per_day=0)
+    res = _path(_rules(**_EXT), silent)
+    assert res.outcome == "timeout" and res.days == 45
+
+
+def test_extension_refused_below_breakeven():
+    res = _path(_rules(**_EXT), _LoseOnceThenWait())
+    assert res.final_equity_usd == 9_950.0
+    assert res.outcome == "timeout" and res.days == 30
+
+
+def test_extension_without_breakeven_requirement_and_disabled_without_max_days():
+    res = _path(_rules(**_EXT, extension_requires_breakeven=False), _LoseOnceThenWait())
+    assert res.outcome == "timeout" and res.days == 45
+    silent = FixedSharesPolicy(0.5, 0.5, 200.0, bets_per_day=0)
+    res = _path(_rules(max_days=None, extension_days=15, extension_window_days=7), silent)
+    assert res.days == 10_000  # hard cap unchanged; no extension without a time limit
+
+
+def test_max_risk_caps_shares_by_fill_for_both_policies():
+    st = AccountState(
+        day=0,
+        bets_today=0,
+        equity_usd=10_000.0,
+        start_balance_usd=10_000.0,
+        target_equity_usd=10_600.0,
+        floor_usd=9_600.0,
+        day_start_equity_usd=10_000.0,
+        best_day_profit_usd=0.0,
+        total_profit_usd=0.0,
+    )
+    fixed = FixedSharesPolicy(0.84, 0.84, 715.0, half_spread=0.01, max_risk_usd=100.0)
+    assert fixed.next_bet(st).shares == pytest.approx(100.0 / 0.85)
+    capped = TargetCappedPolicy(0.84, 0.84, 715.0, half_spread=0.01, max_risk_usd=100.0)
+    assert capped.next_bet(st).shares == pytest.approx(100.0 / 0.85)
+    # without a cap the target cap (600 / 0.15 = 4000) is above 715, so 715 stands
+    assert TargetCappedPolicy(0.84, 0.84, 715.0, half_spread=0.01).next_bet(st).shares == 715.0

@@ -1,0 +1,281 @@
+[0] Q: What is Funding Predicts?
+A: Funding Predicts is the first proprietary trading firm built for prediction markets. We provide funded accounts to traders who demonstrate skill and discipline in our evaluation, letting you trade with our capital and keep the majority of the profits.
+
+[1] Q: How does the evaluation work?
+A: Our evaluation is a Standard challenge. You trade a simulated account and aim to hit a profit target while staying within the drawdown, daily loss, and consistency rules. Once you pass, you receive a funded account. You have 30 days to complete the evaluation, extendable once by 15 days to 45 in total if your account is at least breakeven.
+
+[2] Q: Do I need prior trading experience?
+A: No. Prior trading experience is not required to take a challenge. Our rules are designed to be straightforward, though understanding prediction markets and sound risk management will improve your odds of passing and staying funded.
+
+[3] Q: What prediction markets can I trade?
+A: You can trade all markets currently listed on Polymarket. We have plans to support Kalshi in the future.
+
+[4] Q: Which markets are available to trade?
+A: To ensure fair pricing, only markets that meet our minimum liquidity criteria are available to trade. Markets that are too thin to support our account sizes will not be available.
+
+[5] Q: Is Funding Predicts legit?
+A: Yes. Funding Predicts is backed by MyFundedFutures, an established name in funded futures trading. Traders pass an evaluation on a simulated account, then get funded with up to $300,000 in buying power and keep up to 90% of profits. Pricing tracks live Polymarket markets in real time, using the same simulated-capital model every funded-account prop firm uses.
+
+[6] Q: What is the profit target?
+A: Account Profit Target 25K $1,500 50K $3,000 100K $6,000 150K $9,000
+
+[7] Q: What is the maximum drawdown?
+A: The maximum total drawdown is a Trailing EOD drawdown that locks at your starting balance. Account Max Total Drawdown 25K $1,000 50K $2,000 100K $3,750 150K $5,500 The Trailing EOD drawdown follows your end-of-day balance until it reaches your starting balance, at which point it locks there.
+
+[8] Q: What is the daily loss limit?
+A: The daily loss limit caps how much you can lose in a day before your account is failed. Account Daily Loss Limit 25K $500 50K $1,000 100K $2,000 150K $3,000
+
+[9] Q: When is the Daily Reset?
+A: The Daily Reset occurs at 12:00 AM ET. It applies to the following: Trading Days Daily Loss Limit Max Drawdown Consistency Time Limit
+
+[10] Q: Is there a minimum number of trading days?
+A: No — there is no minimum number of trading days to pass a Standard evaluation. You pass as soon as you hit the profit target and stay within the drawdown, daily loss, and consistency rules. Every account type on sale works the same way. Standard Creator and Giveaway accounts are the exception, at 7 trading days. Payout eligibility has its own separate requirement. A trading day counts when at least one order fills during that New York calendar day.
+
+[11] Q: What is the risk per event limit?
+A: You may trade events priced at or below 0.85. Markets priced above 0.85 are not eligible.
+
+[12] Q: What is the max share size?
+A: Account Max Shares Per Event 25K 1,250 50K 2,500 100K 5,000 150K 7,500 You may also hold a maximum of 30 open positions simultaneously.
+
+[13] Q: Is there a time limit?
+A: Yes. You have 30 days to complete the evaluation, and every evaluation can be extended once by 15 days — up to 45 days in total — provided your account is at least breakeven. See “Can I extend my evaluation?” below.
+
+[14] Q: Can I extend my evaluation?
+A: Yes. Every evaluation is eligible for a single free 15-day extension, provided your account is at least breakeven and you have not already used your extension. The option becomes available once there are 7 days remaining in your evaluation and can only be used once per account.
+
+[15] Q: What happens if I fail a challenge?
+A: If you fail a challenge, you must purchase a new one to try again.
+
+[16] Q: How many positions can I have open at once?
+A: You may hold a maximum of 30 open positions simultaneously across your account. This cap applies to the total number of distinct market-and-side positions you have active at any one time, regardless of account size. Once you reach 30 open positions, you must close an existing position before opening a new one. This limit applies to both evaluation and funded accounts.
+
+[17] Q: Does consistency apply for challenge and funded?
+A: Yes, the consistency rule applies for both stages of the account.
+
+[18] Q: How many evaluation or challenge accounts can I have at a time?
+A: You keep a single Funding Predicts account — each person may hold only one login — but there is no limit to the number of evaluation or funded challenges you can purchase and trade at the same time under that account. Please keep the following operational rules in mind once you pass those challenges: While you can take as many challenges as you want, the maximum amount of active funded capital allocated to a single user at any given time is $300,000. Numerous market manipulation, account abuse, and risk management violations are prohibited. Beware of the prohibited practices and ensure you're not using your access to capital in a prohibited manner, as you will be ineligible for payouts if you do.
+
+[19] Q: What is the Elite Challenge?
+A: The Elite Challenge is a single-phase evaluation built around a static drawdown fixed at your starting balance less 5% and a risk-based position cap. It comes in four sizes: $5,000, $10,000, $25,000, $50,000, and $100,000 Hit the 12% profit target within 30 days without breaching the daily loss limit or the fixed floor, and you receive a funded account with an 80% profit split and on-demand payouts.
+
+[20] Q: What are the Elite Challenge rules?
+A: Rule 5K 10K 25K 50K 100K Starting balance $5,000 $10,000 $25,000 $50,000 $100,000 Profit target (12%) $600 $1,200 $3,000 $6,000 $12,000 Static drawdown (5%) $250 $500 $1,250 $2,500 $5,000 Floor (static, pre-payout) $4,750 $9,500 $23,750 $47,500 $95,000 Daily loss limit (3%) $150 $300 $750 $1,500 $3,000 Peak position size (at 50¢) 375 shares 750 shares 1,875 shares 3,750 shares 7,500 shares Time limit: 30 days for the evaluation. Funded accounts have no time limit. Breaching the daily loss limit fails the account. Minimum trading days: none — the 3 qualifying profit days apply to funded payouts, not the evaluation. Maximum open positions: 10 at once No consistency rule Profit split: 80% to the trader Funded inactivity: 7 consecutive days
+
+[21] Q: How does the dynamic share cap work?
+A: Instead of one flat share limit, Elite caps the dollars you can have at risk in a single event. Your maximum position size is your risk budget divided by the larger of the price and one minus the price — $187.50 on a 5K account, $375 on a 10K account, $937.50 on a 25K account, $1,875 on a 50K account, and $3,750 on a 100K account. In practice that means your largest positions are available near the middle of the price range and your size tapers toward the extremes. The 5K cap is always half the current 10K cap. Price 5K 10K 25K 50K 100K 50¢ 375 750 1,875 3,750 7,500 25¢ or 75¢ 250 500 1,250 2,500 5,000 10¢ or 90¢ 208 416 1,041 2,083 4,166 5¢ or 95¢ 197 394 986 1,973 3,947 The platform's price limits on opening new positions still apply on top of this cap, so the outermost rows above are shown to illustrate the formula rather than a tradeable entry — at either end of the range.
+
+[22] Q: How do Elite payouts work?
+A: Elite payouts are on demand rather than on a fixed weekly schedule. There is no waiting period between requests once you qualify. You must first record 3 qualifying profit days: days where your realized profit is at least 0.5% of your starting balance ($25 on a 5K account, $50 on a 10K account, $125 on a 25K account, $250 on a 50K account, $500 on a 100K account). Minimum payout: $75 on a 5K account, $100 on a 10K account, $250 on a 25K account, $500 on a 50K account, and $1,000 on a 100K account. Maximum per request: $200 of profit on a 5K account, $400 on a 10K account, $1,000 on a 25K account, $2,000 on a 50K account, and $4,000 on a 100K account, before the profit split. There is no lifetime cap on total payouts. Profit above the per-request maximum is not lost. It stays in your account and is available on your next payout request. Like every funded account, requesting a payout permanently pins your maximum drawdown floor to your starting balance (breakeven). After your first payout request, if your account equity reaches at or below your starting balance it is a breach.
+
+[23] Q: How is the Elite Challenge different from the Standard Challenge?
+A: The Standard Challenge uses a trailing end-of-day drawdown that follows your equity high, a flat maximum share count per event, and payouts every 7 days. Elite uses a static drawdown that does not trail your equity highs, a share cap that scales with price, and on-demand payouts once you have 3 qualifying profit days. Elite also has no consistency rule. On both models, requesting a payout pins your drawdown floor to your starting balance.
+
+[24] Q: What is the 10K Account?
+A: The 10K Account is a $10,000 single-phase evaluation with no minimum trading days and no first-payout threshold — the fastest path to a funded account. It is a limited-time product offered at $85 when available.
+
+[25] Q: What are the rules for the 10K Account?
+A: The 10K Account uses a single-phase evaluation with the following rules: Rule 10K Profit Target (6%) $600 Max Trailing EOD Drawdown (4%) $400 Daily Loss Limit (2%) $200 Max Shares Per Event 750 Minimum trading days: none Time limit: 30 days Consistency rule: 50% (no single day may exceed 50% of total profit) Profit split: 90% to the trader Payouts: weekly (every 7 days) No payout threshold — the only requirement is the $100 minimum payout amount All live markets included
+
+[26] Q: What fees am I charged when trading?
+A: Because our accounts mirror live Polymarket conditions, we replicate Polymarket's trading fees in our simulated environment. Only takers pay a fee. Market orders are always takers and pay a fee. Limit orders that rest on the order book are makers: they pay no taker fee and earn a maker rebate when they fill (see below). A limit order that crosses the spread and fills immediately counts as a taker and pays the fee. No other trading fees. There are no deposit, withdrawal, gas, or redemption fees on trades, only the taker fee described below. Fees vary by market category and are highest on trades near 50¢. The taker fee is calculated as: fee = shares × feeRate × price × (1 - price). The fee peaks when a share is priced at 50¢ and is symmetric, so a trade at 30¢ costs the same as one at 70¢. Category Fee Rate Peak Fee at 50¢ Crypto 0.07 1.75% Economics / Culture / Weather / Other 0.05 1.25% Finance / Politics / Mentions / Tech 0.04 1.00% Sports 0.05 0.75% Geopolitics / World Events 0 Fee-free Example: buying 1,000 shares of a Sports market at 50¢ costs 1,000 × 0.05 × 0.50 × 0.50 = $12.50. The same trade in a Crypto market costs $17.50, while Geopolitics / World Events trade fee-free. Fees are charged in shares on buy orders and in cash on sell orders, rounded to 5 decimal places. The minimum fee is 0.00001, so anything smaller rounds to zero and very small trades near the price extremes can be fee-free. Maker rebate: when a limit order you placed rests on the book and then fills, you earn a maker rebate of 30% of the taker fee an equivalent taker would have paid on that fill, credited to your balance instantly. Makers still pay no taker fee themselves — the rebate is on top of that. This mirrors Polymarket's maker-rebate fee structure as closely as we can in our simulated environment.
+
+[27] Q: What happens when I pass a challenge?
+A: When you pass, you must complete identity verification (KYC).  Upon a successful verification, you are awarded a funded account and can begin earning real payouts under the same trading rules, subject to the consistency requirement for withdrawals.
+
+[28] Q: Do I need to verify my identity?
+A: Yes. Identity verification (KYC) is required for all traders before moving to the funded stage, and thus before your first payout can be processed. It is a one-time requirement. We use Sumsub, our third-party identity verification provider, to securely confirm your identity. You'll be asked to submit a valid government-issued photo ID and complete a quick liveness check. Verification is required to comply with applicable know-your-customer and anti-money-laundering regulations and to protect against fraud. Payouts cannot be released until your KYC has been approved. You can complete KYC from your account settings once you pass your challenge and move into the funded review period. Most submissions are reviewed within 24–48 hours.
+
+[29] Q: What is the maximum funded allocation?
+A: The maximum active funded capital allocated to any single user at any given time is $300,000. The Funding Cap A single trader can actively manage a maximum combined total of $300,000 in funded capital across their active challenge accounts. That total can be made up of any mix of account sizes — two $150,000 accounts, three $100,000 accounts, six $50,000 accounts, and so on. Once you are at the cap, a further passed evaluation cannot be granted funded capital until some of your active funded allocation frees up.
+
+[30] Q: What is the profit split?
+A: The current launch profit split is up to 90% on funded-account profits.
+
+[31] Q: How do funded payouts work?
+A: Once you're funded, payouts are processed on a 7-day cycle. Profit that is eligible for withdrawal appears in your payout dashboard. From there, approved trader payouts are sent through Rise using the payout details you provide. All payouts remain subject to the 35% consistency rule, the per-cycle payout caps, and the $100,000 lifetime payout cap.
+
+[32] Q: What happens to profits above the payout cap?
+A: This depends on your model. On the Standard Challenge, each payout cycle has a payout cap, and profits above it stay in your funded account as equity only — they are not withdrawable in future payout requests. Excess profits remain in the account as equity, giving you extra protection against drawdown and future losses. They do not carry forward as withdrawable profit into the next payout cycle. Every approved payout starts a new payout cycle: your withdrawable profit resets to $0 and your post-payout equity becomes the new baseline. The 35% consistency calculation also resets with each payout and is measured only on profits earned in the new cycle. If your equity falls below your post-payout baseline, new profits first restore your buffer; withdrawable profit only starts accruing again once your equity is back above the baseline (the baseline works like a high-water mark). The Elite Challenge works the other way: it caps how much you can take in a single request rather than per cycle, and profit above that cap is deferred, not forfeited. It stays withdrawable and is available on your next payout request.
+
+[33] Q: What happens to my drawdown when I request a payout?
+A: When you request a payout on a funded account, your maximum drawdown is automatically set to your account's starting balance. From that point on, your account breaches if your equity falls to or below the starting balance — you can no longer draw down below breakeven. This lock is permanent.
+
+[34] Q: Is there a minimum number of trading days required prior to requesting a payout?
+A: Yes. You must trade for 5 days within the 7 day payment cycle prior to requesting a payout. A trading day counts when at least one order fills during that New York calendar day.
+
+[35] Q: How long do payouts take to process?
+A: All payouts are processed within 24 hours. Once your profit has been swept from your account at the end of a 7-day cycle and appears in your payout dashboard, it will be processed and sent through Rise within 24 hours.
+
+[36] Q: What is the 7-day inactivity rule?
+A: Funded accounts must remain active to stay in good standing. You are required to place at least one trade within any rolling 7-day period. If 7 consecutive calendar days pass without any trading activity, your funded account may be deactivated. This rule keeps funded accounts reserved for engaged, active traders. The inactivity rule applies only to funded accounts. There is no inactivity requirement during the evaluation, though the 30-day evaluation time limit still applies.
+
+[37] Q: Can I pause the inactivity rule if I go on vacation?
+A: Yes. If you'll be away and unable to trade, you can request an extension on the 7-day inactivity rule; just let our support team know before your break begins. As long as you've notified support in advance, your funded account won't be deactivated for inactivity during your time away. Reach out to support to arrange this.
+
+[38] Q: What is consistency?
+A: Consistency means no single trading day can account for more than 35% of your total profit in the current payout cycle. Consistency is the only rule governing payouts. Maintaining a steady, repeatable performance across multiple days, rather than relying on one outsized day, keeps you eligible for withdrawals.
+
+[39] Q: Do the same rules apply to the funded account?
+A: The core trading rules carry over to the funded account, including daily loss limit, max total drawdown, max shares per event, max open positions, and the 35% daily consistency rule. The 30-day evaluation time limit no longer applies. Funded accounts are subject to a 7-day inactivity period. Payout structure on funded accounts Weekly payouts, processed every 7 calendar days Consistency (35% or 50%) is the only rule that governs payouts Lifetime payout cap of $100,000 per trader Weekly payout caps Account Cycle 1 Cycle 2 Cycle 3+ 5K $300 $400 $10,000 10K $600 $800 $10,000 25K $1,500 $2,000 $10,000 50K $2,500 $3,000 $10,000 100K $4,000 $5,000 $10,000 150K $6,000 $10,000 $10,000 After Cycle 2, payouts are capped at $10,000 weekly per account.
+
+[40] Q: How are traders paid out?
+A: Funded traders are paid through Rise, our payout partner. Once you've met the current-cycle consistency requirement, payouts are processed every 7 calendar days. To receive earnings, you'll set up a Rise account, which supports multiple withdrawal methods.
+
+[41] Q: What are Creator and Giveaway accounts?
+A: Creator and Giveaway accounts are funded accounts obtained at no cost through a promotional event, giveaway, trading competition, or content partnership. They use a single-phase evaluation with a 60% profit split. Creator and Giveaway accounts are awarded to content creators and giveaway recipients. Creator and Giveaway accounts can be held alongside purchased evaluation accounts, and you may hold more than one at a time (subject to terms).
+
+[42] Q: What are the rules for Standard Creator and Giveaway accounts?
+A: Creator and Giveaway accounts use a single-phase evaluation. The key rules by account size are: Rule 10K 25K 50K 100K Profit Target (6%) $600 $1,500 $3,000 $6,000 Max Trailing EOD Drawdown (3%) $300 $750 $1,500 $3,000 Daily Loss Limit (2%) $200 $500 $1,000 $2,000 Max Shares Per Event 500 1,250 2,500 5,000 Lifetime Payout Cap (5%) $500 $1,250 $2,500 $5,000 Minimum trading days: 7 Time limit: 30 days Consistency rule: no single day can exceed 35% of total profit Profit split: 60% to the trader Standard Creator Accounts can be revoked at any time if creator performance is deemed to be unsatisfactory.
+
+[43] Q: What are the rules for Elite Creator and Giveaway accounts?
+A: Elite Creator and Giveaway accounts use a single-phase evaluation. The key rules by account size are: Rule 25K 50K Profit Target (12%) $3,000 $6,000 Max Static Drawdown (5%) $1,250 $2,500 Daily Loss Limit (3%) $750 $1,500 Max Shares Per Event Dynamic Dynamic Lifetime Payout Cap (5%) $1,250 $2,500 Qualifying Profit Day Threshold (0.5%) $125 $250 Minimum qualifying profit days: 5 Time limit: 30 days Consistency rule: None Profit split: 60% to the trader Elite Creator Accounts can be revoked at any time if creator performance is deemed to be unsatisfactory.
+
+[44] Q: When can I receive my first payout on a standard creator/giveaway account?
+A: The first payout on a standard creator or giveaway account is available 14 days after its first funded trade.
+
+[45] Q: When can I receive my first payout on an elite creator/giveaway account?
+A: The first payout on an elite creator or giveaway account is available 14 days after its first funded trade.
+
+[46] Q: What is the lifetime payout cap on a creator or giveaway account?
+A: Creator and Giveaway accounts have a 5% lifetime payout cap per account ($500 for 10K, $1,250 for 25K, $2,500 for 50K, $5,000 for 100K). Once this cap is reached, the account closes and any remaining balance is forfeited. The lifetime cap applies per account. Holding multiple creator or giveaway accounts does not combine the cap across accounts.
+
+[47] Q: Can I hold creator and giveaway accounts alongside purchased accounts?
+A: Yes. Creator and giveaway accounts can be held at the same time as purchased evaluation accounts. You may also hold more than one creator or giveaway account simultaneously, subject to terms. Multiple creator or giveaway accounts may be merged into a single account if the combined account size does not exceed 50K.
+
+[48] Q: What markets am I not allowed to trade?
+A: You may only trade events priced at or below 0.85. Any market priced above 0.85 is prohibited.
+
+[49] Q: Are excessive risk-taking and gambling prohibited?
+A: Yes. Accounts are intended for disciplined, risk-managed trading. Strategies involving outsized single bets, intentional breaches of risk parameters, or gambling-style behavior may result in disqualification. Profit-framing techniques designed to game consistency or payout rules are also prohibited.
+
+[50] Q: What market manipulation, account abuse, and risk management violations are prohibited?
+A: Market Manipulation / Information Abuse Self-trading or wash trading to artificially influence market prices or volumes. Collusive trading with other users to move market prices or create artificial liquidity. Trading on non-public platform information, including internal data, early resolution knowledge, moderation decisions, or similar information. Attempting to influence event outcomes in markets where the trader has direct control or material influence. Correlated outcome abuse Taking oversized exposure across highly correlated markets to bypass position limits is prohibited. Example: buying YES on "Candidate A wins election" and YES on multiple state-level markets that effectively create the same exposure. Resolution arbitrage abuse Exploiting known discrepancies between related markets, settlement procedures, or resolution sources in a manner deemed abusive is prohibited. Market cornering Acquiring a dominant share of a low-liquidity market with the intent to distort pricing or create artificial pass results is prohibited. Cross-hedging Opening opposing or offsetting positions across multiple accounts to hedge risk, lock in outcomes, or game evaluations is prohibited. Trading from the same device or shared connections Multiple accounts may not be operated from the same device. Accounts sharing device fingerprints, IP addresses, or network connections may be flagged. VPNs and connection masking VPNs, proxies, or tools that mask, spoof, or obscure your location are prohibited. Copy trading Mirroring trades across accounts, manually or automatically, is prohibited. This includes coordinated group trading intended to guarantee at least one account passes. Account passing schemes Trading opposite sides across multiple accounts, teams, friends, family members, or entities to ensure one account passes is prohibited. Multi-person account management More than one individual trading the same account is prohibited. Challenge farming Creating numerous accounts with coordinated strategies designed solely to maximize expected pass rates is prohibited. Risk Management Violations Martingale or loss-doubling systems: systematically increasing size after losses in a manner inconsistent with prudent risk management. All-in trading: concentrating a substantial portion of allowable risk into a single market or event. Intentional rule triggering: deliberately breaching drawdown, consistency, or risk rules to manipulate account outcomes.
+
+[51] Q: Is trading with bots or automated tools allowed?
+A: No. Trading with bots or automated tools is not currently allowed. Dedicated support for bots and AI agents is planned for the future.
+
+[52] Q: What counts as automated trading?
+A: Automated trading includes any tool, script, or software that places trades, manages trades, or modifies trades without manual input. Trading bots Scripts Algorithmic execution tools Programmatic market interaction systems
+
+[53] Q: How do you detect automated trading?
+A: Monitoring includes patterns such as inhuman reaction times, highly regular trade timing, identical repeated order behavior, and statistical automation signatures.
+
+[54] Q: What are the consequences of using bots?
+A: Violations may result in evaluation disqualification, loss of funded account, and forfeiture of payouts.
+
+[55] Q: Can I use trading alerts or signal services?
+A: Yes, provided every trade is placed manually by you. Any service that automatically executes trades is considered a bot and is prohibited.
+
+[56] Q: What payment methods are offered?
+A: Funding Predicts accepts major credit and debit cards for challenge purchases. We allow payments from:
+
+Visa
+Mastercard
+Discover
+American Express
+Diners Club
+JCB
+
+Cryptocurrency payment options are also available where supported.
+
+[57] Q: Why isn’t card payment available for my billing country?
+A: Card payment availability varies by billing country based on our payment provider’s requirements. If card checkout is unavailable, use another payment method shown at checkout or contact support for help. Please select the country that matches your billing address.
+
+[58] Q: Is the challenge fee refundable?
+A: Challenges are refundable only if the balance remains unchanged from issuance and no trades have been placed. Otherwise, there is a strict no-refund policy.
+
+[59] Q: How do I withdraw my profits?
+A: Profits are paid weekly upon request for funded accounts. Requirements Completing identity verification (KYC) through Sumsub, required once before becoming a funded trader Waiting 7 calendar days Consistency compliance: no single trading day can exceed 35% of total profit $100 minimum payout
+
+[60] Q: What should I do if my payment is declined?
+A: Payment declines are typically issued by your card issuer or bank. Please verify your billing information, ensure sufficient funds are available, or contact your bank for more information before attempting another purchase.
+
+[61] Q: Can I use someone else's credit card?
+A: No. You may only use payment methods that you are authorized to use. Funding Predicts reserves the right to request identity verification or proof of payment ownership if a transaction is flagged for fraud or appears suspicious.
+
+[62] Q: What happens if my payment is flagged for fraud?
+A: To protect both our customers and our business, certain transactions may be temporarily held for manual review. We may request additional verification before activating your challenge.
+
+If you experience an issue with your purchase, please contact our support team first so we can help resolve it.
+
+[63] Q: What happens if I file a chargeback?
+A: Fraudulent or abusive chargebacks, or chargebacks initiated without first contacting our support team, may result in:
+
+Immediate account suspension.
+Permanent ban from Funding Predicts.
+Cancellation of active evaluations and funded accounts.
+Forfeiture of pending payouts and platform access while the dispute is investigated.
+We reserve the right to contest invalid chargebacks and cooperate with payment processors and fraud prevention partners.
+
+[64] Q: Are there any recurring charges or subscriptions?
+A: No. Challenge purchases are one-time payments. Funding Predicts does not automatically renew or charge your payment method without your authorization.
+
+[65] Q: Is my payment information stored?
+A: Funding Predicts does not store your full credit card information. Payments are securely processed through our payment partners using industry-standard encryption and security practices.
+
+[66] Q: How does the affiliate program work?
+A: Affiliates receive a unique referral code that gives users a 20% discount on challenge purchases and earns commissions on referred revenue. Commission rates increase with affiliate tier progression. Individual affiliate program (4 tiers) Group partner program (3 tiers)
+
+[67] Q: How do I become an affiliate?
+A: Anyone can sign up directly through the website. New affiliates start at Bronze (Tier 1): 5% commission and 20% user discount.
+
+[68] Q: What is the commission rate?
+A: All tiers provide a 20% user discount. Tier Commission Upgrade Requirement Maintenance Perks Bronze (1) 5% None None Standard rate Silver (2) 8% $2,000 in revenue $250/mo Silver Discord role, Concierge base access Gold (3) 10% $4,500 in revenue $500/mo Gold Discord role, Concierge Level 2 Diamond (4) 12% $10,000 in revenue $1,000/mo Diamond Discord role, Concierge Level 3, optional X badge
+
+[69] Q: How and when do I get paid?
+A: Affiliates can be paid at any time via Rise or cryptocurrency.
+
+[70] Q: Can I track my referrals?
+A: Yes. The affiliate dashboard allows you to track referrals, monitor revenue, view current tier, and track progress toward the next tier.
+
+[71] Q: Can I customize my affiliate code?
+A: Yes. Affiliate codes can be customized through the affiliate dashboard.
+
+[72] Q: Which countries and regions are restricted?
+A: Residents of and individuals located in the following countries and regions are not eligible to purchase a challenge, hold a funded account, or receive payouts. Afghanistan Belarus Central African Republic Crimea / Donetsk / Luhansk regions of Ukraine Cuba Democratic Republic of the Congo Guinea Haiti Iran Iraq Japan Libya Mali Myanmar (Burma) North Korea Pakistan Republic of the Congo (Brazzaville) Russia Somalia South Sudan Sudan Syria Ukraine United States Virgin Islands Venezuela Vietnam Yemen This list may be updated at any time to remain compliant with applicable laws and sanctions. By purchasing a challenge, you confirm that you are not a resident of, or located in, any restricted country or region.
+
+[73] Q: What is the $1K Standard Account?
+A: The $1K Standard Account is an entry-level evaluation challenge with a $1,000 simulated starting balance. It is designed as a low-barrier way for new users to prove their edge and earn a funded prediction-market account. The account carries a $60 profit target, a $20 daily loss limit, and a $40 max drawdown, with a 100-share cap per event.
+
+[74] Q: How much does the $1K Standard Account cost?
+A: This account is offered at $0 to eligible new users. It is a limited-supply promotion restricted to users who have never purchased a Funding Predicts challenge before.
+
+[75] Q: Who is eligible for the $1K Standard Account?
+A: This account is strictly for new users only. If you have ever purchased any challenge on Funding Predicts — regardless of account size or outcome — you are not eligible. Each person may claim a maximum of one $1K Standard Account.
+
+[76] Q: Is there a limited supply?
+A: Yes. The $1K Standard Account is available only while supply lasts. Once the total claim cap is reached, the $0 option will be marked as "limit reached" in the purchase flow and no further claims will be accepted.
+
+[77] Q: What is the profit target?
+A: You must reach $60 in net profit to pass the evaluation.
+
+[78] Q: What is the daily loss limit?
+A: Your account equity may not decline by more than $20 in a single calendar day. Breaching this amount at any point will result in a failed evaluation or funded-account termination.
+
+[79] Q: What is the maximum drawdown?
+A: The account has a $40 max drawdown limit. Breaching this amount at any point will result in a failed evaluation or funded-account termination.
+
+[80] Q: What is the shares cap?
+A: You may hold a maximum of 100 shares per event at any given time.
+
+[81] Q: Is there a consistency rule during evaluation?
+A: No. There is no consistency requirement during the evaluation phase. You are free to trade at your own pace and style as long as you stay within the drawdown and daily loss limits.
+
+[82] Q: Is there a consistency rule once funded?
+A: Yes. Once you pass and receive your funded account, a 50% consistency requirement applies. This means no single trading day may account for more than 50% of your total profits.
+
+[83] Q: What is the profit split on the funded account?
+A: The $1K Standard Account comes with a 90% profit split — you keep 90% of all net profits generated.
+
+[84] Q: Is there a payout cap?
+A: No. Unlike other account types, the $1K Standard Account has no maximum payout limit per payout cycle.
+
+[85] Q: What is the minimum payout?
+A: For the $1K Standard Account, the minimum payout is $60 through Rise and $10 for crypto or store credit. Crypto payouts are temporarily under maintenance; the option remains visible but cannot be selected until service is restored.
+
+[86] Q: How does the store credit payout boost work?
+A: If you choose to take your payout as store credit, you receive a +25% boost. For example, a $100 payout taken as store credit yields $125 in store credit. This boost applies only to payouts taken as credit, not to crypto or fiat withdrawals.
+
+[87] Q: Can I trade the same markets as other account tiers?
+A: Yes. The $1K Standard Account gives you access to the same live Polymarket data and event categories available to all Funding Predicts traders.
+

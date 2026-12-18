@@ -1,10 +1,23 @@
-"""Reference policies (C2). Bodies owned by atom F1-E1; signatures frozen."""
+"""Reference policies (C2).
+
+``max_risk_usd`` (optional, both policies) caps the cash put at risk on one bet:
+shares <= max_risk_usd / fill, with fill = price + half_spread (fee excluded).
+FP prohibits "all-in trading: concentrating a substantial portion of allowable
+risk into a single market or event" without a number, so the cap is a scenario
+parameter chosen by the caller, not a firm rule.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from backend.data.challenge.engine import AccountState, BetSpec
+
+
+def _risk_capped(shares: float, fill: float, max_risk_usd: float | None) -> float:
+    if max_risk_usd is None:
+        return shares
+    return min(shares, max_risk_usd / fill)
 
 
 @dataclass(frozen=True)
@@ -16,6 +29,7 @@ class FixedSharesPolicy:
     shares: float
     bets_per_day: int = 1
     half_spread: float = 0.0
+    max_risk_usd: float | None = None
 
     def next_bet(self, state: AccountState) -> BetSpec | None:
         if state.bets_today >= self.bets_per_day:
@@ -23,7 +37,7 @@ class FixedSharesPolicy:
         return BetSpec(
             price=self.price,
             win_prob=self.win_prob,
-            shares=self.shares,
+            shares=_risk_capped(self.shares, self.price + self.half_spread, self.max_risk_usd),
             half_spread=self.half_spread,
         )
 
@@ -49,6 +63,7 @@ class TargetCappedPolicy:
     shares: float
     bets_per_day: int = 1
     half_spread: float = 0.0
+    max_risk_usd: float | None = None
 
     def next_bet(self, state: AccountState) -> BetSpec | None:
         if state.bets_today >= self.bets_per_day:
@@ -64,6 +79,7 @@ class TargetCappedPolicy:
             shares = self.shares  # at target from a prior day: pass awaits the consistency cap
         else:
             shares = min(self.shares, remaining / denom)
+        shares = _risk_capped(shares, fill, self.max_risk_usd)
         return BetSpec(
             price=self.price,
             win_prob=self.win_prob,

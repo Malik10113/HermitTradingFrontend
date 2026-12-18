@@ -5,170 +5,142 @@
   "fields": {
     "start_balance_usd": {
       "value": 10000,
-      "source_url": "https://fundingpredicts.com/purchase",
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "$10K Standard evaluation size (single phase)."
+      "note": "FAQ [24] 'What is the 10K Account?': a $10,000 single-phase evaluation. Archive: docs/challenge/firms/sources/fundingpredicts_2026-12-18/."
     },
     "challenge_fee_usd": {
       "value": 85,
-      "source_url": "https://fundingpredicts.com/purchase",
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "Purchase-page price for $10K. Unactivated challenges are refundable within 48 hours (terms §7)."
+      "note": "FAQ [24]: 'a limited-time product offered at $85 when available'. Also on /purchase."
     },
     "target_usd": {
       "value": 600,
-      "source_url": "https://fundingpredicts.com/purchase",
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "Profit target $600 (6%)."
+      "note": "FAQ [25] 10K rules: Profit Target (6%) $600."
     },
     "max_drawdown_usd": {
       "value": 400,
-      "source_url": "https://fundingpredicts.com/purchase",
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "Max drawdown $400 (4%), trailing end-of-day. Homepage gives the range $40-$5,500 across sizes."
+      "note": "FAQ [25] 10K rules: Max Trailing EOD Drawdown (4%) $400."
     },
     "drawdown_kind": {
       "value": "trailing_eod",
-      "source_url": "https://fundingpredicts.com/",
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "Homepage 'Challenge rules': 'Trailing EOD'. Whether unrealised P&L raises the high is not disclosed."
+      "note": "FAQ [7]: 'The Trailing EOD drawdown follows your end-of-day balance until it reaches your starting balance, at which point it locks there.' Daily reset 12:00 AM ET applies to Max Drawdown (FAQ [9]). Open positions are valued at the worst price (bid) by owner decision 2026-12-18; FP does not state the mark."
     },
     "drawdown_lock_at_start": {
       "value": true,
-      "source_url": "https://fundingpredicts.com/",
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "Homepage: 'locks at starting balance'. A third-party FundedFast reading (EOD equity sets the floor, closes $400 below the high) disagrees; see conflicts."
+      "note": "FAQ [7]: locks at the starting balance."
     },
     "daily_loss_usd": {
       "value": 200,
-      "source_url": "https://fundingpredicts.com/purchase",
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "2% per calendar day (homepage: 'Daily loss limit per calendar day'). First-party FAQ 'When is the Daily Reset?' says the daily reset occurs at 12:00 AM ET and applies to the Daily Loss Limit (https://fundingpredicts.com/faq; docs/research/polymarket_prop_challenges/notes/execution_mechanics.md:149). Third-party FundedFast also reads 00:00 America/New_York."
+      "note": "FAQ [25] 10K rules: Daily Loss Limit (2%) $200. Reset 12:00 AM ET (FAQ [9]); the engine uses its own day boundary (no timezone)."
     },
     "max_days": {
-      "value": 45,
-      "source_url": "https://fundingpredicts.com/purchase",
+      "value": 30,
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "'Up to 45 days' evaluation deadline. Third-party onchainprops says 30 days, extendable to 45; see conflicts."
+      "note": "FAQ [25] 10K rules: 'Time limit: 30 days'; FAQ [13]: 30 days, extendable once by 15 days to 45 if at least breakeven. The 45-day figure on /purchase is the extended maximum."
+    },
+    "extension_days": {
+      "value": 15,
+      "source_url": "https://fundingpredicts.com/faq",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "FAQ [14]: 'a single free 15-day extension'. The engine takes it at the first eligible day end."
+    },
+    "extension_window_days": {
+      "value": 7,
+      "source_url": "https://fundingpredicts.com/faq",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "FAQ [14]: 'The option becomes available once there are 7 days remaining in your evaluation'."
+    },
+    "extension_requires_breakeven": {
+      "value": true,
+      "source_url": "https://fundingpredicts.com/faq",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "FAQ [13][14]: 'provided your account is at least breakeven'. The engine tests end-of-day equity >= start."
     },
     "entry_cap": {
       "value": 0.85,
       "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "FAQ quote: 'You may only trade events priced at or below 0.85. Any market priced above 0.85 is prohibited.' Taken from execution_mechanics.md section 2; census.md says FAQ answers were not captured and REPORT.md lists the cap as open. Re-archive the FAQ before relying on it. Third-party readings: Melbo 85c, onchainprops 10-90c (see conflicts)."
+      "note": "FAQ [11] and [48]: 'You may only trade events priced at or below 0.85. Any market priced above 0.85 is prohibited.' Checked on the quoted price at entry."
     },
     "entry_floor": {
       "value": null,
       "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
-      "tier": "ND",
-      "note": "ND, not a first-party absence. The FAQ was only partly captured: the /faq accordion showed headings only, so answers were not read (docs/research/polymarket_prop_challenges/notes/firm_census_rulebooks.md:81). The captured FAQ quote states a cap only (entry_cap). Third-party onchainprops reads a 10-90c entry band (10c floor), not first-party, so no floor is recorded."
+      "tier": "1P",
+      "note": "No minimum entry price in the full FAQ (88 items) or the terms PDF; only the 0.85 cap. The 10c floor is a third-party reading only."
     },
     "max_shares_per_event": {
       "value": 750,
-      "source_url": "https://fundingpredicts.com/purchase",
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "Shares per event at $10K (purchase page; 100 at $1K to 7,500 at $150K). The event definition, including whether one match's 1X2 markets count as one event, is not stated."
+      "note": "FAQ [25] 10K rules: Max Shares Per Event 750. 'Event' follows Polymarket (owner decision 2026-12-18): one match's outcome markets form one event, so the cap is per match."
     },
     "consistency_best_day_share": {
       "value": 0.5,
-      "source_url": "https://fundingpredicts.com/purchase",
+      "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "Best single day at most 50% of total profit at $10K during evaluation (purchase page). Larger sizes read 35%, and the homepage states a 35% rule; see conflicts. Funded-stage value not captured."
+      "note": "FAQ [25] 10K rules: 'Consistency rule: 50% (no single day may exceed 50% of total profit)'. The 35% in FAQ [38][39] is the funded-account rule for other sizes; FAQ [17] says consistency applies in both stages."
     },
     "fee_rate": {
       "value": 0.05,
       "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "Sports category rate 0.05. Formula fee = shares x rate x p x (1-p) (FAQ, execution_mechanics.md:86). Fee collection: FP charges in shares on buy orders and in cash on sell orders (execution_mechanics.md:90, 210). The engine models the fee as cash at entry: same expected cost at the entry price, different variance; logged as a convention, not a sourced match. FP's own peak-fee column for sports does not match its formula or its worked example (execution_mechanics.md:88, 100; REPORT.md:21); the implied rate is not stated in the notes, so no number is recorded here. Realised 2x reading is third-party only and unverified; see conflicts."
+      "note": "FAQ [26]: Polymarket's taker fee, shares x feeRate x price x (1 - price), Sports rate 0.05; worked example 1,000 sports shares at 50c = $12.50 uses 0.05, so the table's '0.75%' sports peak is treated as a typo. Published fee taken as correct (owner decision 2026-12-18). FP charges the fee in shares on buys and cash on sells; the engine charges cash at entry (same expected cost, different variance). Makers pay no fee and earn a 30% rebate; the engine models takers only."
     }
   },
-  "conflicts": [
-    {
-      "field": "entry_cap",
-      "values": [0.85, 0.9],
-      "sources": [
-        "https://fundingpredicts.com/faq",
-        "https://melbo.io/en/blog/prediction-market-prop-firms",
-        "https://onchainprops.xyz/blog/polymarket-prop-firms"
-      ]
-    },
-    {
-      "field": "consistency_best_day_share",
-      "values": [0.5, 0.35],
-      "sources": [
-        "https://fundingpredicts.com/purchase",
-        "https://fundingpredicts.com/"
-      ]
-    },
-    {
-      "field": "fee_rate",
-      "values": [0.05, 0.1, 0.03],
-      "sources": [
-        "https://fundingpredicts.com/faq",
-        "https://docs.polymarket.com/trading/fees",
-        "https://edgeormyth.com/tests/copy-polymarket-wallets"
-      ],
-      "note": "0.05 is the 1P FAQ sports rate. 0.10 is derived, not sourced: 2x stress of the published formula; unverified 3P claim (edgeormyth, checked 18 Dec 2026; REPORT.md:21). Kept only as a stress value. 0.03 is CALC from FP's own peak-fee column (0.75% of payout at 50c for sports: 0.0075 / (0.5 * 0.5) = 0.03; REPORT.md:21); FP's table is internally inconsistent, so 0.03 is a convention value, not a fact."
-    },
-    {
-      "field": "max_days",
-      "values": [45, 30],
-      "sources": [
-        "https://fundingpredicts.com/purchase",
-        "https://onchainprops.xyz/blog/polymarket-prop-firms"
-      ]
-    },
-    {
-      "field": "drawdown_lock_at_start",
-      "values": [true, false],
-      "sources": [
-        "https://fundingpredicts.com/",
-        "https://fundedfast.com/prediction-market-prop-firms/polymarket"
-      ]
-    }
-  ],
+  "conflicts": [],
   "unmodelled_conflicts": [
     {
-      "topic": "execution environment: simulated non-executing vs real order books",
-      "values": ["non-executing simulated environment (1P)", "trades on real Polymarket order books (3P)"],
+      "topic": "prohibited sizing: 'all-in' and 'outsized single bets' are not quantified",
+      "values": ["banned, threshold not stated"],
       "sources": [
-        "https://fundingpredicts.com/disclaimer",
-        "https://melbo.io/en/blog/prediction-market-prop-firms",
-        "https://vettedpropfirms.com/funding-predicts-review/"
+        "https://fundingpredicts.com/faq",
+        "https://fundingpredicts.com/legal/terms-and-conditions.pdf"
       ],
-      "note": "FP's disclaimer (1P) says accounts run in a simulated, non-executing environment. A PropFirmMap review (3P, quoted by Melbo) and Vetted Prop Firms (3P) say prices come from real Polymarket order books. The firm's own text governs; the conflict is unresolved (REPORT.md:19; execution_mechanics.md:23, 299)."
-    },
-    {
-      "topic": "minimum trading days during evaluation",
-      "values": ["none on 1P pages read", 5],
-      "sources": [
-        "https://fundingpredicts.com/purchase",
-        "https://fundingpredicts.com/",
-        "https://onchainprops.xyz/blog/polymarket-prop-firms"
-      ],
-      "note": "No minimum trading days on the first-party pages read (purchase, homepage). Third-party onchainprops says 5 minimum trading days. The FAQ was not captured, so the 1P absence is only for the pages read (firm_census_rulebooks.md:99, 252; REPORT.md:78)."
+      "note": "FAQ [49][50]: 'Strategies involving outsized single bets ... may result in disqualification'; 'All-in trading: concentrating a substantial portion of allowable risk into a single market or event'; martingale is listed. Terms section 7.1: 'all-or-nothing wagering'. FP may void trades or fail accounts at its discretion (terms 5.2-5.3). Modelled only as a policy-level max_risk_usd scenario, not a firm rule."
     },
     {
       "topic": "open-position cap",
       "values": [30],
+      "sources": ["https://fundingpredicts.com/faq"],
+      "note": "FAQ [12][16]: at most 30 distinct market-and-side positions at once. The engine holds one position at a time, so the cap never binds."
+    },
+    {
+      "topic": "minimum trading days",
+      "values": ["none (FAQ [10], [25])", "'a minimum number of qualifying trading days' (terms 5.1, no number)"],
       "sources": [
         "https://fundingpredicts.com/faq",
-        "https://melbo.io/en/blog/prediction-market-prop-firms"
+        "https://fundingpredicts.com/legal/terms-and-conditions.pdf"
       ],
-      "note": "execution_mechanics.md:51 records 'up to 30 open positions across the account' from the 1P FAQ, but firm_census_rulebooks.md:100 records 30 as a third-party Melbo figure, not confirmed first-party, and the census says the FAQ was not captured (firm_census_rulebooks.md:81). The sourcing is conflicting; the value is not in the FirmRules fields."
+      "note": "Terms 5.1 says the then-current published parameters control, so the FAQ's 'none' is used."
     }
   ]
 }

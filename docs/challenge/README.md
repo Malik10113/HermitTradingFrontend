@@ -49,9 +49,9 @@ Rules for the file:
   (`HARD_CAP_DAYS` in `engine.py`), and a path that reaches it ends as `timeout`.
 - Required fields: `start_balance_usd`, `target_usd`, `max_drawdown_usd`, `drawdown_kind`,
   `drawdown_lock_at_start`, `fee_rate`. A violation raises `RulesError` and names the field.
-- `conflicts` lists values that sources disagree on. The loader does not pick one. The frozen grid spec
-  (`default_convention_grid` docstring) varies only the `entry_cap` conflict values (as `entry_cap_override`). The other conflicts (`consistency_best_day_share`,
-  `fee_rate`, `max_days`, `drawdown_lock_at_start`) are reported but not varied yet; see *Not yet modelled*.
+- `conflicts` lists values that sources disagree on. The loader does not pick one. The grid varies only
+  `entry_cap` conflict values (as `entry_cap_override`). The FP 10K file has none: the archived FAQ and terms
+  (2026-12-18) settled every earlier conflict.
 - Optional top-level `unmodelled_conflicts` (`{"topic", "values", "sources", "note"}`, free-text topic) records
   disagreements that are not `FirmRules` fields (execution environment, minimum trading days, open-position cap).
   Read them with `load_unmodelled_conflicts`; the engine and grid ignore them.
@@ -69,15 +69,26 @@ the research moved results on it.
 |---|---|---|
 | `breach` | `strict`, `inclusive` | REPORT.md, "Zero-edge math" (SIM): the same rules moved from 42.6% to 29.3% at a $200 stake when only the inequality changed. |
 | `monitoring` | `continuous`, `eod` | REPORT.md, conventions table: discrete checks can exceed the continuous ceiling. Firm clocks differ (FP, PolyFundr, Prop Hub). |
-| `mark` | `bid`, `mid`, `last` | REPORT.md, conventions table: no firm discloses the open-position mark. A worst-price mark cut one favourite pass rate from 29.6% to 4.0% in a third-party model. |
-| `fee_multiplier` | 1.0, 2.0 | REPORT.md, "Fill rules are undisclosed" and conventions table: a third party says realised taker fees are twice the published formula. Unverified (3P). |
+| `mark` | `bid` only (default grid) | No firm discloses the open-position mark. **Owner decision 2026-12-18:** value open positions at the worst price (bid) so results are conservative. `mid` and `last` remain available to callers. |
+| `fee_multiplier` | 1.0 only (default grid) | **Owner decision 2026-12-18:** Polymarket's published fee is taken as correct; FP's FAQ [26] copies it. The 2× third-party reading is dropped. |
 | `entry_cap_override` | `None` or a conflict value | REPORT.md, "Eight firms publish rules" and conventions table: FP's entry cap is 85¢ in its FAQ and 10–90¢ in a third-party reading. |
 
 Mark mapping (`rules.py`, `Mark`): `bid` = price − half_spread; `mid` = price; `last` = the fill price
 (price + half_spread, the ask side for a buy). Here `last` is not the last traded price.
 
-`fee_multiplier` 2.0 is an unverified stress (3P), not a measured fee: DATA_REGISTER records no realised-fee
-field for the football tape, and the fee check is pending (SESSION_MASTER, open question 5).
+The football tape has no realised-fee field, so the published fee cannot be checked against our data; it is
+used as stated (owner decision).
+
+Other decisions not stated by FP follow Polymarket (owner decision 2026-12-18): one match's outcome markets
+form one "event" for the per-event share cap, and voided or postponed markets settle by Polymarket's rules (not
+modelled; see below). The archived first-party sources are in `firms/sources/fundingpredicts_2026-12-18/`.
+
+Policies take an optional `max_risk_usd` (cash at risk per bet, `shares × fill`). FP bans "all-in" and
+"outsized single bets" without a number, so this is a scenario parameter the caller sets, not a firm rule.
+The CLI spec is `NAME=kind:price:win_prob:shares:bets_per_day[:half_spread[:max_risk_usd]]`.
+
+The time limit can be extended once (`extension_days`, `extension_window_days`,
+`extension_requires_breakeven`); the engine takes the extension at the first eligible day end.
 
 Firm-level conventions (drawdown reference and lock, caps, consistency, fee rate) are `FirmRules` fields.
 The fill price is the caller's `half_spread` in `BetSpec`.
@@ -93,8 +104,9 @@ result for a firm that uses one is incomplete on that point:
 - Inactivity and minimum-days rules: not modelled.
 - Entry-only vs whole-position price band: the engine checks the entry price only. A band on the open position
   is not modelled.
-- Conflicts not varied by the grid: `consistency_best_day_share`, `fee_rate`, `max_days` and
-  `drawdown_lock_at_start`. Each is reported from the firm file, not varied.
+- Voided, cancelled or postponed markets (Polymarket's rules apply in reality; the engine settles every share
+  at $1 or $0).
+- Maker orders and FP's 30% maker rebate: the engine models takers only.
 
 ## Acceptance oracles
 

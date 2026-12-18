@@ -1,0 +1,107 @@
+AGREE, DO NOT USE THE SERVICES.
+
+1. Nature of the Services — Simulated Trading Only
+1.1 Funding Predictions operates evaluation programs and account products designed to assess and
+reward simulated trading skill in connection with prediction markets. All trading conducted through the
+Services—including on both evaluation and “funded” accounts—is simulated, occurs in a demo or virtual
+environment, and does not involve the execution of real-money orders by you on any live exchange or
+venue.
+1.2 You acknowledge and agree that you are not trading your own capital, you are not granted any
+ownership, custody, or control over any real funds, securities, contracts, or digital assets, and you bear no
+market risk of loss of real capital through your trading activity. Any balances, profits, losses, drawdowns, or
+performance figures displayed are notional and exist solely for the purpose of administering the evaluation
+and any associated reward arrangement.
+1.3 Any payment you become eligible to receive is a performance-based reward calculated by reference
+to simulated results, paid at the Company’s discretion subject to these Terms, and is not a withdrawal of
+your own funds, a return on investment, profit-sharing in a legal partnership, wages, or compensation for
+employment.
+1.4 Funding Predictions is not a broker-dealer, exchange, money services business, investment adviser,
+commodity trading advisor, futures commission merchant, or financial institution, and does not provide
+brokerage, custody, clearing, investment, legal, tax, or financial advice. Nothing in the Services constitutes
+an offer, solicitation, or recommendation to buy, sell, or hold any security, contract, token, or other
+[...]
+account balance is identical to the balance at issuance. Any other circumstance is subject to our strict no-
+refund policy. The Company may decline or reverse any refund suspected of being associated with fraud,
+abuse, chargeback activity, or rule violations.
+4.4 You agree not to initiate chargebacks, payment disputes, or reversals with respect to any fee. Initiating
+a chargeback may result in immediate termination of all accounts and forfeiture of any pending rewards,
+without limiting our other remedies.
+4.5 Prices, account sizes, targets, limits, and program parameters are subject to change at any time at our
+sole discretion. Changes do not apply retroactively to an evaluation already purchased unless required by
+law or these Terms.
+
+5. Program Rules
+5.1 Your evaluation and any funded account are subject to the rules published in our FAQ and other
+materials we provide, which are incorporated into these Terms by reference and may be updated from time
+to time. Without limiting those rules, you acknowledge the following framework applies as published, subject
+to change:
+
+
+Funding Predicts Holdings, Inc. — Confidential                                                        Page 2 of 7
+Funding Predictions                                                                     Terms and Conditions
+
+
+
+     •    Evaluation structure: a one-step challenge requiring you to reach a profit target while remaining
+          within applicable maximum total (trailing end-of-day) drawdown, daily loss, consistency, position,
+          and share-size limits.
+     •    Time limit: the evaluation must be completed within the applicable period stated in our materials
+          (currently thirty (30) days).
+     •    Minimum activity: a minimum number of qualifying trading days, each subject to the published
+          minimum volume requirement.
+     •    Eligible markets and pricing band: only markets and price ranges we designate as eligible may be
+          traded.
+     •    Consistency requirement: payouts and continued eligibility are governed by the consistency rule
+          as published. To the extent any figure or threshold stated in one document conflicts with another,
+          the Company’s then-current published parameters and the Company’s interpretation control.
+5.2 The Company reserves the sole and absolute right to interpret, apply, and enforce all program rules,
+to determine whether a rule has been satisfied or breached, and to calculate all balances, targets,
+drawdowns, and eligibility. The Company’s determinations are final and binding.
+5.3 We may, at our discretion, void trades, reset balances, suspend, fail, or terminate any account, and
+withhold or forfeit any reward, where we reasonably believe a rule has been violated, a result is anomalous,
+or system error, third-party data error, or manipulation has affected results.
+
+6. Funded Accounts and Rewards
+6.1 A “funded” account is a simulated account on which you may become eligible for performance-based
+rewards, subject to continued compliance with all rules, including the consistency requirement, applicable
+loss, drawdown, position, and share limits, and the inactivity rule (currently requiring at least one trade
+within any rolling seven (7) calendar-day period).
+6.2 Rewards, where earned, are subject to the published profit split, per-cycle payout caps, and an
+aggregate lifetime payout cap (currently one hundred thousand U.S. dollars (US$100,000) per account). At
+the end of a payout cycle, open positions may be closed and the account reset to its starting balance as
+described in our materials.
+6.3 Reward payments, where approved, are processed through our third-party payout partner (currently
+[...]
+Funding Predicts Holdings, Inc. — Confidential                                                   Page 3 of 7
+Funding Predictions                                                                      Terms and Conditions
+
+
+
+7. Prohibited Conduct and Trading Practices
+7.1 You agree not to engage in, and you represent that you will not engage in, any of the following, each
+of which may result in disqualification, account termination, forfeiture of fees and rewards, and other
+remedies:
+     •    Excessive risk-taking, gambling-style behavior, all-or-nothing wagering, or intentional breaching of
+          risk parameters.
+     •    Profit-framing, structuring, or any technique designed to game the consistency, payout, or
+          evaluation rules.
+     •    Cross-hedging or opening opposing or offsetting positions across two or more accounts, whether
+          your own or coordinated with others.
+     •    Operating multiple accounts from the same device, network, or shared connection, or sharing
+          device fingerprints, IP addresses, or connections to coordinate trading.
+     •    Using VPNs, proxies, or any tool that masks, spoofs, or obscures your true location or connection.
+     •    Copy trading, mirroring, group-coordinated trading, or any arrangement designed to guarantee that
+          one or more accounts pass.
+     •    Using bots, scripts, algorithmic execution, or any automated tool that places, manages, or modifies
+          trades without your manual input; any signal or alert service that auto-executes is treated as a
+          prohibited bot.
+     •    Exploiting errors, latency, pricing or data feed mistakes, or any defect in the Services; reverse
+          engineering; scraping; or interfering with the integrity or security of the Services.
+     •    Any conduct that is fraudulent, manipulative, deceptive, unlawful, or that violates the rules of any
+          third-party venue or data provider.
+7.2 We monitor for patterns consistent with prohibited conduct, including statistical signatures of
+automation. We may investigate suspected violations, and you agree to cooperate. Our determination
+that a violation has occurred is made in our sole discretion and is final.
+
+8. No Investment, Financial, or Professional Advice
+Nothing provided through the Services constitutes investment, financial, legal, tax, accounting, or other

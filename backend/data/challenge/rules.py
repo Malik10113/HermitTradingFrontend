@@ -46,6 +46,13 @@ class FirmRules:
     entry_floor: float | None = None  # min entry price
     max_shares_per_event: float | None = None
     consistency_best_day_share: float | None = None  # best day / total profit at pass
+    # One-off time-limit extension: once at most ``extension_window_days`` days
+    # remain, the trader may add ``extension_days`` once, if (when required) the
+    # end-of-day equity is at least the starting balance. The engine takes it at
+    # the first eligible day end (it is free). None disables it.
+    extension_days: int | None = None
+    extension_window_days: int | None = None
+    extension_requires_breakeven: bool = True
     rules_hash: str | None = None  # sha256 of canonical firm JSON
     sources: Mapping[str, Sourced] = field(default_factory=dict)
 

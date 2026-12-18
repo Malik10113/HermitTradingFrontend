@@ -14,7 +14,9 @@ Entry outside [entry_floor, cap] is rejected (counted, not placed, but it
 still increments bets_today); shares above max_shares_per_event are clipped
 (counted). A day ends when the policy returns None or after MAX_BETS_PER_DAY;
 the path times out after max_days days (None: a hard cap of 10_000 days
-applies instead and also yields ``timeout``). A day truncated at
+applies instead and also yields ``timeout``). With an extension rule, the limit
+grows once by extension_days at the first day end where at most
+extension_window_days remain and (if required) equity >= start. A day truncated at
 MAX_BETS_PER_DAY ends silently: the truncation is not counted in PathResult or
 SimSummary, and rejected bets consume that budget.
 
@@ -210,6 +212,11 @@ def _run(
     max_shares = rules.max_shares_per_event
     cons = rules.consistency_best_day_share
     n_days = HARD_CAP_DAYS if rules.max_days is None else rules.max_days
+    can_extend = (
+        rules.max_days is not None
+        and rules.extension_days is not None
+        and rules.extension_window_days is not None
+    )
 
     cash = start
     hwm = start
@@ -226,7 +233,9 @@ def _run(
             PathResult(outcome, final, days, bets, staked, fees, rejected, clipped), floor
         )
 
-    for day in range(n_days):
+    day = -1
+    while day + 1 < n_days:
+        day += 1
         day_start = cash
         bets_today = 0
         while bets_today < MAX_BETS_PER_DAY:
@@ -296,6 +305,13 @@ def _run(
             ):
                 return done("pass", cash, day + 1)
         best_done = max(best_done, cash - day_start)
+        if (
+            can_extend
+            and n_days - (day + 1) <= rules.extension_window_days
+            and (not rules.extension_requires_breakeven or cash >= start)
+        ):
+            n_days += rules.extension_days
+            can_extend = False
 
     return done("timeout", cash, n_days)
 

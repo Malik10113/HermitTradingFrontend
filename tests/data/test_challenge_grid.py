@@ -65,32 +65,25 @@ def _load_cli():
 # --- grid -----------------------------------------------------------------
 
 
-def test_grid_without_conflicts_has_24_rows_in_fixed_order():
+def test_grid_without_conflicts_has_4_rows_in_fixed_order():
+    # Owner decisions 2026-12-18: mark is bid only (worst value), fee multiplier 1.0 only.
     grid = default_convention_grid(_rules())
-    assert len(grid) == 2 * 2 * 3 * 2 * 1
+    assert len(grid) == 2 * 2 * 1 * 1 * 1
     assert len(set(grid)) == len(grid)
     assert all(c.entry_cap_override is None for c in grid)
-    first = grid[0]
-    assert (first.breach, first.monitoring, first.mark, first.fee_multiplier) == (
-        "strict",
-        "continuous",
-        "bid",
-        1.0,
-    )
-    # breach outermost, then monitoring, mark, fee
-    assert [(c.breach, c.monitoring) for c in grid[::6]] == [
+    assert all(c.mark == "bid" and c.fee_multiplier == 1.0 for c in grid)
+    # breach outermost, then monitoring
+    assert [(c.breach, c.monitoring) for c in grid] == [
         ("strict", "continuous"),
         ("strict", "eod"),
         ("inclusive", "continuous"),
         ("inclusive", "eod"),
     ]
-    assert [c.fee_multiplier for c in grid[:2]] == [1.0, 2.0]
-    assert [c.mark for c in grid[:6:2]] == ["bid", "mid", "last"]
 
 
 def test_grid_with_entry_cap_conflict_adds_distinct_values_in_order():
     grid = default_convention_grid(_rules(), [ENTRY_CAP_CONFLICT])
-    assert len(grid) == 2 * 2 * 3 * 2 * 3
+    assert len(grid) == 2 * 2 * 1 * 1 * 3
     assert len(set(grid)) == len(grid)
     caps = [c.entry_cap_override for c in grid]
     assert [None, 0.85, 0.9] == list(dict.fromkeys(caps))
@@ -99,8 +92,8 @@ def test_grid_with_entry_cap_conflict_adds_distinct_values_in_order():
     assert grid[-1] == Conventions(
         breach="inclusive",
         monitoring="eod",
-        mark="last",
-        fee_multiplier=2.0,
+        mark="bid",
+        fee_multiplier=1.0,
         entry_cap_override=0.9,
     )
 
@@ -108,7 +101,7 @@ def test_grid_with_entry_cap_conflict_adds_distinct_values_in_order():
 def test_grid_ignores_non_entry_cap_conflicts_and_dedupes_cap_values():
     dup = {"field": "entry_cap", "values": [0.9, 0.9, 0.85], "sources": ["https://x.example/a"]}
     grid = default_convention_grid(_rules(), [OTHER_CONFLICT, dup])
-    assert len(grid) == 2 * 2 * 3 * 2 * 3  # None, 0.9, 0.85 only
+    assert len(grid) == 2 * 2 * 1 * 1 * 3  # None, 0.9, 0.85 only
     assert len(set(grid)) == len(grid)
     assert [c.entry_cap_override for c in grid[:3]] == [None, 0.9, 0.85]
 
@@ -200,9 +193,9 @@ def test_cli_end_to_end_writes_grid_and_manifest(tmp_path: Path):
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
 
     df = pl.read_parquet(grid_path)
-    # 2 breach x 2 monitoring x 3 mark x 2 fee x 3 entry-cap values (None, 0.85, 0.9), 2 policies
-    assert df.height == manifest["row_count"] == 2 * 72
-    assert manifest["grid_rows_per_policy"] == 72
+    # 2 breach x 2 monitoring x bid x fee 1.0; the FP file has no entry-cap conflict; 2 policies
+    assert df.height == manifest["row_count"] == 2 * 4
+    assert manifest["grid_rows_per_policy"] == 4
     assert set(df["policy"].unique().to_list()) == {"fair84", "fair50"}
     assert set(df.columns) == _EXPECTED_COLUMNS
 
@@ -217,13 +210,7 @@ def test_cli_end_to_end_writes_grid_and_manifest(tmp_path: Path):
     assert manifest["seed"] == 20261218
     assert manifest["n_paths"] == 100
     assert manifest["rules_path"].endswith("docs/challenge/firms/fundingpredicts_10k.json")
-    assert [c["field"] for c in manifest["conflicts"]] == [
-        "entry_cap",
-        "consistency_best_day_share",
-        "fee_rate",
-        "max_days",
-        "drawdown_lock_at_start",
-    ]
+    assert manifest["conflicts"] == []  # resolved by the archived first-party sources
     assert [p["name"] for p in manifest["policies"]] == ["fair84", "fair50"]
     assert manifest["policies"][0]["kind"] == "capped"
     assert manifest["policies"][0]["half_spread"] == 0.0
@@ -231,8 +218,7 @@ def test_cli_end_to_end_writes_grid_and_manifest(tmp_path: Path):
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", manifest["created_at"])
     assert manifest["git_sha"] is None or re.fullmatch(r"[0-9a-f]{40}", manifest["git_sha"])
     assert manifest["fee_convention"]["1.0"] == "published formula fee_rate*p*(1-p)"
-    # 2x is stress only; it must never be labelled as realised fees
-    assert manifest["fee_convention"]["2.0"].startswith("stress, unverified")
+    assert set(manifest["fee_convention"]) == {"1.0"}  # published fee only (owner decision)
     # no leftover temp files from atomic writes
     assert sorted(p.name for p in out.iterdir()) == ["grid.parquet", "manifest.json"]
 
@@ -291,4 +277,14 @@ def test_parse_policy_records_spec_as_parsed():
 
 def test_loaded_conflicts_match_fp_grid_size():
     caps = [c for c in load_conflicts(FP_FILE) if c["field"] == "entry_cap"]
-    assert len(default_convention_grid(load_rules(FP_FILE), caps)) == 72
+    assert len(default_convention_grid(load_rules(FP_FILE), caps)) == 4
+
+
+def test_parse_policy_accepts_max_risk_and_rejects_non_positive():
+    cli = _load_cli()
+    name, record, policy = cli.parse_policy("fav=capped:0.84:0.84:715:1:0.01:100")
+    assert name == "fav" and record["max_risk_usd"] == 100.0 and policy.max_risk_usd == 100.0
+    _, record, policy = cli.parse_policy("fav=fixed:0.5:0.5:200:1")
+    assert record["max_risk_usd"] is None and policy.max_risk_usd is None
+    with pytest.raises(cli.CliError):
+        cli.parse_policy("fav=fixed:0.5:0.5:200:1:0.0:0")

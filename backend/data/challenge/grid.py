@@ -15,8 +15,10 @@ from backend.data.challenge.rules import Conventions, FirmRules
 
 BREACHES: tuple[str, ...] = ("strict", "inclusive")
 MONITORINGS: tuple[str, ...] = ("continuous", "eod")
-MARKS: tuple[str, ...] = ("bid", "mid", "last")
-FEE_MULTIPLIERS: tuple[float, ...] = (1.0, 2.0)
+# Owner decisions 2026-12-18: open positions are valued at the worst price (bid),
+# and Polymarket's published taker fee is taken as correct (no multiplier).
+MARKS: tuple[str, ...] = ("bid",)
+FEE_MULTIPLIERS: tuple[float, ...] = (1.0,)
 
 _CONV_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(Conventions))
 _SUMMARY_FIELDS: tuple[str, ...] = tuple(f.name for f in fields(SimSummary))
@@ -38,7 +40,7 @@ def _entry_cap_values(conflicts: Sequence[Mapping[str, Any]]) -> list[float | No
 
 
 def default_convention_grid(rules: FirmRules, conflicts: Sequence[Mapping[str, Any]] = ()) -> list[Conventions]:
-    """breach x monitoring x mark x fee_multiplier(1, 2) x entry-cap conflict values.
+    """breach x monitoring x mark (bid only) x fee_multiplier (1.0 only) x entry-cap conflict values.
 
     Nested in that order (breach outermost, entry cap innermost). Each tuple is
     distinct; ``rules`` is accepted for the frozen signature and is not used to

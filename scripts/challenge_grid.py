@@ -56,7 +56,6 @@ GRID_FILE = "grid.parquet"
 MANIFEST_FILE = "manifest.json"
 FEE_CONVENTION = {
     "1.0": "published formula fee_rate*p*(1-p)",
-    "2.0": "stress, unverified (tape has no realised fees)",
 }
 _POLICY_NAME = re.compile(r"[A-Za-z0-9_\-]+")
 _KINDS = ("fixed", "capped")
@@ -81,14 +80,15 @@ def _finite(text: str, field: str) -> float:
 
 
 def parse_policy(text: str) -> tuple[str, dict[str, Any], Policy]:
-    """Parse ``NAME=kind:price:win_prob:shares:bets_per_day[:half_spread]``."""
+    """Parse ``NAME=kind:price:win_prob:shares:bets_per_day[:half_spread[:max_risk_usd]]``."""
     name, sep, spec = text.partition("=")
     if not sep or not _POLICY_NAME.fullmatch(name):
         raise CliError(f"--policy must be NAME=kind:args with NAME in [A-Za-z0-9_-]: {text!r}")
     parts = spec.split(":")
-    if parts[0] not in _KINDS or len(parts) not in (5, 6):
+    if parts[0] not in _KINDS or len(parts) not in (5, 6, 7):
         raise CliError(
-            f"--policy {name}: expected fixed|capped:price:win_prob:shares:bets_per_day[:half_spread]"
+            f"--policy {name}: expected fixed|capped:price:win_prob:shares:bets_per_day"
+            "[:half_spread[:max_risk_usd]]"
             f", got {spec!r}"
         )
     kind = parts[0]
@@ -98,7 +98,10 @@ def parse_policy(text: str) -> tuple[str, dict[str, Any], Policy]:
     if not re.fullmatch(r"[1-9][0-9]*", parts[4]):
         raise CliError(f"{name}.bets_per_day: expected a positive integer, got {parts[4]!r}")
     bets_per_day = int(parts[4])
-    half_spread = _finite(parts[5], f"{name}.half_spread") if len(parts) == 6 else 0.0
+    half_spread = _finite(parts[5], f"{name}.half_spread") if len(parts) >= 6 else 0.0
+    max_risk_usd = _finite(parts[6], f"{name}.max_risk_usd") if len(parts) == 7 else None
+    if max_risk_usd is not None and max_risk_usd <= 0.0:
+        raise CliError(f"{name}.max_risk_usd must be > 0: {max_risk_usd}")
     # Mirrors the engine's BetSpec validation; the bid mark (price - half_spread)
     # must stay non-negative (review grid-002).
     if not 0.0 < price < 1.0:
@@ -120,6 +123,7 @@ def parse_policy(text: str) -> tuple[str, dict[str, Any], Policy]:
             shares=shares,
             bets_per_day=bets_per_day,
             half_spread=half_spread,
+            max_risk_usd=max_risk_usd,
         )
     else:
         policy = TargetCappedPolicy(
@@ -128,6 +132,7 @@ def parse_policy(text: str) -> tuple[str, dict[str, Any], Policy]:
             shares=shares,
             bets_per_day=bets_per_day,
             half_spread=half_spread,
+            max_risk_usd=max_risk_usd,
         )
     record = {
         "name": name,
@@ -137,6 +142,7 @@ def parse_policy(text: str) -> tuple[str, dict[str, Any], Policy]:
         "shares": shares,
         "bets_per_day": bets_per_day,
         "half_spread": half_spread,
+        "max_risk_usd": max_risk_usd,
         "spec": text,
     }
     return name, record, policy

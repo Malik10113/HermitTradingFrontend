@@ -54,6 +54,9 @@ RULE_FIELDS: tuple[str, ...] = (
     "entry_floor",
     "max_shares_per_event",
     "consistency_best_day_share",
+    "extension_days",
+    "extension_window_days",
+    "extension_requires_breakeven",
 )
 REQUIRED_FIELDS: tuple[str, ...] = (
     "start_balance_usd",
@@ -72,9 +75,9 @@ _UNMODELLED_KEYS = frozenset({"topic", "values", "sources", "note"})
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 _KIND_VALUES = frozenset(get_args(DrawdownKind))
-_BOOL_FIELDS = frozenset({"drawdown_lock_at_start"})
+_BOOL_FIELDS = frozenset({"drawdown_lock_at_start", "extension_requires_breakeven"})
 _KIND_FIELDS = frozenset({"drawdown_kind"})
-_INT_FIELDS = frozenset({"max_days"})
+_INT_FIELDS = frozenset({"max_days", "extension_days", "extension_window_days"})
 _UNIT_FIELDS = frozenset({"entry_cap", "entry_floor", "consistency_best_day_share"})  # in [0, 1]
 _POSITIVE_MONEY_FIELDS = frozenset({"start_balance_usd", "target_usd", "max_drawdown_usd"})  # > 0
 _MONEY_FIELDS = frozenset(
@@ -302,6 +305,14 @@ def _build(doc: Any) -> FirmRules:
         entry_floor=value("entry_floor"),
         max_shares_per_event=value("max_shares_per_event"),
         consistency_best_day_share=value("consistency_best_day_share"),
+        extension_days=value("extension_days"),
+        extension_window_days=value("extension_window_days"),
+        # ND keeps the conservative default: the extension needs breakeven.
+        extension_requires_breakeven=(
+            True
+            if value("extension_requires_breakeven") is None
+            else value("extension_requires_breakeven")
+        ),
         rules_hash=rules_hash(doc),
         sources=sources,
     )

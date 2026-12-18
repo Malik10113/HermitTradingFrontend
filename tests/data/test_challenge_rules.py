@@ -77,9 +77,12 @@ def test_fp_file_loads_with_sourced_values():
     assert rules.fee_rate == 0.05
     assert rules.challenge_fee_usd == 85.0
     assert rules.daily_loss_usd == 200.0
-    assert rules.max_days == 45
+    assert rules.max_days == 30  # FAQ [25]; 45 is the extended maximum
+    assert rules.extension_days == 15
+    assert rules.extension_window_days == 7
+    assert rules.extension_requires_breakeven is True
     assert rules.entry_cap == 0.85
-    assert rules.entry_floor is None  # ND: first-party states only a cap
+    assert rules.entry_floor is None  # first-party states only a cap
     assert rules.max_shares_per_event == 750.0
     assert rules.consistency_best_day_share == 0.5
 
@@ -130,15 +133,9 @@ def test_hash_ignores_key_order_and_changes_with_a_value(tmp_path):
     assert c != a
 
 
-def test_conflicts_load_for_fp():
-    conflicts = load_conflicts(FP_PATH)
-    by_field = {c["field"]: c for c in conflicts}
-    assert by_field["entry_cap"]["values"] == [0.85, 0.9]
-    assert by_field["consistency_best_day_share"]["values"] == [0.5, 0.35]
-    assert by_field["fee_rate"]["values"] == [0.05, 0.1, 0.03]
-    assert by_field["max_days"]["values"] == [45, 30]
-    assert all(c["field"] in RULE_FIELDS for c in conflicts)
-    assert all(c["sources"] for c in conflicts)
+def test_fp_conflicts_resolved_by_archived_first_party_sources():
+    # The archived FAQ and terms (2026-12-18) settle every former FirmRules-field conflict.
+    assert load_conflicts(FP_PATH) == []
 
 
 def test_conflicts_default_to_empty_list(tmp_path):
@@ -273,12 +270,6 @@ def test_zero_is_allowed_for_non_positive_money_fields(tmp_path):
     assert rules.daily_loss_usd == 0.0
 
 
-def test_fp_fee_conflict_marks_the_010_value_as_derived():
-    fee = [c for c in load_conflicts(FP_PATH) if c["field"] == "fee_rate"][0]
-    assert fee["values"] == [0.05, 0.1, 0.03]
-    assert "2x stress of the published formula; unverified 3P claim" in fee["note"]
-
-
 def test_conflict_note_must_be_a_string(tmp_path):
     doc = _base_doc()
     doc["conflicts"] = [{"field": "fee_rate", "values": [0.05, 0.1], "sources": [PURCHASE], "note": 1}]
@@ -286,25 +277,26 @@ def test_conflict_note_must_be_a_string(tmp_path):
         load_conflicts(_write(tmp_path, doc))
 
 
-def test_fp_entry_floor_is_nd_with_partial_faq_provenance():
-    rules = load_rules(FP_PATH)
-    floor = rules.sources["entry_floor"]
+def test_fp_entry_floor_is_null_and_says_why():
+    floor = load_rules(FP_PATH).sources["entry_floor"]
     assert floor.value is None
-    assert floor.tier == "ND"
-    assert "firm_census_rulebooks.md:81" in floor.note
-    assert "not a first-party absence" in floor.note
+    assert "only the 0.85 cap" in floor.note
 
 
-def test_fp_daily_loss_note_cites_the_noon_et_reset():
-    note = load_rules(FP_PATH).sources["daily_loss_usd"].note
-    assert "12:00 AM ET" in note
-    assert "execution_mechanics.md:149" in note
+def test_fp_daily_loss_note_cites_the_et_reset():
+    assert "12:00 AM ET" in load_rules(FP_PATH).sources["daily_loss_usd"].note
 
 
-def test_fp_unmodelled_conflicts_cover_environment_days_and_positions():
+def test_fp_every_source_is_first_party_faq_or_terms():
+    for name, src in load_rules(FP_PATH).sources.items():
+        assert src.tier == "1P", name
+        assert src.source_url == "https://fundingpredicts.com/faq", name
+
+
+def test_fp_unmodelled_conflicts_cover_sizing_days_and_positions():
     entries = load_unmodelled_conflicts(FP_PATH)
     topics = " | ".join(e["topic"] for e in entries)
-    assert "execution environment" in topics
+    assert "prohibited sizing" in topics
     assert "minimum trading days" in topics
     assert "open-position cap" in topics
     for entry in entries:

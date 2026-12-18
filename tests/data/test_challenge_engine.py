@@ -167,7 +167,7 @@ def test_target_capped_policy_lands_exactly_on_target():
     assert res.total_staked_usd == pytest.approx(600.0)
 
 
-def test_target_capped_policy_sizing_and_none_at_target():
+def test_target_capped_policy_sizing_and_base_bet_at_target():
     st = AccountState(
         day=0,
         bets_today=0,
@@ -182,7 +182,10 @@ def test_target_capped_policy_sizing_and_none_at_target():
     pol = TargetCappedPolicy(0.5, 1.0, 10_000.0, half_spread=0.1)  # fill 0.6, denom 0.4
     bet = pol.next_bet(st)
     assert bet is not None and bet.shares == pytest.approx(300.0 / 0.4)
-    assert pol.next_bet(replace(st, equity_usd=10_600.0)) is None
+    # At target the cap is <= 0: the uncapped base bet is returned, not None.
+    at_target = pol.next_bet(replace(st, equity_usd=10_600.0))
+    assert at_target is not None and at_target.shares == 10_000.0
+    assert pol.next_bet(replace(st, equity_usd=10_600.0, bets_today=1)) is None
 
 
 def test_timeout_after_max_days_and_hard_cap_when_unlimited():
@@ -229,3 +232,90 @@ def test_gamblers_ruin_edges_and_large_n_are_finite():
         v = gamblers_ruin_pass(500, 1000, p)
         assert 0.0 <= v <= 1.0 and np.isfinite(v)
     assert gamblers_ruin_pass(500, 1000, 0.45) < 0.5 < gamblers_ruin_pass(500, 1000, 0.55)
+
+
+@dataclass(frozen=True)
+class _Sequence:
+    """Day 0 only: places ``bets`` in order, one per decision, then ends the day."""
+
+    bets: tuple[BetSpec, ...]
+
+    def next_bet(self, state: AccountState) -> BetSpec | None:
+        if state.day > 0 or state.bets_today >= len(self.bets):
+            return None
+        return self.bets[state.bets_today]
+
+
+@pytest.mark.parametrize(
+    "kind, lock, breach, outcome",
+    [
+        ("trailing_intraday", False, "inclusive", "breach_floor"),
+        ("trailing_intraday", False, "strict", "breach_floor"),
+        ("trailing_intraday", True, "strict", "timeout"),
+        ("trailing_eod", False, "inclusive", "timeout"),
+        ("trailing_eod", True, "inclusive", "timeout"),
+    ],
+)
+def test_trailing_intraday_vs_eod_on_same_path(kind, lock, breach, outcome):
+    # Day 0, same forced path: +500 (win_prob 1.0) then -500 (win_prob 0.0). Start 10000, L 400.
+    # Intraday: hwm moves at each settlement to 10500 -> floor 10100 -> equity 10000 breaches.
+    #   Lock at start caps the floor at 10000, so strict (10000 < 10000) does not breach.
+    # EOD: hwm moves only at day end, so the floor stays 9600 during the day -> timeout.
+    rules = _rules(drawdown_kind=kind, drawdown_lock_at_start=lock, max_days=1)
+    pol = _Sequence((BetSpec(0.5, 1.0, 1000.0), BetSpec(0.5, 0.0, 1000.0)))
+    res = _path(rules, pol, Conventions(breach=breach))
+    assert res.outcome == outcome
+    assert res.final_equity_usd == 10_000.0
+
+
+def test_target_capped_consistency_keeps_betting_and_passes():
+    # Day 0: target 10600 reached, but best-day share 1.0 > 0.5 blocks the pass.
+    # Days 1+: at target the base bet (10000 shares at 0.5, win) nets +5000 per day.
+    # Day index 2: best day 5000 / total 10600 = 0.47 <= 0.5 -> pass, not a timeout.
+    rules = _rules(consistency_best_day_share=0.5, max_days=20)
+    res = _path(rules, TargetCappedPolicy(0.5, 1.0, 10_000.0))
+    assert res.outcome == "pass"
+    assert res.days == 3
+    assert res.final_equity_usd == pytest.approx(20_600.0)
+
+
+@pytest.mark.parametrize("bad_shares", [float("inf"), float("-inf"), float("nan"), 0.0, -1.0])
+def test_inf_shares_rejected(bad_shares):
+    with pytest.raises(ValueError, match="shares"):
+        _path(_rules(max_days=1), FixedSharesPolicy(0.5, 0.5, bad_shares))
+
+
+@pytest.mark.parametrize("price", [0.0, 1.0])
+def test_price_zero_or_one_rejected(price):
+    # Price 0 would give free shares on a win (engine-009).
+    with pytest.raises(ValueError, match="price"):
+        _path(_rules(max_days=1), FixedSharesPolicy(price, 1.0, 100.0))
+
+
+@pytest.mark.parametrize("price, half_spread", [(0.5, 0.5), (0.9, 0.2)])
+def test_fill_at_or_above_one_rejected(price, half_spread):
+    with pytest.raises(ValueError, match="fill"):
+        _path(_rules(max_days=1), FixedSharesPolicy(price, 0.5, 100.0, half_spread=half_spread))
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("price", float("nan")),
+        ("win_prob", float("nan")),
+        ("win_prob", 1.5),
+        ("half_spread", -0.01),
+        ("half_spread", float("inf")),
+    ],
+)
+def test_nonfinite_or_out_of_range_bet_field_names_the_field(field, value):
+    base = dict(price=0.5, win_prob=0.5, shares=100.0, half_spread=0.0)
+    base[field] = value
+    with pytest.raises(ValueError, match=field):
+        _path(_rules(max_days=1), _Sequence((BetSpec(**base),)))
+
+
+def test_valid_fill_just_below_one_is_placed():
+    # Boundary: fill 0.99 < 1 is legal; the bet is placed, not rejected.
+    res = _path(_rules(max_days=1), FixedSharesPolicy(0.98, 1.0, 100.0, half_spread=0.01))
+    assert res.bets == 1 and res.rejected_bets == 0

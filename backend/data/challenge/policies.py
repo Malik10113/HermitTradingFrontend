@@ -31,7 +31,14 @@ class FixedSharesPolicy:
 @dataclass(frozen=True)
 class TargetCappedPolicy:
     """Lever 1: like FixedSharesPolicy, but shares are cut so a win lands
-    exactly on the target equity (never overshoots T, ignoring fees)."""
+    exactly on the target equity (never overshoots T, ignoring fees).
+
+    Once equity is at or above the target, the pass can still be delayed by the
+    consistency cap (best-day share). In that case the policy returns the
+    uncapped base bet (``shares``), not None, so the path keeps trading and ends
+    in pass or breach instead of stalling into a timeout. Returns None only when
+    no winning bet can add profit at this fill, or when ``bets_per_day`` is used up.
+    """
 
     price: float
     win_prob: float
@@ -46,12 +53,14 @@ class TargetCappedPolicy:
         denom = 1.0 - fill  # profit per share on a win, ignoring fees
         if denom <= 0.0:
             return None  # no winning bet can add profit at this fill
-        cap = (state.target_equity_usd - state.equity_usd) / denom
-        if cap <= 0.0:
-            return None  # equity already at or above target
+        remaining = state.target_equity_usd - state.equity_usd
+        if remaining <= 0.0:
+            shares = self.shares  # target reached; pass may await the consistency cap
+        else:
+            shares = min(self.shares, remaining / denom)
         return BetSpec(
             price=self.price,
             win_prob=self.win_prob,
-            shares=min(self.shares, cap),
+            shares=shares,
             half_spread=self.half_spread,
         )

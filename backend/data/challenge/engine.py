@@ -14,7 +14,22 @@ Entry outside [entry_floor, cap] is rejected (counted, not placed, but it
 still increments bets_today); shares above max_shares_per_event are clipped
 (counted). A day ends when the policy returns None or after MAX_BETS_PER_DAY;
 the path times out after max_days days (None: no limit; a hard cap of
-10_000 days then applies and also yields ``timeout``).
+10_000 days then applies and also yields ``timeout``). A day truncated at
+MAX_BETS_PER_DAY ends silently: the truncation is not counted in PathResult or
+SimSummary, and rejected bets consume that budget.
+
+Not modelled (declared; each is a simplification or an open item):
+- Entry band is checked on the quoted price, not the fill (price + half_spread).
+  A quote inside the band whose fill is outside it is admitted. Intentional.
+- max_days None (ND) is not unlimited: a hard cap of 10_000 days applies and is
+  reported as ``timeout``. Intentional.
+- Daily reset is the simulation day boundary; there is no firm timezone.
+- No settlement delay, no LFMP, no void rules.
+- No live-sports hold.
+- Fills are taker at price + half_spread: no book walk, no partial fills, no
+  queue position.
+- The fee is charged in cash at entry. FP collects it in shares on buys: same
+  expected cost, different variance.
 """
 
 from __future__ import annotations
@@ -109,16 +124,22 @@ def _check_conventions(conv: Conventions) -> None:
 
 
 def _check_bet(bet: BetSpec) -> None:
-    if not 0.0 <= bet.price <= 1.0:
-        raise ValueError(f"bet price must be in [0, 1]: {bet.price!r}")
+    """Reject a bet before it is placed; each error names the offending field."""
+    for name in ("price", "win_prob", "shares", "half_spread"):
+        value = getattr(bet, name)
+        if not math.isfinite(value):
+            raise ValueError(f"bet {name} must be finite: {value!r}")
+    if not 0.0 < bet.price < 1.0:
+        raise ValueError(f"bet price must be in (0, 1): {bet.price!r}")
     if not 0.0 <= bet.win_prob <= 1.0:
         raise ValueError(f"bet win_prob must be in [0, 1]: {bet.win_prob!r}")
-    if not bet.shares >= 0.0:
-        raise ValueError(f"bet shares must be >= 0: {bet.shares!r}")
+    if not bet.shares > 0.0:
+        raise ValueError(f"bet shares must be > 0: {bet.shares!r}")
     if not bet.half_spread >= 0.0:
         raise ValueError(f"bet half_spread must be >= 0: {bet.half_spread!r}")
-    if bet.price + bet.half_spread > 1.0:
-        raise ValueError("bet fill (price + half_spread) must be <= 1")
+    fill = bet.price + bet.half_spread
+    if not fill < 1.0:
+        raise ValueError(f"bet fill (price + half_spread) must be < 1: {fill!r}")
 
 
 def _floor_usd(rules: FirmRules, hwm: float) -> float:

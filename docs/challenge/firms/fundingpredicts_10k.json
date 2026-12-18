@@ -1,0 +1,142 @@
+{
+  "schema": "firm_rules_v1",
+  "firm": "Funding Predicts",
+  "plan": "Standard 10K",
+  "fields": {
+    "start_balance_usd": {
+      "value": 10000,
+      "source_url": "https://fundingpredicts.com/purchase",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "$10K Standard evaluation size (single phase)."
+    },
+    "challenge_fee_usd": {
+      "value": 85,
+      "source_url": "https://fundingpredicts.com/purchase",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "Purchase-page price for $10K. Unactivated challenges are refundable within 48 hours (terms §7)."
+    },
+    "target_usd": {
+      "value": 600,
+      "source_url": "https://fundingpredicts.com/purchase",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "Profit target $600 (6%)."
+    },
+    "max_drawdown_usd": {
+      "value": 400,
+      "source_url": "https://fundingpredicts.com/purchase",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "Max drawdown $400 (4%), trailing end-of-day. Homepage gives the range $40-$5,500 across sizes."
+    },
+    "drawdown_kind": {
+      "value": "trailing_eod",
+      "source_url": "https://fundingpredicts.com/",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "Homepage 'Challenge rules': 'Trailing EOD'. Whether unrealised P&L raises the high is not disclosed."
+    },
+    "drawdown_lock_at_start": {
+      "value": true,
+      "source_url": "https://fundingpredicts.com/",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "Homepage: 'locks at starting balance'. A third-party FundedFast reading (EOD equity sets the floor, closes $400 below the high) disagrees; see conflicts."
+    },
+    "daily_loss_usd": {
+      "value": 200,
+      "source_url": "https://fundingpredicts.com/purchase",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "2% per calendar day (homepage: 'Daily loss limit per calendar day'). First-party reset time not captured; third-party FundedFast says 00:00 America/New_York."
+    },
+    "max_days": {
+      "value": 45,
+      "source_url": "https://fundingpredicts.com/purchase",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "'Up to 45 days' evaluation deadline. Third-party onchainprops says 30 days, extendable to 45; see conflicts."
+    },
+    "entry_cap": {
+      "value": 0.85,
+      "source_url": "https://fundingpredicts.com/faq",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "FAQ quote: 'You may only trade events priced at or below 0.85. Any market priced above 0.85 is prohibited.' Taken from execution_mechanics.md section 2; census.md says FAQ answers were not captured and REPORT.md lists the cap as open. Re-archive the FAQ before relying on it. Third-party readings: Melbo 85c, onchainprops 10-90c (see conflicts)."
+    },
+    "entry_floor": {
+      "value": null,
+      "source_url": "https://fundingpredicts.com/faq",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "ND. The first-party FAQ quote states a cap only. Third-party onchainprops reads a 10-90c entry band (10c floor), not first-party, so no floor is recorded."
+    },
+    "max_shares_per_event": {
+      "value": 750,
+      "source_url": "https://fundingpredicts.com/purchase",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "Shares per event at $10K (purchase page; 100 at $1K to 7,500 at $150K). The event definition, including whether one match's 1X2 markets count as one event, is not stated."
+    },
+    "consistency_best_day_share": {
+      "value": 0.5,
+      "source_url": "https://fundingpredicts.com/purchase",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "Best single day at most 50% of total profit at $10K during evaluation (purchase page). Larger sizes read 35%, and the homepage states a 35% rule; see conflicts. Funded-stage value not captured."
+    },
+    "fee_rate": {
+      "value": 0.05,
+      "source_url": "https://fundingpredicts.com/faq",
+      "read_date": "2026-12-18",
+      "tier": "1P",
+      "note": "Sports category rate 0.05. Formula fee = shares x rate x p x (1-p), charged in shares on buys and cash on sells. FP's own peak-fee column shows 0.75% for sports at 50c, but the formula and its worked example give 1.25% of payout, so the table is internally inconsistent. Whether the simulator applies the table or the formula is not disclosed. Realised 2x reading is third-party only; see conflicts."
+    }
+  },
+  "conflicts": [
+    {
+      "field": "entry_cap",
+      "values": [0.85, 0.9],
+      "sources": [
+        "https://fundingpredicts.com/faq",
+        "https://melbo.io/en/blog/prediction-market-prop-firms",
+        "https://onchainprops.xyz/blog/polymarket-prop-firms"
+      ]
+    },
+    {
+      "field": "consistency_best_day_share",
+      "values": [0.5, 0.35],
+      "sources": [
+        "https://fundingpredicts.com/purchase",
+        "https://fundingpredicts.com/"
+      ]
+    },
+    {
+      "field": "fee_rate",
+      "values": [0.05, 0.1],
+      "sources": [
+        "https://fundingpredicts.com/faq",
+        "https://docs.polymarket.com/trading/fees",
+        "https://edgeormyth.com/tests/copy-polymarket-wallets"
+      ]
+    },
+    {
+      "field": "max_days",
+      "values": [45, 30],
+      "sources": [
+        "https://fundingpredicts.com/purchase",
+        "https://onchainprops.xyz/blog/polymarket-prop-firms"
+      ]
+    },
+    {
+      "field": "drawdown_lock_at_start",
+      "values": [true, false],
+      "sources": [
+        "https://fundingpredicts.com/",
+        "https://fundedfast.com/prediction-market-prop-firms/polymarket"
+      ]
+    }
+  ]
+}

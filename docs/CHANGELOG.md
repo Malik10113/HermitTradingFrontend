@@ -29,8 +29,13 @@ measured. Keep entries short enough to scan; link the commit or PR.
   - `TESTING.md` gets a "Monte Carlo gate (`stats_mc`)" section.
 - **Why:** those tests took about 2,700 of the suite's 3,228 CPU-seconds. The target is `--all` in 300 s
   or less on 6 cores.
-- **Measured:** not measured by this docs change. The runtime target is the design goal; the actual
-  timings come from the `== domain: … took` lines of each run.
+- **Measured:** `scripts/test_domains.sh --all --jobs auto` 1032 s → 195 s (data 112, frontend 35,
+  api 21, tooling 18, engine 6, indicators 3), all green, e2e skipped. The `stats_mc` gate
+  (`-m stats_mc -n auto`) 549 s, 5 passed + 3 xfailed. The full-grid 20k parity runs 2 × ~51 s.
+  `skill_bayes` speedups (EM hoist and batched exact inits, bit-identical; linear-domain `_pi_ll_exact`, ≤ 6.6e-16
+  relative, owner-approved with parity tests): the v1 coverage tests went 200–300 s → 117–138 s. Trimmed r4
+  fixtures; FactorsPage test 2.5 s → 0.6 s (paste, not type). Session master:
+  `docs/SESSION_MASTER_2026-12-19_TEST_SPEED.md`.
 - **Notes:**
   - Run `scripts/test_domains.sh --slice edge-stats --jobs auto` or `--all --with-stats` before merging
     anything that touches skill_bayes or its tests.

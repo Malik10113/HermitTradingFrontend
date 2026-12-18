@@ -193,12 +193,18 @@ The planted-parameter Monte Carlo tests in `tests/data/test_edge_skill_bayes.py`
 | Invocation | Runs the `stats_mc` tests? |
 |---|---|
 | `--all`, `--domain`, `--group`, `--module`, `--changed` | No: `-m "not stats_mc"` |
-| `--fast` with any of the above | No: `-m "not stats_mc and not slow"` |
+| `--fast` with any of the above | No: `-m "not slow and not stats_mc"` |
 | `--slice edge-stats` | Yes |
 | `--with-stats` with any selection | Yes, everywhere |
-| `--changed` touching `backend/data/copy_trade/edge/skill_bayes*.py` or `tests/data/test_edge_skill_bayes*.py` | Yes: an extra `-m stats_mc` run on the skill_bayes test files |
+| `--changed` touching `backend/data/copy_trade/edge/skill_bayes*.py` | Yes: an extra `== stats_mc gate` run, `-m stats_mc` on the skill_bayes test files (the data domain ran the rest) |
+| `--changed` touching only `tests/data/test_edge_skill_bayes*.py` | Yes: the gate runs those files with no marker filter (the data domain does not own them) |
+| `--changed --fast` | No: the gate prints `skipped under --fast` and counts as skipped |
 
-Every domain prints `== domain: <d> took <N>s`, so a slow domain shows up in the run output.
+Every domain and the gate print `== … took <N>s`, so a slow step shows up in the run output.
+
+The 20,000-wallet binned-vs-exact parity runs twice: on a mu/tau sub-grid in the default gate (~13 s
+per param), and on the full production grid under `stats_mc`
+(`test_binned_posterior_matches_exact_on_20000_wallets_full_grid`, ~50 s per param).
 
 Before merging anything that touches `skill_bayes` or its tests, run the gate:
 
@@ -208,7 +214,9 @@ scripts/test_domains.sh --all --with-stats
 ```
 
 The target is `--all` finishing in 300 s or less on 6 cores without the stats tests. That target is
-the design goal for this gate; the timing of a given run is whatever `== domain: … took` reports.
+the design goal for this gate. Measured 2026-12-19 on the 6-core box: `--all --jobs auto` 195 s
+(data 112, frontend 35, api 21, tooling 18, engine 6, indicators 3), down from 1032 s; the `stats_mc`
+tests alone take ~550 s wall with `-n auto` (longest single test ~300 s).
 
 ## Minimal per-edit run: `scripts/dev_check.sh`
 

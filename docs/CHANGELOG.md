@@ -16,6 +16,24 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-18  Copy-trade edge v4: smooth skill distribution (g-model), Bayes-FDR selection, fit diagnostics
+
+- **Changed:**
+  - `skill_gmodel.fit_gmodel_exact`: Efron log-spline g on the δ grid (df 8, C0 0, BFGS), over the exact per-cell likelihood.
+  - `skill_select.bayes_fdr_select`, plus a selection option in `events.build_events_month`.
+  - R4 `--model gmodel` with `fit_summary_by_month`. R5 `--selection`.
+  - `SKILL_PI_SCHEMA` gains `tau`, `fit_converged` and `fit_iter`.
+  - R5/R6 v4 provenance checks. Contracts `edge.contracts.v4`.
+  - Tooling: `test_domains.sh` no longer falsely BLOCKs the data domain (SIGPIPE under pipefail).
+- **Why:** the v3 two-group model summed to 450–850 expected skilled wallets but named 4–6. Owner request; see
+  `docs/SESSION_MASTER_2026-12-18_EDGE_V4_SKILL_GMODEL.md`.
+- **Measured:**
+  - Free NPMLE EM is infeasible at 120k wallets.
+  - Smooth g with C0 > 0 leaks a 0.26–0.38 share on nulls.
+  - R4 `r4_skill_v4_gmodel`: every 2026 test month has share 0 and an empty skilled set, with g collapsed to about −0.0015/share. 2025 months: 0.05–0.12 at μ ≈ 0.019.
+  - R5/R6 not run (owner, 2026-12-18). Details: `docs/COPY_TRADE_EDGE_V4_RESULTS.md`.
+- **Notes:** the registration edit re-keys R4 layer versions, as in v3. The df/C0 choice and the F1 fixture amendment were orchestrator calls.
+
 ## 2026-12-16  Copy-trade edge v3: exact skill likelihood, distortion recalibration, queue-aware maker bid
 
 - **Changed:** `skill_bayes` exact per-cell Bernoulli likelihood (`fit_two_group_exact`, `lot_cells`) and a

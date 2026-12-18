@@ -122,30 +122,50 @@ def _marginal_ll(lf0: np.ndarray, lf1: np.ndarray, pi: float) -> float:
 
 
 def _em(x: np.ndarray, se2: np.ndarray, a: float, b: float, pi0: float) -> tuple[float, float, float, float]:
-    """EM for (pi, mu, tau) with mu >= _MU_FLOOR; returns (pi, mu, tau, marginal log-lik)."""
+    """EM for (pi, mu, tau) with mu >= _MU_FLOOR; returns (pi, mu, tau, marginal log-lik).
+
+    The tau-only terms (spread ``s = se2 + t^2``, ``_LOG_2PI + log s`` and the null density) are computed
+    once per ``_TAU_GRID`` node and reused across iterations; ``(x - mu)^2`` is shared by the tau scan.
+    Each cached value uses the same expression and operation order as ``_logn``, so the result is
+    bit-identical to recomputing them every iteration.
+    """
 
     n = x.size
-    pi, mu, tau = pi0, 0.05, 0.0
+    cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+    def tau_terms(k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        ent = cache.get(k)
+        if ent is None:
+            t = float(_TAU_GRID[k])
+            s = se2 + t * t
+            c = _LOG_2PI + np.log(s)
+            lf0_k = -0.5 * (c + (x - 0.0) ** 2 / s)
+            ent = (s, c, lf0_k)
+            cache[k] = ent
+        return ent
+
+    pi, mu, tau, k = pi0, 0.05, 0.0, 0   # k is the index of tau on _TAU_GRID (_TAU_GRID[0] == 0.0)
     for _ in range(_EM_MAX_ITER):
-        lf0, lf1 = _components(x, se2, mu, tau)
+        s1, c1, lf0 = tau_terms(k)
+        lf1 = -0.5 * (c1 + (x - mu) ** 2 / s1)
         t0 = math.log1p(-pi) + lf0
         t1 = math.log(pi) + lf1
         r = np.exp(t1 - np.logaddexp(t0, t1))
         pi_new = min(max((float(r.sum()) + a - 1.0) / (n + a + b - 2.0), 1e-9), 1.0 - 1e-9)
-        s1 = se2 + tau * tau
         wsum = float(np.sum(r / s1))
         mu_ls = float(np.sum(r * x / s1)) / wsum if wsum > 0.0 else mu
         mu_new = max(mu_ls, _MU_FLOOR)
         # tau is common to both groups: score it over the null and the skilled responsibilities.
-        ll_tau = np.array(
-            [
-                float(np.sum(r * _logn(x, mu_new, se2 + t * t) + (1.0 - r) * _logn(x, 0.0, se2 + t * t)))
-                for t in _TAU_GRID
-            ]
-        )
-        tau_new = float(_TAU_GRID[int(np.argmax(ll_tau))])
+        d2 = (x - mu_new) ** 2
+        one_minus_r = 1.0 - r
+        ll_tau = np.empty(len(_TAU_GRID))
+        for j in range(len(_TAU_GRID)):
+            sj, cj, lf0_j = tau_terms(j)
+            ll_tau[j] = float(np.sum(r * (-0.5 * (cj + d2 / sj)) + one_minus_r * lf0_j))
+        j_best = int(np.argmax(ll_tau))
+        tau_new = float(_TAU_GRID[j_best])
         delta = max(abs(pi_new - pi), abs(mu_new - mu), abs(tau_new - tau))
-        pi, mu, tau = pi_new, mu_new, tau_new
+        pi, mu, tau, k = pi_new, mu_new, tau_new, j_best
         if delta < _EM_TOL:
             break
     lf0, lf1 = _components(x, se2, mu, tau)
@@ -153,12 +173,31 @@ def _em(x: np.ndarray, se2: np.ndarray, a: float, b: float, pi0: float) -> tuple
 
 
 def _pi_ll_exact(lf0: np.ndarray, lf1: np.ndarray, lpi: np.ndarray, l1m: np.ndarray) -> np.ndarray:
-    """Exact marginal log-likelihood of each pi grid point: sum over every wallet (chunked)."""
+    """Exact marginal log-likelihood of each pi grid point: sum over every wallet (chunked).
+
+    The wallet term is ``logaddexp(l1m + lf0, lpi + lf1)``, evaluated in the linear domain.  With
+    ``c_w = max(lf0_w, lf1_w)`` per wallet, the term equals ``c_w + log(A_g * exp(lf0_w - c_w) +
+    B_g * exp(lf1_w - c_w))`` where ``A_g = exp(l1m_g)`` and ``B_g = exp(lpi_g)``.  One of the two
+    weights is 1 and the other is at least 1e-9 (the grid is clipped), so the linear sum cannot underflow
+    for finite inputs.  Within a chunk, any grid row whose linear sum is not finite or not positive is
+    recomputed with ``np.logaddexp`` (the fallback).
+    """
 
     ll = np.zeros(lpi.size)
+    A = np.exp(l1m)
+    B = np.exp(lpi)
     for start in range(0, lf0.size, _CHUNK):
         sl = slice(start, start + _CHUNK)
-        ll += np.logaddexp(l1m[:, None] + lf0[None, sl], lpi[:, None] + lf1[None, sl]).sum(axis=1)
+        l0 = lf0[sl]
+        l1 = lf1[sl]
+        c = np.maximum(l0, l1)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+            X = A[:, None] * np.exp(l0 - c)[None, :] + B[:, None] * np.exp(l1 - c)[None, :]
+            ok = np.all(np.isfinite(X) & (X > 0.0), axis=1)
+            lin = float(c.sum()) + np.log(X).sum(axis=1)
+        ll += np.where(ok, lin, 0.0)
+        for g in np.flatnonzero(~ok):
+            ll[g] += np.logaddexp(l1m[g] + l0, lpi[g] + l1).sum()
     return ll
 
 
@@ -970,18 +1009,32 @@ def _em_pi_exact(f0: np.ndarray, f1: np.ndarray, a: float, b: float) -> tuple[fl
     """(pi, marginal log-lik) at the best of ``_EM_INITS`` for fixed group log-marginals f0, f1."""
 
     n = f0.size
-    best: tuple[float, float] | None = None
-    for pi0 in _EM_INITS:
-        pi = pi0
-        for _ in range(_EM_MAX_ITER):
-            t0 = math.log1p(-pi) + f0
-            t1 = math.log(pi) + f1
-            r = np.exp(t1 - np.logaddexp(t0, t1))
-            pi_new = min(max((float(r.sum()) + a - 1.0) / (n + a + b - 2.0), 1e-9), 1.0 - 1e-9)
+    pis = [float(p) for p in _EM_INITS]
+    active = list(range(len(pis)))
+    # The initialisations run as one batch: each step evaluates the rows still iterating as a (rows, N)
+    # block.  Each row's pi follows the same per-row operations as a single-init run (row sums are over
+    # the same 1-D arrays), and a row leaves the batch at its own convergence, so the result is
+    # bit-identical to running the inits one after another.
+    for _ in range(_EM_MAX_ITER):
+        if not active:
+            break
+        pa = [pis[i] for i in active]
+        lpi = np.array([math.log(p) for p in pa])
+        l1m = np.array([math.log1p(-p) for p in pa])
+        t0 = l1m[:, None] + f0[None, :]
+        t1 = lpi[:, None] + f1[None, :]
+        r = np.exp(t1 - np.logaddexp(t0, t1))
+        still: list[int] = []
+        for j, i in enumerate(active):
+            pi = pis[i]
+            pi_new = min(max((float(r[j].sum()) + a - 1.0) / (n + a + b - 2.0), 1e-9), 1.0 - 1e-9)
             done = abs(pi_new - pi) < _EM_TOL
-            pi = pi_new
-            if done:
-                break
+            pis[i] = pi_new
+            if not done:
+                still.append(i)
+        active = still
+    best: tuple[float, float] | None = None
+    for pi in pis:
         ll = float(np.sum(np.logaddexp(math.log1p(-pi) + f0, math.log(pi) + f1)))
         if best is None or ll > best[1]:
             best = (pi, ll)

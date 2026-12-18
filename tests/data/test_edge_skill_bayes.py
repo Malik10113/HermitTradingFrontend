@@ -49,6 +49,7 @@ _XFAIL_R4 = pytest.mark.xfail(
 
 
 @pytest.mark.slow
+@pytest.mark.stats_mc
 @pytest.mark.parametrize(
     "pi",
     [0.0, pytest.param(0.1, marks=_XFAIL_R4), pytest.param(0.3, marks=_XFAIL_R4)],
@@ -86,6 +87,7 @@ def test_own_edge_mean_is_raw_per_share_mean():
 
 
 @pytest.mark.slow
+@pytest.mark.stats_mc
 def test_p_skilled_separates_planted_skilled_wallets():
     for seed in range(5):
         fit, lots = _planted_fit(0.3, seed)
@@ -363,6 +365,7 @@ def _heterogeneous_null_lots(n_wallets: int, lots_per_wallet: int, seed: int, sd
 
 
 @pytest.mark.slow
+@pytest.mark.stats_mc
 def test_heterogeneous_null_gives_pi_near_zero_and_mu_at_floor():
     # Per-wallet spread without a skilled group must not be read as a positive-edge group: the
     # skilled component is a location shift with mu >= 0.01, and tau is shared with the null.

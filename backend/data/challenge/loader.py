@@ -5,12 +5,18 @@ Firm JSON schema (``docs/challenge/firms/<firm>_<plan>.json``)::
     {"schema": "firm_rules_v1", "firm": "...", "plan": "...",
      "fields": {"<FirmRules field>": {"value": ..., "source_url": "...",
                 "read_date": "YYYY-MM-DD", "tier": "1P", "note": "..."}},
-     "conflicts": [{"field": "...", "values": [...], "sources": [...]}]}
+     "conflicts": [{"field": "...", "values": [...], "sources": [...], "note": "..."}],
+     "unmodelled_conflicts": [{"topic": "...", "values": [...], "sources": [...], "note": "..."}]}
 
 Every key in ``fields`` must be a FirmRules field; a non-null value requires
 ``source_url`` and ``read_date``; ``value: null`` is ND. Required fields:
 start_balance_usd, target_usd, max_drawdown_usd, drawdown_kind,
-drawdown_lock_at_start, fee_rate. Violations raise RulesError naming the field.
+drawdown_lock_at_start, fee_rate. ``start_balance_usd``, ``target_usd`` and
+``max_drawdown_usd`` must be > 0; other money fields must be >= 0.
+``conflicts`` entries may carry an optional ``note`` (e.g. to mark a value as
+derived). ``unmodelled_conflicts`` records open conflicts the FirmRules fields
+cannot represent (topic is free text); read them with
+``load_unmodelled_conflicts``. Violations raise RulesError naming the field.
 """
 
 from __future__ import annotations
@@ -58,9 +64,11 @@ REQUIRED_FIELDS: tuple[str, ...] = (
     "fee_rate",
 )
 
-_TOP_KEYS = frozenset({"schema", "firm", "plan", "fields", "conflicts"})
+_TOP_KEYS = frozenset({"schema", "firm", "plan", "fields", "conflicts", "unmodelled_conflicts"})
 _ENTRY_KEYS = frozenset({"value", "source_url", "read_date", "tier", "note"})
-_CONFLICT_KEYS = frozenset({"field", "values", "sources"})
+_CONFLICT_REQUIRED = frozenset({"field", "values", "sources"})
+_CONFLICT_OPTIONAL = frozenset({"note"})
+_UNMODELLED_KEYS = frozenset({"topic", "values", "sources", "note"})
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 _KIND_VALUES = frozenset(get_args(DrawdownKind))
@@ -68,9 +76,10 @@ _BOOL_FIELDS = frozenset({"drawdown_lock_at_start"})
 _KIND_FIELDS = frozenset({"drawdown_kind"})
 _INT_FIELDS = frozenset({"max_days"})
 _UNIT_FIELDS = frozenset({"entry_cap", "entry_floor", "consistency_best_day_share"})  # in [0, 1]
+_POSITIVE_MONEY_FIELDS = frozenset({"start_balance_usd", "target_usd", "max_drawdown_usd"})  # > 0
 _MONEY_FIELDS = frozenset(
     {"start_balance_usd", "target_usd", "max_drawdown_usd", "challenge_fee_usd", "daily_loss_usd"}
-)  # >= 0
+)  # >= 0 unless in _POSITIVE_MONEY_FIELDS
 _NONNEG_FIELDS = frozenset({"fee_rate", "max_shares_per_event"})  # >= 0
 
 
@@ -114,6 +123,9 @@ def _typed(field: str, value: Any) -> Any:
     if field in _UNIT_FIELDS:
         if not 0.0 <= v <= 1.0:
             raise RulesError(f"{field}: must be within [0, 1], got {v}")
+    elif field in _POSITIVE_MONEY_FIELDS:
+        if v <= 0.0:
+            raise RulesError(f"{field}: must be > 0, got {v}")
     elif field in _MONEY_FIELDS or field in _NONNEG_FIELDS:
         if v < 0.0:
             raise RulesError(f"{field}: must be >= 0, got {v}")
@@ -175,9 +187,12 @@ def _check_conflict(index: int, entry: Any) -> None:
     where = f"conflicts[{index}]"
     if not isinstance(entry, dict):
         raise RulesError(f"{where}: must be an object")
-    if set(entry) != _CONFLICT_KEYS:
+    missing = _CONFLICT_REQUIRED - set(entry)
+    extra = set(entry) - _CONFLICT_REQUIRED - _CONFLICT_OPTIONAL
+    if missing or extra:
         raise RulesError(
-            f"{where}: must have exactly field, values, sources (got {sorted(entry)})"
+            f"{where}: must have field, values, sources and optional note "
+            f"(missing {sorted(missing)}, unknown {sorted(extra)})"
         )
     field = entry["field"]
     if not isinstance(field, str) or field not in RULE_FIELDS:
@@ -194,6 +209,37 @@ def _check_conflict(index: int, entry: Any) -> None:
         raise RulesError(f"{field}: conflict sources must be a non-empty list of URLs")
     for url in sources:
         _check_url(field, url)
+    if "note" in entry:
+        _opt_str(field, entry, "note")
+
+
+_SCALAR_TYPES = (str, int, float, bool)
+
+
+def _check_unmodelled(index: int, entry: Any) -> None:
+    where = f"unmodelled_conflicts[{index}]"
+    if not isinstance(entry, dict):
+        raise RulesError(f"{where}: must be an object")
+    if set(entry) != _UNMODELLED_KEYS:
+        raise RulesError(
+            f"{where}: must have exactly topic, values, sources, note (got {sorted(entry)})"
+        )
+    topic = entry["topic"]
+    if not isinstance(topic, str) or not topic.strip():
+        raise RulesError(f"{where}: topic must be a non-empty string")
+    values = entry["values"]
+    if not isinstance(values, list) or not values:
+        raise RulesError(f"{where} ({topic}): values must be a non-empty list")
+    for v in values:
+        if v is None or not isinstance(v, _SCALAR_TYPES):
+            raise RulesError(f"{where} ({topic}): values must be non-null scalars, got {v!r}")
+    sources = entry["sources"]
+    if not isinstance(sources, list) or not sources:
+        raise RulesError(f"{where} ({topic}): sources must be a non-empty list of URLs")
+    for url in sources:
+        _check_url(f"{where} ({topic})", url)
+    if not isinstance(entry["note"], str) or not entry["note"].strip():
+        raise RulesError(f"{where} ({topic}): note must be a non-empty string")
 
 
 def _build(doc: Any) -> FirmRules:
@@ -230,6 +276,12 @@ def _build(doc: Any) -> FirmRules:
     for i, entry in enumerate(conflicts):
         _check_conflict(i, entry)
 
+    unmodelled = doc.get("unmodelled_conflicts", [])
+    if not isinstance(unmodelled, list):
+        raise RulesError("unmodelled_conflicts: must be a list")
+    for i, entry in enumerate(unmodelled):
+        _check_unmodelled(i, entry)
+
     def value(name: str) -> Any:
         entry = sources.get(name)
         return None if entry is None else entry.value
@@ -264,3 +316,13 @@ def load_conflicts(path: str | Path) -> list[dict[str, Any]]:
     doc = _read_doc(path)
     _build(doc)  # same validation and errors as load_rules
     return [dict(entry) for entry in doc.get("conflicts", [])]
+
+
+def load_unmodelled_conflicts(path: str | Path) -> list[dict[str, Any]]:
+    """The ``unmodelled_conflicts`` list: open conflicts no FirmRules field can hold.
+
+    Empty when the document has none. Same validation and errors as ``load_rules``.
+    """
+    doc = _read_doc(path)
+    _build(doc)
+    return [dict(entry) for entry in doc.get("unmodelled_conflicts", [])]

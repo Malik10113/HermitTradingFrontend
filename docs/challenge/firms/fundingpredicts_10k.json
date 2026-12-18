@@ -50,7 +50,7 @@
       "source_url": "https://fundingpredicts.com/purchase",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "2% per calendar day (homepage: 'Daily loss limit per calendar day'). First-party reset time not captured; third-party FundedFast says 00:00 America/New_York."
+      "note": "2% per calendar day (homepage: 'Daily loss limit per calendar day'). First-party FAQ 'When is the Daily Reset?' says the daily reset occurs at 12:00 AM ET and applies to the Daily Loss Limit (https://fundingpredicts.com/faq; docs/research/polymarket_prop_challenges/notes/execution_mechanics.md:149). Third-party FundedFast also reads 00:00 America/New_York."
     },
     "max_days": {
       "value": 45,
@@ -70,8 +70,8 @@
       "value": null,
       "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
-      "tier": "1P",
-      "note": "ND. The first-party FAQ quote states a cap only. Third-party onchainprops reads a 10-90c entry band (10c floor), not first-party, so no floor is recorded."
+      "tier": "ND",
+      "note": "ND, not a first-party absence. The FAQ was only partly captured: the /faq accordion showed headings only, so answers were not read (docs/research/polymarket_prop_challenges/notes/firm_census_rulebooks.md:81). The captured FAQ quote states a cap only (entry_cap). Third-party onchainprops reads a 10-90c entry band (10c floor), not first-party, so no floor is recorded."
     },
     "max_shares_per_event": {
       "value": 750,
@@ -92,7 +92,7 @@
       "source_url": "https://fundingpredicts.com/faq",
       "read_date": "2026-12-18",
       "tier": "1P",
-      "note": "Sports category rate 0.05. Formula fee = shares x rate x p x (1-p), charged in shares on buys and cash on sells. FP's own peak-fee column shows 0.75% for sports at 50c, but the formula and its worked example give 1.25% of payout, so the table is internally inconsistent. Whether the simulator applies the table or the formula is not disclosed. Realised 2x reading is third-party only; see conflicts."
+      "note": "Sports category rate 0.05. Formula fee = shares x rate x p x (1-p) (FAQ, execution_mechanics.md:86). Fee collection: FP charges in shares on buy orders and in cash on sell orders (execution_mechanics.md:90, 210). The engine models the fee as cash at entry: same expected cost at the entry price, different variance; logged as a convention, not a sourced match. FP's own peak-fee column for sports does not match its formula or its worked example (execution_mechanics.md:88, 100; REPORT.md:21); the implied rate is not stated in the notes, so no number is recorded here. Realised 2x reading is third-party only and unverified; see conflicts."
     }
   },
   "conflicts": [
@@ -120,7 +120,8 @@
         "https://fundingpredicts.com/faq",
         "https://docs.polymarket.com/trading/fees",
         "https://edgeormyth.com/tests/copy-polymarket-wallets"
-      ]
+      ],
+      "note": "0.05 is the 1P FAQ sports rate. 0.10 is derived, not sourced: 2x stress of the published formula; unverified 3P claim (edgeormyth, checked 18 Dec 2026; REPORT.md:21). Kept only as a stress value."
     },
     {
       "field": "max_days",
@@ -137,6 +138,37 @@
         "https://fundingpredicts.com/",
         "https://fundedfast.com/prediction-market-prop-firms/polymarket"
       ]
+    }
+  ],
+  "unmodelled_conflicts": [
+    {
+      "topic": "execution environment: simulated non-executing vs real order books",
+      "values": ["non-executing simulated environment (1P)", "trades on real Polymarket order books (3P)"],
+      "sources": [
+        "https://fundingpredicts.com/disclaimer",
+        "https://melbo.io/en/blog/prediction-market-prop-firms",
+        "https://vettedpropfirms.com/funding-predicts-review/"
+      ],
+      "note": "FP's disclaimer (1P) says accounts run in a simulated, non-executing environment. A PropFirmMap review (3P, quoted by Melbo) and Vetted Prop Firms (3P) say prices come from real Polymarket order books. The firm's own text governs; the conflict is unresolved (REPORT.md:19; execution_mechanics.md:23, 299)."
+    },
+    {
+      "topic": "minimum trading days during evaluation",
+      "values": ["none on 1P pages read", 5],
+      "sources": [
+        "https://fundingpredicts.com/purchase",
+        "https://fundingpredicts.com/",
+        "https://onchainprops.xyz/blog/polymarket-prop-firms"
+      ],
+      "note": "No minimum trading days on the first-party pages read (purchase, homepage). Third-party onchainprops says 5 minimum trading days. The FAQ was not captured, so the 1P absence is only for the pages read (firm_census_rulebooks.md:99, 252; REPORT.md:78)."
+    },
+    {
+      "topic": "open-position cap",
+      "values": [30],
+      "sources": [
+        "https://fundingpredicts.com/faq",
+        "https://melbo.io/en/blog/prediction-market-prop-firms"
+      ],
+      "note": "execution_mechanics.md:51 records 'up to 30 open positions across the account' from the 1P FAQ, but firm_census_rulebooks.md:100 records 30 as a third-party Melbo figure, not confirmed first-party, and the census says the FAQ was not captured (firm_census_rulebooks.md:81). The sourcing is conflicting; the value is not in the FirmRules fields."
     }
   ]
 }

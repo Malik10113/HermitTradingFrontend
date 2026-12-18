@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import json
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from backend.data.challenge.loader import (
     RulesError,
     load_conflicts,
     load_rules,
+    load_unmodelled_conflicts,
     rules_hash,
 )
 from backend.data.challenge.rules import FirmRules
@@ -106,6 +108,13 @@ def test_fp_rules_hash_matches_canonical_document_hash():
     assert rules.rules_hash == rules_hash(_fp_doc())
     assert rules.rules_hash == load_rules(FP_PATH).rules_hash
     assert len(rules.rules_hash) == 64
+
+
+def test_rules_hash_golden_literal():
+    # Pinned literal: sha256 of the canonical bytes '{"a":[1,2],"b":1}' (sorted keys, compact).
+    golden = "94a786c3662bc7beeb598efa7d8cb58d7bea25d6c275ea9785a0230ff1f8c2ba"
+    assert rules_hash({"b": 1, "a": [1, 2]}) == golden
+    assert hashlib.sha256(b'{"a":[1,2],"b":1}').hexdigest() == golden
 
 
 def test_hash_ignores_key_order_and_changes_with_a_value(tmp_path):
@@ -243,6 +252,101 @@ def test_negative_money_is_rejected(tmp_path, field):
     doc["fields"][field] = {"value": -1, "source_url": PURCHASE, "read_date": "2026-12-18"}
     with pytest.raises(RulesError, match=field):
         load_rules(_write(tmp_path, doc))
+
+
+@pytest.mark.parametrize("field", ["start_balance_usd", "target_usd", "max_drawdown_usd"])
+def test_zero_money_is_rejected_for_positive_fields(tmp_path, field):
+    doc = _base_doc()
+    doc["fields"][field] = {"value": 0, "source_url": PURCHASE, "read_date": "2026-12-18"}
+    with pytest.raises(RulesError, match=field):
+        load_rules(_write(tmp_path, doc))
+
+
+def test_zero_is_allowed_for_non_positive_money_fields(tmp_path):
+    # FP sells a $0 claim at 1K, so challenge_fee_usd = 0 must load; daily_loss_usd = 0 too.
+    doc = _base_doc()
+    src = {"source_url": PURCHASE, "read_date": "2026-12-18", "tier": "1P"}
+    doc["fields"]["challenge_fee_usd"] = {"value": 0, **src}
+    doc["fields"]["daily_loss_usd"] = {"value": 0, **src}
+    rules = load_rules(_write(tmp_path, doc))
+    assert rules.challenge_fee_usd == 0.0
+    assert rules.daily_loss_usd == 0.0
+
+
+def test_fp_fee_conflict_marks_the_010_value_as_derived():
+    fee = [c for c in load_conflicts(FP_PATH) if c["field"] == "fee_rate"][0]
+    assert fee["values"] == [0.05, 0.1]
+    assert "2x stress of the published formula; unverified 3P claim" in fee["note"]
+
+
+def test_conflict_note_must_be_a_string(tmp_path):
+    doc = _base_doc()
+    doc["conflicts"] = [{"field": "fee_rate", "values": [0.05, 0.1], "sources": [PURCHASE], "note": 1}]
+    with pytest.raises(RulesError, match="note"):
+        load_conflicts(_write(tmp_path, doc))
+
+
+def test_fp_entry_floor_is_nd_with_partial_faq_provenance():
+    rules = load_rules(FP_PATH)
+    floor = rules.sources["entry_floor"]
+    assert floor.value is None
+    assert floor.tier == "ND"
+    assert "firm_census_rulebooks.md:81" in floor.note
+    assert "not a first-party absence" in floor.note
+
+
+def test_fp_daily_loss_note_cites_the_noon_et_reset():
+    note = load_rules(FP_PATH).sources["daily_loss_usd"].note
+    assert "12:00 AM ET" in note
+    assert "execution_mechanics.md:149" in note
+
+
+def test_fp_unmodelled_conflicts_cover_environment_days_and_positions():
+    entries = load_unmodelled_conflicts(FP_PATH)
+    topics = " | ".join(e["topic"] for e in entries)
+    assert "execution environment" in topics
+    assert "minimum trading days" in topics
+    assert "open-position cap" in topics
+    for entry in entries:
+        assert entry["sources"] and entry["note"]
+        assert set(entry) == {"topic", "values", "sources", "note"}
+
+
+def test_unmodelled_conflicts_default_to_empty_list(tmp_path):
+    assert load_unmodelled_conflicts(_write(tmp_path, _base_doc())) == []
+
+
+def _with_unmodelled(entry: dict) -> dict:
+    doc = _base_doc()
+    doc["unmodelled_conflicts"] = [entry]
+    return doc
+
+
+_GOOD_UNMODELLED = {"topic": "t", "values": [1, "x"], "sources": [PURCHASE], "note": "n"}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {**_GOOD_UNMODELLED, "topic": ""},
+        {**_GOOD_UNMODELLED, "values": []},
+        {**_GOOD_UNMODELLED, "values": [None]},
+        {**_GOOD_UNMODELLED, "values": [[1]]},
+        {**_GOOD_UNMODELLED, "sources": []},
+        {**_GOOD_UNMODELLED, "sources": ["ftp://x"]},
+        {**_GOOD_UNMODELLED, "note": " "},
+        {"topic": "t", "values": [1], "sources": [PURCHASE]},
+        {**_GOOD_UNMODELLED, "extra": 1},
+    ],
+)
+def test_malformed_unmodelled_conflict_is_rejected(tmp_path, bad):
+    with pytest.raises(RulesError, match="unmodelled_conflicts"):
+        load_unmodelled_conflicts(_write(tmp_path, _with_unmodelled(bad)))
+
+
+def test_well_formed_unmodelled_conflict_loads(tmp_path):
+    entries = load_unmodelled_conflicts(_write(tmp_path, _with_unmodelled(_GOOD_UNMODELLED)))
+    assert entries == [_GOOD_UNMODELLED]
 
 
 @pytest.mark.parametrize("bad", [45.5, "45", True, 0])

@@ -6,6 +6,9 @@
 #   scripts/test_domains.sh --module <path> [--fast]
 #   scripts/test_domains.sh --domain engine [--jobs N|auto]
 #   scripts/test_domains.sh --all [--jobs auto]
+#   scripts/test_domains.sh --slice <name> [--slice <name> ...] [--fast] [--jobs N|auto]
+#   scripts/test_domains.sh --list-slices
+#   any run: --diagnose  (after the run, ask an LLM about tests the watchdog interrupted; opt-in, sends code)
 #
 # Exit: 0 nothing to run, all passed, or only operator skips; 1 tests failed; 2 blocked or bad usage.
 set -uo pipefail
@@ -28,11 +31,15 @@ MODULE_PATH=""
 GROUPS_FILE="${HTF_TEST_GROUPS:-tests/groups.json}"
 GROUPS_SCRIPT="$SCRIPT_DIR/test_groups.py"
 SELECTED_GROUPS=()
+SLICES_FILE="${HTF_TEST_SLICES:-tests/slices.json}"
+SLICES_SCRIPT="$SCRIPT_DIR/test_slices.py"
+SELECTED_SLICES=()
+DIAGNOSE=0
 JOBS=""
 PYTEST_XDIST_ARGS=()
 
 usage() {
-  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 }
 
@@ -50,6 +57,17 @@ while (($#)); do
       shift
       [[ $# -gt 0 ]] || usage
       MODULE_PATH="$1"
+      ;;
+    --slice)
+      MODE=slice
+      shift
+      [[ $# -gt 0 ]] || usage
+      SELECTED_SLICES+=("$1")
+      ;;
+    --diagnose) DIAGNOSE=1 ;;
+    --list-slices)
+      python3 "$SLICES_SCRIPT" --file "$SLICES_FILE" list
+      exit $?
       ;;
     --group)
       MODE=group
@@ -90,11 +108,13 @@ done
 
 [[ -n "$MODE" ]] || usage
 
+# `--dist worksteal`: idle workers take queued tests from busy ones, so a few
+# multi-minute statistical tests do not leave the other workers idle at the end.
 if [[ -n "$JOBS" ]]; then
   if [[ "$JOBS" == "auto" ]]; then
-    PYTEST_XDIST_ARGS=(-n auto)
+    PYTEST_XDIST_ARGS=(-n auto --dist worksteal)
   else
-    PYTEST_XDIST_ARGS=(-n "$JOBS")
+    PYTEST_XDIST_ARGS=(-n "$JOBS" --dist worksteal)
   fi
 fi
 
@@ -258,6 +278,31 @@ run_group() {
     fi
   done
   echo "== group: $name"
+  if [[ $FAST -eq 1 ]]; then
+    args+=(-x --no-header -m "not slow")
+  fi
+  (uv run pytest "${files[@]}" "${args[@]}" ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || failed=1
+  return $failed
+}
+
+# --- test slices -------------------------------------------------------------
+# A slice is a named part of a complete partition of every test file
+# (tests/slices.json, resolved by scripts/test_slices.py). Slices run separately.
+
+run_slice() {
+  local name="$1"
+  local -a files=() args=(-q)
+  local failed=0
+  if ! python3 "$SLICES_SCRIPT" --file "$SLICES_FILE" files "$name" >/dev/null; then
+    echo "   BLOCKED: unknown slice '$name'"
+    return 2
+  fi
+  mapfile -t files < <(python3 "$SLICES_SCRIPT" --file "$SLICES_FILE" files "$name")
+  if ((${#files[@]} == 0)); then
+    echo "   BLOCKED: slice '$name' has no test files"
+    return 2
+  fi
+  echo "== slice: $name (${#files[@]} files)"
   if [[ $FAST -eq 1 ]]; then
     args+=(-x --no-header -m "not slow")
   fi
@@ -473,6 +518,9 @@ case "$MODE" in
     SELECTED_GROUPS=()
     SELECTED=("${ALL_DOMAINS[@]}")
     ;;
+  slice)
+    echo "Slices: ${SELECTED_SLICES[*]}"
+    ;;
 esac
 
 if ((${#SELECTED_GROUPS[@]})); then
@@ -481,18 +529,31 @@ if ((${#SELECTED_GROUPS[@]})); then
   done
 fi
 
-if ((${#SELECTED[@]} == 0 && ${#SELECTED_GROUPS[@]} == 0)); then
+if ((${#SELECTED[@]} == 0 && ${#SELECTED_GROUPS[@]} == 0 && ${#SELECTED_SLICES[@]} == 0)); then
   echo "nothing to run: no domain or group selected (see the mapping above)"
   exit 0
 fi
 
 [[ -z "$JOBS" ]] || echo "== pytest parallelism: -n $JOBS"
 
+# Watchdog (tests/_watchdog.py): one run id per invocation, so interrupted-test bundles land together.
+export HTF_TEST_RUN_ID="${HTF_TEST_RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+WATCHDOG_RUN_DIR="${HTF_TEST_WATCHDOG_DIR:-$REPO_ROOT/var/test_watchdog}/$HTF_TEST_RUN_ID"
+
 STATUS=0
 PASSED=()
 BLOCKED=()
 FAILED=()
 SKIPPED=()
+for sl in ${SELECTED_SLICES[@]+"${SELECTED_SLICES[@]}"}; do
+  run_slice "$sl"
+  result=$?
+  case "$result" in
+    0) PASSED+=("slice:$sl") ;;
+    1) FAILED+=("slice:$sl"); STATUS=1 ;;
+    2) BLOCKED+=("slice:$sl"); [[ $STATUS -eq 0 ]] && STATUS=2 ;;
+  esac
+done
 for g in "${SELECTED_GROUPS[@]}"; do
   run_group "$g"
   result=$?
@@ -512,5 +573,14 @@ for d in "${SELECTED[@]}"; do
     3) SKIPPED+=("$d") ;;
   esac
 done
+if compgen -G "$WATCHDOG_RUN_DIR/*.json" >/dev/null; then
+  n_wd=$(find "$WATCHDOG_RUN_DIR" -maxdepth 1 -name '*.json' | wc -l)
+  echo "== watchdog: $n_wd test(s) ran past their budget; bundles in $WATCHDOG_RUN_DIR"
+  if [[ $DIAGNOSE -eq 1 ]]; then
+    python3 "$SCRIPT_DIR/diagnose_test_timeouts.py" "$WATCHDOG_RUN_DIR" || echo "== watchdog: diagnosis incomplete (see above)"
+  else
+    echo "   diagnose with: python3 scripts/diagnose_test_timeouts.py $WATCHDOG_RUN_DIR   (or rerun with --diagnose)"
+  fi
+fi
 echo "== summary: passed=${PASSED[*]:-none}; blocked=${BLOCKED[*]:-none}; failed=${FAILED[*]:-none}; skipped=${SKIPPED[*]:-none}"
 exit $STATUS

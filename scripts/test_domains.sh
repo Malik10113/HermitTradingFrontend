@@ -8,6 +8,7 @@
 #   scripts/test_domains.sh --all [--jobs auto]
 #   scripts/test_domains.sh --slice <name> [--slice <name> ...] [--fast] [--jobs N|auto]
 #   scripts/test_domains.sh --list-slices
+#   any run: --with-stats  (include the `stats_mc` Monte Carlo tests, excluded from the default gate; --slice never excludes them)
 #   any run: --diagnose  (after the run, ask an LLM about tests the watchdog interrupted; opt-in, sends code)
 #
 # Exit: 0 nothing to run, all passed, or only operator skips; 1 tests failed; 2 blocked or bad usage.
@@ -22,6 +23,9 @@ cd "$REPO_ROOT" || { echo "cannot enter repo root: $REPO_ROOT" >&2; exit 2; }
 
 ALL_DOMAINS=(data indicators engine api frontend e2e tooling)
 FAST=0
+WITH_STATS=0
+# Set by --changed when a skill_bayes path changed and the stats_mc gate must run.
+STATS_GATE_RUN=0
 MODE=""
 SELECTED=()
 # `--changed` compares against the merge-base of this ref and HEAD, so a commit
@@ -39,7 +43,7 @@ JOBS=""
 PYTEST_XDIST_ARGS=()
 
 usage() {
-  sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
 }
 
@@ -100,6 +104,7 @@ while (($#)); do
       SELECTED+=("$1")
       ;;
     --fast) FAST=1 ;;
+    --with-stats) WITH_STATS=1 ;;
     -h|--help) usage ;;
     *) echo "unknown argument: $1" >&2; usage ;;
   esac
@@ -243,6 +248,27 @@ module_domains() {
   with_dependents "${list[@]}"
 }
 
+# --- pytest marker expression ----------------------------------------------
+# `stats_mc` marks the planted-parameter Monte Carlo coverage tests. They leave
+# the default gate (every mode except `--slice`, which keeps them); `--with-stats`
+# keeps them everywhere. With `--fast` the `slow` exclusion joins the same
+# expression, because pytest only honours the last `-m`. Sets MARK_ARGS.
+MARK_ARGS=()
+set_marker_args() {
+  local kind="${1:-full}" expr=""
+  MARK_ARGS=()
+  if [[ $FAST -eq 1 ]]; then
+    expr="not slow"
+  fi
+  if [[ "$kind" != "slice" && $WITH_STATS -eq 0 ]]; then
+    expr="${expr:+$expr and }not stats_mc"
+  fi
+  if [[ -n "$expr" ]]; then
+    MARK_ARGS=(-m "$expr")
+  fi
+  return 0
+}
+
 # --- feature test groups ---------------------------------------------------
 # A group binds a feature's own files to the exact test files that cover it.
 # `--group` runs those files; a group-aware `--changed`/`--module` prefers a
@@ -279,9 +305,10 @@ run_group() {
   done
   echo "== group: $name"
   if [[ $FAST -eq 1 ]]; then
-    args+=(-x --no-header -m "not slow")
+    args+=(-x --no-header)
   fi
-  (uv run pytest "${files[@]}" "${args[@]}" ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || failed=1
+  set_marker_args full
+  (uv run pytest "${files[@]}" "${args[@]}" ${MARK_ARGS[@]+"${MARK_ARGS[@]}"} ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || failed=1
   return $failed
 }
 
@@ -304,9 +331,10 @@ run_slice() {
   fi
   echo "== slice: $name (${#files[@]} files)"
   if [[ $FAST -eq 1 ]]; then
-    args+=(-x --no-header -m "not slow")
+    args+=(-x --no-header)
   fi
-  (uv run pytest "${files[@]}" "${args[@]}" ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || failed=1
+  set_marker_args slice
+  (uv run pytest "${files[@]}" "${args[@]}" ${MARK_ARGS[@]+"${MARK_ARGS[@]}"} ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || failed=1
   return $failed
 }
 
@@ -339,12 +367,31 @@ e2e_toolchain_present() {
   return 0
 }
 
-# One pytest invocation for a domain directory. `--jobs` is appended last; when
-# it was not requested no `-n` flag is passed at all (the pre-xdist behaviour).
+# One pytest invocation for a domain directory. The marker expression comes
+# before `--jobs`, which is appended last; when it was not requested no `-n`
+# flag is passed at all (the pre-xdist behaviour).
 pytest_domain() {
   local dir="$1"
   shift
-  (uv run pytest "$dir" "$@" ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || return 1
+  set_marker_args full
+  (uv run pytest "$dir" "$@" ${MARK_ARGS[@]+"${MARK_ARGS[@]}"} ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || return 1
+  return 0
+}
+
+# The stats_mc gate for a changed skill_bayes module: its Monte Carlo tests run
+# even though the default gate excludes them. Runs in the main checkout.
+run_stats_gate() {
+  local -a files=()
+  local f
+  echo "== stats_mc gate"
+  for f in tests/data/test_edge_skill_bayes*.py; do
+    [[ -f "$f" ]] && files+=("$f")
+  done
+  if ((${#files[@]} == 0)); then
+    echo "   BLOCKED: no tests/data/test_edge_skill_bayes*.py for the stats_mc gate"
+    return 2
+  fi
+  (uv run pytest "${files[@]}" -m stats_mc ${PYTEST_XDIST_ARGS[@]+"${PYTEST_XDIST_ARGS[@]}"}) || return 1
   return 0
 }
 
@@ -397,7 +444,7 @@ run_domain() {
       done
       if [[ -d "tests/tooling" ]] && find "tests/tooling" -name 'test_*.py' -o -name '*_test.py' | grep -q .; then
         if [[ $FAST -eq 1 ]]; then
-          pytest_domain "tests/tooling" -q -x --no-header -m 'not slow' || failed=1
+          pytest_domain "tests/tooling" -q -x --no-header || failed=1
         else
           pytest_domain "tests/tooling" -q || failed=1
         fi
@@ -406,7 +453,7 @@ run_domain() {
     *)
       if [[ -d "tests/$domain" ]] && find "tests/$domain" \( -name 'test_*.py' -o -name '*_test.py' \) -print -quit | grep -q .; then
         if [[ $FAST -eq 1 ]]; then
-          pytest_domain "tests/$domain" -q -x --no-header -m 'not slow' || failed=1
+          pytest_domain "tests/$domain" -q -x --no-header || failed=1
         else
           pytest_domain "tests/$domain" -q || failed=1
         fi
@@ -441,6 +488,13 @@ case "$MODE" in
       echo "  $f"
       PATHS+=("$f")
       printed=1
+      # A skill_bayes change always runs its Monte Carlo tests, even though the
+      # default gate excludes them; --with-stats already includes them.
+      case "$f" in
+        backend/data/copy_trade/edge/skill_bayes*.py|tests/data/test_edge_skill_bayes*.py)
+          [[ $WITH_STATS -eq 1 ]] || STATS_GATE_RUN=1
+          ;;
+      esac
     done
     [[ $printed -eq 1 ]] || echo "  (none)"
 
@@ -529,7 +583,7 @@ if ((${#SELECTED_GROUPS[@]})); then
   done
 fi
 
-if ((${#SELECTED[@]} == 0 && ${#SELECTED_GROUPS[@]} == 0 && ${#SELECTED_SLICES[@]} == 0)); then
+if ((${#SELECTED[@]} == 0 && ${#SELECTED_GROUPS[@]} == 0 && ${#SELECTED_SLICES[@]} == 0 && STATS_GATE_RUN == 0)); then
   echo "nothing to run: no domain or group selected (see the mapping above)"
   exit 0
 fi
@@ -564,8 +618,10 @@ for g in "${SELECTED_GROUPS[@]}"; do
   esac
 done
 for d in "${SELECTED[@]}"; do
+  domain_start="$(date +%s)"
   run_domain "$d"
   result=$?
+  echo "== domain: $d took $(( $(date +%s) - domain_start ))s"
   case "$result" in
     0) PASSED+=("$d") ;;
     1) FAILED+=("$d"); STATUS=1 ;;
@@ -573,6 +629,15 @@ for d in "${SELECTED[@]}"; do
     3) SKIPPED+=("$d") ;;
   esac
 done
+if [[ $STATS_GATE_RUN -eq 1 ]]; then
+  run_stats_gate
+  result=$?
+  case "$result" in
+    0) PASSED+=("stats_mc") ;;
+    1) FAILED+=("stats_mc"); STATUS=1 ;;
+    2) BLOCKED+=("stats_mc"); [[ $STATUS -eq 0 ]] && STATUS=2 ;;
+  esac
+fi
 if compgen -G "$WATCHDOG_RUN_DIR/*.json" >/dev/null; then
   n_wd=$(find "$WATCHDOG_RUN_DIR" -maxdepth 1 -name '*.json' | wc -l)
   echo "== watchdog: $n_wd test(s) ran past their budget; bundles in $WATCHDOG_RUN_DIR"

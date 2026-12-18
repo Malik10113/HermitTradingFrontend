@@ -28,6 +28,8 @@ scripts/test_domains.sh --module backend/data/factors/tape.py
 scripts/test_domains.sh --domain engine
 scripts/test_domains.sh --domain data --jobs auto
 scripts/test_domains.sh --all
+scripts/test_domains.sh --all --with-stats             # include the stats_mc Monte Carlo gate
+scripts/test_domains.sh --slice edge-stats --jobs auto # the stats_mc tail on its own
 ```
 
 `--changed` diffs the merge-base of `--since` (default `origin/master`) and
@@ -128,7 +130,7 @@ python3 scripts/test_slices.py files copy-trade       # the files a slice runs
 
 | Slice | Covers |
 |---|---|
-| `edge-stats` | Statistical recovery and coverage tests of the copy-trade edge models. This is the slow tail; each coverage test fits 20 seeds. |
+| `edge-stats` | Statistical recovery and coverage tests of the copy-trade edge models. This is the slow tail; each coverage test fits 20 seeds. It is the slice that includes the `stats_mc` gate (see below). |
 | `edge-runs`, `edge` | Copy-trade edge run drivers; the edge components. |
 | `copy-trade` | Copy-trade studies, cohorts and pre-registrations. |
 | `factors`, `microstructure`, `challenge`, `data-core` | The other `tests/data` areas. |
@@ -180,6 +182,33 @@ For each bundle, the diagnosis step:
 
 The prompt carries repository code to the LLM provider, so diagnosis never runs inside the test suite (tests stay
 offline) and never edits files. Treat the result as a lead to verify, not a fix.
+
+## Monte Carlo gate (`stats_mc`)
+
+The planted-parameter Monte Carlo tests in `tests/data/test_edge_skill_bayes.py` and
+`tests/data/test_edge_skill_bayes_exact.py` (coverage, heterogeneous null, `p_skilled`) carry the
+`stats_mc` pytest marker. They fit many seeds each. Together they took about 2,700 of the suite's
+3,228 CPU-seconds, so the runner keeps them out of the default loop:
+
+| Invocation | Runs the `stats_mc` tests? |
+|---|---|
+| `--all`, `--domain`, `--group`, `--module`, `--changed` | No: `-m "not stats_mc"` |
+| `--fast` with any of the above | No: `-m "not stats_mc and not slow"` |
+| `--slice edge-stats` | Yes |
+| `--with-stats` with any selection | Yes, everywhere |
+| `--changed` touching `backend/data/copy_trade/edge/skill_bayes*.py` or `tests/data/test_edge_skill_bayes*.py` | Yes: an extra `-m stats_mc` run on the skill_bayes test files |
+
+Every domain prints `== domain: <d> took <N>s`, so a slow domain shows up in the run output.
+
+Before merging anything that touches `skill_bayes` or its tests, run the gate:
+
+```bash
+scripts/test_domains.sh --slice edge-stats --jobs auto
+scripts/test_domains.sh --all --with-stats
+```
+
+The target is `--all` finishing in 300 s or less on 6 cores without the stats tests. That target is
+the design goal for this gate; the timing of a given run is whatever `== domain: … took` reports.
 
 ## Minimal per-edit run: `scripts/dev_check.sh`
 

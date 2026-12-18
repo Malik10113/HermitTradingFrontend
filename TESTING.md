@@ -112,6 +112,75 @@ selected check is blocked). The final summary lists
 `passed=...; blocked=...; failed=...; skipped=...`; a `skipped` domain is never
 a pass.
 
+## Slices: run one part of the suite on its own
+
+`tests/slices.json` splits **every** test file into one named slice. A file belongs to the first slice, in
+manifest order, whose glob matches it. `scripts/test_slices.py check` fails if a file is unassigned or a slice
+is empty, and `tests/tooling/test_test_slices.py` runs that check. A new test file therefore has to land in
+a slice, usually through an existing glob.
+
+```bash
+scripts/test_domains.sh --list-slices                 # name, file count, what it covers
+scripts/test_domains.sh --slice challenge --jobs auto
+scripts/test_domains.sh --slice edge --slice edge-runs --fast
+python3 scripts/test_slices.py files copy-trade       # the files a slice runs
+```
+
+| Slice | Covers |
+|---|---|
+| `edge-stats` | Statistical recovery and coverage tests of the copy-trade edge models. This is the slow tail; each coverage test fits 20 seeds. |
+| `edge-runs`, `edge` | Copy-trade edge run drivers; the edge components. |
+| `copy-trade` | Copy-trade studies, cohorts and pre-registrations. |
+| `factors`, `microstructure`, `challenge`, `data-core` | The other `tests/data` areas. |
+| `indicators`, `engine`, `api`, `tooling` | One slice per domain. |
+
+Slices are for running a part of the suite on its own, for example in separate terminals or CI jobs. Domains
+and `--changed` still decide what a change must run, and `--all` still runs everything.
+
+### Why the suite was slow, and the fix
+
+`tests/conftest.py` pins OpenBLAS, OMP and MKL to one thread, and Polars too under xdist, before numpy loads.
+Under `-n auto`, every worker used to start one BLAS thread per core, which oversubscribed the machine on the
+small vectors these tests use.
+- The distortion fit took 5.8 s single-threaded but about 1,300 s per worker under xdist.
+- On 2026-12-18 the full Python suite took 2,506 s on 6 cores before the fix.
+
+`--jobs` now also passes `--dist worksteal`, so idle workers take queued tests and the multi-minute
+`edge-stats` tests do not leave the other workers waiting at the end.
+
+### Watchdog: per-test budgets and LLM diagnosis
+
+`tests/_watchdog.py` (loaded by `tests/conftest.py`) gives every test a wall-clock budget:
+- `@pytest.mark.timeout_s(N)` if the test has one;
+- otherwise `HTF_TEST_SLOW_TIMEOUT_S` (default 1200 s) for `@pytest.mark.slow` tests;
+- otherwise `HTF_TEST_TIMEOUT_S` (default 300 s). A value of 0 or less disables the budget.
+
+When a test runs past its budget, the watchdog does three things:
+1. It writes a bundle to `var/test_watchdog/<run id>/<test>.json`. The bundle holds the test id, the budget,
+   the elapsed time, the interrupted stack and its locals, every thread's stack, the thread-pool environment
+   variables and the git SHA.
+2. It fails the test with `TestBudgetExceeded`, which names the bundle.
+3. If the test is stuck in C code and the Python handler cannot run, a `faulthandler` backstop dumps the native
+   stacks at twice the budget and ends the worker.
+
+`scripts/test_domains.sh` prints a `== watchdog:` line when any bundle was written. Diagnosis is opt-in:
+
+```bash
+scripts/test_domains.sh --all --jobs auto --diagnose        # diagnose after the run
+python3 scripts/diagnose_test_timeouts.py var/test_watchdog/<run id>   # or later, by hand
+python3 scripts/diagnose_test_timeouts.py <dir> --dry-run   # write the prompts only
+```
+
+For each bundle, the diagnosis step:
+- builds `<test>.prompt.md` from the bundle plus the repository source around each interrupted frame;
+- runs `$HTF_TEST_DIAGNOSE_CMD`, by default
+  `opencode run --archived -m claude-agent/haiku#high --agent recon`, a read-only agent;
+- writes the answer to `<test>.diagnosis.md`. The answer has four parts: what the test was doing, the likely
+  cause, the smallest fix with a file:line, and the confidence.
+
+The prompt carries repository code to the LLM provider, so diagnosis never runs inside the test suite (tests stay
+offline) and never edits files. Treat the result as a lead to verify, not a fix.
+
 ## Minimal per-edit run: `scripts/dev_check.sh`
 
 Groups are the first choice for a leaf feature; `dev_check.sh` is the

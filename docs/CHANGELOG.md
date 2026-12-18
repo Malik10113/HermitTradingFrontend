@@ -16,6 +16,32 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-18  Test suite 2.7x faster; slices; watchdog with LLM diagnosis; g-model divergence flagged
+
+- **Changed:**
+  - `tests/conftest.py` pins BLAS, OMP and MKL threads to 1, and Polars too under xdist.
+  - `--jobs` adds `--dist worksteal`.
+  - `tests/slices.json` and `scripts/test_slices.py` partition every test file into 12 slices, run with
+    `--slice` and listed with `--list-slices`.
+  - `tests/_watchdog.py` adds per-test budgets and diagnosis bundles.
+  - `scripts/diagnose_test_timeouts.py` and the runner's `--diagnose` add opt-in LLM diagnosis.
+  - `skill_gmodel.fit_gmodel_exact` flags `diverged` (grid mass exactly 0) and never calls a diverged fit
+    converged.
+- **Why:**
+  - The suite took 2,506 s on 6 cores. Each xdist worker ran OpenBLAS with one thread per core, and on small
+    vectors that made the edge fits about 30× slower.
+  - The owner asked for separately runnable slices and for automatic diagnosis of runaway tests.
+  - Pinning threads exposed that the g-model's `share_above` depended on the BLAS thread count.
+- **Measured:**
+  - The full Python suite fell from 2,506 s to 922 s wall on 6 cores.
+  - The distortion fit took 5.8 s single-threaded, against about 1,300 s per worker before.
+  - g-model on the F1 fixture: `share_above` was 0.213, 0.194 and 0.165 at 1, 2 and 6 threads, against a truth
+    of 0.149. Parameter norms reached 3e4–7e5, and 139–167 of 201 grid masses were exactly 0 on every fixture.
+- **Notes:**
+  - v4 g-model numbers are not estimates; see the banner in `docs/COPY_TRADE_EDGE_V4_RESULTS.md`.
+  - Penalties (C0 from 0.001 to 1) remove the thread dependence but bias `share_above` to 0.39–0.48.
+  - The free NPMLE failed on the tape before (learning 2026-12-17).
+
 ## 2026-12-18  FP 10K rules from archived first-party sources; owner conventions; risk-capped run
 
 - **Changed:** The FP 10K file now cites the full FAQ, read from its JSON-LD, and the terms PDF. Both are

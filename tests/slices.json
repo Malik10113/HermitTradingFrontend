@@ -1,0 +1,54 @@
+{
+  "schema": "test_slices_v1",
+  "note": "Every test file belongs to exactly one slice: the first slice (in this order) with a matching glob. scripts/test_slices.py check fails on an unassigned file or an empty slice.",
+  "slices": {
+    "edge-stats": {
+      "about": "Statistical recovery and coverage tests of the copy-trade edge models (planted-parameter Monte Carlo). The slow tail of the suite.",
+      "globs": [
+        "tests/data/test_edge_distortion.py",
+        "tests/data/test_edge_distortion_v3.py",
+        "tests/data/test_edge_skill_bayes.py",
+        "tests/data/test_edge_skill_bayes_exact.py",
+        "tests/data/test_edge_skill_bayes_perf.py",
+        "tests/data/test_edge_skill_gmodel.py"
+      ]
+    },
+    "edge-runs": {
+      "about": "Copy-trade edge run drivers (r4-r6, skill runs, models manifest).",
+      "globs": ["tests/data/test_edge_run_*.py"]
+    },
+    "edge": {
+      "about": "Copy-trade edge components: contracts, book, response, skill, spine, pipeline.",
+      "globs": ["tests/data/test_edge_*.py"]
+    },
+    "copy-trade": {
+      "about": "Copy-trade studies: audits, filters, exits, portfolio, cohorts, pre-registrations.",
+      "globs": [
+        "tests/data/test_copy_trade_*.py",
+        "tests/data/test_rolling_cohort_*.py",
+        "tests/data/test_adaptive_q_*.py",
+        "tests/data/test_experiment_b_*.py"
+      ]
+    },
+    "factors": {
+      "about": "Trader factor panel, leaderboards and walk-forward.",
+      "globs": ["tests/data/test_factor*.py", "tests/data/test_walkforward_*.py"]
+    },
+    "microstructure": {
+      "about": "Microstructure markouts, imbalance and package.",
+      "globs": ["tests/data/test_microstructure_*.py"]
+    },
+    "challenge": {
+      "about": "Funded-challenge engine, firm rules and grid.",
+      "globs": ["tests/data/test_challenge_*.py"]
+    },
+    "data-core": {
+      "about": "Bars, parquet, lifecycle, instruments, settlement, read model and other data plumbing.",
+      "globs": ["tests/data/test_*.py"]
+    },
+    "indicators": {"about": "Indicator registry and parity.", "globs": ["tests/indicators/test_*.py"]},
+    "engine": {"about": "Nautilus adapter and backtest engine.", "globs": ["tests/engine/test_*.py"]},
+    "api": {"about": "FastAPI routes.", "globs": ["tests/api/test_*.py"]},
+    "tooling": {"about": "Test runner, groups, slices and dev scripts.", "globs": ["tests/tooling/test_*.py"]}
+  }
+}

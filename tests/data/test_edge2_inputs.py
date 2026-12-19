@@ -416,3 +416,13 @@ def test_match_absent_from_lifecycle_is_dropped(tmp_path, tape_basic):
     assert MA not in out.entries["match_key"].to_list()
     assert MA not in out.snapshots["match_key"].to_list()
     assert out.entries["match_key"].unique().to_list() == [MU]
+
+
+def test_market_decided_keys_flags_post_result_kickoff_prices():
+    import polars as pl
+    from backend.data.challenge.edge2 import inputs as I
+
+    cond = pl.DataFrame({"match_key": ["a", "a", "b", "c"], "close_price_yes": [0.999, 0.001, 0.6, None]})
+    assert I.market_decided_keys(cond) == ["a"]
+    assert I.market_decided_keys(cond.head(0)) == []
+    assert I.DECIDED_KICKOFF_PRICE == 0.97

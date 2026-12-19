@@ -41,6 +41,10 @@ LIFECYCLE_MIN_DURATION_MIN = 100
 LIFECYCLE_MAX_DURATION_MIN = 180
 KICKOFF_DATE_TOLERANCE_DAYS = 1
 LIFECYCLE_COLS = ["match_key", "actual_kickoff_utc", "actual_end_utc"]
+# A big-4 match-winner YES price at kickoff >= 0.97 means the tape holds post-result prices
+# labelled pre-match (measured 2026-12-19: 73 of 694 gated 2025 matches, all on the eventual
+# winner, mostly 2025-09/10). Such matches are excluded as hindsight-contaminated.
+DECIDED_KICKOFF_PRICE = 0.97
 _KEY_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})$")
 
 _TAPE_COLS = [
@@ -247,11 +251,20 @@ def _snapshots(cond: pl.DataFrame, trades: pl.DataFrame) -> pl.DataFrame:
     return pl.concat([yes, no])
 
 
+def market_decided_keys(cond: pl.DataFrame) -> list[str]:
+    """Match keys with any condition whose YES kickoff price (``close_price_yes``) is
+    >= DECIDED_KICKOFF_PRICE: the market looks decided before the recorded kickoff."""
+    if cond.height == 0:
+        return []
+    bad = cond.filter(pl.col("close_price_yes") >= DECIDED_KICKOFF_PRICE)["match_key"]
+    return sorted(set(bad.drop_nulls().to_list()))
+
+
 def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path | None,
                  events_path: Path | None = None, outside_path: Path | None = None,
                  outside_history_path: Path | None = None) -> Inputs:
-    """Inputs for the kickoff ``months``. A match whose lifecycle is implausible or absent is
-    dropped from entries, tokens, snapshots, events and outside. ``outside_history`` is returned
+    """Inputs for the kickoff ``months``. A match whose lifecycle is implausible or absent, or
+    whose market looks decided at kickoff (:func:`market_decided_keys`), is dropped from entries, tokens, snapshots, events and outside. ``outside_history`` is returned
     whole (not cut to the test month): the runner cuts it with ``Inputs.history_before``."""
     months = common.check_months(months)
     if lifecycle_path is None:
@@ -271,6 +284,10 @@ def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path
         pl.col("month").first(), pl.col("kick_s").first(), pl.col("end_s").first(),
         pl.col("close_price_yes").first(), pl.col("yes_settlement").first(),
     )
+    decided = market_decided_keys(cond)
+    if decided:
+        kept = kept.filter(~pl.col("match_key").is_in(decided))
+        cond = cond.filter(~pl.col("match_key").is_in(decided))
     tokens = _tokens(cond)
     keys = sorted(set(tokens["match_key"].to_list()))
 

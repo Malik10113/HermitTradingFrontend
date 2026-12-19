@@ -30,6 +30,7 @@ import polars as pl  # noqa: E402
 from backend import config  # noqa: E402
 from backend.data.challenge.edge2 import common, expanding  # noqa: E402
 from backend.data.challenge.edge2 import clv, halftime, inplay, outside, poisson, surprise, weighting  # noqa: E402
+from backend.data.challenge.edge2 import conditional, consensus, maker  # noqa: E402
 from backend.data.challenge.edge2.calibrate import FACTORIES  # noqa: E402
 from backend.data.challenge.edge2.contracts import HORIZONS_MIN, VERSION, MethodSpec  # noqa: E402
 from backend.data.challenge.edge2.inputs import build_inputs, last_build_stats  # noqa: E402
@@ -113,6 +114,13 @@ def build_variants(calibrators: Sequence[str], horizons: Sequence[int],
     for cal in pair:
         add(poisson.METHOD, f"poisson_cv:{cal}", calibrator=FACTORIES[cal])
     add(halftime.METHOD, halftime.METHOD.name)
+    # research rounds 1-2 (model-free conditional tests, consensus selection, maker side)
+    for spec in conditional.METHODS:
+        add(spec, f"r1:{spec.name}")
+    for spec in consensus.METHODS:
+        add(spec, f"r2:{spec.name}")
+    for spec in maker.METHODS:
+        add(spec, f"r2:{spec.name}", needs_maker_entries=True)
 
     labels = [cfg["variant"] for _, cfg in out]
     dup = sorted({x for x in labels if labels.count(x) > 1})
@@ -270,6 +278,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     except FileNotFoundError as exc:
         print(f"challenge_edge2: {exc}", file=sys.stderr)
         return 2
+    input_stats = dict(last_build_stats())
+
+    if any(cfg.get("needs_maker_entries") for _, cfg in variants):
+        maker_inputs = build_inputs(
+            args.tape, months, lifecycle_path=args.lifecycle, events_path=present["events"],
+            outside_path=present["outside"], outside_history_path=present["outside_history"],
+            clock_path=present["clock"], role="maker",
+        )
+        input_stats["maker_entries"] = maker_inputs.entries.height
+        for _, cfg in variants:
+            if cfg.get("needs_maker_entries"):
+                cfg["maker_entries"] = maker_inputs.entries
 
     results = expanding.run_expanding(inputs, variants, min_train=args.min_train)
 
@@ -318,7 +338,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "git": git,
         "inputs": fingerprints,
         "omitted_optional_inputs": omitted,
-        "input_stats": last_build_stats(),
+        "input_stats": input_stats,
         "months_requested": months,
         "months_loaded": loaded,
         "test_months": test_months,

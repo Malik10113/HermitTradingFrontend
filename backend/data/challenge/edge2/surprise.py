@@ -276,7 +276,7 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
         se = math.sqrt(se_s**2 + se_p**2) if math.isfinite(se_s) else math.nan
         rows.append({
             "method": METHOD_NAME, "estimand": ESTIMAND_PREDICTED, "price_band": pb, "timing": tm,
-            "n_entries": n, "n_matches": k, "edge": mean, "se": se,
+            "n_entries": n, "n_matches": k, "edge": mean, "se": se, "p_value": None,
             "clv": None, "calib": mean,
             "note": f"{note}; predicted e_hat, not an outcome test; clv null; calib = edge",
         })

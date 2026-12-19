@@ -278,3 +278,10 @@ def test_selected_realised_keeps_only_positive_model_edge_under_negative_alpha()
     assert r["n_entries"] == 1 and r["n_matches"] == 1
     assert r["edge"] == pytest.approx(0.0 - 0.3 - fee, abs=1e-9)
     assert r["calib"] == pytest.approx(_hand_e_hat("NO", 0.3, -1.0), abs=1e-9)
+
+
+def test_predicted_rows_carry_no_p_value():
+    import inspect
+    from backend.data.challenge.edge2 import surprise
+    src = inspect.getsource(surprise._estimate)
+    assert '"estimand": ESTIMAND_PREDICTED' in src and '"p_value": None' in src

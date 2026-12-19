@@ -338,3 +338,107 @@ def test_2026_fixture_is_never_in_outside_even_with_a_2026_lifecycle_key(tmp_pat
     assert history["kickoff_date"].max() < dt.date(2026, 1, 1)
     assert manifest["lifecycle"]["implausible_by_reason"] == {}
     assert manifest["mapping"]["lifecycle_keys_in_window"] == 1  # the 2026 key is out of window
+
+
+# --- round 2: pre-closing sources (avg / max / pinnacle / betfair before the close) -----------
+
+PRE_HEADER = ("Div,Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,FTR,PSH,PSD,PSA,PSCH,PSCD,PSCA,"
+              "AvgH,AvgD,AvgA,MaxH,MaxD,MaxA,BFEH,BFED,BFEA,BFECH,BFECD,BFECA")
+PRE_SOURCES = {"avg_preclose", "max_preclose", "pinnacle_preclose", "betfair_preclose"}
+
+
+def _keyed(header: str, date: str, home: str, away: str, *, ftr: str = "H", **vals: str) -> str:
+    """One CSV line laid out by header names; unnamed cells stay empty."""
+    values = {"Div": "E0", "Date": date, "Time": "20:00", "HomeTeam": home, "AwayTeam": away,
+              "FTHG": "1", "FTAG": "0", "FTR": ftr, **vals}
+    return ",".join(values.get(col, "") for col in header.split(","))
+
+
+def test_preclose_columns_parse_into_the_new_sources(tmp_path):
+    _write(tmp_path, "2526_E0.csv", _csv(
+        _keyed(PRE_HEADER, "16/08/2025", "Arsenal", "Chelsea",
+               PSH="2.0", PSD="3.5", PSA="4.0", PSCH="1.9", PSCD="3.6", PSCA="4.2",
+               AvgH="2.05", AvgD="3.4", AvgA="3.9", MaxH="2.2", MaxD="3.7", MaxA="4.4",
+               BFEH="2.1", BFED="3.6", BFEA="3.9", BFECH="2.12", BFECD="3.7", BFECA="3.95"),
+        header=PRE_HEADER))
+    raw = football_data.load_raw(tmp_path)
+    assert raw.row(0, named=True)["avg_preclose_home"] == 2.05
+    assert raw.row(0, named=True)["max_preclose_away"] == 4.4
+    assert raw.row(0, named=True)["pinnacle_preclose_draw"] == 3.5
+    assert raw.row(0, named=True)["betfair_preclose_home"] == 2.1
+    hist = football_data.to_history(raw)
+    assert set(hist["source"].to_list()) == {"pinnacle", "betfair_exchange"} | PRE_SOURCES
+    by_source = {r["source"]: r for r in hist.iter_rows(named=True)}
+    assert (by_source["avg_preclose"]["odds_home"], by_source["avg_preclose"]["odds_draw"],
+            by_source["avg_preclose"]["odds_away"]) == (2.05, 3.4, 3.9)
+    assert by_source["pinnacle"]["odds_home"] == 1.9  # closing columns are unchanged
+    assert by_source["betfair_exchange"]["odds_home"] == 2.12
+    assert by_source["pinnacle_preclose"]["odds_away"] == 4.0
+    assert {r["result"] for r in hist.iter_rows(named=True)} == {"H"}
+    assert hist.schema == OUTSIDE_HISTORY_SCHEMA
+
+
+def test_bb_average_is_read_when_avg_columns_are_absent(tmp_path):
+    header = "Div,Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,FTR,BbAvH,BbAvD,BbAvA"
+    _write(tmp_path, "1920_E0.csv", _csv(
+        _keyed(header, "16/08/2019", "Arsenal", "Chelsea", BbAvH="2.3", BbAvD="3.2", BbAvA="3.1"),
+        header=header))
+    hist = football_data.to_history(football_data.load_raw(tmp_path))
+    assert hist["source"].to_list() == ["avg_preclose"]
+    row = hist.row(0, named=True)
+    assert (row["odds_home"], row["odds_draw"], row["odds_away"]) == (2.3, 3.2, 3.1)
+
+
+def test_missing_preclose_columns_yield_no_rows_and_blank_cells_stay_null(tmp_path):
+    closing_only = "Div,Date,Time,HomeTeam,AwayTeam,FTHG,FTAG,FTR,PSCH,PSCD,PSCA"
+    _write(tmp_path, "2425_E0.csv", _csv(
+        _keyed(closing_only, "16/08/2024", "Arsenal", "Chelsea", PSCH="1.9", PSCD="3.6", PSCA="4.2"),
+        header=closing_only))
+    raw = football_data.load_raw(tmp_path)
+    assert raw["avg_preclose_home"].null_count() == raw.height == 1
+    assert raw["betfair_preclose_away"].null_count() == 1
+    assert set(football_data.to_history(raw)["source"].to_list()) == {"pinnacle"}
+    # Column present, cell blank: that source has no row for the match; the others still do.
+    _write(tmp_path, "2425_E0.csv", _csv(
+        _keyed(PRE_HEADER, "16/08/2024", "Arsenal", "Chelsea", PSH="2.0", PSD="3.5", PSA="4.0",
+               AvgH="", AvgD="", AvgA=""),
+        header=PRE_HEADER))
+    sources = set(football_data.to_history(football_data.load_raw(tmp_path))["source"].to_list())
+    assert "avg_preclose" not in sources and "pinnacle_preclose" in sources
+
+
+def test_pinnacle_preclose_stale_boundary_matches_the_closing_pinnacle(tmp_path):
+    _write(tmp_path, "2526_E0.csv", _csv(
+        _keyed(PRE_HEADER, "22/07/2025", "Arsenal", "Chelsea", PSH="2.0", PSD="3.5", PSA="4.0",
+               AvgH="2.0", AvgD="3.5", AvgA="4.0"),
+        _keyed(PRE_HEADER, "23/07/2025", "Fulham", "Everton", PSH="2.2", PSD="3.4", PSA="3.6",
+               AvgH="2.2", AvgD="3.4", AvgA="3.6"),
+        header=PRE_HEADER))
+    hist = football_data.to_history(football_data.load_raw(tmp_path))
+    pp = hist.filter(pl.col("source") == "pinnacle_preclose").sort("kickoff_date")
+    assert pp["stale"].to_list() == [False, True]
+    avg = hist.filter(pl.col("source") == "avg_preclose").sort("kickoff_date")
+    assert avg["stale"].to_list() == [False, False]  # only Pinnacle lines go stale
+
+
+def test_preclose_rows_map_to_match_keys_with_stale_flags(tmp_path):
+    _write(tmp_path, "2526_E0.csv", _csv(
+        _keyed(PRE_HEADER, "23/07/2025", "Arsenal", "Chelsea", PSH="2.0", PSD="3.5", PSA="4.0",
+               AvgH="2.05", AvgD="3.4", AvgA="3.9"),
+        header=PRE_HEADER))
+    raw = football_data.load_raw(tmp_path)
+    out = football_data.map_to_match_keys(raw, _lifecycle("epl-ars-che-2025-07-23"))
+    assert out.schema == OUTSIDE_SCHEMA
+    stale = {r["source"]: r["stale"] for r in out.iter_rows(named=True)}
+    assert stale == {"pinnacle_preclose": True, "avg_preclose": False}
+    assert out.filter(pl.col("source") == "avg_preclose")["odds_home"].to_list() == [2.05]
+
+
+def test_preclose_2026_rows_are_never_loaded(tmp_path):
+    _write(tmp_path, "2526_E0.csv", _csv(
+        _keyed(PRE_HEADER, "03/01/2026", "Arsenal", "Chelsea", PSH="2.0", PSD="3.5", PSA="4.0",
+               AvgH="2.0", AvgD="3.5", AvgA="4.0", MaxH="2.1", MaxD="3.6", MaxA="4.1"),
+        header=PRE_HEADER))
+    raw = football_data.load_raw(tmp_path)
+    assert raw.height == 0
+    assert football_data.to_history(raw).height == 0

@@ -8,6 +8,11 @@ Outputs (under ``--out-dir``, default ``var/external/football_data``):
   outside.parquet          OUTSIDE_SCHEMA rows mapped to Polymarket match keys
   outside_history.parquet  OUTSIDE_HISTORY_SCHEMA rows (every loaded match, mapped or not)
   manifest.json            file sha256s, row counts, mapping rate, unmapped team names, UTC time
+
+Sources written by ``--build``: the closing sources (``pinnacle``, ``betfair_exchange``) and the
+pre-closing sources (``avg_preclose``, ``max_preclose``, ``pinnacle_preclose``,
+``betfair_preclose``). Pre-closing columns are read from the CSVs already on disk; no download is
+needed for them.
 """
 
 from __future__ import annotations
@@ -84,6 +89,8 @@ def build(out_dir: Path, seasons: list[str], lifecycle_path: Path, *,
                       for p in csv_files],
         "row_counts": {"raw_rows": raw.height, "outside_history_rows": history.height,
                        "outside_rows": outside.height},
+        "sources": {"closing": sorted(fd.SOURCE_COLUMNS), "preclose": sorted(fd.PRECLOSE_COLUMNS)},
+        "history_rows_by_source": dict(sorted(Counter(history["source"].to_list()).items())),
         "outputs": {
             "outside.parquet": {"sha256": _sha256(out_dir / "outside.parquet"),
                                 "rows": outside.height},

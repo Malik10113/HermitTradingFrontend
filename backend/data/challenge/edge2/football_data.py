@@ -2,8 +2,12 @@
 Polymarket match keys. Owner accepted the site's private-use terms for a one-off download.
 
 Column key (football-data notes.txt): ``PSCH/PSCD/PSCA`` = Pinnacle closing home/draw/away,
-``BFECH/BFECD/BFECA`` = Betfair Exchange closing home/draw/away (decimal odds). Absent columns
-become null; invalid or empty values become null. Nothing is estimated or filled.
+``BFECH/BFECD/BFECA`` = Betfair Exchange closing home/draw/away (decimal odds). Pre-closing odds
+(no ``C`` in the key, collected Friday afternoon for weekend fixtures and Tuesday afternoon for
+midweek fixtures) are carried as extra sources: ``avg_preclose`` (AvgH/AvgD/AvgA, or BbAvH.. in
+older files), ``max_preclose`` (MaxH/MaxD/MaxA), ``pinnacle_preclose`` (PSH/PSD/PSA) and
+``betfair_preclose`` (BFEH/BFED/BFEA). Absent columns become null; invalid or empty values become
+null. Nothing is estimated or filled.
 
 Rows dated on or after the owner's 2026 cut-off are never loaded (``load_raw``): the study covers
 kickoff months up to ``contracts.MAX_MONTH`` only.
@@ -51,19 +55,34 @@ USER_AGENT = "edge2-research-fetch/1.0"
 FETCH_TIMEOUT_S = 30
 FETCH_PAUSE_S = 1.0  # pause between real requests (not applied before the first, nor to skips)
 
-SOURCE_COLUMNS: dict[str, tuple[str, str, str]] = {
+SOURCE_COLUMNS: dict[str, tuple[str, str, str]] = {  # closing sources
     "pinnacle": ("PSCH", "PSCD", "PSCA"),
     "betfair_exchange": ("BFECH", "BFECD", "BFECA"),
+}
+# Pre-closing sources. Each side lists candidate header names; the first candidate present in a
+# file's header is read for every row of that file (older files carry BbAv* instead of Avg*).
+PRECLOSE_COLUMNS: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    "avg_preclose": (("AvgH", "BbAvH"), ("AvgD", "BbAvD"), ("AvgA", "BbAvA")),
+    "max_preclose": (("MaxH",), ("MaxD",), ("MaxA",)),
+    "pinnacle_preclose": (("PSH",), ("PSD",), ("PSA",)),
+    "betfair_preclose": (("BFEH",), ("BFED",), ("BFEA",)),
 }
 RAW_ODDS = {  # raw column name for each (source, side)
     "pinnacle": ("pinnacle_home", "pinnacle_draw", "pinnacle_away"),
     "betfair_exchange": ("betfair_home", "betfair_draw", "betfair_away"),
+    "avg_preclose": ("avg_preclose_home", "avg_preclose_draw", "avg_preclose_away"),
+    "max_preclose": ("max_preclose_home", "max_preclose_draw", "max_preclose_away"),
+    "pinnacle_preclose": ("pinnacle_preclose_home", "pinnacle_preclose_draw",
+                          "pinnacle_preclose_away"),
+    "betfair_preclose": ("betfair_preclose_home", "betfair_preclose_draw",
+                         "betfair_preclose_away"),
 }
+# Sources whose rows are flagged stale from PINNACLE_STALE_FROM on (Pinnacle lines, closing or not).
+_STALE_SOURCES = frozenset({"pinnacle", "pinnacle_preclose"})
 RAW_SCHEMA: dict[str, pl.DataType] = {
     "league": pl.Utf8, "season": pl.Utf8, "kickoff_date": pl.Date,
     "home_team": pl.Utf8, "away_team": pl.Utf8, "result": pl.Utf8,
-    "pinnacle_home": pl.Float64, "pinnacle_draw": pl.Float64, "pinnacle_away": pl.Float64,
-    "betfair_home": pl.Float64, "betfair_draw": pl.Float64, "betfair_away": pl.Float64,
+    **{raw_name: pl.Float64 for names in RAW_ODDS.values() for raw_name in names},
 }
 _FILE_RE = re.compile(r"^(\d{4})_([A-Z0-9]+)\.csv$")
 _KEY_RE = re.compile(r"^([a-z0-9]+)-([a-z0-9]+)-([a-z0-9]+)-(\d{4}-\d{2}-\d{2})$")
@@ -171,7 +190,7 @@ def _empty(schema: dict[str, pl.DataType]) -> pl.DataFrame:
 
 def load_raw(csv_dir: Path) -> pl.DataFrame:
     """All CSVs -> league, season, kickoff_date, home_team, away_team, result, and odds columns
-    for pinnacle and betfair_exchange closes (null when absent)."""
+    for every source in ``RAW_ODDS`` (closing and pre-closing; null when the column is absent)."""
     csv_dir = Path(csv_dir)
     rows: list[dict] = []
     for path in sorted(csv_dir.glob("*.csv")):
@@ -184,6 +203,14 @@ def load_raw(csv_dir: Path) -> pl.DataFrame:
         reader = csv.DictReader(io.StringIO(text))
         if reader.fieldnames is not None:
             reader.fieldnames = [str(f).strip() for f in reader.fieldnames]
+        present = set(reader.fieldnames or [])
+        # (raw name, source column or None) for every odds column of this file
+        columns: list[tuple[str, str | None]] = []
+        for source, cols in SOURCE_COLUMNS.items():
+            columns += list(zip(RAW_ODDS[source], cols))
+        for source, sides in PRECLOSE_COLUMNS.items():
+            for raw_name, candidates in zip(RAW_ODDS[source], sides):
+                columns.append((raw_name, next((c for c in candidates if c in present), None)))
         for rec in reader:
             kickoff = _parse_date(rec.get("Date"))
             home = (rec.get("HomeTeam") or "").strip()
@@ -195,9 +222,8 @@ def load_raw(csv_dir: Path) -> pl.DataFrame:
                 result = None
             row = {"league": league, "season": season, "kickoff_date": kickoff,
                    "home_team": home, "away_team": away, "result": result}
-            for source, cols in SOURCE_COLUMNS.items():
-                for raw_name, col in zip(RAW_ODDS[source], cols):
-                    row[raw_name] = _odds(rec.get(col))  # absent column -> None
+            for raw_name, col in columns:
+                row[raw_name] = _odds(rec.get(col)) if col is not None else None  # absent -> None
             rows.append(row)
     if not rows:
         return _empty(RAW_SCHEMA)
@@ -207,8 +233,7 @@ def load_raw(csv_dir: Path) -> pl.DataFrame:
 def to_history(raw: pl.DataFrame) -> pl.DataFrame:
     """Long OUTSIDE_HISTORY_SCHEMA frame (one row per match and source with all three odds)."""
     frames = []
-    for source, _cols in SOURCE_COLUMNS.items():
-        home, draw, away = RAW_ODDS[source]
+    for source, (home, draw, away) in RAW_ODDS.items():
         if raw.height == 0:
             continue
         sub = raw.filter(pl.col(home).is_not_null() & pl.col(draw).is_not_null()
@@ -220,7 +245,7 @@ def to_history(raw: pl.DataFrame) -> pl.DataFrame:
             pl.col(home).alias("odds_home"), pl.col(draw).alias("odds_draw"),
             pl.col(away).alias("odds_away"), pl.col("result"),
             (pl.col("kickoff_date") >= _STALE_FROM).alias("stale")
-            if source == "pinnacle" else pl.lit(False).alias("stale"),
+            if source in _STALE_SOURCES else pl.lit(False).alias("stale"),
         ))
     if not frames:
         return _empty(OUTSIDE_HISTORY_SCHEMA)
@@ -310,7 +335,7 @@ def map_to_match_keys(raw: pl.DataFrame, lifecycle: pl.DataFrame) -> pl.DataFram
             rows.append({
                 "match_key": m["match_key"], "source": source,
                 "odds_home": rec[h], "odds_draw": rec[d], "odds_away": rec[a],
-                "stale": bool(source == "pinnacle" and m["kickoff_date"] >= _STALE_FROM),
+                "stale": bool(source in _STALE_SOURCES and m["kickoff_date"] >= _STALE_FROM),
                 "kickoff_date": m["kickoff_date"],
             })
     if not rows:

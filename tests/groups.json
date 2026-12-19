@@ -121,7 +121,8 @@
         "backend/data/challenge/edge2/clock.py",
         "scripts/fetch_polymarket_clock.py",
         "backend/data/challenge/edge2/conditional.py",
-        "backend/data/challenge/edge2/consensus.py"
+        "backend/data/challenge/edge2/consensus.py",
+        "backend/data/challenge/edge2/maker.py"
       ],
       "tests": [
         "tests/data/test_edge2_calibrate.py",
@@ -139,7 +140,8 @@
         "tests/data/test_edge2_weighting.py",
         "tests/data/test_edge2_clock.py",
         "tests/data/test_edge2_conditional.py",
-        "tests/data/test_edge2_consensus.py"
+        "tests/data/test_edge2_consensus.py",
+        "tests/data/test_edge2_maker.py"
       ]
     }
   }

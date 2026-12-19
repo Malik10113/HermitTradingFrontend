@@ -16,6 +16,18 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-19  Lifecycle builder 1.1.0: reject ingest-time wallclocks
+
+- **Changed:** `backend/data/lifecycle.py` `observed_rejection` (duration 100–180 min, kickoff within −30/+120 min of
+  the ESPN header date, halftime 30–75 min, second half 0–40 min after halftime); builder 1.1.0; lifecycle rebuilt.
+- **Why:** cached pre-2026 ESPN keyEvents wallclocks were ingest timestamps, not match time.
+- **Measured:** 179 pre-2026 rows rejected (177 duration, 2 header) to phase unknown; 1,701 rows remain; no time
+  substituted.
+- **Notes:** `trader_tape_events` timestamps for 2024-10..2025-10 drift 0–17 h from Polymarket's clock and are still
+  unreliable for phase and time-to-kickoff (learning 2026-12-19).
+
+---
+
 ## 2026-12-19  stats_mc Monte Carlo gate and --with-stats
 
 - **Changed:**

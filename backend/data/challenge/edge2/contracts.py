@@ -27,7 +27,7 @@ PRE_MINUTES_EDGES: tuple[float, ...] = (0.0, 15.0, 60.0, 360.0, 1440.0, math.inf
 INPLAY_MINUTES_EDGES: tuple[float, ...] = (0.0, 30.0, 60.0, math.inf)
 HORIZONS_MIN: tuple[int, ...] = (2, 5, 10)
 REF_WINDOW_S = 300  # a reference trade must lie in (t + h - 300 s, t + h]
-SNAPSHOT_STEP_MIN = 5
+SNAPSHOT_STEP_MIN = 1
 FDR_Q = 0.10
 MIN_MATCHES = 10
 STABLE_MIN_MONTHS = 3
@@ -61,7 +61,10 @@ SNAPSHOT_SCHEMA: dict[str, pl.DataType] = {
 EVENT_SCHEMA: dict[str, pl.DataType] = {
     "match_key": pl.Utf8, "event_ts_s": pl.Int64,
     "minute": pl.Float64,  # (wallclock - actual kickoff) / 60
-    "kind": pl.Utf8,  # "goal" | "red_card" | "penalty" | "var"
+    # "goal" | "red_card" | "penalty" | "var" | "kickoff" | "halftime" | "second_half".
+    # Every covered match has exactly one "kickoff" row (minute 0, score 0-0, is_home null); a match
+    # with no rows is uncovered (scores stay null). "halftime"/"second_half" carry the running score.
+    "kind": pl.Utf8,
     "is_home": pl.Boolean, "home_score": pl.Int64, "away_score": pl.Int64,  # running score after the event
 }
 OUTSIDE_SCHEMA: dict[str, pl.DataType] = {  # outside closes mapped to Polymarket matches
@@ -153,7 +156,8 @@ class Inputs:
 class MethodSpec:
     """One estimator. ``fit`` sees training months only; ``estimate`` returns ESTIMATE_SCHEMA rows
     for the test months. ``cfg`` keys used across methods: ``calibrator`` (CalibratorFactory),
-    ``horizon_min`` (int), ``outside_source`` (str)."""
+    ``horizon_min`` (int), ``outside_source`` (str), ``weight`` ("match" | "fill", default
+    "match"). The runner always sets ``test_month`` ("YYYY-MM") before calling ``fit``."""
 
     name: str
     phase: str  # "pre_match" | "in_play" | "both"

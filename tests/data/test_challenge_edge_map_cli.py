@@ -469,11 +469,18 @@ def _block(kick: datetime, prefix: str, n_matches: int, per_match: int, price_ye
 def test_check_candidacy_comes_from_estimate_split(tmp_path: Path) -> None:
     est_a = datetime(2025, 1, 5, 15, tzinfo=timezone.utc)
     chk_k = datetime(2026, 1, 10, 18, tzinfo=timezone.utc)
+    chk_feb = datetime(2026, 2, 10, 18, tzinfo=timezone.utc)
+    chk_mar = datetime(2026, 3, 10, 18, tzinfo=timezone.utc)
+    # stable_min_months = 3: cell B needs three qualifying check months (Jan, Feb, Mar) to be stable.
     rows = (
         _block(est_a, "ea", 40, 15, price_yes=0.50, yes_settlement=1.0)  # estimate: winning, cell A
         + _block(est_a, "eb", 40, 15, price_yes=0.30, yes_settlement=1.0)  # estimate: winning, cell B
-        + _block(chk_k, "ca", 40, 15, price_yes=0.50, yes_settlement=0.0)  # check: losing -> A unstable
-        + _block(chk_k, "cb", 40, 15, price_yes=0.30, yes_settlement=1.0)  # check: winning -> B stable
+        + _block(chk_k, "ca", 40, 15, price_yes=0.50, yes_settlement=0.0)  # check Jan: losing -> A unstable
+        + _block(chk_feb, "ca2", 40, 15, price_yes=0.50, yes_settlement=0.0)  # check Feb: losing
+        + _block(chk_mar, "ca3", 40, 15, price_yes=0.50, yes_settlement=0.0)  # check Mar: losing
+        + _block(chk_k, "cb", 40, 15, price_yes=0.30, yes_settlement=1.0)  # check Jan: winning -> B
+        + _block(chk_feb, "cb2", 40, 15, price_yes=0.30, yes_settlement=1.0)  # check Feb: winning
+        + _block(chk_mar, "cb3", 40, 15, price_yes=0.30, yes_settlement=1.0)  # check Mar: winning -> B stable
         + _block(chk_k, "cc", 40, 15, price_yes=0.80, yes_settlement=1.0)  # check only -> C not estimated
     )
     tape = _write_tape(tmp_path / "edge.parquet", rows)
@@ -497,8 +504,29 @@ def test_check_candidacy_comes_from_estimate_split(tmp_path: Path) -> None:
     for row in chk.to_dicts():
         expected = bool(row["candidate_estimate"]) and bool(row["stable"])
         assert row["candidate_check"] is expected
-    assert set(pl.read_parquet(tmp_path / "chk" / "monthly_primary.parquet")["month"].unique().to_list()) == {"2026-01"}
+    months = set(pl.read_parquet(tmp_path / "chk" / "monthly_primary.parquet")["month"].unique().to_list())
+    assert months == {"2026-01", "2026-02", "2026-03"}
     assert "bh_reject" not in chk.columns  # no BH family is built on check-month data
+
+
+def test_one_qualifying_check_month_is_not_stable(tmp_path: Path) -> None:
+    """stable_min_months = 3: an estimate candidate with one qualifying check month is not stable."""
+    est_a = datetime(2025, 1, 5, 15, tzinfo=timezone.utc)
+    chk_k = datetime(2026, 1, 10, 18, tzinfo=timezone.utc)
+    rows = (
+        _block(est_a, "ed", 40, 15, price_yes=0.20, yes_settlement=1.0)  # estimate: winning, cell 0.15-0.25
+        + _block(chk_k, "cd", 40, 15, price_yes=0.20, yes_settlement=1.0)  # check Jan only: winning
+    )
+    tape = _write_tape(tmp_path / "one_month.parquet", rows)
+    reg = _registered(tmp_path)
+    assert CLI.main(_argv(tmp_path, tape, split="estimate", out="est")) == 0
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="chk", reveal=True, registration=reg)) == 0
+    by = {r["price_band"]: r for r in pl.read_parquet(tmp_path / "chk" / "primary.parquet").to_dicts()}
+    cell = by["0.15-0.25"]
+    assert cell["candidate_estimate"] is True
+    assert cell["n_months_qualifying"] == 1
+    assert cell["stable"] is False
+    assert cell["candidate_check"] is False
 
 
 # F3-007: a match is split by kickoff month, and its fills across months travel with it.
@@ -546,3 +574,152 @@ def test_default_out_dir_changes_with_primary_dims() -> None:
     a = CLI.default_out_dir("estimate", "p" * 64, CLI.layout_digest(reg), digest)
     b = CLI.default_out_dir("estimate", "p" * 64, CLI.layout_digest(other), digest)
     assert a != b
+
+
+# ------------------------------------------------------- re-review F3R-001..008
+
+
+def test_default_out_dir_separates_registrations_with_different_check_months(tmp_path: Path, monkeypatch) -> None:
+    """F3R-001: registrations that differ only in check_months get different default directories,
+    and a second run leaves the first run's manifest.json untouched."""
+    monkeypatch.setattr(CLI.config, "VAR_DIR", tmp_path / "var")
+    tape = _write_tape(tmp_path / "t.parquet", _synthetic_rows())
+    reg_a = _registered(tmp_path, "a.json")
+    reg_b = _registered(tmp_path, "b.json", overrides={"check_months": ["2026-01", "2026-02"]})
+
+    def run_default(reg_path: Path) -> Path:
+        args = CLI.build_parser().parse_args(
+            ["--registration", str(reg_path), "--split", "estimate", "--tape", str(tape),
+             "--ledger", str(tmp_path / "ledger.jsonl")]
+        )
+        return CLI.run(args)["out_dir"]
+
+    out_a = run_default(reg_a)
+    before = (out_a / "manifest.json").read_bytes()
+    out_b = run_default(reg_b)
+    assert out_a != out_b
+    assert (out_a / "manifest.json").read_bytes() == before
+    hash_a = json.loads(before)["registration"]["registration_hash"]
+    hash_b = json.loads((out_b / "manifest.json").read_text())["registration"]["registration_hash"]
+    assert hash_a != hash_b
+
+
+def test_kickoff_in_non_utc_zone_is_converted_before_the_month_split(tmp_path: Path) -> None:
+    """F3R-002: 2026-02-01 00:30 UTC is 2026-01-31 19:30 in New York. The fill belongs to 2026-02."""
+    kick = datetime(2026, 2, 1, 0, 30, tzinfo=timezone.utc)
+    raw = _write_tape(
+        tmp_path / "ny_raw.parquet",
+        _fill(datetime(2026, 1, 31, 12, tzinfo=timezone.utc), cond="0xny", match="epl-ny-2026-02-01", kickoff=kick, price_yes=0.40, tokens=10, usd=4),
+    )
+    ny = tmp_path / "ny.parquet"
+    pl.read_parquet(raw).with_columns(
+        pl.col("actual_kickoff_utc").dt.convert_time_zone("America/New_York")
+    ).write_parquet(ny)
+    assert pl.scan_parquet(ny).collect_schema()["actual_kickoff_utc"].time_zone == "America/New_York"
+    in_feb = CLI.load_taker_fills(ny, ["2026-02"])
+    assert in_feb.height == 1
+    assert in_feb["kickoff_utc"].dt.hour().to_list() == [0]  # converted to UTC
+    assert CLI.load_taker_fills(ny, ["2026-01"]).height == 0
+
+
+def _settlement_tape(tmp_path: Path, value: float, name: str) -> Path:
+    when = datetime(2025, 1, 5, 10, tzinfo=timezone.utc)
+    rows = _fill(when, cond="0xy5", match="epl-y5-2025-01-05", price_yes=0.40, tokens=10, usd=4, settle=value)
+    return _write_tape(tmp_path / name, rows)
+
+
+def test_yes_settlement_outside_zero_one_is_refused(tmp_path: Path, capsys) -> None:
+    """F3R-003: a settled row whose payoff is not 0 or 1 is a refused run, naming the column."""
+    bad = _settlement_tape(tmp_path, 0.5, "bad.parquet")
+    with pytest.raises(CLI.CliError, match="yes_settlement has 1 taker value"):
+        CLI.load_taker_fills(bad)
+    assert CLI.main(_argv(tmp_path, bad, split="estimate")) == 2
+    assert "yes_settlement" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("value", [0.0, 1.0])
+def test_yes_settlement_zero_and_one_are_accepted(tmp_path: Path, value: float) -> None:
+    good = _settlement_tape(tmp_path, value, f"good_{int(value)}.parquet")
+    assert CLI.load_taker_fills(good)["yes_outcome"].to_list() == [value]
+
+
+@pytest.mark.parametrize("bad_usd", [float("nan"), -1.0, None])
+def test_non_finite_or_negative_usd_is_refused_with_count(tmp_path: Path, bad_usd: float | None) -> None:
+    """F3R-004: a bad USD notional on one fill refuses the run; it cannot reach the trailing sums."""
+    when = datetime(2025, 1, 5, 10, tzinfo=timezone.utc)
+    rows = _fill(when, cond="0xbad", match="epl-bad-2025-01-05", price_yes=0.40, tokens=10, usd=1.0)
+    rows += _fill(when + timedelta(minutes=5), cond="0xgood", match="epl-good-2025-01-05", price_yes=0.40, tokens=10, usd=4.0)
+    rows[0]["usd_amount"] = bad_usd  # the taker row of the first fill
+    bad = _write_tape(tmp_path / "usd.parquet", rows)
+    with pytest.raises(CLI.CliError, match=r"usd_amount has 1 "):
+        CLI.load_taker_fills(bad)
+    assert CLI.main(_argv(tmp_path, bad, split="estimate")) == 2
+    assert not (tmp_path / "out").exists()
+
+
+def test_check_with_no_entries_in_check_months_exits_2_before_reveal(tmp_path: Path, monkeypatch, capsys) -> None:
+    """F3R-005: an empty holdout is refused before the reveal; the ledger is never created."""
+    rows = [r for r in _synthetic_rows() if "-2026-" not in r["match_key"]]
+    tape = _write_tape(tmp_path / "no2026.parquet", rows)
+    monkeypatch.setattr(CLI.L, "record_reveal", lambda *a, **k: pytest.fail("reveal recorded on an empty holdout"))
+    reg = _registered(tmp_path)
+    assert CLI.main(_argv(tmp_path, tape, split="check", reveal=True, registration=reg)) == 2
+    assert "hold no entries" in capsys.readouterr().err
+    assert not (tmp_path / "ledger.jsonl").exists()
+    assert not (tmp_path / "out").exists()
+
+
+def test_reveal_is_recorded_before_metrics_and_a_later_failure_still_counts(tmp_path: Path, tape: Path, monkeypatch) -> None:
+    """F3R-006: the registered order (reveal before metrics) holds. A failure after the reveal still
+    consumes it, and the help text says so."""
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("injected failure after the reveal")
+
+    monkeypatch.setattr(CLI.E, "bucket_table", boom)
+    reg = _registered(tmp_path)
+    with pytest.raises(RuntimeError, match="injected"):
+        CLI.main(_argv(tmp_path, tape, split="check", reveal=True, registration=reg))
+    assert len((tmp_path / "ledger.jsonl").read_text().splitlines()) == 1
+    assert "consumes" in CLI.build_parser().format_help()
+
+
+def test_reveal_with_estimate_split_exits_2_and_touches_nothing(tmp_path: Path, tape: Path, monkeypatch, capsys) -> None:
+    """F3R-008: --reveal with --split estimate is refused, not silently ignored."""
+    monkeypatch.setattr(CLI.L, "record_reveal", lambda *a, **k: pytest.fail("estimate must not reveal"))
+    assert CLI.main(_argv(tmp_path, tape, split="estimate", reveal=True)) == 2
+    assert "--reveal" in capsys.readouterr().err
+    assert not (tmp_path / "ledger.jsonl").exists()
+    assert not (tmp_path / "out").exists()
+
+
+def test_check_manifest_labels_fresh_and_previously_revealed_months(tmp_path: Path, tape: Path) -> None:
+    """docs-002: fresh_months and previously_revealed_months come from the ledger before the reveal."""
+    reg = _registered(tmp_path)
+    chk = json.loads(REG_PATH.read_text())["check_months"]
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="o1", reveal=True, registration=reg)) == 0
+    first = json.loads((tmp_path / "o1" / "manifest.json").read_text())
+    assert first["fresh_months"] == chk
+    assert first["previously_revealed_months"] == []
+    assert first["prior_check_reveals_any_universe"] == 0
+    assert first["reveal"]["crash_policy"]
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="o2", reveal=True, registration=reg)) == 0
+    second = json.loads((tmp_path / "o2" / "manifest.json").read_text())
+    assert second["fresh_months"] == []
+    assert second["previously_revealed_months"] == chk
+
+
+def test_check_labels_count_a_reveal_from_any_universe_as_previous(tmp_path: Path, tape: Path) -> None:
+    """docs-002: a prior check reveal in the ledger for another universe means no month is fresh."""
+    ledger = tmp_path / "ledger.jsonl"
+    L.record_reveal(
+        "some_other_universe", "f" * 64, "check", variant="v", code_sha="abc", code_dirty=False,
+        now_utc="2026-12-19T00:00:00Z", path=ledger,
+    )
+    reg = _registered(tmp_path)
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="o3", reveal=True, registration=reg)) == 0
+    manifest = json.loads((tmp_path / "o3" / "manifest.json").read_text())
+    assert manifest["fresh_months"] == []
+    assert manifest["previously_revealed_months"] == json.loads(REG_PATH.read_text())["check_months"]
+    assert manifest["prior_check_reveals_any_universe"] == 1

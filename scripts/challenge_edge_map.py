@@ -24,6 +24,25 @@ Outputs are written atomically (temp file + replace) under the output directory.
 parquet bytes are deterministic for fixed inputs; ``manifest.json`` carries the
 timestamps. Historical simulation only: nothing here is a profitability claim.
 
+Refusals (exit 2, no reveal, nothing written): ``--reveal`` with ``--split estimate``; a
+tape with a null, NaN, infinite or negative ``usd_amount`` (counted); a ``yes_settlement``
+outside {0, 1} on a row with ``settlement_known`` true (counted); a kickoff column without
+a timezone (naive); a check split whose months hold no entries.
+
+Kickoff times in any timezone are converted to UTC before the kickoff month is taken.
+
+Crash policy: the reveal is recorded before any check-month metric is computed, so a
+failure after that point still consumes the reveal. ``manifest.reveal.crash_policy`` says so.
+
+Default output directory: keyed by the registration's content hash (the ledger key, which
+covers both month lists, ``split_by``, sensitivities, dimensions and params) plus the
+split, params, layout and data digests. Registrations that differ in registered content
+never share a directory.
+
+Check manifests carry ``fresh_months`` and ``previously_revealed_months``, computed from
+the ledger before the reveal. Ledger rows do not record months, so a check month is
+labelled fresh only when the ledger holds no earlier check reveal for any universe.
+
 Usage::
 
     uv run python scripts/challenge_edge_map.py --registration docs/challenge/edge_map_registration.json --split estimate --tape /path/to/trader_tape_events.parquet
@@ -224,9 +243,18 @@ def load_taker_fills(tape: Path, months: Sequence[str] | None = None) -> pl.Data
     )
     if raw.height == 0:
         raise CliError(f"tape {tape} has no taker rows")
-    for col in ("timestamp", "condition_id", "match_key", "token_symbol", "side", "price_yes", "usd_amount", "league"):
+    # F3R-002: every kickoff is read as UTC, whatever zone the tape stores it in.
+    raw = raw.with_columns(pl.col("actual_kickoff_utc").dt.convert_time_zone("UTC"))
+    for col in ("timestamp", "condition_id", "match_key", "token_symbol", "side", "price_yes", "league"):
         if raw[col].null_count():
             raise CliError(f"tape column {col} has nulls on taker rows")
+    # F3R-004: a non-finite or negative USD notional would poison the trailing-liquidity sums.
+    usd_values = raw["usd_amount"].cast(pl.Float64).fill_null(float("nan")).to_numpy()
+    bad_usd = int((~np.isfinite(usd_values) | (usd_values < 0)).sum())
+    if bad_usd:
+        raise CliError(
+            f"tape column usd_amount has {bad_usd} null, NaN, infinite or negative taker value(s)"
+        )
     bad_league = sorted(set(raw["league"].unique().to_list()) - set(BIG4_LEAGUES))
     if bad_league:
         raise CliError(f"tape has league(s) outside the big-4 codes {list(BIG4_LEAGUES)}: {bad_league}")
@@ -239,6 +267,15 @@ def load_taker_fills(tape: Path, months: Sequence[str] | None = None) -> pl.Data
     bad_phase = sorted(set(raw["phase"].drop_nulls().unique().to_list()) - set(RAW_PHASES))
     if bad_phase:
         raise CliError(f"tape phase value(s) not recognised: {bad_phase}")
+    # F3R-003: a payoff is 0 or 1. Anything else on a settled row is refused, not kept or dropped.
+    settled_gate = pl.col("settlement_known").fill_null(False) & pl.col("yes_settlement").is_not_null()
+    bad_settle = raw.select(
+        (settled_gate & ~pl.col("yes_settlement").cast(pl.Float64).is_in([0.0, 1.0])).sum()
+    ).item()
+    if bad_settle:
+        raise CliError(
+            f"tape column yes_settlement has {bad_settle} taker value(s) outside {{0, 1}} with settlement_known=True"
+        )
 
     ts_s = raw["timestamp"].cast(pl.Int64).to_numpy()
     # One code per (condition, token): categorical code of the condition, then YES/NO.
@@ -324,7 +361,9 @@ def _match_ids(tape: Path, months: Sequence[str]) -> set[str]:
     lazy = (
         pl.scan_parquet(tape)
         .filter(pl.col("role") == "taker")
-        .filter(pl.col("actual_kickoff_utc").dt.strftime("%Y-%m").is_in(list(months)))
+        .filter(
+            pl.col("actual_kickoff_utc").dt.convert_time_zone("UTC").dt.strftime("%Y-%m").is_in(list(months))
+        )
         .select(pl.col("match_key").unique())
     )
     return set(lazy.collect()["match_key"].to_list())
@@ -415,12 +454,28 @@ def _peak_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)  # KiB on Linux
 
 
-def default_out_dir(split: str, params_digest: str, layout: str, data_digest: str) -> Path:
+def identity_digest(reg: dict) -> str:
+    """Output-identity key (F3R-001, F3R-010): the registration's content hash, which is the
+    ledger key, plus the month lists, ``split_by`` and sensitivities spelled out, so editing
+    any of them moves the default output directory."""
+    body = {
+        "registration_hash": registration_hash(reg),
+        "estimate_months": list(reg["estimate_months"]),
+        "check_months": list(reg["check_months"]),
+        "split_by": reg.get("split_by"),
+        "sensitivities": reg.get("sensitivities"),
+    }
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def default_out_dir(split: str, params_digest: str, layout: str, data_digest: str, identity: str = "") -> Path:
+    suffix = f"_{identity[:12]}" if identity else ""
     return (
         Path(config.VAR_DIR)
         / "challenge"
         / "edge_map"
-        / f"{split}_{params_digest[:12]}_{layout[:12]}_{data_digest[:12]}"
+        / f"{split}_{params_digest[:12]}_{layout[:12]}_{data_digest[:12]}{suffix}"
     )
 
 
@@ -457,6 +512,9 @@ def run(args: argparse.Namespace) -> dict:
     split = args.split
     if split not in SPLITS:
         raise CliError(f"--split must be one of {SPLITS}")
+    if split == "estimate" and args.reveal:
+        # F3R-008: a flag that would be a silent no-op is refused, not ignored.
+        raise CliError("--reveal is only valid with --split check; the estimate split never reveals")
     if split == "check" and not args.reveal:
         raise CliError("the check split is gated: pass --reveal to record the holdout reveal and run it")
     reg_path = Path(args.registration)
@@ -499,10 +557,21 @@ def run(args: argparse.Namespace) -> dict:
     tape_fp = fingerprint(tape, "timestamp")
     split_data = _build_split(fills, months, params, variants, totals)
     est_data = _build_split(fills, est_months, params, [], totals) if split == "check" else None
+    if split == "check" and split_data["entries"].height == 0:
+        # F3R-005: an empty holdout is refused before the one-shot reveal is spent.
+        raise CliError(f"check months {chk_months} hold no entries; refusing to spend the reveal on them")
 
     reveal_record = None
+    label_fields: dict[str, object] | None = None
     if split == "check":
         ledger_path = Path(args.ledger) if args.ledger else REPO_ROOT / reg["ledger"]
+        # docs-002: labels come from the ledger as it stands before this reveal is appended.
+        prior_check = sum(1 for r in L.read_ledger(ledger_path) if r.split == "check")
+        label_fields = {
+            "fresh_months": [] if prior_check else list(chk_months),
+            "previously_revealed_months": list(chk_months) if prior_check else [],
+            "prior_check_reveals_any_universe": prior_check,
+        }
         reveal = L.record_reveal(
             reg["universe"],
             reg_digest,
@@ -515,6 +584,10 @@ def run(args: argparse.Namespace) -> dict:
         )
         reveal_record = dataclasses.asdict(reveal)
         reveal_record["ledger_path"] = str(ledger_path)
+        # F3R-006: the registered order is reveal-before-metrics, so a later failure still counts.
+        reveal_record["crash_policy"] = (
+            "recorded before any check-month metric; a failure after this point still consumes the reveal"
+        )
         if reveal.warning:
             print(f"challenge_edge_map: WARNING {reveal.warning}", file=sys.stderr)
 
@@ -523,7 +596,7 @@ def run(args: argparse.Namespace) -> dict:
     destination = (
         Path(args.out)
         if args.out
-        else default_out_dir(split, params_digest, layout_digest(reg), digest_short)
+        else default_out_dir(split, params_digest, layout_digest(reg), digest_short, identity_digest(reg))
     )
     destination.mkdir(parents=True, exist_ok=True)
 
@@ -620,6 +693,9 @@ def run(args: argparse.Namespace) -> dict:
         "exploratory": [ONEWAY_LEAGUE_FILE, ONEWAY_LIQUIDITY_FILE],
         "sensitivities": sensitivity_summary,
         "reveal": reveal_record,
+        "fresh_months": label_fields["fresh_months"] if label_fields else None,
+        "previously_revealed_months": label_fields["previously_revealed_months"] if label_fields else None,
+        "prior_check_reveals_any_universe": label_fields["prior_check_reveals_any_universe"] if label_fields else None,
         "statement": STATEMENT,
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "wall_s": round(time.monotonic() - started, 1),
@@ -634,7 +710,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--registration", type=Path, required=True, help="registration JSON")
     parser.add_argument("--split", choices=SPLITS, required=True)
-    parser.add_argument("--reveal", action="store_true", help="required for --split check; records the reveal")
+    parser.add_argument(
+        "--reveal",
+        action="store_true",
+        help=(
+            "required for --split check, refused with --split estimate. Records the one-shot holdout "
+            "reveal before any check metric is computed; a failure after that point still consumes the reveal."
+        ),
+    )
     parser.add_argument("--tape", type=Path, default=None, help="trader_tape_events parquet (default config.TRADER_TAPE_EVENTS_PATH)")
     parser.add_argument("--ledger", type=Path, default=None, help="holdout ledger (default: registration 'ledger' under the repo root)")
     parser.add_argument("--out", type=Path, default=None, help="output directory (default var/challenge/edge_map/<split>_<params>_<layout>_<data>)")

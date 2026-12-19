@@ -39,6 +39,23 @@ def stub_factory(p, y, groups):
     return StubCal(float(np.mean(y) - np.mean(p)))
 
 
+class VaryingCal:
+    """Bias varies with the reference price: bias(p) = 0.2 * (p - 0.5), bias se(p) = 0.1 * p."""
+
+    kind = "stub_vary"
+
+    def predict(self, p):
+        return np.asarray(p, dtype=float) + 0.2 * (np.asarray(p, dtype=float) - 0.5)
+
+    def bias(self, p):
+        p = np.asarray(p, dtype=float)
+        return 0.2 * (p - 0.5), 0.1 * p
+
+
+def vary_factory(p, y, groups):
+    return VaryingCal()
+
+
 UTC = dt.timezone.utc
 
 
@@ -223,3 +240,27 @@ def test_entries_without_calibrator_rows_are_not_reported_as_numbers():
                         _entry(match_key="n2", minute=28.0, ref_price_5=0.5)])
     out = inplay._estimate(state, _inputs(entries, _snaps([])), _cfg(h=5))
     assert out.height == 0
+
+
+def test_se_adds_sampling_of_clv_plus_calib_with_calibration_parameter_term_by_hand():
+    # Varying calibrator: two matches, both at minute 28 (bucket (0,30]); ref at h=5 is in (30,60].
+    # clv = ref - price - fee = [0.50 - 0.45, 0.70 - 0.45] = [0.05, 0.25]
+    # calib = 0.2 * (ref - 0.5) = [0.00, 0.04]; calib_se = 0.1 * ref = [0.05, 0.07]
+    # v = clv + calib = [0.05, 0.29]; match weight: mean 0.17, se_sampling = sd(v) / sqrt(2) = 0.12
+    # se_par = mean(calib_se) = 0.06; se = sqrt(0.12^2 + 0.06^2) = sqrt(0.018)
+    state = inplay._fit(_inputs(_entries([]), _training_snaps()), {"calibrator": vary_factory})
+    entries = _entries([
+        _entry(match_key="v1", minute=28.0, price=0.45, fee=0.0, ref_price_5=0.50),
+        _entry(match_key="v2", minute=28.0, price=0.45, fee=0.0, ref_price_5=0.70),
+    ])
+    out = inplay._estimate(state, _inputs(entries, _training_snaps()),
+                           {"calibrator": vary_factory, "horizon_min": 5})
+    r = _row_for(out, "inplay:0-30")
+    v = np.array([0.05, 0.29])
+    assert r["clv"] == pytest.approx(0.15)
+    assert r["calib"] == pytest.approx(0.02)
+    assert r["edge"] == pytest.approx(v.mean())
+    assert r["edge"] == pytest.approx(r["clv"] + r["calib"])
+    assert r["se"] == pytest.approx(math.sqrt(0.018), abs=1e-12)
+    # the old formula sqrt(se_clv^2 + mean(calib_se)^2) = sqrt(0.01 + 0.0036) would be wrong here
+    assert r["se"] != pytest.approx(math.sqrt(0.01 + 0.06**2))

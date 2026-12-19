@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 import polars as pl
+import pytest
 
 from backend.data.challenge.edge2 import common as C
 from backend.data.challenge.edge2 import contracts as K
@@ -179,8 +180,101 @@ def test_estimate_returns_estimate_schema_rows():
     test = Inputs(entries=entries, tokens=pl.DataFrame(schema=K.TOKEN_SCHEMA), snapshots=sim.snapshots,
                   events=events)
     out = surprise._estimate(state, test, {})
-    assert out.height >= 1
+    assert out.height >= 2
     assert out.schema == pl.Schema(K.ESTIMATE_SCHEMA)
     assert out["method"].unique().to_list() == ["goal_surprise"]
-    assert out["estimand"].unique().to_list() == ["surprise_calibrated_edge"]
+    assert set(out["estimand"].unique().to_list()) == {"surprise_predicted", "surprise_selected_realised"}
     assert out["clv"].null_count() == out.height
+    # outcomes are None in these entries: no realised outcome, so the selected_realised rows are empty
+    assert out.filter(pl.col("estimand") == "surprise_selected_realised")["n_entries"].sum() == 0
+
+
+def test_own_goal_is_credited_to_the_benefiting_side_so_is_home_is_the_scorer_leg():
+    # ASSUMPTION (documented, not checked): ESPN credits an own goal to the side that benefits, so
+    # ``is_home`` is the scorer's leg for own goals too. An away player's own goal is a home goal.
+    events = _events([_ev("a", 20, "goal", True)])
+    snaps = _snaps([_snap("a", "home", "YES", 19.0, 0.4), _snap("a", "away", "YES", 19.0, 0.5)])
+    g = surprise._goal_table(events, snaps)
+    assert g["scorer_leg"].to_list() == ["home"]
+    assert g["qualifying"].to_list() == [True]
+    assert math.isclose(g["s"][0], 0.5 - 0.4)  # home benefits: P(away) - P(home)
+
+
+def _outcome_fixture(outcomes):
+    """Four matches, each with a home goal at minute 20; in-play home entries at minute 22, price 0.30:
+    three YES tokens and one NO token. ``outcomes`` is the realised outcome per entry."""
+    ev, snap = [], []
+    for i in range(4):
+        m = f"o{i}"
+        ev.append(_ev(m, 20, "goal", True))
+        snap.append(_snap(m, "home", "YES", 19.0, 0.6))
+        snap.append(_snap(m, "away", "YES", 19.0, 0.3))
+    rows = []
+    for i, (token, y) in enumerate(zip(["YES", "YES", "YES", "NO"], outcomes)):
+        rows.append({**_entry(f"o{i}", "home", token, 22.0, 0.3), "outcome": y})
+    return Inputs(entries=_entries(rows), tokens=pl.DataFrame(schema=K.TOKEN_SCHEMA),
+                  snapshots=_snaps(snap), events=_events(ev))
+
+
+def _hand_e_hat(token, price, alpha):
+    """Model edge for a token at ``price`` under logit(q_yes) = logit(p_yes) + alpha (beta = 0)."""
+    fee = 0.05 * price * (1 - price)
+    p_yes = price if token == "YES" else 1.0 - price
+    q_yes = 1.0 / (1.0 + math.exp(-(math.log(p_yes / (1 - p_yes)) + alpha)))
+    q_side = q_yes if token == "YES" else 1.0 - q_yes
+    return q_side - price - fee
+
+
+def _row(out, estimand):
+    rows = out.filter(pl.col("estimand") == estimand).to_dicts()
+    assert len(rows) == 1, out
+    return rows[0]
+
+
+def test_predicted_row_ignores_outcomes_and_selected_realised_uses_them():
+    state = _flat_state(alpha=1.0)
+    a = surprise._estimate(state, _outcome_fixture([1.0, 0.0, 1.0, 1.0]), {})
+    b = surprise._estimate(state, _outcome_fixture([0.0, 1.0, 0.0, 0.0]), {})
+    pa, pb = _row(a, "surprise_predicted"), _row(b, "surprise_predicted")
+    assert pa["edge"] == pb["edge"] and pa["se"] == pb["se"] and pa["n_entries"] == pb["n_entries"] == 4
+    ra, rb = _row(a, "surprise_selected_realised"), _row(b, "surprise_selected_realised")
+    assert ra["edge"] != rb["edge"]
+    assert ra["calib"] == rb["calib"]  # calib is the mean e_hat over the selected entries: outcome-free
+
+
+def test_predicted_row_is_the_mean_model_edge_with_sampling_se():
+    state = _flat_state(alpha=1.0)
+    out = surprise._estimate(state, _outcome_fixture([1.0, 0.0, 0.0, 1.0]), {})
+    e = np.array([_hand_e_hat("YES", 0.3, 1.0)] * 3 + [_hand_e_hat("NO", 0.3, 1.0)])
+    p = _row(out, "surprise_predicted")
+    assert p["edge"] == pytest.approx(e.mean(), abs=1e-9)
+    assert p["se"] == pytest.approx(e.std(ddof=1) / 2.0, abs=1e-9)  # V = 0 in the flat state
+    assert p["n_entries"] == 4 and p["n_matches"] == 4 and p["clv"] is None
+    assert "not an outcome test" in p["note"]
+
+
+def test_selected_realised_excludes_nonpositive_model_edge_and_uses_realised_outcome():
+    state = _flat_state(alpha=1.0)
+    # the NO entry (e_hat < 0) has outcome 1.0: if it were included it would lift the mean
+    out = surprise._estimate(state, _outcome_fixture([1.0, 0.0, 0.0, 1.0]), {})
+    r = _row(out, "surprise_selected_realised")
+    fee = 0.05 * 0.3 * 0.7
+    realised = np.array([1.0 - 0.3 - fee, 0.0 - 0.3 - fee, 0.0 - 0.3 - fee])
+    assert r["n_entries"] == 3 and r["n_matches"] == 3
+    assert r["edge"] == pytest.approx(realised.mean(), abs=1e-9)
+    assert r["se"] == pytest.approx(realised.std(ddof=1) / math.sqrt(3), abs=1e-9)
+    assert r["calib"] == pytest.approx(_hand_e_hat("YES", 0.3, 1.0), abs=1e-9)
+    assert r["clv"] is None
+
+
+def test_selected_realised_keeps_only_positive_model_edge_under_negative_alpha():
+    state = _flat_state(alpha=-1.0)
+    # under alpha = -1 the three YES entries at 0.30 have e_hat < 0 and the NO entry (p_yes = 0.70) has
+    # e_hat > 0. Only the NO entry is selected, so its realised outcome (0.0) is the whole estimate.
+    out = surprise._estimate(state, _outcome_fixture([1.0, 1.0, 1.0, 0.0]), {})
+    r = _row(out, "surprise_selected_realised")
+    fee = 0.05 * 0.3 * 0.7
+    assert _hand_e_hat("YES", 0.3, -1.0) < 0 < _hand_e_hat("NO", 0.3, -1.0)
+    assert r["n_entries"] == 1 and r["n_matches"] == 1
+    assert r["edge"] == pytest.approx(0.0 - 0.3 - fee, abs=1e-9)
+    assert r["calib"] == pytest.approx(_hand_e_hat("NO", 0.3, -1.0), abs=1e-9)

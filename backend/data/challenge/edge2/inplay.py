@@ -113,20 +113,27 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
 
     note = (f"calibrator={state['kind'] or 'none'}; h={h}m; weight={weight}; "
             f"fallback_buckets={', '.join(state['fallback']) or 'none'}; "
-            "calib_se=match-weighted mean of calibrator bias se")
+            "se = sqrt(se_sampling(v)^2 + se_par^2), v = clv + calib per entry, "
+            "se_par = weighted mean of calibrator bias se (conservative: no gradient)")
+    rows = rows.with_columns((pl.col("clv") + pl.col("calib")).alias("v"))
     out: list[dict[str, Any]] = []
     cells = rows.select("price_band", "timing").unique().sort("price_band", "timing").iter_rows()
     for band, timing in cells:
         cell = rows.filter((pl.col("price_band") == band) & (pl.col("timing") == timing))
-        clv_m, clv_se, n, k = C.cluster_mean(cell, "clv", weight=weight)
+        # Per-entry v = clv + calib; the sampling se of its mean is taken over the whole cluster
+        # structure, so the calibration term's sampling variance is inside se_sampling(v).
+        edge_m, se_samp, n, k = C.cluster_mean(cell, "v", weight=weight)
+        clv_m, _, _, _ = C.cluster_mean(cell, "clv", weight=weight)
         calib_m, _, _, _ = C.cluster_mean(cell, "calib", weight=weight)
-        calib_se_m, _, _, _ = C.cluster_mean(cell, "calib_se", weight=weight)
+        # Calibrator parameter uncertainty: the Calibrator protocol exposes no gradient, so the
+        # weighted mean of the per-entry bias se is added in quadrature as a conservative bound.
+        se_par, _, _, _ = C.cluster_mean(cell, "calib_se", weight=weight)
         out.append({
             "method": NAME, "estimand": f"markout_{h}m_plus_calibration",
             "price_band": band, "timing": timing,
             "n_entries": n, "n_matches": k,
-            "edge": clv_m + calib_m,
-            "se": math.sqrt(clv_se**2 + calib_se_m**2),
+            "edge": edge_m,
+            "se": math.sqrt(se_samp**2 + se_par**2),
             "clv": clv_m, "calib": calib_m, "note": note,
         })
     return C.estimates_frame(out)

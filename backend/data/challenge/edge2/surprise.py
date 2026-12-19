@@ -23,7 +23,9 @@ MIN_GOALS = 30  # fewer goals in a bucket -> bucket unusable
 PRICE_LO, PRICE_HI = 0.01, 0.99  # fit observations: strictly inside
 MAX_ITER = 100
 N_PARAM = 2 * len(BUCKET_LABELS)  # (alpha_b, beta_b) per bucket, stacked
-ESTIMAND = "surprise_calibrated_edge"
+NAME = "surprise"
+ESTIMAND_PREDICTED = f"{NAME}_predicted"  # model edge e_hat over all scored entries; NOT an outcome test
+ESTIMAND_SELECTED_REALISED = f"{NAME}_selected_realised"  # realised edge over entries with e_hat > 0
 METHOD_NAME = "goal_surprise"
 
 
@@ -244,6 +246,16 @@ def _block_cov(state: Any) -> np.ndarray:
 
 
 def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
+    """Two rows per (price_band, timing) cell.
+
+    ``<name>_predicted``: weighted mean of the train-fitted model edge e_hat over every scored entry;
+    se = sampling se of that mean plus the parameter se sqrt(g'Vg). Informational only: it uses no
+    outcome and is not an outcome test.
+
+    ``<name>_selected_realised``: entries with e_hat > 0 and a realised outcome; edge and se are the
+    weighted mean and sampling se of the realised edge ``outcome - price - fee``; calib is the weighted
+    mean of e_hat over the same entries. This is the only outcome test of the method.
+    """
     weight = cfg.get("weight", "match")
     scored = _score_entries(state, test)
     if scored.is_empty() or "model_edge" not in scored.columns:
@@ -252,7 +264,7 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
     note_buckets = ", ".join(f"{r['label']}: goals={r['n_goals']}" for r in state["buckets"])
     unusable = [r["label"] for r in state["buckets"] if not r["usable"]]
     note = (f"goal_surprise: {note_buckets}; unusable={unusable or 'none'}; "
-            f"surprise=P(non-scorer)-P(scorer); calib=model edge (clv null); weight={weight}")
+            f"surprise=P(non-scorer)-P(scorer); weight={weight}")
     gcols = [f"g{i}" for i in range(N_PARAM)]
     rows: list[dict[str, Any]] = []
     cells = scored.partition_by(["price_band", "timing"], as_dict=True)
@@ -263,9 +275,22 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
         se_p = math.sqrt(max(float(g @ v @ g), 0.0))
         se = math.sqrt(se_s**2 + se_p**2) if math.isfinite(se_s) else math.nan
         rows.append({
-            "method": METHOD_NAME, "estimand": ESTIMAND, "price_band": pb, "timing": tm,
+            "method": METHOD_NAME, "estimand": ESTIMAND_PREDICTED, "price_band": pb, "timing": tm,
             "n_entries": n, "n_matches": k, "edge": mean, "se": se,
-            "clv": None, "calib": mean, "note": note,
+            "clv": None, "calib": mean,
+            "note": f"{note}; predicted e_hat, not an outcome test; clv null; calib = edge",
+        })
+        sel = cell.filter(
+            (pl.col("model_edge") > 0) & pl.col("outcome").is_not_null() & pl.col("outcome").is_finite()
+        ).with_columns(C.edge_expr().alias("realised"))
+        r_mean, r_se, r_n, r_k = C.cluster_mean(sel, "realised", weight=weight)
+        e_mean, _, _, _ = C.cluster_mean(sel, "model_edge", weight=weight)
+        rows.append({
+            "method": METHOD_NAME, "estimand": ESTIMAND_SELECTED_REALISED, "price_band": pb, "timing": tm,
+            "n_entries": r_n, "n_matches": r_k, "edge": r_mean, "se": r_se,
+            "clv": None, "calib": e_mean,
+            "note": f"{note}; selected e_hat > 0 with realised outcome; edge = realised outcome - price - fee; "
+                    "calib = mean e_hat over the same entries; clv null",
         })
     if not rows:
         return C.empty_estimates()

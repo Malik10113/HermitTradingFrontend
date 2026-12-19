@@ -16,6 +16,7 @@ restricts it per test month with ``Inputs.history_before``."""
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import re
 from pathlib import Path
 from typing import Any, Sequence
@@ -46,9 +47,17 @@ LIFECYCLE_COLS = ["match_key", "actual_kickoff_utc", "actual_end_utc"]
 # winner, mostly 2025-09/10). Such matches are excluded as hindsight-contaminated.
 DECIDED_KICKOFF_PRICE = 0.97
 # Tape timestamps lag the public Polymarket clock by up to ~17 h in 2024-10..2025-10. With a clock
-# (``clock_path``), a match is kept only when at least this share of its taker rows joins to the
-# clock on ``tx_fingerprint``; the rest of its rows are not re-timed by guesswork.
+# (``clock_path``) the rule is: a match needs at least CLOCK_MIN_COVERAGE (0.98) of its taker rows
+# in GATE_PHASES (tape phase pre_match or in_play; post-end rows sit outside the gate) re-timed by an
+# observed API timestamp, joined on ``tx_fingerprint``. A match below the gate is dropped whole, so
+# no unmatched row is re-timed by guesswork. Per-match coverage is recorded in build stats
+# (coverage_min, coverage_p01, coverage_median). Measured read-only on the 2024-10..2025-12 build
+# (2026-12-19): 1,654,310 of 1,654,449 taker rows matched; 695 matches, all with gate-phase rows;
+# coverage min 0.9830, p01 0.9960, median 1.0. Kept matches: 695 at 0.95, 0.97 and 0.98; 693 at
+# 0.99. So 0.98 drops no match on this build. The sensitivity figures are not yet in
+# docs/DATA_REGISTER.md (open, DATA-003).
 CLOCK_MIN_COVERAGE = 0.98
+GATE_PHASES = ("pre_match", "in_play")
 CLOCK_COLS = ("tx_fingerprint", "api_ts", "n_api_rows", "conflict")
 # Round-3 order flow (both sides of the condition's taker prints, seconds are integer epoch s):
 FLOW_WINDOW_S = 1800  # ofi_30 window (ts - 1800, ts): own row and same-second prints excluded
@@ -62,6 +71,10 @@ _TAPE_COLS = [
     "token_symbol", "exec_price", "price_yes", "phase", "actual_kickoff_utc", "actual_end_utc",
     "close_price_yes", "token_settlement", "yes_settlement", "settlement_known",
 ]
+
+
+def _float_or_none(value: Any) -> float | None:
+    return None if value is None else float(value)
 
 
 def _require(path: Path | None, label: str) -> None:
@@ -130,28 +143,58 @@ def load_clock(clock_path: Path) -> pl.DataFrame:
     return clock
 
 
+def _clock_identity(clock_path: Path) -> dict[str, Any]:
+    """Identity of the clock artifact read by this run: path, size, mtime and a SHA-256 of the file
+    (streamed in 1 MiB chunks). Recorded so a rebuilt clock with different timestamps is visible."""
+    path = Path(clock_path)
+    st = path.stat()
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return {"clock_path": str(path), "clock_size_bytes": st.st_size,
+            "clock_mtime_ns": st.st_mtime_ns, "clock_sha256": digest.hexdigest()}
+
+
 def _apply_clock(kept: pl.DataFrame, clock_path: Path, stats: dict[str, Any]) -> pl.DataFrame:
     """Re-time kept taker rows with the API clock and recompute phase and kickoff prices.
 
-    Rows whose ``tx_fingerprint`` has no clock row are dropped. Coverage is matched rows / kept
-    rows per match; a match below :data:`CLOCK_MIN_COVERAGE` is dropped whole. Surviving rows take
-    ``api_ts`` as ``timestamp``; ``phase`` is recomputed from the corrected time (pre_match before
-    kickoff, in_play before the actual end, else post); ``close_price_yes`` becomes the YES price
-    of the last corrected taker print at or before kickoff for the condition (null if none)."""
+    Rows whose ``tx_fingerprint`` has no clock row are dropped. Coverage is matched / kept rows per
+    match over the rows in :data:`GATE_PHASES` (tape phase pre_match or in_play); post-end and
+    unknown-phase rows are excluded from numerator and denominator. The gate is therefore a
+    data-quality test over the match's pre-match and in-play taker rows, not a pre-kickoff
+    observable. A match below :data:`CLOCK_MIN_COVERAGE`, or with no gate-phase rows, is dropped
+    whole. Surviving rows take ``api_ts`` as ``timestamp``; ``phase`` is recomputed from the
+    corrected time (pre_match before kickoff, in_play before the actual end, else post);
+    ``close_price_yes`` becomes the YES price of the last corrected taker print at or before
+    kickoff for the condition (null if none). Stats record the coverage distribution over matches
+    (``coverage_min``, ``coverage_p01``, ``coverage_median``), the matched and unmatched row counts,
+    and ``clock_missing_conditions``: conditions of kept rows with no clock row at all."""
     clock = load_clock(clock_path)
     flagged = kept.join(clock, on="tx_fingerprint", how="left", maintain_order="left").with_columns(
         pl.col("api_ts").is_not_null().alias("_matched"))
-    cov = flagged.group_by("match_key").agg(
+    in_gate = pl.col("phase").is_in(list(GATE_PHASES)).fill_null(False)
+    cov = flagged.filter(in_gate).group_by("match_key").agg(
         pl.len().alias("_n"), pl.col("_matched").sum().alias("_m"),
     ).with_columns((pl.col("_m") / pl.col("_n")).alias("coverage"))
     ok_keys = cov.filter(pl.col("coverage") >= CLOCK_MIN_COVERAGE)["match_key"].to_list()
     matched_rows = int(flagged["_matched"].sum())
+    n_matches = flagged["match_key"].n_unique()
+    cov_vals = cov["coverage"]
+    missing_conditions = (
+        flagged.group_by("condition_id").agg(pl.col("_matched").any().alias("_any"))
+        .filter(~pl.col("_any"))["condition_id"].sort().to_list()
+    )
     stats.update({
         "clock_min_coverage": CLOCK_MIN_COVERAGE,
         "rows_matched": matched_rows,
         "rows_unmatched": kept.height - matched_rows,
-        "matches_in": cov.height,
-        "matches_dropped_low_coverage": cov.height - len(ok_keys),
+        "matches_in": n_matches,
+        "matches_dropped_low_coverage": n_matches - len(ok_keys),
+        "coverage_min": _float_or_none(cov_vals.min()),
+        "coverage_p01": _float_or_none(cov_vals.quantile(0.01, interpolation="linear")),
+        "coverage_median": _float_or_none(cov_vals.median()),
+        "clock_missing_conditions": missing_conditions,
     })
 
     out = flagged.filter(pl.col("_matched") & pl.col("match_key").is_in(ok_keys)).with_columns(
@@ -180,8 +223,11 @@ def _apply_clock(kept: pl.DataFrame, clock_path: Path, stats: dict[str, Any]) ->
 
 
 def last_build_stats() -> dict[str, Any]:
-    """Counts recorded by the most recent :func:`build_inputs` call (a copy; empty before any)."""
-    return dict(_LAST_STATS)
+    """Counts recorded by the most recent :func:`build_inputs` call (a copy; empty before any).
+
+    With a clock, ``clock_path``, ``clock_size_bytes``, ``clock_mtime_ns`` and ``clock_sha256``
+    identify the artifact read; without one they are null, as is ``clock_missing_conditions``."""
+    return {k: (list(v) if isinstance(v, list) else v) for k, v in _LAST_STATS.items()}
 
 
 def _kept_taker_rows(tape: Path, months: list[str], keys: list[str],
@@ -397,8 +443,10 @@ def _cum_at(queries: pl.DataFrame, flow: pl.DataFrame) -> pl.DataFrame:
 
 def _last_price(queries: pl.DataFrame, trades: pl.DataFrame) -> pl.DataFrame:
     """For ``queries`` (``rid``, ``condition_id``, Int64 ``q``): YES price of the last taker print
-    at or before q (``trades`` sorted by ``t_ref``, ``log_index`` order); null when none."""
-    right = trades.select("condition_id", pl.col("t_ref").alias("q"), "price_yes").sort("q")
+    at or before q; null when none. Prints at the same second are ordered by ``log_index`` (the
+    total order ``(q, log_index)``), so the highest ``log_index`` among them is the last print."""
+    right = trades.select("condition_id", pl.col("t_ref").alias("q"), "price_yes",
+                          "log_index").sort(["q", "log_index"])
     j = queries.sort("q").join_asof(right, on="q", by="condition_id", strategy="backward")
     return j.select("rid", pl.col("price_yes").alias("py"))
 
@@ -479,7 +527,13 @@ def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path
     same matches and conditions, fee = 0.0 because Polymarket charges takers only. Tokens,
     snapshots, reference prices, scores, clock re-timing and gates are still built from the taker
     rows (the price path); a maker row whose condition has no taker row on that path is dropped.
-    Any other ``role`` raises ValueError."""
+    Any other ``role`` raises ValueError.
+
+    Maker entries are fill-conditioned. A maker row is a passive fill observed only when a taker
+    trades against that resting order; the order's placement time, its queue position and any
+    unfilled orders are not in the tape. So a realised maker edge is conditional on being filled:
+    adverse selection is included, the fill probability is not. Any maker result must report the
+    fill rate and the post-fill drift per entry, and must not be labelled an executable edge."""
     if role not in ("taker", "maker"):
         raise ValueError(f"edge2 inputs: role must be 'taker' or 'maker', got {role!r}")
     _LAST_STATS.clear()
@@ -500,9 +554,13 @@ def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path
     extra = (("tx_fingerprint",) if clock_path is not None else ()) + (
         ("usd_amount",) if has_usd else ())
     kept = _kept_taker_rows(Path(tape_path), months, plausible.to_list(), extra)
-    stats: dict[str, Any] = {"clock_used": clock_path is not None, "rows_in": kept.height,
-                             "flow_usd_column": has_usd}
+    stats: dict[str, Any] = {
+        "clock_used": clock_path is not None, "rows_in": kept.height,
+        "flow_usd_column": has_usd, "clock_path": None, "clock_size_bytes": None,
+        "clock_mtime_ns": None, "clock_sha256": None, "clock_missing_conditions": None,
+    }
     if clock_path is not None:
+        stats.update(_clock_identity(Path(clock_path)))
         kept = _apply_clock(kept, Path(clock_path), stats)
     stats["matches_after_clock"] = kept["match_key"].n_unique()
     # Sorted: polars group_by order is not stable across runs, and tokens must be deterministic.
@@ -522,7 +580,6 @@ def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path
     trades = (
         kept.select("condition_id", pl.col("timestamp").alias("t_ref"), "price_yes", "log_index")
         .sort(["t_ref", "log_index"])
-        .drop("log_index")
     )
 
     if role == "maker":

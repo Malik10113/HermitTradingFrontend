@@ -555,6 +555,10 @@ def test_coverage_gate_drops_0_97_and_keeps_0_98(tmp_path):
     assert stats["matches_in"] == 2
     assert stats["matches_dropped_low_coverage"] == 1
     assert stats["clock_min_coverage"] == inputs.CLOCK_MIN_COVERAGE == 0.98
+    # Coverage distribution over the two matches (0.97 and 0.98) is recorded in the stats.
+    assert stats["coverage_min"] == pytest.approx(0.97)
+    assert stats["coverage_median"] == pytest.approx(0.975)
+    assert stats["coverage_p01"] == pytest.approx(0.9701)
 
 
 def test_identity_clock_reproduces_the_tape_clock_output(tmp_path):
@@ -577,6 +581,17 @@ def test_identity_clock_reproduces_the_tape_clock_output(tmp_path):
         assert getattr(none, name).equals(getattr(base, name)), name
         assert getattr(timed, name).equals(getattr(base, name)), name
     assert inputs.last_build_stats()["clock_used"] is True
+    # Every tape row joins to the identity clock, so the clock path really ran over all of them.
+    assert inputs.last_build_stats()["rows_matched"] == inputs.last_build_stats()["rows_in"] == 4
+    # A clock that moves one print across kickoff (K+60 stamped at K-60) must change the output,
+    # so a run that ignored clock_path could not pass this test.
+    shifted_pairs = [(r["tx"], r["timestamp"]) for r in rows]
+    shifted_pairs[1] = (rows[1]["tx"], K - 60)
+    shifted = _write_clock(tmp_path / "shifted.parquet", shifted_pairs)
+    moved = inputs.build_inputs(tape, MONTH, lifecycle_path=lci, clock_path=shifted)
+    assert moved.entries.sort("ts")["phase"].to_list() == ["pre_match", "pre_match", "in_play"]
+    assert base.entries.sort("ts")["phase"].to_list() == ["pre_match", "in_play", "in_play"]
+    assert not moved.entries.equals(base.entries)
     inputs.build_inputs(tape, MONTH, lifecycle_path=lci)
     assert inputs.last_build_stats()["clock_used"] is False
 
@@ -729,3 +744,131 @@ def test_order_flow_columns_exist_without_a_usd_column(tmp_path):
     assert _one(e, K + 1000, "YES", "ofi_30") is None  # no USD weights on the tape
     assert _one(e, K + 1000, "YES", "trend_60") == pytest.approx(0.30)
     assert inputs.last_build_stats()["flow_usd_column"] is False
+
+
+# --- review fixes (DATA-001..004, 008, 010) ----------------------------------------------------
+
+MK = "epl-mkr-aaa-2025-03-01"  # maker test match
+MD = "epl-mkd-bbb-2025-03-01"  # maker test match whose kickoff price looks decided
+MP = "epl-p0s-ttt-2025-03-01"  # coverage test with a post-end row
+
+
+def test_maker_rows_pay_no_fee_and_taker_rows_pay_the_taker_fee(tmp_path):
+    lcm = _plausible_lifecycle(tmp_path / "lcm.parquet", keys=[MK])
+    # A taker buy and a maker buy on the same print (K+60, 0.40), plus a later taker sell.
+    rows = [
+        _fill("cMK", MK, K + 60, "YES", "BUY", 0.40, 0.40, phase="in_play", log=0),
+        _fill("cMK", MK, K + 60, "YES", "BUY", 0.40, 0.40, phase="in_play", role="maker", log=1),
+        _fill("cMK", MK, K + 300, "YES", "SELL", 0.45, 0.45, phase="in_play", log=2),
+    ]
+    tape = _write_tape(tmp_path / "tape.parquet", rows)
+    taker = inputs.build_inputs(tape, MONTH, lifecycle_path=lcm)
+    maker = inputs.build_inputs(tape, MONTH, lifecycle_path=lcm, role="maker")
+    assert taker.entries["fee"].to_list() == pytest.approx([0.05 * 0.40 * 0.60])
+    assert maker.entries.columns == list(ENTRY_SCHEMA)
+    assert maker.entries["fee"].to_list() == [0.0]
+    assert maker.entries["token"].to_list() == ["YES"]
+    assert maker.entries["price"].to_list() == pytest.approx([0.40])
+    # Tokens and snapshots are built from the taker price path, so they do not change with role.
+    assert maker.tokens.equals(taker.tokens)
+    assert maker.snapshots.equals(taker.snapshots)
+
+
+def test_maker_rows_are_retimed_by_the_clock_and_unclocked_maker_rows_are_dropped(tmp_path):
+    lcm = _plausible_lifecycle(tmp_path / "lcm.parquet", keys=[MK])
+    rows = _tx([
+        _fill("cMK", MK, K + 60, "YES", "BUY", 0.40, 0.40, phase="in_play", log=0),       # tx 700
+        _fill("cMK", MK, K + 300, "YES", "SELL", 0.45, 0.45, phase="in_play", log=1),     # tx 701
+        # tx 702: the tape stamps this maker fill before kickoff; the API clock says in-play.
+        _fill("cMK", MK, K - 200, "YES", "BUY", 0.44, 0.44, phase="pre_match", role="maker", log=2),
+        # tx 703: a maker fill with no clock row is dropped.
+        _fill("cMK", MK, K + 400, "NO", "BUY", 0.58, 0.42, phase="in_play", role="maker", log=3),
+    ], 700)
+    tape = _write_tape_fp(tmp_path / "tape.parquet", rows)
+    clock = _write_clock(tmp_path / "clock.parquet", [(700, K + 60), (701, K + 300), (702, K + 200)])
+    out = inputs.build_inputs(tape, MONTH, lifecycle_path=lcm, role="maker", clock_path=clock)
+    e = out.entries
+    assert e.height == 1
+    assert e["token"].to_list() == ["YES"]
+    assert e["phase"].to_list() == ["in_play"]
+    assert e["ts"].to_list()[0] == datetime.fromtimestamp(K + 200, UTC)
+    assert e["fee"].to_list() == [0.0]
+    stats = inputs.last_build_stats()
+    assert stats["role"] == "maker"
+    assert stats["maker_rows_in"] == 2
+    assert stats["maker_rows_kept"] == 1
+
+
+def test_maker_rows_of_a_market_decided_at_kickoff_are_absent(tmp_path):
+    lcd = _plausible_lifecycle(tmp_path / "lcd.parquet", keys=[MK, MD])
+    rows = [
+        _fill("cMK", MK, K + 60, "YES", "BUY", 0.40, 0.40, phase="in_play", log=0),
+        _fill("cMK", MK, K + 120, "YES", "BUY", 0.44, 0.44, phase="in_play", role="maker", log=1),
+        _fill("cMD", MD, K + 60, "YES", "BUY", 0.99, 0.99, phase="in_play", close=0.99, log=0),
+        _fill("cMD", MD, K + 120, "YES", "BUY", 0.99, 0.99, phase="in_play", role="maker",
+              close=0.99, log=1),
+    ]
+    tape = _write_tape(tmp_path / "tape.parquet", rows)
+    out = inputs.build_inputs(tape, MONTH, lifecycle_path=lcd, role="maker")
+    assert out.entries["match_key"].to_list() == [MK]
+    assert MD not in out.tokens["match_key"].to_list()
+
+
+def test_unknown_role_raises(tape_basic, lc):
+    with pytest.raises(ValueError, match="role must be"):
+        inputs.build_inputs(tape_basic, MONTH, lifecycle_path=lc, role="bogus")
+
+
+def test_clock_identity_is_recorded_in_build_stats(tmp_path):
+    import hashlib
+
+    lcs = _plausible_lifecycle(tmp_path / "lcs.parquet", keys=[M98, M50])
+    rows98, clock98 = _block("cH", M98, 98, 2, tx0=3000)
+    rows50, clock50 = _block("cN", M50, 0, 3, tx0=4000)  # no clock rows at all for cN
+    tape = _write_tape_fp(tmp_path / "tape.parquet", rows98 + rows50)
+    clock = _write_clock(tmp_path / "clock.parquet", clock98 + clock50)
+
+    inputs.build_inputs(tape, MONTH, lifecycle_path=lcs, clock_path=clock)
+    stats = inputs.last_build_stats()
+    assert stats["clock_path"] == str(clock)
+    assert stats["clock_size_bytes"] == clock.stat().st_size
+    assert stats["clock_mtime_ns"] == clock.stat().st_mtime_ns
+    assert stats["clock_sha256"] == hashlib.sha256(clock.read_bytes()).hexdigest()
+    assert stats["clock_missing_conditions"] == ["cN"]
+
+    inputs.build_inputs(tape, MONTH, lifecycle_path=lcs)
+    stats = inputs.last_build_stats()
+    assert stats["clock_used"] is False
+    assert stats["clock_path"] is None
+    assert stats["clock_size_bytes"] is None
+    assert stats["clock_mtime_ns"] is None
+    assert stats["clock_sha256"] is None
+    assert stats["clock_missing_conditions"] is None
+
+
+def test_post_end_rows_are_outside_the_coverage_gate(tmp_path):
+    lcp = _plausible_lifecycle(tmp_path / "lcp.parquet", keys=[MP])
+    rows, pairs = _block("cP", MP, 3, 0, tx0=6000)  # three gate-phase rows, all matched
+    # One post-end row with no clock row: outside the gate, so coverage stays 3 / 3, not 3 / 4.
+    rows += _tx([_fill("cP", MP, END + 300, "YES", "SELL", 0.90, 0.90, phase="post", log=9)], 6003)
+    tape = _write_tape_fp(tmp_path / "tape.parquet", rows)
+    clock = _write_clock(tmp_path / "clock.parquet", pairs)
+    out = inputs.build_inputs(tape, MONTH, lifecycle_path=lcp, clock_path=clock)
+    stats = inputs.last_build_stats()
+    assert stats["matches_dropped_low_coverage"] == 0
+    assert stats["coverage_min"] == pytest.approx(1.0)
+    assert stats["rows_unmatched"] == 1  # the dropped post-end print is still counted
+    assert MP in out.tokens["match_key"].to_list()
+
+
+def test_last_price_same_second_prints_take_the_highest_log_index(tmp_path):
+    # Two prints in the same second at ts - 3600 = K - 2600 (log 0: 0.30, log 1: 0.33). The trend
+    # reads the last print at or before that second, which is the log_index-last one (0.33).
+    rows = [
+        _fill("cD", MR, K - 2600, "YES", "SELL", 0.30, 0.30, log=0, phase="pre_match"),
+        _fill("cD", MR, K - 2600, "YES", "SELL", 0.33, 0.33, log=1, phase="pre_match"),
+        _fill("cD", MR, K + 950, "YES", "SELL", 0.50, 0.50, log=2),
+        _fill("cD", MR, K + 1000, "YES", "BUY", 0.50, 0.50, log=3),
+    ]
+    e = _flow_build(tmp_path, rows)
+    assert _one(e, K + 1000, "YES", "trend_60") == pytest.approx(0.50 - 0.33)

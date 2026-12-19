@@ -16,6 +16,24 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-19  edge3: data defects fixed (lifecycle 1.1.0, Polymarket clock), calibration fixes, research loop
+
+- **Changed:**
+  - **Lifecycle:** rejects ingest-time keyEvents wallclocks; builder 1.1.0, rebuilt.
+  - **Clock:** new `polymarket_trade_clock` dataset (Data API v2) re-times every edge2 fill.
+  - **Calibration:** YES-only fits; rank-checked Koning–Zijm test.
+  - **Research modules:** `conditional`, `maker`, `consensus`, `flow`, `sentiment`, wired into the CLI.
+  - **Determinism:** `cluster_mean` sums in sorted order.
+- **Why:** the 2025 tape clock drifted 0–17 h and 179 lifecycle rows were ingest timestamps; owner asked for a research
+  loop.
+- **Measured:**
+  - **Re-timing:** 99.99 % of fills; decided-at-kickoff matches 73 → 0.
+  - **Run:** `var/challenge/edge2/41d83653a37e`.
+  - **Survivors:** maker buys on favourites (in-play 65–85¢ +4.9¢, CI +2.7 to +7.2); taker in-play favourite signals
+    vanish under a 300 s event lag.
+  - **Gate:** `--all` passed.
+- **Notes:** `docs/SESSION_MASTER_2026-12-19_EDGE3_DATA_FIX_AND_RESEARCH_LOOP.md`.
+
 ## 2026-12-19  edge2: C3 v2 edge-power study (eight estimators, expanding window, data gates)
 
 - **Changed:**

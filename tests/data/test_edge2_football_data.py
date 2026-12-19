@@ -33,8 +33,22 @@ def _write(directory: Path, name: str, data: bytes) -> None:
     (directory / name).write_bytes(data)
 
 
+def _lifecycle_rows(rows: list[tuple[str, dt.datetime, dt.datetime]]) -> pl.DataFrame:
+    return pl.DataFrame({
+        "match_key": [r[0] for r in rows],
+        "actual_kickoff_utc": [r[1] for r in rows],
+        "actual_end_utc": [r[2] for r in rows],
+    }).with_columns(pl.col("actual_kickoff_utc", "actual_end_utc").cast(pl.Datetime("us", "UTC")))
+
+
 def _lifecycle(*keys: str) -> pl.DataFrame:
-    return pl.DataFrame({"match_key": list(keys)})
+    """Plausible lifecycle for each key: kickoff 15:00 UTC on the key's date, 110 minutes long."""
+    rows = []
+    for mk in keys:
+        day = dt.date.fromisoformat(mk[-10:])
+        kick = dt.datetime(day.year, day.month, day.day, 15, 0, tzinfo=dt.timezone.utc)
+        rows.append((mk, kick, kick + dt.timedelta(minutes=110)))
+    return _lifecycle_rows(rows)
 
 
 def _load_cli():
@@ -223,10 +237,9 @@ def test_cli_build_writes_parquet_and_manifest(tmp_path):
     lc_dir = tmp_path / "lc"
     lc_dir.mkdir()
     lifecycle_path = lc_dir / "match_lifecycle.parquet"
-    pl.DataFrame({
-        "match_key": ["epl-ars-che-2025-03-16"],
-        "actual_kickoff_utc": [dt.datetime(2025, 3, 16, 15, 0, tzinfo=dt.timezone.utc)],
-    }).write_parquet(lifecycle_path)
+    kick = dt.datetime(2025, 3, 16, 15, 0, tzinfo=dt.timezone.utc)
+    _lifecycle_rows([("epl-ars-che-2025-03-16", kick, kick + dt.timedelta(minutes=110))]
+                    ).write_parquet(lifecycle_path)
 
     manifest = cli.build(csv_dir, ["2425"], lifecycle_path, retrieved_at="2026-12-19T00:00:00+00:00")
 
@@ -243,3 +256,85 @@ def test_cli_build_writes_parquet_and_manifest(tmp_path):
     assert on_disk["outputs"]["outside.parquet"]["sha256"] == hashlib.sha256(
         (csv_dir / "outside.parquet").read_bytes()).hexdigest()
     assert on_disk["csv_files"][0]["name"] == "2425_E0.csv"
+
+
+# --- F1 review: kickoff checked against the lifecycle, plausibility gate, 2026 guard ---------
+
+def test_kickoff_date_is_checked_against_lifecycle_kickoff_not_the_key_date(tmp_path):
+    # Key date 2025-03-16, but the lifecycle kickoff is 2025-03-17 (still plausible: 1 day).
+    # football-data 15/03 is 1 day from the key date and 2 days from the kickoff: unmapped.
+    # football-data 16/03 is 1 day from the kickoff: mapped.
+    lifecycle = _lifecycle_rows([(
+        "epl-ars-che-2025-03-16",
+        dt.datetime(2025, 3, 17, 15, 0, tzinfo=dt.timezone.utc),
+        dt.datetime(2025, 3, 17, 16, 50, tzinfo=dt.timezone.utc),
+    )])
+    _write(tmp_path, "2425_E0.csv", _csv(
+        _row("15/03/2025", "Arsenal", "Chelsea", psh="2.0", psd="3.5", psa="4.0"),
+    ))
+    raw = football_data.load_raw(tmp_path)
+    assert football_data.map_to_match_keys(raw, lifecycle).height == 0
+    _write(tmp_path, "2425_E0.csv", _csv(
+        _row("16/03/2025", "Arsenal", "Chelsea", psh="2.0", psd="3.5", psa="4.0"),
+    ))
+    raw = football_data.load_raw(tmp_path)
+    # Pinnacle only (no betfair columns in this CSV): one outside row for the mapped match.
+    assert football_data.map_to_match_keys(raw, lifecycle)["match_key"].to_list() == [
+        "epl-ars-che-2025-03-16"]
+
+
+def test_same_teams_with_kickoff_30_days_away_stay_unmapped(tmp_path):
+    _write(tmp_path, "2425_E0.csv", _csv(
+        _row("16/03/2025", "Arsenal", "Chelsea", psh="2.0", psd="3.5", psa="4.0"),
+    ))
+    raw = football_data.load_raw(tmp_path)
+    lifecycle = _lifecycle("epl-ars-che-2025-04-15")
+    assert football_data.map_to_match_keys(raw, lifecycle).height == 0
+    stats = football_data.mapping_stats(raw, lifecycle)
+    assert stats["status_counts"] == {"unmatched": 1}
+    assert stats["mapping_rate_keys"] == 0.0
+
+
+def test_implausible_lifecycle_never_maps_and_is_counted(tmp_path):
+    _write(tmp_path, "2425_E0.csv", _csv(
+        _row("16/03/2025", "Arsenal", "Chelsea", psh="2.0", psd="3.5", psa="4.0"),
+    ))
+    raw = football_data.load_raw(tmp_path)
+    kick = dt.datetime(2025, 3, 16, 15, 0, tzinfo=dt.timezone.utc)
+    lifecycle = _lifecycle_rows([("epl-ars-che-2025-03-16", kick, kick)])  # 0-minute duration
+    assert football_data.map_to_match_keys(raw, lifecycle).height == 0
+    stats = football_data.mapping_stats(raw, lifecycle)
+    assert stats["lifecycle_keys_in_window"] == 0
+    assert stats["lifecycle_keys_implausible_in_window"] == 1
+    assert stats["status_counts"] == {"unmatched": 1}
+
+
+def test_2026_fixture_is_never_in_outside_even_with_a_2026_lifecycle_key(tmp_path):
+    csv_dir = tmp_path / "csv"
+    csv_dir.mkdir()
+    _write(csv_dir, "2526_E0.csv", _csv(
+        _row("03/01/2026", "Arsenal", "Chelsea", psh="2.0", psd="3.5", psa="4.0",
+             bfh="2.1", bfd="3.6", bfa="3.9"),
+        _row("16/08/2025", "Arsenal", "Everton", psh="2.0", psd="3.5", psa="4.0"),
+    ))
+    lc_dir = tmp_path / "lc"
+    lc_dir.mkdir()
+    lifecycle_path = lc_dir / "match_lifecycle.parquet"
+    kick26 = dt.datetime(2026, 1, 3, 15, 0, tzinfo=dt.timezone.utc)
+    kick25 = dt.datetime(2025, 8, 16, 15, 0, tzinfo=dt.timezone.utc)
+    _lifecycle_rows([
+        ("epl-ars-che-2026-01-03", kick26, kick26 + dt.timedelta(minutes=110)),
+        ("epl-ars-eve-2025-08-16", kick25, kick25 + dt.timedelta(minutes=110)),
+    ]).write_parquet(lifecycle_path)
+    cli = _load_cli()
+    manifest = cli.build(csv_dir, ["2526"], lifecycle_path, retrieved_at="2026-12-19T00:00:00+00:00")
+    outside = pl.read_parquet(csv_dir / "outside.parquet")
+    history = pl.read_parquet(csv_dir / "outside_history.parquet")
+    # The 2026 fixture (with a plausible 2026 lifecycle key) appears in neither file.
+    assert "epl-ars-che-2026-01-03" not in outside["match_key"].to_list()
+    assert outside["kickoff_date"].max() < dt.date(2026, 1, 1)
+    assert outside["match_key"].to_list() == ["epl-ars-eve-2025-08-16"]
+    assert history.height == 1  # pinnacle only, 2025 row; the 2026 row was never loaded
+    assert history["kickoff_date"].max() < dt.date(2026, 1, 1)
+    assert manifest["lifecycle"]["implausible_by_reason"] == {}
+    assert manifest["mapping"]["lifecycle_keys_in_window"] == 1  # the 2026 key is out of window

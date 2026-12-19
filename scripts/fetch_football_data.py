@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -27,6 +28,7 @@ import polars as pl  # noqa: E402
 
 from backend.data.challenge.edge2 import football_data as fd  # noqa: E402
 from backend.data.challenge.edge2.contracts import VERSION  # noqa: E402
+from backend.data.challenge.edge2.inputs import LIFECYCLE_COLS, lifecycle_plausibility  # noqa: E402
 
 DEFAULT_OUT = REPO_ROOT / "var" / "external" / "football_data"
 DEFAULT_LIFECYCLE = REPO_ROOT / "var" / "lifecycle" / "match_lifecycle.parquet"
@@ -51,9 +53,13 @@ def build(out_dir: Path, seasons: list[str], lifecycle_path: Path, *,
           retrieved_at: str | None = None) -> dict:
     """Load the CSVs in ``out_dir``, write the two parquet files and the manifest."""
     raw = fd.load_raw(out_dir)
-    lifecycle = pl.read_parquet(lifecycle_path, columns=["match_key", "actual_kickoff_utc"])
+    lifecycle = pl.read_parquet(lifecycle_path, columns=list(LIFECYCLE_COLS))
+    plaus = lifecycle_plausibility(lifecycle)
+    implausible = plaus.filter(~pl.col("lifecycle_ok"))["lifecycle_reason"].to_list()
     history = fd.to_history(raw)
     outside = fd.map_to_match_keys(raw, lifecycle)
+    if outside.height and outside["kickoff_date"].max() >= fd._LOAD_BEFORE:
+        raise ValueError("football_data: a kickoff on or after 2026-01-01 reached outside.parquet")
     _write_parquet(history, out_dir / "outside_history.parquet")
     _write_parquet(outside, out_dir / "outside.parquet")
     csv_files = sorted(p for p in out_dir.glob("*.csv") if fd._FILE_RE.match(p.name))
@@ -71,7 +77,8 @@ def build(out_dir: Path, seasons: list[str], lifecycle_path: Path, *,
         "leagues": sorted(fd.LEAGUE_FILES),
         "pinnacle_stale_from": fd.PINNACLE_STALE_FROM,
         "lifecycle": {"path": str(lifecycle_path), "sha256": _sha256(lifecycle_path),
-                      "rows": lifecycle.height},
+                      "rows": lifecycle.height,
+                      "implausible_by_reason": dict(sorted(Counter(implausible).items()))},
         "team_codes_sha256": _sha256(Path(fd.__file__).with_name("team_codes.csv")),
         "csv_files": [{"name": p.name, "sha256": _sha256(p), "bytes": p.stat().st_size}
                       for p in csv_files],
@@ -115,7 +122,9 @@ def main(argv: list[str] | None = None) -> int:
           f"history={manifest['row_counts']['outside_history_rows']} "
           f"outside={manifest['row_counts']['outside_rows']} "
           f"mapping_rate_matches={m['mapping_rate_raw_matches']} "
-          f"mapping_rate_keys={m['mapping_rate_keys']}")
+          f"mapping_rate_keys={m['mapping_rate_keys']} "
+          f"lifecycle_implausible={manifest['lifecycle']['implausible_by_reason']} "
+          f"keys_implausible_in_window={m['lifecycle_keys_implausible_in_window']}")
     return 0
 
 

@@ -1,6 +1,7 @@
 """edge2 inputs tests (atom-owned; extend, do not delete the import smoke test).
 
-Synthetic tapes and event files only: nothing here reads the network, the sibling repo or var/."""
+Synthetic tapes, lifecycles and event files only: nothing here reads the network, the sibling repo
+or var/. Match keys end with the kickoff date (YYYY-MM-DD) as in the real match_key format."""
 
 from __future__ import annotations
 
@@ -20,8 +21,18 @@ from backend.data.challenge.edge2.contracts import (
 )
 
 K = int(datetime(2025, 3, 1, 12, 0, tzinfo=UTC).timestamp())  # kickoff, epoch s
-END = K + 7200  # actual end, two hours later
+END = K + 7200  # actual end, two hours later (120 minutes: plausible)
 MONTH = ["2025-03"]
+
+# Match keys (kickoff date 2025-03-01, so the lifecycle date check passes).
+MA = "epl-aaa-bbb-2025-03-01"
+MU = "epl-uuu-ccc-2025-03-01"
+MR = "epl-rrr-ddd-2025-03-01"
+MS = "epl-sss-eee-2025-03-01"
+ME = "epl-eee-fff-2025-03-01"
+MB = "epl-bbb-ggg-2025-03-01"
+MX = "epl-xxx-hhh-2026-03-01"  # kickoff in 2026: excluded by the month filter
+ALL_KEYS = [MA, MU, MR, MS, ME, MB]
 
 _TAPE_SCHEMA = {
     "condition_id": pl.Utf8, "match_key": pl.Utf8, "leg": pl.Utf8, "league": pl.Utf8,
@@ -47,27 +58,54 @@ def _fill(cond: str, match: str, t: int, token: str, side: str, price: float, pr
     }
 
 
-def _write_tape(path, rows: list[dict]):
-    # Kickoff/end are epoch seconds in the helper rows; convert to UTC datetimes like the real tape.
-    raw = {**_TAPE_SCHEMA, "actual_kickoff_utc": pl.Int64, "actual_end_utc": pl.Int64}
+def _epoch_frame(schema: dict[str, pl.DataType], rows: list[dict]) -> pl.DataFrame:
+    """Rows whose kickoff/end are epoch seconds, converted to UTC datetimes like the real tapes."""
+    raw = {c: (pl.Int64 if c in ("actual_kickoff_utc", "actual_end_utc") else t)
+           for c, t in schema.items()}
     frame = pl.DataFrame({c: [r[c] for r in rows] for c in raw}, schema=raw)
-    frame = frame.with_columns(
+    for col in ("actual_kickoff_utc", "actual_end_utc"):
+        if col in schema:
+            frame = frame.with_columns(
+                pl.from_epoch(pl.col(col), time_unit="s").dt.replace_time_zone("UTC")
+                .cast(pl.Datetime("us", "UTC")))
+    return frame
+
+
+def _write_tape(path, rows: list[dict]):
+    _epoch_frame(_TAPE_SCHEMA, rows).write_parquet(path)
+    return path
+
+
+def _lc_frame(rows: list[tuple[str, int, int]]) -> pl.DataFrame:
+    """Lifecycle frame from (match_key, kickoff epoch s, end epoch s)."""
+    return pl.DataFrame({
+        "match_key": [r[0] for r in rows],
+        "actual_kickoff_utc": [r[1] for r in rows],
+        "actual_end_utc": [r[2] for r in rows],
+    }).with_columns(
         pl.from_epoch(pl.col("actual_kickoff_utc"), time_unit="s").dt.replace_time_zone("UTC")
         .cast(pl.Datetime("us", "UTC")),
         pl.from_epoch(pl.col("actual_end_utc"), time_unit="s").dt.replace_time_zone("UTC")
         .cast(pl.Datetime("us", "UTC")),
     )
-    frame.write_parquet(path)
+
+
+def _write_lifecycle(path, rows: list[tuple[str, int, int]]):
+    _lc_frame(rows).write_parquet(path)
     return path
+
+
+def _plausible_lifecycle(path, keys=tuple(ALL_KEYS)):
+    return _write_lifecycle(path, [(k, K, END) for k in keys])
 
 
 def _ref_rows() -> list[dict]:
     """Condition cR: YES and NO entries at K+1000; prints at K+820 (0.30) and K+1120 (0.60)."""
     return [
-        _fill("cR", "mR", K + 1000, "YES", "BUY", 0.50, 0.50, log=0),
-        _fill("cR", "mR", K + 1000, "NO", "BUY", 0.50, 0.50, log=1),
-        _fill("cR", "mR", K + 820, "YES", "SELL", 0.30, 0.30, log=2),
-        _fill("cR", "mR", K + 1120, "YES", "SELL", 0.60, 0.60, log=3),
+        _fill("cR", MR, K + 1000, "YES", "BUY", 0.50, 0.50, log=0),
+        _fill("cR", MR, K + 1000, "NO", "BUY", 0.50, 0.50, log=1),
+        _fill("cR", MR, K + 820, "YES", "SELL", 0.30, 0.30, log=2),
+        _fill("cR", MR, K + 1120, "YES", "SELL", 0.60, 0.60, log=3),
     ]
 
 
@@ -75,17 +113,17 @@ def _ref_rows() -> list[dict]:
 def tape_basic(tmp_path):
     rows = [
         # cA: pre-match and in-play entries, SELL row, maker row, and a NO buy
-        _fill("cA", "mA", K - 600, "YES", "BUY", 0.41, 0.40, phase="pre_match", log=0),
-        _fill("cA", "mA", K + 60, "NO", "BUY", 0.55, 0.45, phase="in_play", log=1),
-        _fill("cA", "mA", K + 90, "YES", "SELL", 0.44, 0.44, phase="in_play", log=2),
-        _fill("cA", "mA", K + 100, "YES", "BUY", 0.44, 0.44, phase=None, log=3),
-        _fill("cA", "mA", K + 110, "YES", "BUY", 0.44, 0.44, phase="post", log=4),
-        _fill("cA", "mA", K + 120, "YES", "BUY", 0.44, 0.44, phase="in_play", role="maker", log=5),
-        _fill("cA", "mA", K + 130, "YES", "BUY", 0.44, 0.44, phase="in_play", known=False, log=6),
+        _fill("cA", MA, K - 600, "YES", "BUY", 0.41, 0.40, phase="pre_match", log=0),
+        _fill("cA", MA, K + 60, "NO", "BUY", 0.55, 0.45, phase="in_play", log=1),
+        _fill("cA", MA, K + 90, "YES", "SELL", 0.44, 0.44, phase="in_play", log=2),
+        _fill("cA", MA, K + 100, "YES", "BUY", 0.44, 0.44, phase=None, log=3),
+        _fill("cA", MA, K + 110, "YES", "BUY", 0.44, 0.44, phase="post_match", log=4),
+        _fill("cA", MA, K + 120, "YES", "BUY", 0.44, 0.44, phase="in_play", role="maker", log=5),
+        _fill("cA", MA, K + 130, "YES", "BUY", 0.44, 0.44, phase="in_play", known=False, log=6),
         # cU: a second match with no events at all
-        _fill("cU", "mU", K + 500, "YES", "BUY", 0.30, 0.30, phase="in_play", log=0),
+        _fill("cU", MU, K + 500, "YES", "BUY", 0.30, 0.30, phase="in_play", log=0),
         # cX: a condition whose kickoff falls in 2026 is not in the list of months below
-        _fill("cX", "mX", K - 300, "YES", "BUY", 0.30, 0.30, phase="pre_match", log=0),
+        _fill("cX", MX, K - 300, "YES", "BUY", 0.30, 0.30, phase="pre_match", log=0),
     ]
     for r in rows:
         if r["condition_id"] == "cX":
@@ -94,25 +132,104 @@ def tape_basic(tmp_path):
     return _write_tape(tmp_path / "tape.parquet", rows)
 
 
+@pytest.fixture()
+def lc(tmp_path):
+    return _plausible_lifecycle(tmp_path / "lifecycle.parquet")
+
+
 def test_inputs_imports():
     assert inputs.__doc__
 
 
-def test_entries_only_taker_buy_pre_or_inplay(tape_basic):
-    out = inputs.build_inputs(tape_basic, ["2025-03"])
+# --- lifecycle plausibility ---------------------------------------------------------------------
+
+def _verdict(rows: list[tuple[str, int, int]]) -> list[tuple[bool, str | None]]:
+    out = inputs.lifecycle_plausibility(_lc_frame(rows))
+    assert out.columns == ["match_key", "lifecycle_ok", "lifecycle_reason"]
+    return list(zip(out["lifecycle_ok"].to_list(), out["lifecycle_reason"].to_list()))
+
+
+def test_plausibility_ok_for_a_normal_match():
+    assert _verdict([(MA, K, END)]) == [(True, None)]
+
+
+def test_plausibility_rejects_zero_minute_duration_at_impossible_clock_time():
+    # The master artifact's failure mode: end equals kickoff, at an odd clock time
+    # (epl-ars-ast-2025-01-18 kicked off 2025-01-19 04:55:54 UTC).
+    odd = int(datetime(2025, 3, 2, 4, 55, 54, tzinfo=UTC).timestamp())
+    assert _verdict([("epl-ars-ast-2025-03-01", odd, odd)]) == [
+        (False, "duration_out_of_range")]
+
+
+def test_plausibility_rejects_72006_minute_duration():
+    assert _verdict([(MA, K, K + 72006 * 60)]) == [(False, "duration_out_of_range")]
+
+
+def test_plausibility_duration_bounds_are_inclusive_100_to_180():
+    assert _verdict([(MA, K, K + 100 * 60), (MU, K, K + 180 * 60)]) == [
+        (True, None), (True, None)]
+    assert _verdict([(MA, K, K + 99 * 60)]) == [(False, "duration_out_of_range")]
+    assert _verdict([(MA, K, K + 181 * 60)]) == [(False, "duration_out_of_range")]
+
+
+def test_plausibility_rejects_kickoff_date_mismatch():
+    five_days_late = K + 4 * 86400
+    assert _verdict([(MA, five_days_late, five_days_late + 7200)]) == [
+        (False, "kickoff_date_mismatch")]
+
+
+def test_plausibility_one_day_tolerance_on_the_kickoff_date():
+    one_day_later = K + 86400  # 2025-03-02 12:00 UTC against key date 2025-03-01
+    two_days_later = K + 2 * 86400
+    assert _verdict([(MA, one_day_later, one_day_later + 7200)]) == [(True, None)]
+    assert _verdict([(MA, two_days_later, two_days_later + 7200)]) == [
+        (False, "kickoff_date_mismatch")]
+
+
+def test_plausibility_duration_is_checked_before_the_date():
+    bad_both = K + 4 * 86400
+    assert _verdict([(MA, bad_both, bad_both)]) == [(False, "duration_out_of_range")]
+
+
+def test_plausibility_rejects_malformed_key_and_duplicates():
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        _verdict([("no-date-here", K, END)])
+    with pytest.raises(ValueError, match="duplicate"):
+        _verdict([(MA, K, END), (MA, K, END)])
+
+
+def test_lifecycle_exclusions_reads_parquet_and_keeps_only_failures(tmp_path):
+    path = _write_lifecycle(tmp_path / "lc.parquet", [
+        (MA, K, END), (MU, K, K), (MR, K, K + 72006 * 60),
+    ])
+    bad = inputs.lifecycle_exclusions(path)
+    assert sorted(bad["match_key"].to_list()) == [MR, MU]
+    assert set(bad["lifecycle_reason"].to_list()) == {"duration_out_of_range"}
+    assert bad["lifecycle_ok"].to_list() == [False, False]
+
+
+# --- build_inputs ------------------------------------------------------------------------------
+
+def test_lifecycle_path_is_required(tape_basic):
+    with pytest.raises(ValueError, match="lifecycle_path is required"):
+        inputs.build_inputs(tape_basic, MONTH, lifecycle_path=None)
+
+
+def test_entries_only_taker_buy_pre_or_inplay(tape_basic, lc):
+    out = inputs.build_inputs(tape_basic, ["2025-03"], lifecycle_path=lc)
     e = out.entries.sort("ts")
     assert e.columns == list(ENTRY_SCHEMA)
-    # mA: YES pre_match BUY, NO in_play BUY; SELL, phase None, post, maker, and unknown-settle are out.
-    # mU: YES in_play BUY kept. mX is outside 2025-03 (kickoff 2026) and is excluded.
-    assert e["match_key"].to_list() == ["mA", "mA", "mU"]
+    # MA: YES pre_match BUY, NO in_play BUY; SELL, phase None, post_match, maker, and unknown-settle
+    # are out. MU: YES in_play BUY kept. MX is outside 2025-03 (kickoff 2026) and is excluded.
+    assert e["match_key"].to_list() == [MA, MA, MU]
     assert e["token"].to_list() == ["YES", "NO", "YES"]
     assert e["phase"].to_list() == ["pre_match", "in_play", "in_play"]
     assert e["minute"].to_list() == pytest.approx([-10.0, 1.0, 500 / 60])
     assert e["month"].unique().to_list() == ["2025-03"]
 
 
-def test_no_token_price_conversion_and_fee(tape_basic):
-    out = inputs.build_inputs(tape_basic, MONTH)
+def test_no_token_price_conversion_and_fee(tape_basic, lc):
+    out = inputs.build_inputs(tape_basic, MONTH, lifecycle_path=lc)
     no = out.entries.filter(pl.col("token") == "NO")
     assert no["price"].to_list() == [0.55]
     assert no["fee"].to_list() == pytest.approx([0.05 * 0.55 * 0.45])
@@ -120,8 +237,8 @@ def test_no_token_price_conversion_and_fee(tape_basic):
     assert no["kickoff_price"].to_list() == pytest.approx([0.60])  # 1 - close_price_yes
 
 
-def test_tokens_cover_both_tokens_of_kept_conditions(tape_basic):
-    out = inputs.build_inputs(tape_basic, MONTH)
+def test_tokens_cover_both_tokens_of_kept_conditions(tape_basic, lc):
+    out = inputs.build_inputs(tape_basic, MONTH, lifecycle_path=lc)
     t = out.tokens.sort(["condition_id", "token"])
     assert t.columns == list(TOKEN_SCHEMA)
     assert t["condition_id"].to_list() == ["cA", "cA", "cU", "cU"]
@@ -131,20 +248,20 @@ def test_tokens_cover_both_tokens_of_kept_conditions(tape_basic):
     assert t.filter(pl.col("token") == "NO")["outcome"].to_list() == [0.0, 0.0]
 
 
-def test_ref_price_window(tmp_path):
+def test_ref_price_window(tmp_path, lc):
     rows = _ref_rows()
     # Own-row case: entry at K+2000 whose only print is itself -> no later print, so null.
-    rows.append(_fill("cS", "mS", K + 2000, "YES", "BUY", 0.50, 0.50, log=0))
+    rows.append(_fill("cS", MS, K + 2000, "YES", "BUY", 0.50, 0.50, log=0))
     # After-end case: entry at END-60 with a print at END-30; target END+60 is past the end.
-    rows.append(_fill("cE", "mE", END - 60, "YES", "BUY", 0.50, 0.50, log=0))
-    rows.append(_fill("cE", "mE", END - 30, "YES", "SELL", 0.20, 0.20, log=1))
+    rows.append(_fill("cE", ME, END - 60, "YES", "BUY", 0.50, 0.50, log=0))
+    rows.append(_fill("cE", ME, END - 30, "YES", "SELL", 0.20, 0.20, log=1))
     # Boundary case on condition cB: entry at K+1000; its only later print is K+1300 = ts + 300.
     # h=5 target is K+1300, so that print is included (t+h); h=10 target K+1600 has the same print
     # at exactly target - 300, so it is excluded.
-    rows.append(_fill("cB", "mB", K + 1000, "YES", "BUY", 0.50, 0.50, log=0))
-    rows.append(_fill("cB", "mB", K + 1300, "YES", "SELL", 0.30, 0.30, log=1))
+    rows.append(_fill("cB", MB, K + 1000, "YES", "BUY", 0.50, 0.50, log=0))
+    rows.append(_fill("cB", MB, K + 1300, "YES", "SELL", 0.30, 0.30, log=1))
     path = _write_tape(tmp_path / "tape.parquet", rows)
-    out = inputs.build_inputs(path, MONTH)
+    out = inputs.build_inputs(path, MONTH, lifecycle_path=lc)
     e = out.entries
     b = e.filter(pl.col("condition_id") == "cB").row(0, named=True)
     assert b["ref_price_5"] == pytest.approx(0.30)
@@ -167,9 +284,9 @@ def test_ref_price_window(tmp_path):
     assert after["ref_price_2"].to_list() == [None]
 
 
-def test_snapshot_step_and_stale_drop(tmp_path):
+def test_snapshot_step_and_stale_drop(tmp_path, lc):
     path = _write_tape(tmp_path / "tape.parquet", _ref_rows())
-    out = inputs.build_inputs(path, MONTH)
+    out = inputs.build_inputs(path, MONTH, lifecycle_path=lc)
     s = out.snapshots
     assert s.columns == list(SNAPSHOT_SCHEMA)
     yes = s.filter(pl.col("token") == "YES").sort("minute")
@@ -184,13 +301,13 @@ def test_snapshot_step_and_stale_drop(tmp_path):
     assert yes["outcome"].unique().to_list() == [1.0]
 
 
-def test_score_asof_with_goal_and_uncovered_null(tmp_path):
+def test_score_asof_with_goal_and_uncovered_null(tmp_path, lc):
     tape = _write_tape(tmp_path / "tape.parquet", _ref_rows() + [
-        _fill("cU", "mU", K + 500, "YES", "BUY", 0.30, 0.30, log=0),
-        _fill("cU", "mU", K + 1500, "YES", "SELL", 0.35, 0.35, log=1),
+        _fill("cU", MU, K + 500, "YES", "BUY", 0.30, 0.30, log=0),
+        _fill("cU", MU, K + 1500, "YES", "SELL", 0.35, 0.35, log=1),
     ])
     events = pl.DataFrame({
-        "match_key": ["mR", "mR", "mR"],
+        "match_key": [MR, MR, MR],
         "event_ts_s": [K, K + 1200, K + 1800],
         "minute": [0.0, 20.0, 30.0],
         "kind": ["kickoff", "goal", "halftime"],
@@ -200,50 +317,50 @@ def test_score_asof_with_goal_and_uncovered_null(tmp_path):
     }, schema=EVENT_SCHEMA)
     ev_path = tmp_path / "events.parquet"
     events.write_parquet(ev_path)
-    out = inputs.build_inputs(tape, MONTH, events_path=ev_path)
+    out = inputs.build_inputs(tape, MONTH, lifecycle_path=lc, events_path=ev_path)
     assert out.events is not None and out.events.columns == list(EVENT_SCHEMA)
     s = out.snapshots
     # Snapshot at K+1140 (k=19) sees the kickoff score; K+1200 (k=20) sees the goal.
-    k19 = s.filter((pl.col("match_key") == "mR") & (pl.col("token") == "YES")
+    k19 = s.filter((pl.col("match_key") == MR) & (pl.col("token") == "YES")
                    & (pl.col("minute") == 19.0))
-    k20 = s.filter((pl.col("match_key") == "mR") & (pl.col("token") == "YES")
+    k20 = s.filter((pl.col("match_key") == MR) & (pl.col("token") == "YES")
                    & (pl.col("minute") == 20.0))
     assert (k19["home_score"][0], k19["away_score"][0]) == (0, 0)
     assert (k20["home_score"][0], k20["away_score"][0]) == (1, 0)
     # Entry at K+1000 is after kickoff and before the goal -> 0-0.
-    e = out.entries.filter(pl.col("match_key") == "mR")
+    e = out.entries.filter(pl.col("match_key") == MR)
     assert e["home_score"].to_list() == [0, 0]
-    # mU has no event rows: uncovered, so scores are null everywhere.
-    u = out.entries.filter(pl.col("match_key") == "mU")
+    # MU has no event rows: uncovered, so scores are null everywhere.
+    u = out.entries.filter(pl.col("match_key") == MU)
     assert u["home_score"].to_list() == [None]
-    um = out.snapshots.filter(pl.col("match_key") == "mU")
+    um = out.snapshots.filter(pl.col("match_key") == MU)
     assert um.height > 0
     assert um["home_score"].null_count() == um.height
 
 
-def test_no_events_path_means_null_scores_and_no_events(tape_basic):
-    out = inputs.build_inputs(tape_basic, MONTH)
+def test_no_events_path_means_null_scores_and_no_events(tape_basic, lc):
+    out = inputs.build_inputs(tape_basic, MONTH, lifecycle_path=lc)
     assert out.events is None
     assert out.entries["home_score"].null_count() == out.entries.height
     assert out.snapshots["away_score"].null_count() == out.snapshots.height
 
 
-def test_2026_month_raises(tape_basic):
+def test_2026_month_raises(tape_basic, lc):
     with pytest.raises(ValueError, match="2026-01"):
-        inputs.build_inputs(tape_basic, ["2025-03", "2026-01"])
+        inputs.build_inputs(tape_basic, ["2025-03", "2026-01"], lifecycle_path=lc)
 
 
-def test_missing_paths_raise_naming_the_path(tape_basic, tmp_path):
+def test_missing_paths_raise_naming_the_path(tape_basic, tmp_path, lc):
     missing = tmp_path / "nope.parquet"
     with pytest.raises(FileNotFoundError, match="absent_tape.parquet"):
-        inputs.build_inputs(tmp_path / "absent_tape.parquet", MONTH)
+        inputs.build_inputs(tmp_path / "absent_tape.parquet", MONTH, lifecycle_path=lc)
     with pytest.raises(FileNotFoundError, match="nope.parquet"):
-        inputs.build_inputs(tape_basic, MONTH, events_path=missing)
+        inputs.build_inputs(tape_basic, MONTH, lifecycle_path=lc, events_path=missing)
 
 
-def test_outside_filtered_to_kept_matches_and_history_passthrough(tape_basic, tmp_path):
+def test_outside_filtered_to_kept_matches_and_history_passthrough(tape_basic, tmp_path, lc):
     outside = pl.DataFrame({
-        "match_key": ["mA", "mZ"], "source": ["pinnacle", "pinnacle"],
+        "match_key": [MA, "epl-zzz-yyy-2025-03-01"], "source": ["pinnacle", "pinnacle"],
         "odds_home": [2.0, 3.0], "odds_draw": [3.5, 3.4], "odds_away": [4.0, 2.5],
         "stale": [False, False], "kickoff_date": [datetime(2025, 3, 1).date()] * 2,
     }, schema=OUTSIDE_SCHEMA)
@@ -255,8 +372,47 @@ def test_outside_filtered_to_kept_matches_and_history_passthrough(tape_basic, tm
     op, hp = tmp_path / "outside.parquet", tmp_path / "history.parquet"
     outside.write_parquet(op)
     hist.write_parquet(hp)
-    out = inputs.build_inputs(tape_basic, MONTH, outside_path=op, outside_history_path=hp)
-    assert out.outside is not None and out.outside["match_key"].to_list() == ["mA"]
+    out = inputs.build_inputs(tape_basic, MONTH, lifecycle_path=lc, outside_path=op,
+                              outside_history_path=hp)
+    assert out.outside is not None and out.outside["match_key"].to_list() == [MA]
     assert out.outside.columns == list(OUTSIDE_SCHEMA)
+    # F1-006: history is not cut to the kept months here; the runner uses history_before.
     assert out.outside_history is not None and out.outside_history.height == 1
     assert out.outside_history.columns == list(OUTSIDE_HISTORY_SCHEMA)
+
+
+def test_implausible_lifecycle_drops_match_from_every_frame(tmp_path, tape_basic):
+    lifecycle = _write_lifecycle(tmp_path / "lc.parquet", [
+        (MA, K, K),                      # 0-minute duration: implausible, dropped
+        (MU, K, END),                    # plausible, kept
+    ])
+    events = pl.DataFrame({
+        "match_key": [MA, MA, MU, MU], "event_ts_s": [K, K + 600, K, K + 600],
+        "minute": [0.0, 10.0, 0.0, 10.0], "kind": ["kickoff", "goal", "kickoff", "goal"],
+        "is_home": [None, True, None, True], "home_score": [0, 1, 0, 1],
+        "away_score": [0, 0, 0, 0],
+    }, schema=EVENT_SCHEMA)
+    ev_path = tmp_path / "events.parquet"
+    events.write_parquet(ev_path)
+    outside = pl.DataFrame({
+        "match_key": [MA, MU], "source": ["pinnacle", "pinnacle"],
+        "odds_home": [2.0, 2.0], "odds_draw": [3.5, 3.5], "odds_away": [4.0, 4.0],
+        "stale": [False, False], "kickoff_date": [datetime(2025, 3, 1).date()] * 2,
+    }, schema=OUTSIDE_SCHEMA)
+    op = tmp_path / "outside.parquet"
+    outside.write_parquet(op)
+    out = inputs.build_inputs(tape_basic, MONTH, lifecycle_path=lifecycle, events_path=ev_path,
+                              outside_path=op)
+    for frame in (out.entries, out.tokens, out.snapshots, out.events, out.outside):
+        assert frame is not None
+        assert MA not in frame["match_key"].to_list()
+        assert MU in frame["match_key"].to_list()
+    assert out.tokens["condition_id"].unique().to_list() == ["cU"]
+
+
+def test_match_absent_from_lifecycle_is_dropped(tmp_path, tape_basic):
+    lifecycle = _plausible_lifecycle(tmp_path / "lc.parquet", keys=[MU])
+    out = inputs.build_inputs(tape_basic, MONTH, lifecycle_path=lifecycle)
+    assert MA not in out.entries["match_key"].to_list()
+    assert MA not in out.snapshots["match_key"].to_list()
+    assert out.entries["match_key"].unique().to_list() == [MU]

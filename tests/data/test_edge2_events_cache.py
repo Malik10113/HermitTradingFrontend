@@ -6,6 +6,7 @@ Polymarket spine and lifecycle built here. Nothing reads the network, the siblin
 
 from __future__ import annotations
 
+import gzip
 import importlib.util
 import json
 from datetime import date, datetime, timezone
@@ -182,3 +183,163 @@ def test_cli_month_range_parses():
     assert module.parse_months("2025-03,2025-07") == ["2025-03", "2025-07"]
     default = module.parse_months("2024-08..2025-12")
     assert default[0] == "2024-08" and default[-1] == "2025-12" and len(default) == 17
+
+
+# --- F1 review: lifecycle plausibility gate and event timing validation -------------------------
+
+ALP_KICK = "2025-03-01T15:00:00Z"  # alp-bet: plausible 110-minute lifecycle in spine_and_lifecycle
+ALP_KEY = "epl-alp-bet-2025-03-01"
+GAM_KEY = "epl-gam-del-2025-04-05"
+ALP_FILE = "eng.1_900001.json.gz"
+
+
+def _lifecycle_file(tmp_path, rows, name="lc.parquet") -> Path:
+    """rows: (match_key, kickoff ISO, end ISO) in UTC."""
+    path = tmp_path / name
+    pl.DataFrame({
+        "match_key": [r[0] for r in rows],
+        "actual_kickoff_utc": [_utc(r[1]) for r in rows],
+        "actual_end_utc": [_utc(r[2]) for r in rows],
+    }).with_columns(pl.col("actual_kickoff_utc", "actual_end_utc").cast(pl.Datetime("us", "UTC"))
+                    ).write_parquet(path)
+    return path
+
+
+def _good_lifecycle(tmp_path, name="lc.parquet") -> Path:
+    return _lifecycle_file(tmp_path, [
+        (ALP_KEY, ALP_KICK, "2025-03-01T16:50:00Z"),
+        (GAM_KEY, "2025-04-05T14:00:00Z", "2025-04-05T15:50:00Z"),
+    ], name=name)
+
+
+def _summary_subset(tmp_path, names, mutate=None) -> Path:
+    """Copy checked-in summaries to a temp dir, applying ``mutate[name](payload)`` where given."""
+    out = tmp_path / "summary_subset"
+    out.mkdir()
+    for name in names:
+        with gzip.open(FIXTURES / name, "rt", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if mutate and name in mutate:
+            payload = mutate[name](payload)
+        with gzip.open(out / name, "wt", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+    return out
+
+
+def _retime(old: str, new: str):
+    def apply(payload):
+        hits = [ke for ke in payload.get("keyEvents") or []
+                if isinstance(ke, dict) and ke.get("wallclock") == old]
+        assert len(hits) == 1, f"expected one keyEvent at {old}, found {len(hits)}"
+        hits[0]["wallclock"] = new
+        return payload
+    return apply
+
+
+def _drop(wallclock: str):
+    def apply(payload):
+        payload["keyEvents"] = [ke for ke in payload.get("keyEvents") or []
+                                if not (isinstance(ke, dict) and ke.get("wallclock") == wallclock)]
+        return payload
+    return apply
+
+
+def _run_subset(tmp_path, lifecycle, mutate=None, names=(ALP_FILE,)):
+    subset = _summary_subset(tmp_path, list(names), {ALP_FILE: mutate} if mutate else None)
+    out = tmp_path / "subset_events.parquet"
+    result = events_cache.build_cached_events(subset, lifecycle, out, months=["2025-03", "2025-04"])
+    return events_cache.load_cached_events(out), result
+
+
+def test_clean_fixture_build_excludes_nothing(tmp_path, spine_and_lifecycle):
+    _, lifecycle = spine_and_lifecycle
+    out, result = _build(tmp_path, lifecycle)
+    assert result["excluded_by_reason"] == {}
+    manifest = json.loads(Path(str(out) + ".manifest.json").read_text(encoding="utf-8"))
+    assert manifest["excluded_by_reason"] == {}
+
+
+def test_zero_minute_lifecycle_emits_no_rows_and_is_counted(tmp_path, spine_and_lifecycle):
+    _, _ = spine_and_lifecycle
+    lifecycle = _lifecycle_file(tmp_path, [
+        (ALP_KEY, ALP_KICK, ALP_KICK),  # 0-minute duration: implausible
+        (GAM_KEY, "2025-04-05T14:00:00Z", "2025-04-05T15:50:00Z"),
+    ])
+    out, result = _build(tmp_path, lifecycle)
+    frame = events_cache.load_cached_events(out)
+    assert frame.filter(pl.col("match_key") == ALP_KEY).height == 0
+    assert frame.filter(pl.col("match_key") == GAM_KEY).height > 0
+    assert result["excluded_by_reason"] == {"duration_out_of_range": 1}
+    assert result["matched"] == 1
+
+
+def test_lifecycle_72006_minutes_is_excluded(tmp_path, spine_and_lifecycle):
+    _, _ = spine_and_lifecycle
+    lifecycle = _lifecycle_file(tmp_path, [
+        (ALP_KEY, ALP_KICK, "2025-03-06T16:50:00Z"),  # about 72,000 minutes later
+        (GAM_KEY, "2025-04-05T14:00:00Z", "2025-04-05T15:50:00Z"),
+    ])
+    _, result = _build(tmp_path, lifecycle)
+    assert result["excluded_by_reason"] == {"duration_out_of_range": 1}
+
+
+def test_kickoff_date_mismatch_is_excluded(tmp_path, spine_and_lifecycle):
+    _, _ = spine_and_lifecycle
+    lifecycle = _lifecycle_file(tmp_path, [
+        (ALP_KEY, "2025-03-05T15:00:00Z", "2025-03-05T16:50:00Z"),  # key says 2025-03-01
+        (GAM_KEY, "2025-04-05T14:00:00Z", "2025-04-05T15:50:00Z"),
+    ])
+    out, result = _build(tmp_path, lifecycle)
+    frame = events_cache.load_cached_events(out)
+    assert frame.filter(pl.col("match_key") == ALP_KEY).height == 0
+    assert result["excluded_by_reason"] == {"kickoff_date_mismatch": 1}
+
+
+def test_halftime_before_kickoff_excludes_match_and_counts(tmp_path, spine_and_lifecycle):
+    _, lifecycle = spine_and_lifecycle
+    frame, result = _run_subset(
+        tmp_path, lifecycle, mutate=_retime("2025-03-01T15:47:00Z", "2025-03-01T14:50:00Z"))
+    assert frame.height == 0
+    assert result["excluded_by_reason"] == {"halftime_out_of_window": 1}
+    assert result["matched"] == 0
+
+
+def test_halftime_too_late_excludes_match(tmp_path, spine_and_lifecycle):
+    _, lifecycle = spine_and_lifecycle
+    _, result = _run_subset(
+        tmp_path, lifecycle, mutate=_retime("2025-03-01T15:47:00Z", "2025-03-01T16:20:00Z"))
+    assert result["excluded_by_reason"] == {"halftime_out_of_window": 1}
+
+
+def test_missing_halftime_excludes_match(tmp_path, spine_and_lifecycle):
+    _, lifecycle = spine_and_lifecycle
+    frame, result = _run_subset(tmp_path, lifecycle, mutate=_drop("2025-03-01T15:47:00Z"))
+    assert frame.height == 0
+    assert result["excluded_by_reason"] == {"missing_halftime": 1}
+
+
+def test_second_half_outside_10_to_25_minutes_after_halftime(tmp_path, spine_and_lifecycle):
+    _, lifecycle = spine_and_lifecycle
+    # Halftime at minute 47; 16:20 is minute 80, beyond 47 + 25 = 72.
+    _, result = _run_subset(
+        tmp_path, lifecycle, mutate=_retime("2025-03-01T16:02:00Z", "2025-03-01T16:20:00Z"))
+    assert result["excluded_by_reason"] == {"second_half_out_of_window": 1}
+
+
+def test_goal_after_lifecycle_end_excludes_match(tmp_path, spine_and_lifecycle):
+    _, lifecycle = spine_and_lifecycle
+    # Lifecycle is 110 minutes (end 16:50). Move the 16:30 goal to 17:05 = minute 125.
+    frame, result = _run_subset(
+        tmp_path, lifecycle, mutate=_retime("2025-03-01T16:30:00Z", "2025-03-01T17:05:00Z"))
+    assert frame.height == 0
+    assert result["excluded_by_reason"] == {"goal_outside_duration": 1}
+
+
+def test_excluded_match_is_counted_in_manifest_and_not_as_covered(tmp_path, spine_and_lifecycle):
+    _, lifecycle = spine_and_lifecycle
+    subset = _summary_subset(tmp_path, [ALP_FILE], {ALP_FILE: _drop("2025-03-01T15:47:00Z")})
+    out = tmp_path / "m.parquet"
+    result = events_cache.build_cached_events(subset, lifecycle, out, months=["2025-03"])
+    manifest = json.loads(Path(str(out) + ".manifest.json").read_text(encoding="utf-8"))
+    assert manifest["excluded_by_reason"] == {"missing_halftime": 1} == result["excluded_by_reason"]
+    assert result["matched"] == 0 and result["rows"] == 0

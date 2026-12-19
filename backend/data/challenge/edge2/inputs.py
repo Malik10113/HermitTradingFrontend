@@ -4,11 +4,19 @@ outside-close artifacts. Months are kickoff months and must pass ``common.check_
 Prices are token prices: a YES row carries ``price_yes`` and a NO row ``1 - price_yes``. Reference
 and snapshot prices come from the condition's taker prints (``price_yes``), so both tokens of one
 condition share them. Nothing is interpolated: a missing reference or snapshot is null or has no
-row. ``lifecycle_path`` is only checked for existence: phase is read from the tape, which is
-already derived from ``match_lifecycle``."""
+row.
+
+``lifecycle_path`` is required and read. Phase is read from the tape, which is derived from
+``match_lifecycle``, but a match whose lifecycle fails :func:`lifecycle_plausibility` (duration
+outside [LIFECYCLE_MIN_DURATION_MIN, LIFECYCLE_MAX_DURATION_MIN] minutes, or a kickoff date not
+within KICKOFF_DATE_TOLERANCE_DAYS of the date in its match_key) is dropped from every frame, and so
+is a match absent from the lifecycle. ``outside_history`` is deliberately not cut here: the runner
+restricts it per test month with ``Inputs.history_before``."""
 
 from __future__ import annotations
 
+import datetime as dt
+import re
 from pathlib import Path
 from typing import Sequence
 
@@ -29,6 +37,12 @@ from backend.data.challenge.edge2.contracts import (
     Inputs,
 )
 
+LIFECYCLE_MIN_DURATION_MIN = 100
+LIFECYCLE_MAX_DURATION_MIN = 180
+KICKOFF_DATE_TOLERANCE_DAYS = 1
+LIFECYCLE_COLS = ["match_key", "actual_kickoff_utc", "actual_end_utc"]
+_KEY_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})$")
+
 _TAPE_COLS = [
     "condition_id", "match_key", "leg", "league", "timestamp", "log_index", "role", "side",
     "token_symbol", "exec_price", "price_yes", "phase", "actual_kickoff_utc", "actual_end_utc",
@@ -42,8 +56,55 @@ def _require(path: Path | None, label: str) -> None:
             f"edge2 inputs: {label} not found at {path} (see docs/DATA_REGISTER.md)")
 
 
-def _kept_taker_rows(tape: Path, months: list[str]) -> pl.DataFrame:
-    """Taker rows with a known settlement and a kickoff, whose kickoff month is in ``months``."""
+def lifecycle_plausibility(lifecycle: pl.DataFrame) -> pl.DataFrame:
+    """One row per match_key: ``lifecycle_ok`` (bool) and ``lifecycle_reason`` (null when ok).
+
+    A lifecycle row is plausible when its actual end minus actual kickoff lies within
+    [LIFECYCLE_MIN_DURATION_MIN, LIFECYCLE_MAX_DURATION_MIN] minutes and its UTC kickoff date is
+    within KICKOFF_DATE_TOLERANCE_DAYS of the date that ends the match_key. A null kickoff or end
+    cannot be shown plausible and fails. Reasons: ``duration_out_of_range`` (checked first) and
+    ``kickoff_date_mismatch``. A match_key with no trailing YYYY-MM-DD, or a duplicate match_key,
+    raises. Observed in the master artifact: 170 of 874 matches with kickoff year <= 2025 had a
+    0-minute duration at impossible clock times, and a few lasted up to 72,006 minutes."""
+    missing = [c for c in LIFECYCLE_COLS if c not in lifecycle.columns]
+    if missing:
+        raise ValueError(f"edge2 inputs: lifecycle is missing columns {missing}")
+    if lifecycle["match_key"].n_unique() != lifecycle.height:
+        raise ValueError("edge2 inputs: duplicate match_key in lifecycle")
+    key_days = []
+    for mk in lifecycle["match_key"].to_list():
+        m = _KEY_DATE.search(str(mk))
+        if m is None:
+            raise ValueError(f"edge2 inputs: match_key {mk!r} does not end with YYYY-MM-DD")
+        key_days.append(dt.date.fromisoformat(m.group(1)))
+    frame = lifecycle.select(
+        pl.col("match_key").cast(pl.Utf8),
+        pl.col("actual_kickoff_utc").alias("kick"),
+        pl.col("actual_end_utc").alias("end"),
+    ).with_columns(pl.Series("key_day", key_days, dtype=pl.Date))
+    duration = (pl.col("end") - pl.col("kick")).dt.total_seconds() / 60.0
+    duration_ok = ((duration >= LIFECYCLE_MIN_DURATION_MIN)
+                   & (duration <= LIFECYCLE_MAX_DURATION_MIN)).fill_null(False)
+    day_gap = (pl.col("kick").dt.date() - pl.col("key_day")).dt.total_days().abs()
+    date_ok = (day_gap <= KICKOFF_DATE_TOLERANCE_DAYS).fill_null(False)
+    return frame.select(
+        "match_key",
+        (duration_ok & date_ok).alias("lifecycle_ok"),
+        pl.when(~duration_ok).then(pl.lit("duration_out_of_range"))
+        .when(~date_ok).then(pl.lit("kickoff_date_mismatch"))
+        .otherwise(pl.lit(None, pl.Utf8)).alias("lifecycle_reason"),
+    )
+
+
+def lifecycle_exclusions(lifecycle_path: Path) -> pl.DataFrame:
+    """Rows of the lifecycle parquet (read-only) that fail :func:`lifecycle_plausibility`."""
+    frame = pl.read_parquet(Path(lifecycle_path), columns=LIFECYCLE_COLS)
+    return lifecycle_plausibility(frame).filter(~pl.col("lifecycle_ok"))
+
+
+def _kept_taker_rows(tape: Path, months: list[str], keys: list[str]) -> pl.DataFrame:
+    """Taker rows with a known settlement and a kickoff, whose kickoff month is in ``months`` and
+    whose match_key is in ``keys`` (the lifecycle-plausible matches)."""
     kick_month = pl.col("actual_kickoff_utc").dt.strftime("%Y-%m")
     return (
         pl.scan_parquet(tape)
@@ -53,6 +114,7 @@ def _kept_taker_rows(tape: Path, months: list[str]) -> pl.DataFrame:
             pl.col("settlement_known").fill_null(False),
             pl.col("actual_kickoff_utc").is_not_null(),
             kick_month.is_in(months),
+            pl.col("match_key").is_in(keys),
         )
         .with_columns(
             kick_month.alias("month"),
@@ -185,17 +247,25 @@ def _snapshots(cond: pl.DataFrame, trades: pl.DataFrame) -> pl.DataFrame:
     return pl.concat([yes, no])
 
 
-def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path | None = None,
+def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path | None,
                  events_path: Path | None = None, outside_path: Path | None = None,
                  outside_history_path: Path | None = None) -> Inputs:
+    """Inputs for the kickoff ``months``. A match whose lifecycle is implausible or absent is
+    dropped from entries, tokens, snapshots, events and outside. ``outside_history`` is returned
+    whole (not cut to the test month): the runner cuts it with ``Inputs.history_before``."""
     months = common.check_months(months)
+    if lifecycle_path is None:
+        raise ValueError("lifecycle_path is required")
     _require(tape_path, "trader tape (dataset trader_tape_events)")
     _require(lifecycle_path, "match lifecycle")
     _require(events_path, "match events")
     _require(outside_path, "outside closes")
     _require(outside_history_path, "outside history")
 
-    kept = _kept_taker_rows(Path(tape_path), months)
+    lifecycle = pl.read_parquet(Path(lifecycle_path), columns=LIFECYCLE_COLS)
+    plausible = lifecycle_plausibility(lifecycle).filter(pl.col("lifecycle_ok"))["match_key"]
+
+    kept = _kept_taker_rows(Path(tape_path), months, plausible.to_list())
     cond = kept.group_by("condition_id").agg(
         pl.col("match_key").first(), pl.col("leg").first(), pl.col("league").first(),
         pl.col("month").first(), pl.col("kick_s").first(), pl.col("end_s").first(),

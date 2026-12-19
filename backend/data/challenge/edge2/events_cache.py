@@ -30,6 +30,7 @@ import polars as pl
 from backend.data import sources
 from backend.data.challenge.edge2.common import check_months
 from backend.data.challenge.edge2.contracts import EVENT_SCHEMA, VERSION
+from backend.data.challenge.edge2.inputs import LIFECYCLE_COLS, lifecycle_plausibility
 from backend.data.copy_trade.edge.match_events import event_kinds
 from backend.data.lifecycle_backfill import (
     ESPN_LEAGUE_SLUGS,
@@ -53,6 +54,9 @@ _SECOND_HALF_TYPES = frozenset({"start-2nd-half", "start-second-half"})
 OWN_GOAL_CREDITS_OTHER_SIDE = False
 _SLUG_TO_LEAGUE = {slug: code for code, slug in ESPN_LEAGUE_SLUGS.items()}
 _KIND_ORDER = ("kickoff", "goal", "red_card", "var", "penalty", "halftime", "second_half")
+# Timing validation (a failing match emits no rows and is counted in ``excluded_by_reason``).
+HALFTIME_MINUTE_RANGE = (44.0, 60.0)
+SECOND_HALF_AFTER_HALFTIME_MIN = (10.0, 25.0)  # second_half minus halftime, in minutes
 
 
 def _sha256_file(path: Path) -> str:
@@ -105,6 +109,41 @@ def _lifecycle_kickoffs(path: Path) -> tuple[dict[str, datetime], set[str]]:
         else:
             conflicts.add(key)
     return kickoffs, conflicts
+
+
+def _lifecycle_spans(frame: pl.DataFrame) -> dict[str, float]:
+    """match_key -> actual end minus actual kickoff in minutes (only where both are present)."""
+    spans: dict[str, float] = {}
+    for row in frame.iter_rows(named=True):
+        kick, end = row["actual_kickoff_utc"], row["actual_end_utc"]
+        if kick is not None and end is not None:
+            spans[str(row["match_key"])] = (_as_utc(end) - _as_utc(kick)).total_seconds() / 60.0
+    return spans
+
+
+def _timing_reason(rows: list[dict[str, Any]], duration_min: float | None) -> str | None:
+    """Why a match's event timing is implausible, or None. Checks: halftime and second half present
+    and in their windows (halftime in HALFTIME_MINUTE_RANGE; second half 10-25 min after it), and
+    every goal inside [0, lifecycle duration]. A halftime before kickoff fails the first check."""
+    halftimes = [float(r["minute"]) for r in rows if r["kind"] == "halftime"]
+    second = [float(r["minute"]) for r in rows if r["kind"] == "second_half"]
+    if not halftimes:
+        return "missing_halftime"
+    if not second:
+        return "missing_second_half"
+    lo, hi = HALFTIME_MINUTE_RANGE
+    if any(not (lo <= m <= hi) for m in halftimes):
+        return "halftime_out_of_window"
+    first_ht = min(halftimes)
+    gap_lo, gap_hi = SECOND_HALF_AFTER_HALFTIME_MIN
+    if any(not (first_ht + gap_lo <= m <= first_ht + gap_hi) for m in second):
+        return "second_half_out_of_window"
+    if duration_min is None:
+        return "duration_out_of_range"
+    goals = [float(r["minute"]) for r in rows if r["kind"] == "goal"]
+    if any(not (0.0 <= m <= duration_min) for m in goals):
+        return "goal_outside_duration"
+    return None
 
 
 def _side_ids(competition: dict[str, Any]) -> dict[str, str]:
@@ -208,7 +247,11 @@ def _parse_months(months: Sequence[str]) -> list[str]:
 def build_cached_events(summary_dir: Path, lifecycle_path: Path, out_path: Path, *,
                         months: Sequence[str]) -> dict:
     """Write EVENT_SCHEMA rows for matches whose kickoff month is in ``months``; returns counts
-    (summaries read, matched match keys, unmatched files, rows by kind)."""
+    (summaries read, matched match keys, unmatched files, rows by kind).
+
+    ``matched`` counts covered matches only. A resolved match whose lifecycle fails
+    ``lifecycle_plausibility`` or whose event timing fails ``_timing_reason`` emits no rows and is
+    counted by reason in ``excluded_by_reason`` (also in the manifest)."""
     wanted = set(_parse_months(months))
     summary_dir = Path(summary_dir)
     lifecycle_path = Path(lifecycle_path)
@@ -224,7 +267,12 @@ def build_cached_events(summary_dir: Path, lifecycle_path: Path, out_path: Path,
 
     stats: Counter = Counter()
     reasons: Counter = Counter()
+    excluded: Counter = Counter()
     kickoffs, conflicts = _lifecycle_kickoffs(lifecycle_path)
+    lifecycle_frame = pl.read_parquet(lifecycle_path, columns=list(LIFECYCLE_COLS))
+    plausible = {r["match_key"]: r for r in
+                 lifecycle_plausibility(lifecycle_frame).iter_rows(named=True)}
+    spans = _lifecycle_spans(lifecycle_frame)
     # Owner: no 2026 match is loaded; lifecycle rows are filtered to the requested months first.
     in_scope = {k: v for k, v in kickoffs.items() if _month_of(v) in wanted}
 
@@ -287,7 +335,15 @@ def build_cached_events(summary_dir: Path, lifecycle_path: Path, out_path: Path,
         if key in matches:
             stats["duplicate_match_files"] += 1
             continue
+        verdict = plausible.get(key)
+        if verdict is None or not verdict["lifecycle_ok"]:
+            excluded[verdict["lifecycle_reason"] if verdict else "no_lifecycle"] += 1
+            continue
         rows, disagree = _match_rows(key, in_scope[key], payload, competition, stats)
+        timing = _timing_reason(rows, spans.get(key))
+        if timing is not None:
+            excluded[timing] += 1
+            continue
         matches[key] = rows
         if disagree:
             disagree_keys.add(key)
@@ -319,6 +375,7 @@ def build_cached_events(summary_dir: Path, lifecycle_path: Path, out_path: Path,
         "bad_wallclock": stats["bad_wallclock"],
         "unattributed_goals": stats["unattributed_goals"],
         "unmatched_reasons": dict(sorted(reasons.items())),
+        "excluded_by_reason": dict(sorted(excluded.items())),
         "out_path": str(out_path),
         "out_sha256": out_sha,
     }
@@ -329,6 +386,7 @@ def build_cached_events(summary_dir: Path, lifecycle_path: Path, out_path: Path,
         "counts": {k: v for k, v in result.items() if isinstance(v, int)},
         "rows_by_kind": rows_by_kind,
         "unmatched_reasons": result["unmatched_reasons"],
+        "excluded_by_reason": result["excluded_by_reason"],
         "inputs": {
             "summary_dir": str(summary_dir),
             "summary_files": len(files),

@@ -328,7 +328,10 @@ def _tape_rows() -> list[dict]:
         for i in range(4):
             kick = _K0 + mi * 31 * 86400 + i * 3600
             end = kick + 7200
-            cond, match = f"c{month}{i}", f"k{month}{i}"
+            cond = f"c{month}{i}"
+            # match_key ends with the kickoff date, as the lifecycle plausibility check requires.
+            kick_date = datetime.fromtimestamp(kick, UTC).date().isoformat()
+            match = f"epl-k{month}{i}-{kick_date}"
             yes = float(i % 2 == 0)
             price = 0.30 + 0.10 * i
             base = {"condition_id": cond, "match_key": match, "leg": ["home", "draw", "away"][i % 3],
@@ -370,10 +373,31 @@ def _write_tape(path: Path, rows: list[dict]) -> Path:
     return path
 
 
+def _write_lifecycle(path: Path, rows: list[dict]) -> Path:
+    """One plausible lifecycle row per tape match: kickoff as on the tape, end 115 minutes later,
+    so the duration is inside the plausible range and the kickoff date equals the key date."""
+    seen: dict[str, int] = {}
+    for r in rows:
+        seen.setdefault(r["match_key"], r["actual_kickoff_utc"])
+    frame = pl.DataFrame({
+        "match_key": list(seen),
+        "actual_kickoff_utc": [seen[k] for k in seen],
+        "actual_end_utc": [seen[k] + 115 * 60 for k in seen],
+    })
+    frame = frame.with_columns(
+        pl.from_epoch(pl.col("actual_kickoff_utc"), time_unit="s").dt.replace_time_zone("UTC")
+        .cast(pl.Datetime("us", "UTC")),
+        pl.from_epoch(pl.col("actual_end_utc"), time_unit="s").dt.replace_time_zone("UTC")
+        .cast(pl.Datetime("us", "UTC")),
+    )
+    frame.write_parquet(path)
+    return path
+
+
 def _cli_args(tmp_path: Path, months: str) -> list[str]:
-    tape = _write_tape(tmp_path / "tape.parquet", _tape_rows())
-    lifecycle = tmp_path / "lifecycle.parquet"
-    lifecycle.write_bytes(b"not read by the study")
+    rows = _tape_rows()
+    tape = _write_tape(tmp_path / "tape.parquet", rows)
+    lifecycle = _write_lifecycle(tmp_path / "lifecycle.parquet", rows)
     missing = tmp_path / "absent.parquet"
     return ["--months", months, "--tape", str(tape), "--lifecycle", str(lifecycle),
             "--events", str(missing), "--outside", str(missing),

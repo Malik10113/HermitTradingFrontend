@@ -9,8 +9,11 @@ Rows dated on or after the owner's 2026 cut-off are never loaded (``load_raw``):
 kickoff months up to ``contracts.MAX_MONTH`` only.
 
 Team mapping: ``team_codes.csv`` (league, code, football_data_name) maps raw team names to the
-3-letter codes in Polymarket match keys. A raw fixture maps to a key when league, both codes and
-kickoff date (+-1 day) agree and exactly one key qualifies.
+3-letter codes in Polymarket match keys. A raw fixture maps to a match key when league and both
+codes agree, the football-data kickoff date is within KICKOFF_DATE_TOLERANCE_DAYS (1) of the
+lifecycle's actual kickoff UTC date (not the date in the key), the key's lifecycle passes
+``inputs.lifecycle_plausibility``, and exactly one key qualifies. Otherwise the fixture is unmapped
+and counted in the mapping stats.
 """
 
 from __future__ import annotations
@@ -33,6 +36,11 @@ from backend.data.challenge.edge2.contracts import (
     MIN_MONTH,
     OUTSIDE_HISTORY_SCHEMA,
     OUTSIDE_SCHEMA,
+)
+from backend.data.challenge.edge2.inputs import (
+    KICKOFF_DATE_TOLERANCE_DAYS,
+    LIFECYCLE_COLS,
+    lifecycle_plausibility,
 )
 
 LEAGUE_FILES = {"epl": "E0", "lal": "SP1", "bun": "D1", "fl1": "F1"}
@@ -204,7 +212,8 @@ def to_history(raw: pl.DataFrame) -> pl.DataFrame:
         if raw.height == 0:
             continue
         sub = raw.filter(pl.col(home).is_not_null() & pl.col(draw).is_not_null()
-                         & pl.col(away).is_not_null() & pl.col("result").is_not_null())
+                         & pl.col(away).is_not_null() & pl.col("result").is_not_null()
+                         & (pl.col("kickoff_date") < _LOAD_BEFORE))  # never a 2026+ row
         frames.append(sub.select(
             pl.col("league"), pl.col("season"), pl.col("kickoff_date"),
             pl.lit(source).alias("source"),
@@ -231,26 +240,38 @@ def _team_codes() -> dict[tuple[str, str], str]:
     return out
 
 
-def _lifecycle_keys(lifecycle: pl.DataFrame) -> list[tuple[str, str, str, dt.date, str]]:
+def _lifecycle_keys(lifecycle: pl.DataFrame) -> tuple[list[tuple[str, str, str, dt.date, str]], int]:
+    """Plausible lifecycle keys with a key date in the study window: (league, home code, away code,
+    actual kickoff UTC date, match_key), and the count of in-window keys that fail
+    ``lifecycle_plausibility`` (those are never mapped)."""
     if lifecycle["match_key"].n_unique() != lifecycle.height:
         raise ValueError("football_data: duplicate match_key in lifecycle")
-    keys = []
+    plaus = lifecycle_plausibility(lifecycle)
+    ok = dict(zip(plaus["match_key"].to_list(), plaus["lifecycle_ok"].to_list()))
+    kick_day = dict(zip(lifecycle["match_key"].to_list(),
+                        lifecycle["actual_kickoff_utc"].dt.date().to_list()))
+    keys: list[tuple[str, str, str, dt.date, str]] = []
+    implausible = 0
     for mk in lifecycle["match_key"].to_list():
         m = _KEY_RE.match(mk)
         if m is None:
             raise ValueError(f"football_data: unexpected match_key format {mk!r}")
         day = dt.date.fromisoformat(m.group(4))
-        if _WINDOW_LO <= day < _WINDOW_HI_EXCL:
-            keys.append((m.group(1), m.group(2), m.group(3), day, mk))
-    return keys
+        if not (_WINDOW_LO <= day < _WINDOW_HI_EXCL):
+            continue
+        if not ok[mk]:
+            implausible += 1
+            continue
+        keys.append((m.group(1), m.group(2), m.group(3), kick_day[mk], mk))
+    return keys, implausible
 
 
 def _match(raw: pl.DataFrame, lifecycle: pl.DataFrame) -> list[dict]:
     """One record per raw match: status in {mapped, unmapped_team, unmatched, ambiguous}."""
     codes = _team_codes()
     by_teams: dict[tuple[str, str, str], list[tuple[dt.date, str]]] = {}
-    for league, hc, ac, day, mk in _lifecycle_keys(lifecycle):
-        by_teams.setdefault((league, hc, ac), []).append((day, mk))
+    for league, hc, ac, kick, mk in _lifecycle_keys(lifecycle)[0]:
+        by_teams.setdefault((league, hc, ac), []).append((kick, mk))
     out = []
     for rec in raw.iter_rows(named=True):
         league, kickoff = rec["league"], rec["kickoff_date"]
@@ -264,8 +285,8 @@ def _match(raw: pl.DataFrame, lifecycle: pl.DataFrame) -> list[dict]:
         if hc is None or ac is None:
             out.append({**base, "status": "unmapped_team"})
             continue
-        hits = [mk for day, mk in by_teams.get((league, hc, ac), [])
-                if abs((day - kickoff).days) <= 1]
+        hits = [mk for kick, mk in by_teams.get((league, hc, ac), [])
+                if abs((kick - kickoff).days) <= KICKOFF_DATE_TOLERANCE_DAYS]
         if len(hits) == 1:
             out.append({**base, "status": "mapped", "match_key": hits[0]})
         elif not hits:
@@ -276,10 +297,11 @@ def _match(raw: pl.DataFrame, lifecycle: pl.DataFrame) -> list[dict]:
 
 
 def map_to_match_keys(raw: pl.DataFrame, lifecycle: pl.DataFrame) -> pl.DataFrame:
-    """OUTSIDE_SCHEMA rows for raw matches that map to a Polymarket match key."""
+    """OUTSIDE_SCHEMA rows for raw matches that map to a plausible Polymarket match key. Kickoffs
+    on or after the 2026 cut-off are never written (a guard on top of ``load_raw``)."""
     rows = []
     for m in _match(raw, lifecycle):
-        if m["status"] != "mapped":
+        if m["status"] != "mapped" or m["kickoff_date"] >= _LOAD_BEFORE:
             continue
         rec = m["record"]
         for source, (h, d, a) in RAW_ODDS.items():
@@ -297,14 +319,16 @@ def map_to_match_keys(raw: pl.DataFrame, lifecycle: pl.DataFrame) -> pl.DataFram
 
 
 def mapping_stats(raw: pl.DataFrame, lifecycle: pl.DataFrame) -> dict:
-    """Manifest figures for the study window: matched match rates and unmapped team names."""
+    """Manifest figures for the study window: matched match rates and unmapped team names.
+    ``lifecycle_keys_implausible_in_window`` keys can never be mapped and are left out of the
+    key denominator."""
     matches = _match(raw, lifecycle)
     counts: dict[str, int] = {}
     for m in matches:
         counts[m["status"]] = counts.get(m["status"], 0) + 1
     n = len(matches)
     mapped = counts.get("mapped", 0)
-    keys = _lifecycle_keys(lifecycle)
+    keys, implausible = _lifecycle_keys(lifecycle)
     covered = {m["match_key"] for m in matches if m["status"] == "mapped"}
     unmapped_names = sorted({(m["league"], name) for m in matches if m["status"] == "unmapped_team"
                              for name in (m["home_team"], m["away_team"])
@@ -314,6 +338,7 @@ def mapping_stats(raw: pl.DataFrame, lifecycle: pl.DataFrame) -> dict:
         "status_counts": dict(sorted(counts.items())),
         "mapping_rate_raw_matches": (mapped / n) if n else None,
         "lifecycle_keys_in_window": len(keys),
+        "lifecycle_keys_implausible_in_window": implausible,
         "lifecycle_keys_with_outside": len(covered),
         "mapping_rate_keys": (len(covered) / len(keys)) if keys else None,
         "unmapped_team_names": [{"league": lg, "football_data_name": nm}

@@ -6,6 +6,6 @@
             "fee_rate": 0.05, "fee_multiplier": 1.0, "half_spread": 0.0, "weight": "fill",
             "min_entries": 500, "min_matches": 30, "fdr_q": 0.10, "n_boot": 2000, "seed": 20261219,
             "stable_share": 0.6666666666666666, "stable_min_entries": 50},
- "primary_dims": ["price_band","timing"], "exploratory_dims": [["league"],["liquidity_band"]],
+ "primary_dims": ["price_band","timing"], "exploratory_dims": [["league"],["liquidity_band"]], "split_by": "kickoff_month",
  "sensitivities": [{"name":"fee_dated","fee":"dated"}, {"name":"half_spread_0005","half_spread":0.005}, {"name":"shares_weight","weight":"shares"}],
  "ledger": "var/edge/holdout_ledger.jsonl"}

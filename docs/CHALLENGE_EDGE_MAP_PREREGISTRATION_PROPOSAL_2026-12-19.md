@@ -81,24 +81,33 @@ as a count and excluded from the edge estimate. Excluded rows are counted per re
 
 ## Split
 
-- **Estimate (PROPOSED (orchestrator, 2026-12-19)):** fill months (UTC) 2025-01 to 2025-05 and 2025-08 to 2025-12,
-  the months present in the tape. Split is by **fill month**, not kickoff. Reason: the tape is indexed by fill.
-  - 2025-06 and 2025-07 have no tape rows. Nothing is imputed. Matches with fills in those months simply have fewer
-    entries. The manifest counts them. Reason: the estimate uses data that exists; no neighbour is borrowed.
-  - Recorded: 59 matches with 2025 fills kick off in 2026. They are counted in the manifest and kept under their
-    fill month.
-- **Check (PROPOSED (orchestrator, 2026-12-19)):** 2026-01 to 2026-05, 2026-08, 2026-09, 2026-10 (8 months). The
+- **Estimate (PROPOSED (orchestrator, 2026-12-19, review F3-007)):** matches whose **kickoff month (UTC)** is 2025-01 to
+  2025-05 or 2025-08 to 2025-12, the months present in the tape. Split is by **kickoff month**, not fill month
+  (`split_by: kickoff_month` in the JSON). Reason: a match is the unit of resampling, so one match must not sit in
+  both sets.
+  - A match belongs to the split that contains its kickoff month, and **all of its fills come with it**, whatever month
+    they were filled in. Fills with no kickoff are in neither split and are counted (`kickoff_unknown_fills`).
+  - Matches kicking off in 2025-06 or 2025-07 have no tape rows for those months. Nothing is imputed, and they are not
+    in either split. Reason: the estimate uses data that exists; no neighbour is borrowed.
+  - Recorded under the earlier fill-month rule: 59 matches with 2025 fills kick off in 2026. Under the kickoff rule
+    their 2025 fills move with them to the check split. The manifest counts those fills as `fills_outside_kickoff_month`.
+- **Check (PROPOSED (orchestrator, 2026-12-19)):** matches kicking off in 2026-01 to 2026-05, 2026-08, 2026-09, 2026-10 (8 months). The
   draft's rule is "every month after 2025 in the tape"; the register's edge-layer test months are 2026-01 to 05, 08
   and 09 (940 matches). The proposal adds 2026-10, which is in the tape and unrevealed under this universe. Reason:
   it follows the draft's rule and keeps the 2026-10 month that the register does not list.
-- Matches are the unit of resampling. No match appears in both sets.
+- Matches are the unit of resampling. No match appears in both sets. **Enforced (PROPOSED (orchestrator, 2026-12-19,
+  review F3-007)):** the run refuses if any match kicks off in both lists, and the manifest records
+  `matches_in_both_splits` (0 on the registered tape).
 
 **Holdout ledger (PROPOSED (orchestrator, 2026-12-19)).** Checking the later months is **one counted reveal**. Before any
 check-month metric is computed, one row is appended to the existing append-only ledger `var/edge/holdout_ledger.jsonl`
 via `backend/data/copy_trade/edge/ledger.py`, keyed by `(universe, strategy_hash, split)`, with
 **universe `polymarket_football_edge_map_c3`** and naming this reveal. Reason: sharing the copy-trade universe would
-silently return old reveal records. `strategy_hash` is the hash of the registered bucket grid. A second reveal with the
-same key warns (soft warning, AGENTS.md §12); it is not blocked. Estimate-split metrics are not a reveal.
+silently return old reveal records. **`strategy_hash` (PROPOSED (orchestrator, 2026-12-19, review F3-002)):** SHA-256 of the
+canonical JSON (sorted keys) of the registration with `status` and every `*_at` key removed. Editing only the status
+or a date keeps the key, so the second reveal still warns. A change to any registered field gives a new key. A second
+reveal with the same key warns (soft warning, AGENTS.md §12); it is not blocked. The check run refuses unless
+`status` is `registered` (review F3-003). Estimate-split metrics are not a reveal.
 
 ## Metrics
 
@@ -184,7 +193,10 @@ Recorded facts from recon, cited as given (not re-measured in this proposal).
    2025-01 (29.0%), 02 (25.7%) and 03 (17.7%). Per-fill phase in 2025: pre 67.1%, in-play 26.5%, unknown 3.4%, post 3.0%.
    **Flag for the owner:** DATA_REGISTER describes pre-2026 rows as backfilled via the ESPN scoreboard API, but the
    `source` field on those rows reads `espn_keyevents`. Reconcile before registration.
-6. **Split is by fill month.** 59 matches with 2025 fills kick off in 2026 and are counted in the manifest.
+6. **Split is by kickoff month (UTC), not fill month.** PROPOSED (orchestrator, 2026-12-19, review F3-007). Under the earlier
+   fill-month rule, 59 matches with 2025 fills kicked off in 2026 and one match could have fills in both sets. Under the
+   kickoff rule each match is in one split with all of its fills. The manifest records `matches_in_both_splits` and
+   `fills_outside_kickoff_month`.
 7. **2025 tape size.** 1,850,153 fills. Taker BUY 385,375; taker SELL 1,464,778.
 8. **Prior reveals on the check months.** Check months 2026-01..05, 08 and 09 each already carry 13 reveal rows under the
    copy-trade universe. C3 uses its own universe, `polymarket_football_edge_map_c3`, so those rows are not read. The
@@ -196,6 +208,12 @@ Recorded facts from recon, cited as given (not re-measured in this proposal).
 
 - A table per bucket and split with the metrics above.
 - A monthly stability table.
+- A monthly table with every cell and month: `n_entries`, `n_matches`, `edge_mean`, and `ci_lo`/`ci_hi`, the unadjusted
+  95% match-cluster bootstrap for that month (null when the month has fewer than two matches). PROPOSED (orchestrator,
+  2026-12-19, review F3-005).
+- Check run: `candidate_check` = `candidate_estimate` AND `stable`. `candidate_estimate` comes from the estimate split,
+  recomputed from the same tape and written as `estimate_primary.parquet`. The check-month bucket table is descriptive
+  only, and no BH family is built on check-month data. PROPOSED (orchestrator, 2026-12-19, review F3-001).
 - A run manifest with the data versions, split list, seed, resample count, fee convention and the excluded-row counts.
 - The output goes under `var/` and is never committed.
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -137,14 +137,36 @@ def tape(tmp_path: Path) -> Path:
     return _write_tape(tmp_path / "tape.parquet", _synthetic_rows())
 
 
-def _argv(tmp_path: Path, tape: Path, *, split: str, out: str = "out", ledger: str = "ledger.jsonl", reveal: bool = False) -> list[str]:
+def _argv(
+    tmp_path: Path,
+    tape: Path,
+    *,
+    split: str,
+    out: str = "out",
+    ledger: str = "ledger.jsonl",
+    reveal: bool = False,
+    registration: Path = REG_PATH,
+) -> list[str]:
     argv = [
-        "--registration", str(REG_PATH), "--split", split,
+        "--registration", str(registration), "--split", split,
         "--tape", str(tape), "--ledger", str(tmp_path / ledger), "--out", str(tmp_path / out),
     ]
     if reveal:
         argv.append("--reveal")
     return argv
+
+
+def _registered(tmp_path: Path, name: str = "reg.json", *, overrides: dict | None = None, drop: tuple = ()) -> Path:
+    """A copy of the registration with status ``registered``: the only form the check split accepts."""
+    reg = json.loads(REG_PATH.read_text())
+    reg["status"] = "registered"
+    reg["registered_at"] = "2026-12-20"
+    reg.update(overrides or {})
+    for key in drop:
+        reg["params"].pop(key)
+    path = tmp_path / name
+    path.write_text(json.dumps(reg))
+    return path
 
 
 def _fills_frame(tape: Path) -> pl.DataFrame:
@@ -243,6 +265,7 @@ def test_check_with_reveal_appends_one_row_before_outputs(tmp_path: Path, tape: 
     real = CLI.L.record_reveal
     ledger_path = tmp_path / "ledger.jsonl"
     out_dir = tmp_path / "out"
+    reg_path = _registered(tmp_path)
 
     def spy(*args, **kwargs):
         state = {
@@ -253,7 +276,7 @@ def test_check_with_reveal_appends_one_row_before_outputs(tmp_path: Path, tape: 
         return real(*args, **kwargs)
 
     monkeypatch.setattr(CLI.L, "record_reveal", spy)
-    assert CLI.main(_argv(tmp_path, tape, split="check", reveal=True)) == 0
+    assert CLI.main(_argv(tmp_path, tape, split="check", reveal=True, registration=reg_path)) == 0
     assert len(calls) == 1
     assert calls[0] == {"out_exists": False, "ledger_lines": 0}
     lines = ledger_path.read_text().splitlines()
@@ -262,19 +285,83 @@ def test_check_with_reveal_appends_one_row_before_outputs(tmp_path: Path, tape: 
     assert row["universe"] == UNIVERSE
     assert row["split"] == "check"
     assert row["reveal_index"] == 1
-    assert row["registration_hash"] == hashlib.sha256(REG_PATH.read_bytes()).hexdigest()
+    assert row["registration_hash"] == CLI.registration_hash(json.loads(reg_path.read_text()))
     manifest = json.loads((out_dir / "manifest.json").read_text())
     assert manifest["reveal"]["reveal_index"] == 1
     assert manifest["months"] == json.loads(REG_PATH.read_text())["check_months"]
 
 
 def test_check_second_reveal_warns(tmp_path: Path, tape: Path, capsys) -> None:
-    assert CLI.main(_argv(tmp_path, tape, split="check", out="o1", reveal=True)) == 0
-    assert CLI.main(_argv(tmp_path, tape, split="check", out="o2", reveal=True)) == 0
+    reg_path = _registered(tmp_path)
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="o1", reveal=True, registration=reg_path)) == 0
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="o2", reveal=True, registration=reg_path)) == 0
     lines = (tmp_path / "ledger.jsonl").read_text().splitlines()
     assert len(lines) == 2
     assert json.loads(lines[1])["reveal_index"] == 2
     assert "WARNING" in capsys.readouterr().err
+
+
+def test_second_reveal_survives_status_and_date_edits(tmp_path: Path, tape: Path, capsys) -> None:
+    """F3-002: editing only status/dates keeps the ledger key, so the second reveal warns."""
+    first = _registered(tmp_path, "a.json")
+    second = _registered(tmp_path, "b.json", overrides={"registered_at": "2026-12-21", "proposed_at": "2026-12-18"})
+    assert CLI.registration_hash(json.loads(first.read_text())) == CLI.registration_hash(json.loads(second.read_text()))
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="o1", reveal=True, registration=first)) == 0
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="o2", reveal=True, registration=second)) == 0
+    rows = [json.loads(x) for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert [r["reveal_index"] for r in rows] == [1, 2]
+    assert rows[0]["registration_hash"] == rows[1]["registration_hash"]
+    assert "WARNING" in capsys.readouterr().err
+
+
+def test_registration_hash_changes_with_registered_content(tmp_path: Path) -> None:
+    reg = json.loads(_registered(tmp_path).read_text())
+    changed = dict(reg, primary_dims=["price_band"])
+    assert CLI.registration_hash(reg) != CLI.registration_hash(changed)
+
+
+def test_check_unregistered_exits_2_and_no_ledger(tmp_path: Path, tape: Path) -> None:
+    """F3-003: a proposed registration cannot spend a reveal, even with --reveal."""
+    assert CLI.main(_argv(tmp_path, tape, split="check", reveal=True)) == 2
+    assert not (tmp_path / "ledger.jsonl").exists()
+    assert not (tmp_path / "out").exists()
+
+
+def test_check_bad_tape_exits_2_before_reveal(tmp_path: Path, monkeypatch) -> None:
+    """F3-004: a tape that fails validation never reaches record_reveal."""
+    rows = _synthetic_rows()
+    bad = tmp_path / "bad.parquet"
+    pl.DataFrame(rows).drop("time_to_kickoff_s").write_parquet(bad)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("validation must run before the reveal")
+
+    monkeypatch.setattr(CLI.L, "record_reveal", boom)
+    reg_path = _registered(tmp_path)
+    assert CLI.main(_argv(tmp_path, bad, split="check", reveal=True, registration=reg_path)) == 2
+    assert not (tmp_path / "ledger.jsonl").exists()
+    assert not (tmp_path / "out").exists()
+
+
+def test_check_dated_fee_error_exits_2_before_reveal(tmp_path: Path, tape: Path, monkeypatch) -> None:
+    """F3-004: a dated-fee failure is raised before the reveal is recorded."""
+
+    def no_rate(_ts):
+        raise ValueError("edge_map: no dated fee rate for test")
+
+    monkeypatch.setattr(CLI, "dated_fee_rate", no_rate)
+    monkeypatch.setattr(CLI.L, "record_reveal", lambda *a, **k: pytest.fail("reveal recorded"))
+    reg_path = _registered(tmp_path)
+    assert CLI.main(_argv(tmp_path, tape, split="check", reveal=True, registration=reg_path)) == 2
+    assert not (tmp_path / "ledger.jsonl").exists()
+
+
+def test_registration_missing_params_key_exits_2_and_names_it(tmp_path: Path, tape: Path, capsys) -> None:
+    """F3-014: a missing params subkey is a refused run with the key named, not a traceback."""
+    reg_path = _registered(tmp_path, drop=("fee_rate",))
+    assert CLI.main(_argv(tmp_path, tape, split="estimate", registration=reg_path)) == 2
+    assert "fee_rate" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
 
 
 def test_estimate_never_touches_ledger(tmp_path: Path, tape: Path, monkeypatch) -> None:
@@ -318,7 +405,9 @@ def test_estimate_writes_all_outputs_and_manifest(tmp_path: Path, tape: Path) ->
     assert manifest["reveal"] is None
     assert manifest["exclusions"]["month_outside_split"] == 1  # the 2026 fill
     assert manifest["exclusions"]["zero_token_amount"] == 1
-    assert manifest["exclusions"]["phase_unknown"] == 1
+    assert manifest["exclusions"]["kickoff_unknown_fills"] == 1  # no kickoff, so no split: counted, not entered
+    assert manifest["split_by"] == "kickoff_month"
+    assert manifest["matches_in_both_splits"] == 0
     assert manifest["unknown_phase_share_by_month"]["2025-01"] is not None
     assert manifest["matches_in_split_kicking_off_outside_split_year"] == 0
     primary = pl.read_parquet(out / "primary.parquet")
@@ -360,3 +449,100 @@ def test_registration_version_mismatch_exits_2(tmp_path: Path, tape: Path) -> No
     argv = ["--registration", str(bad), "--split", "estimate", "--tape", str(tape), "--out", str(tmp_path / "out")]
     assert CLI.main(argv) == 2
     assert not (tmp_path / "out").exists()
+
+
+def _block(kick: datetime, prefix: str, n_matches: int, per_match: int, price_yes: float, yes_settlement: float) -> list[dict]:
+    """n_matches matches kicking off at ``kick``; each fill 5 h before kickoff (pre:60-360)."""
+    rows: list[dict] = []
+    for m in range(n_matches):
+        match = f"{prefix}{m:03d}-{kick:%Y-%m-%d}"
+        for j in range(per_match):
+            ts = kick - timedelta(hours=5) + timedelta(seconds=m * per_match + j)
+            rows += _fill(
+                ts, cond=f"0x{prefix}{m:03d}", match=match, kickoff=kick, token="YES",
+                price_yes=price_yes, tokens=10.0, settle=yes_settlement,
+            )
+    return rows
+
+
+# F3-001: candidate_check is the estimate-split candidacy AND check-month stability.
+def test_check_candidacy_comes_from_estimate_split(tmp_path: Path) -> None:
+    est_a = datetime(2025, 1, 5, 15, tzinfo=timezone.utc)
+    chk_k = datetime(2026, 1, 10, 18, tzinfo=timezone.utc)
+    rows = (
+        _block(est_a, "ea", 40, 15, price_yes=0.50, yes_settlement=1.0)  # estimate: winning, cell A
+        + _block(est_a, "eb", 40, 15, price_yes=0.30, yes_settlement=1.0)  # estimate: winning, cell B
+        + _block(chk_k, "ca", 40, 15, price_yes=0.50, yes_settlement=0.0)  # check: losing -> A unstable
+        + _block(chk_k, "cb", 40, 15, price_yes=0.30, yes_settlement=1.0)  # check: winning -> B stable
+        + _block(chk_k, "cc", 40, 15, price_yes=0.80, yes_settlement=1.0)  # check only -> C not estimated
+    )
+    tape = _write_tape(tmp_path / "edge.parquet", rows)
+    reg = _registered(tmp_path)
+    assert CLI.main(_argv(tmp_path, tape, split="estimate", out="est")) == 0
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="chk", reveal=True, registration=reg)) == 0
+    est = pl.read_parquet(tmp_path / "est" / "primary.parquet")
+    chk = pl.read_parquet(tmp_path / "chk" / "primary.parquet")
+    est_cand = pl.read_parquet(tmp_path / "chk" / "estimate_primary.parquet")
+    assert est_cand.filter(pl.col("candidate_estimate")).height == 2  # A and B are estimate candidates
+    assert est.filter(pl.col("candidate_estimate")).height == 2
+    for name in ("candidate_check", "stable", "candidate_estimate"):
+        assert name in chk.columns
+    by = {r["price_band"]: r for r in chk.to_dicts()}
+    assert by["0.50-0.65"]["candidate_estimate"] is True and by["0.50-0.65"]["stable"] is False
+    assert by["0.50-0.65"]["candidate_check"] is False  # estimate candidate, unstable on check months
+    assert by["0.25-0.35"]["candidate_estimate"] is True and by["0.25-0.35"]["stable"] is True
+    assert by["0.25-0.35"]["candidate_check"] is True
+    assert by["0.75-0.85"]["candidate_estimate"] is False  # not in the estimate split
+    assert by["0.75-0.85"]["candidate_check"] is False  # so a check-only cell cannot be a candidate
+    for row in chk.to_dicts():
+        expected = bool(row["candidate_estimate"]) and bool(row["stable"])
+        assert row["candidate_check"] is expected
+    assert set(pl.read_parquet(tmp_path / "chk" / "monthly_primary.parquet")["month"].unique().to_list()) == {"2026-01"}
+    assert "bh_reject" not in chk.columns  # no BH family is built on check-month data
+
+
+# F3-007: a match is split by kickoff month, and its fills across months travel with it.
+def test_split_by_kickoff_month_keeps_match_fills_together(tmp_path: Path) -> None:
+    rows = _synthetic_rows()
+    kick = datetime(2026, 1, 2, 15, tzinfo=timezone.utc)
+    rows += _fill(datetime(2025, 12, 31, 12, tzinfo=timezone.utc), cond="0xk1", match="epl-k-2026-01-02", kickoff=kick, price_yes=0.40, tokens=10, usd=4)
+    rows += _fill(datetime(2026, 1, 2, 10, tzinfo=timezone.utc), cond="0xk1", match="epl-k-2026-01-02", kickoff=kick, price_yes=0.40, tokens=10, usd=4)
+    tape = _write_tape(tmp_path / "split.parquet", rows)
+    reg = _registered(tmp_path)
+    assert CLI.main(_argv(tmp_path, tape, split="estimate", out="est")) == 0
+    est_manifest = json.loads((tmp_path / "est" / "manifest.json").read_text())
+    assert est_manifest["matches_in_both_splits"] == 0
+    assert est_manifest["exclusions"]["month_outside_split"] >= 2  # both fills of the 2026 match
+    assert CLI.main(_argv(tmp_path, tape, split="check", out="chk", reveal=True, registration=reg)) == 0
+    chk_manifest = json.loads((tmp_path / "chk" / "manifest.json").read_text())
+    assert chk_manifest["matches_in_both_splits"] == 0
+    assert chk_manifest["fills_outside_kickoff_month"] == 1  # the 2025-12-31 fill rides with its 2026-01-02 match
+    assert chk_manifest["matches"] == 2  # the 2026-01-10 match and the new one
+    assert chk_manifest["split_by"] == "kickoff_month"
+    # estimate keeps the synthetic 2025 buys (pre-roll, A, B, C, D, F); the new match adds none
+    assert est_manifest["entries"] == 6
+
+
+# F3-008: a payoff is used only when settlement_known is True.
+def test_settlement_known_false_gives_null_outcome_and_no_entry(tmp_path: Path) -> None:
+    when = datetime(2025, 1, 5, 10, tzinfo=timezone.utc)
+    rows = _fill(when, cond="0xs1", match="epl-s-known-2025-01-05", price_yes=0.40, tokens=10, usd=4, settle=1.0)
+    unsettled = _fill(when, cond="0xs2", match="epl-s-unknown-2025-01-05", price_yes=0.40, tokens=10, usd=4, settle=1.0)
+    for row in unsettled:
+        row["settlement_known"] = False  # YES published as 1.0, but the gate is not satisfied
+    tape = _write_tape(tmp_path / "settle.parquet", rows + unsettled)
+    entries, counts = E.buyer_entries(CLI.load_taker_fills(tape), E.EdgeMapParams(fee_rate=0.0))
+    assert counts["null_outcome"] == 1
+    assert counts["kept"] == 1
+    assert entries["match_id"].to_list() == ["epl-s-known-2025-01-05"]
+
+
+# F3-013: runs that differ only in their dimensions do not share an output directory.
+def test_default_out_dir_changes_with_primary_dims() -> None:
+    reg = json.loads(REG_PATH.read_text())
+    other = dict(reg, primary_dims=["price_band"])
+    assert CLI.layout_digest(reg) != CLI.layout_digest(other)
+    digest = "d" * 64
+    a = CLI.default_out_dir("estimate", "p" * 64, CLI.layout_digest(reg), digest)
+    b = CLI.default_out_dir("estimate", "p" * 64, CLI.layout_digest(other), digest)
+    assert a != b

@@ -430,3 +430,39 @@ def test_params_hash_stable_and_sensitive_to_every_field():
     hashes = {params_hash(p) for p in changed}
     assert len(hashes) == len(changed)
     assert params_hash(base) not in hashes
+
+
+# ----------------------------------------------------------------- F3 review fixes
+
+
+def test_monthly_ci_columns_present_and_non_null_with_two_matches():
+    """F3-005: monthly rows carry the per-month cluster bootstrap interval."""
+    params = EdgeMapParams(fee_rate=0.0, n_boot=300)
+    recs = _planted("mo", 4, 10, price_yes=0.5, p_win=0.6, seed=7)  # 4 matches, all in 2025-03
+    recs.append({"match_id": "solo", "token_id": "solo-yes", "price_yes": 0.3, "ts": BASE + timedelta(days=40)})
+    entries = _entries_from(recs, params)
+    rows = monthly_table(entries, ("price_band",), params).to_dicts()
+    march = next(r for r in rows if r["month"] == "2025-03")
+    assert march["n_matches"] == 4
+    assert march["ci_lo"] is not None and march["ci_hi"] is not None
+    assert march["ci_lo"] <= march["ci_hi"]
+    april = next(r for r in rows if r["month"] == "2025-04")
+    assert april["n_matches"] == 1
+    assert april["ci_lo"] is None and april["ci_hi"] is None  # one match: no interval, never 0
+    assert "ci_lo" not in monthly_table(entries, ("price_band",)).columns  # params not given: no interval
+
+
+def test_band_liquidity_edges_must_start_at_zero_and_end_at_inf():
+    """F3-006: a liquidity grid that does not cover [0, inf) is refused, not mislabelled."""
+    fills = _fills([{"trailing_usd_1h": 50000.0}])
+    bounded = EdgeMapParams(grid=BucketGrid(liquidity_edges_usd=(0.0, 1000.0, 10000.0)), fee_rate=0.0)
+    with pytest.raises(ValueError, match="liquidity_edges_usd"):
+        buyer_entries(fills, bounded)
+    not_zero = EdgeMapParams(grid=BucketGrid(liquidity_edges_usd=(1000.0, 10000.0, math.inf)), fee_rate=0.0)
+    with pytest.raises(ValueError, match="liquidity_edges_usd"):
+        buyer_entries(fills, not_zero)
+    open_pre = EdgeMapParams(grid=BucketGrid(pre_minutes_edges=(0.0, 15.0, 60.0)), fee_rate=0.0)
+    with pytest.raises(ValueError, match="pre_minutes_edges"):
+        buyer_entries(fills, open_pre)
+    entries, _ = buyer_entries(fills, EdgeMapParams(fee_rate=0.0))
+    assert entries["liquidity_band"][0] == "liq:10k+"

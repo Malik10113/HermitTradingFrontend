@@ -164,10 +164,23 @@ def _price_labels(edges: Sequence[float]) -> list[str]:
     return [f"{lo:.2f}-{hi:.2f}" for lo, hi in zip(edges, edges[1:])]
 
 
+def _check_open_ended(name: str, edges: Sequence[float]) -> None:
+    """Time and liquidity bands must cover [0, inf): every kept value then has a band.
+
+    A polars expression cannot raise on data, so coverage is enforced here on the grid and
+    not per value. Prices are different: values outside the price grid are excluded and
+    counted as ``price_out_of_grid`` before any band is assigned.
+    """
+    _check_edges(name, edges)
+    if edges[0] != 0 or not math.isinf(edges[-1]):
+        raise ValueError(f"edge_map: {name} must start at 0 and end at inf, got {list(edges)}")
+
+
 def _band(expr: pl.Expr, edges: Sequence[float], labels: Sequence[str]) -> pl.Expr:
     """Label ``expr`` by the half-open bin ``[lo, hi)``.
 
-    The caller guarantees ``expr >= edges[0]``, so only upper bounds are tested.
+    The caller guarantees ``expr >= edges[0]`` (validated grid or excluded rows), so only
+    upper bounds are tested.
     """
     out = pl.when(expr < edges[1]).then(pl.lit(labels[0]))
     for i in range(1, len(labels) - 1):
@@ -241,9 +254,9 @@ def buyer_entries(
         raise ValueError(f"edge_map: weight must be 'fill' or 'shares', got {params.weight!r}")
     g = params.grid
     _check_edges("price_edges", g.price_edges)
-    _check_edges("pre_minutes_edges", g.pre_minutes_edges)
-    _check_edges("inplay_minutes_edges", g.inplay_minutes_edges)
-    _check_edges("liquidity_edges_usd", g.liquidity_edges_usd)
+    _check_open_ended("pre_minutes_edges", g.pre_minutes_edges)
+    _check_open_ended("inplay_minutes_edges", g.inplay_minutes_edges)
+    _check_open_ended("liquidity_edges_usd", g.liquidity_edges_usd)
 
     df = _validate_fills(fills)
     lo, hi = g.price_edges[0], g.price_edges[-1]
@@ -375,20 +388,56 @@ def bucket_table(entries: pl.DataFrame, params: EdgeMapParams, dims: Sequence[st
     return pl.DataFrame(rows, schema=schema)
 
 
-def monthly_table(entries: pl.DataFrame, dims: Sequence[str]) -> pl.DataFrame:
-    """Per cell and UTC fill month: entry count and weighted edge mean."""
+def monthly_table(
+    entries: pl.DataFrame, dims: Sequence[str], params: EdgeMapParams | None = None
+) -> pl.DataFrame:
+    """Per cell and UTC fill month: entry count, match count, weighted edge mean.
+
+    With ``params``, also ``ci_lo``/``ci_hi``: the unadjusted 95% match-cluster bootstrap
+    interval of the month's mean, seeded by cell key and month. Null when the month has
+    fewer than two matches in the cell (or no weight).
+    """
     dims = _check_dims(dims)
-    _require(entries, ("month", "weight", "edge_per_share", *dims), "entries")
+    _require(entries, ("match_id", "month", "weight", "edge_per_share", *dims), "entries")
     ent = entries.with_columns((pl.col("weight") * pl.col("edge_per_share")).alias("_we"))
     sw = pl.col("weight").sum()
-    return (
+    base = (
         ent.group_by([*dims, "month"])
         .agg(
             pl.len().alias("n_entries"),
+            pl.col("match_id").n_unique().alias("n_matches"),
             pl.when(sw > 0).then(pl.col("_we").sum() / sw).otherwise(None).alias("edge_mean"),
+            sw.alias("_sw"),
         )
         .sort([*dims, "month"])
     )
+    if params is None:
+        return base.drop("_sw")
+    matches = (
+        ent.group_by([*dims, "month", "match_id"])
+        .agg(pl.col("_we").sum().alias("se"), pl.col("weight").sum().alias("sw"))
+        .sort([*dims, "month", "match_id"])
+    )
+    per: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+    for key, part in matches.partition_by([*dims, "month"], as_dict=True, maintain_order=True).items():
+        k = key if isinstance(key, tuple) else (key,)
+        per[k] = (part["se"].to_numpy(), part["sw"].to_numpy())
+    lo: list[float | None] = []
+    hi: list[float | None] = []
+    for row in base.iter_rows(named=True):
+        key = tuple(row[d] for d in (*dims, "month"))
+        ci_lo = ci_hi = None
+        if row["n_matches"] >= 2 and float(row["_sw"]) > 0:
+            se, sww = per[key]
+            boot = _bootstrap_means(se, sww, params.n_boot, _cell_rng(params.seed, (*dims, "month"), key))
+            ci_lo = float(np.percentile(boot, 2.5))
+            ci_hi = float(np.percentile(boot, 97.5))
+        lo.append(ci_lo)
+        hi.append(ci_hi)
+    return base.with_columns(
+        pl.Series("ci_lo", lo, dtype=pl.Float64),
+        pl.Series("ci_hi", hi, dtype=pl.Float64),
+    ).drop("_sw")
 
 
 def bh_adjust(p_values: Sequence[float | None], q: float) -> list[tuple[float | None, bool]]:

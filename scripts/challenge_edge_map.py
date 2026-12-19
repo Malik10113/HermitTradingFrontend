@@ -2,17 +2,23 @@
 """C3 edge map: taker-buy entries from the trader tape, tables, estimate and check splits.
 
 Reads the per-fill tape (``trader_tape_events``), keeps the taker row of each fill
-(role = taker), maps it to ``backend.data.challenge.edge_map.INPUT_COLUMNS``, builds
-buyer entries for the registration's months and writes the primary, one-way,
-monthly, stability and sensitivity tables plus ``manifest.json``.
+(role = taker), maps it to ``backend.data.challenge.edge_map.INPUT_COLUMNS`` and assigns
+each **match** to a split by its UTC **kickoff** month (``split_by = kickoff_month``).
+A match's fills all travel with it, whatever month they were filled in. Then it builds
+buyer entries and writes the primary, one-way, monthly, stability and sensitivity tables
+plus ``manifest.json``.
 
 Splits:
 
 - ``estimate``: the registration's ``estimate_months``. Never touches the holdout ledger.
-- ``check``: the registration's ``check_months``. Requires ``--reveal``; without it the
-  run exits 2 and writes nothing. With it, one reveal row is appended to the holdout
-  ledger (universe from the registration) **before** any check-month entry or table is
-  computed and before the output directory is created.
+  Candidacy (``candidate_estimate``) is decided here.
+- ``check``: the registration's ``check_months``. Requires ``--reveal``, a registration
+  with ``status == "registered"`` and a valid tape. Without ``--reveal`` the run exits 2
+  and writes nothing. The run validates the tape and builds entries for both splits
+  first. Only then does it append one reveal row to the holdout ledger, and only after
+  that does it compute check-month tables. ``candidate_check`` is
+  ``candidate_estimate`` (from the estimate split, recomputed here on the same tape)
+  AND ``stable`` (check months). The check-month bucket table is descriptive only.
 
 Outputs are written atomically (temp file + replace) under the output directory. The
 parquet bytes are deterministic for fixed inputs; ``manifest.json`` carries the
@@ -36,7 +42,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
@@ -56,6 +62,7 @@ MANIFEST_SCHEMA = "challenge_edge_map_manifest_v1"
 MANIFEST_FILE = "manifest.json"
 STATEMENT = "historical simulation; no profitability claim"
 SPLITS = ("estimate", "check")
+SPLIT_BY = "kickoff_month"
 BIG4_LEAGUES = ("epl", "bun", "lal", "fl1")
 # All four big-4 codes share one all-sports schedule in fee_regime.historical_sports_rate
 # (only Serie A and NCAAB differ), so one code is bound for the dated-fee sensitivity.
@@ -77,10 +84,12 @@ REQUIRED_TAPE_COLUMNS = (
     "actual_kickoff_utc",
     "league",
     "yes_settlement",
+    "settlement_known",
 )
 RAW_PHASES = ("pre_match", "in_play", "post_match", "unknown")
 PHASE_MAP = {"pre_match": "pre_match", "in_play": "in_play", "post_match": "post", "unknown": "unknown"}
 PRIMARY_FILE = "primary.parquet"
+ESTIMATE_PRIMARY_FILE = "estimate_primary.parquet"
 MONTHLY_FILE = "monthly_primary.parquet"
 STABILITY_FILE = "stability_primary.parquet"
 ONEWAY_LEAGUE_FILE = "oneway_league.parquet"
@@ -99,10 +108,32 @@ def load_registration(path: Path) -> tuple[dict, str]:
     reg = json.loads(raw)
     if reg.get("version") != REGISTRATION_VERSION:
         raise CliError(f"registration version must be {REGISTRATION_VERSION!r}, got {reg.get('version')!r}")
-    for key in ("universe", "estimate_months", "check_months", "params", "primary_dims", "sensitivities", "ledger"):
+    for key in ("universe", "estimate_months", "check_months", "params", "primary_dims", "sensitivities", "ledger", "split_by"):
         if key not in reg:
             raise CliError(f"registration {path} is missing {key!r}")
     return reg, hashlib.sha256(raw).hexdigest()
+
+
+def registration_hash(reg: dict) -> str:
+    """Ledger key: SHA-256 of the canonical JSON of the registration minus its status and
+    timestamps (``status`` and every ``*_at`` key). Editing the status or a date keeps the
+    key, so the second-reveal warning still applies. Editing the registered content changes it.
+    """
+    body = {k: v for k, v in reg.items() if k != "status" and not k.endswith("_at")}
+    payload = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def layout_digest(reg: dict) -> str:
+    """Output-identity key for the dimensions and split rule, so runs that differ only in
+    their dimensions do not share a default output directory."""
+    layout = {
+        "primary_dims": list(reg["primary_dims"]),
+        "exploratory_dims": reg.get("exploratory_dims"),
+        "split_by": reg.get("split_by"),
+    }
+    payload = json.dumps(layout, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _num(value: object) -> float:
@@ -170,12 +201,20 @@ def trailing_usd_1h(ts_s: np.ndarray, usd: np.ndarray, token: np.ndarray) -> tup
     return trailing, covered
 
 
-def load_taker_fills(tape: Path) -> pl.DataFrame:
-    """Taker rows of the tape, mapped to the core's input columns (all months)."""
-    schema = pl.scan_parquet(tape).collect_schema().names()
-    missing = [c for c in REQUIRED_TAPE_COLUMNS if c not in schema]
+def load_taker_fills(tape: Path, months: Sequence[str] | None = None) -> pl.DataFrame:
+    """Taker rows of the tape, mapped to the core's input columns.
+
+    ``months`` (kickoff months, UTC) keeps only those matches. Trailing liquidity is still
+    computed over every taker row first, so the values do not depend on the scope.
+    """
+    schema = pl.scan_parquet(tape).collect_schema()
+    names = schema.names()
+    missing = [c for c in REQUIRED_TAPE_COLUMNS if c not in names]
     if missing:
         raise CliError(f"tape {tape} is missing column(s): {', '.join(missing)}")
+    kick_dtype = schema["actual_kickoff_utc"]
+    if not isinstance(kick_dtype, pl.Datetime) or kick_dtype.time_zone is None:
+        raise CliError("tape column actual_kickoff_utc must be a timezone-aware UTC datetime")
     raw = (
         pl.scan_parquet(tape)
         .select(REQUIRED_TAPE_COLUMNS)
@@ -201,14 +240,23 @@ def load_taker_fills(tape: Path) -> pl.DataFrame:
         raise CliError(f"tape phase value(s) not recognised: {bad_phase}")
 
     ts_s = raw["timestamp"].cast(pl.Int64).to_numpy()
-    token_code = (
-        raw.select((pl.col("condition_id") + pl.lit(":") + pl.col("token_symbol")).cast(pl.Categorical).to_physical())
-        .to_series()
-        .to_numpy()
-    )
+    # One code per (condition, token): categorical code of the condition, then YES/NO.
+    cond_code = raw["condition_id"].cast(pl.Categorical).to_physical().cast(pl.Int64).to_numpy()
+    token_code = cond_code * 2 + (raw["token_symbol"] == "YES").cast(pl.Int64).to_numpy()
     usd = raw["usd_amount"].cast(pl.Float64).to_numpy()
     trailing, covered = trailing_usd_1h(ts_s, usd, token_code)
+    trailing_col = np.where(covered, trailing, np.nan)
+    if months is not None:
+        keep = (
+            raw.get_column("actual_kickoff_utc").dt.strftime("%Y-%m").is_in(list(months)).fill_null(False)
+        )
+        mask = keep.to_numpy()
+        raw = raw.filter(keep)
+        trailing_col = trailing_col[mask]
     phase = pl.col("phase")
+    # Settlement gate (tape recon): the payoff is used only when settlement_known is True
+    # and the value is non-null. Anything else is null, which the core counts as null_outcome.
+    settled = pl.col("settlement_known").fill_null(False) & pl.col("yes_settlement").is_not_null()
     return raw.select(
         pl.from_epoch(pl.col("timestamp"), time_unit="s").dt.replace_time_zone("UTC").dt.cast_time_unit("us").alias("ts"),
         pl.col("match_key").alias("match_id"),
@@ -224,12 +272,115 @@ def load_taker_fills(tape: Path) -> pl.DataFrame:
         .otherwise(pl.lit("unknown")).alias("phase"),
         pl.col("time_to_kickoff_s").cast(pl.Float64).alias("seconds_to_kickoff"),
         pl.col("league"),
-        pl.col("yes_settlement").cast(pl.Float64).alias("yes_outcome"),
-        pl.Series(
-            "trailing_usd_1h", np.where(covered, trailing, np.nan), dtype=pl.Float64, nan_to_null=True
-        ),
-        pl.col("actual_kickoff_utc").alias("kickoff_utc"),
+        pl.when(settled).then(pl.col("yes_settlement").cast(pl.Float64)).otherwise(None).cast(pl.Float64).alias("yes_outcome"),
+        pl.Series("trailing_usd_1h", trailing_col, dtype=pl.Float64, nan_to_null=True),
+        pl.col("actual_kickoff_utc").dt.convert_time_zone("UTC").alias("kickoff_utc"),
     )
+
+
+def kickoff_totals(tape: Path) -> dict[str, int]:
+    """Tape-wide taker counts, computed on the kickoff column only."""
+    row = (
+        pl.scan_parquet(tape)
+        .filter(pl.col("role") == "taker")
+        .select(
+            pl.len().alias("total"),
+            pl.col("actual_kickoff_utc").is_null().sum().alias("unknown"),
+        )
+        .collect()
+        .row(0, named=True)
+    )
+    return {"taker_rows_total": int(row["total"]), "kickoff_unknown_fills": int(row["unknown"])}
+
+
+def _select_split(
+    fills: pl.DataFrame, months: Sequence[str], totals: dict[str, int]
+) -> tuple[pl.DataFrame, dict[str, int], int]:
+    """Fills of the matches whose kickoff month (UTC) is in ``months``.
+
+    ``fills`` is already scoped to the run's months; ``totals`` are tape-wide. Returns
+    ``(in_split, exclusions, fills_outside_kickoff_month)``. The last count is the fills
+    kept in this split whose fill month differs from the kickoff month: they travel with
+    their match. Fills with no kickoff are in no split and are counted tape-wide.
+    """
+    tagged = fills.with_columns(
+        pl.col("kickoff_utc").dt.strftime("%Y-%m").alias("_km"),
+        pl.col("ts").dt.strftime("%Y-%m").alias("_fm"),
+    )
+    in_split = tagged.filter(pl.col("_km").is_in(list(months)))
+    known_total = totals["taker_rows_total"] - totals["kickoff_unknown_fills"]
+    exclusions = {
+        "taker_rows_total": totals["taker_rows_total"],
+        "kickoff_unknown_fills": totals["kickoff_unknown_fills"],
+        "month_outside_split": known_total - in_split.height,
+    }
+    fills_outside = int((in_split["_fm"] != in_split["_km"]).sum()) if in_split.height else 0
+    return in_split, exclusions, fills_outside
+
+
+def _match_ids(tape: Path, months: Sequence[str]) -> set[str]:
+    """Match ids with a kickoff in ``months``, read from the tape's kickoff and match columns."""
+    lazy = (
+        pl.scan_parquet(tape)
+        .filter(pl.col("role") == "taker")
+        .filter(pl.col("actual_kickoff_utc").dt.strftime("%Y-%m").is_in(list(months)))
+        .select(pl.col("match_key").unique())
+    )
+    return set(lazy.collect()["match_key"].to_list())
+
+
+def _build_split(
+    fills: pl.DataFrame,
+    months: Sequence[str],
+    params: E.EdgeMapParams,
+    variants: Sequence[tuple[str, E.EdgeMapParams, bool]],
+    totals: dict[str, int],
+) -> dict:
+    """Entries for one split, plus every sensitivity variant. Pure: writes nothing.
+
+    Dated-fee variants are built here too, so a missing dated rate fails before any reveal.
+    """
+    in_split, exclusions, fills_outside = _select_split(fills, months, totals)
+    short = pl.col("shares").is_null() | (pl.col("shares") <= 0)
+    exclusions["zero_token_amount"] = in_split.filter(short).height
+    in_split = in_split.filter(~short)
+
+    unknown_share: dict[str, float | None] = {}
+    for m in months:
+        sub = in_split.filter(pl.col("_fm") == m)
+        unknown_share[m] = (
+            float(sub.filter(pl.col("phase") == "unknown").height) / sub.height if sub.height else None
+        )
+
+    split_years = sorted({m[:4] for m in months})
+    kick = in_split.select(
+        "match_id", pl.col("kickoff_utc").dt.year().cast(pl.String).alias("ky")
+    ).unique()
+    kickoff_outside = int(
+        kick.filter(~pl.col("ky").is_in(split_years)).select(pl.col("match_id").n_unique()).item()
+    ) if kick.height else 0
+
+    inputs = in_split.select(list(E.INPUT_COLUMNS))
+    entries, counts = E.buyer_entries(inputs, params)
+    exclusions.update(counts)
+
+    built: dict[str, dict] = {}
+    for name, p_var, dated in variants:
+        if dated:
+            ent_var, counts_var = E.buyer_entries(inputs, p_var, fee_rate_fn=dated_fee_rate)
+        else:
+            ent_var, counts_var = E.buyer_entries(inputs, p_var)
+        built[name] = {"params": p_var, "entries": ent_var, "counts": counts_var, "dated": dated}
+    return {
+        "months": list(months),
+        "entries": entries,
+        "exclusions": exclusions,
+        "unknown_share": unknown_share,
+        "kickoff_outside": kickoff_outside,
+        "fills_outside_kickoff_month": fills_outside,
+        "matches": int(entries["match_id"].n_unique()) if entries.height else 0,
+        "variants": built,
+    }
 
 
 # ----------------------------------------------------------------- manifest bits
@@ -263,8 +414,13 @@ def _peak_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)  # KiB on Linux
 
 
-def default_out_dir(split: str, params_digest: str, data_digest: str) -> Path:
-    return Path(config.VAR_DIR) / "challenge" / "edge_map" / f"{split}_{params_digest[:12]}_{data_digest[:12]}"
+def default_out_dir(split: str, params_digest: str, layout: str, data_digest: str) -> Path:
+    return (
+        Path(config.VAR_DIR)
+        / "challenge"
+        / "edge_map"
+        / f"{split}_{params_digest[:12]}_{layout[:12]}_{data_digest[:12]}"
+    )
 
 
 # ------------------------------------------------------------------------- run
@@ -289,8 +445,10 @@ def _variants(reg: dict, params: E.EdgeMapParams) -> list[tuple[str, E.EdgeMapPa
     return out
 
 
-def _with_candidates(table: pl.DataFrame, params: E.EdgeMapParams) -> pl.DataFrame:
-    return E.mark_candidates(table, params)
+def _table(entries: pl.DataFrame, params: E.EdgeMapParams, dims: Sequence[str], *, split: str) -> pl.DataFrame:
+    """Bucket table. Candidate flags come only from the estimate split."""
+    table = E.bucket_table(entries, params, dims)
+    return E.mark_candidates(table, params) if split == "estimate" else table
 
 
 def run(args: argparse.Namespace) -> dict:
@@ -301,22 +459,52 @@ def run(args: argparse.Namespace) -> dict:
     if split == "check" and not args.reveal:
         raise CliError("the check split is gated: pass --reveal to record the holdout reveal and run it")
     reg_path = Path(args.registration)
-    reg, reg_sha = load_registration(reg_path)
-    params = build_params(reg)
+    reg, reg_file_sha = load_registration(reg_path)
+    if reg["split_by"] != SPLIT_BY:
+        raise CliError(f"registration split_by must be {SPLIT_BY!r}, got {reg['split_by']!r}")
+    if split == "check" and reg.get("status") != "registered":
+        raise CliError(
+            f"the check split needs a registration with status 'registered' (got {reg.get('status')!r}); "
+            "the owner registers the file before any reveal"
+        )
+    try:
+        params = build_params(reg)
+        variants = _variants(reg, params)
+    except KeyError as exc:
+        raise CliError(f"registration is missing key {exc}") from exc
     params_digest = E.params_hash(params)
-    months = list(reg["estimate_months"] if split == "estimate" else reg["check_months"])
+    reg_digest = registration_hash(reg)
     primary_dims = tuple(reg["primary_dims"])
+    est_months = list(reg["estimate_months"])
+    chk_months = list(reg["check_months"])
+    if set(est_months) & set(chk_months):
+        raise CliError("estimate_months and check_months overlap")
+    months = est_months if split == "estimate" else chk_months
     tape = Path(args.tape) if args.tape else Path(config.TRADER_TAPE_EVENTS_PATH)
     if not tape.exists():
         raise FileNotFoundError(f"tape not found: {tape}")
     git_sha, git_dirty = git_state()
+
+    # Everything that can refuse the run happens before the reveal is recorded.
+    # Only the months this run uses are mapped to strings; the tape-wide counts and the
+    # match-overlap check are read from the kickoff and match columns alone.
+    scope = est_months + chk_months if split == "check" else est_months
+    fills = load_taker_fills(tape, scope)
+    totals = kickoff_totals(tape)
+    matches_in_both = len(_match_ids(tape, est_months) & _match_ids(tape, chk_months))
+    if matches_in_both:
+        raise CliError(f"{matches_in_both} match(es) kick off in both splits; refusing to run")
+    data_version = compute_version([(tape, "timestamp")], E.EDGE_MAP_VERSION)
+    tape_fp = fingerprint(tape, "timestamp")
+    split_data = _build_split(fills, months, params, variants, totals)
+    est_data = _build_split(fills, est_months, params, [], totals) if split == "check" else None
 
     reveal_record = None
     if split == "check":
         ledger_path = Path(args.ledger) if args.ledger else REPO_ROOT / reg["ledger"]
         reveal = L.record_reveal(
             reg["universe"],
-            reg_sha,
+            reg_digest,
             "check",
             variant=params_digest,
             code_sha=git_sha,
@@ -329,43 +517,13 @@ def run(args: argparse.Namespace) -> dict:
         if reveal.warning:
             print(f"challenge_edge_map: WARNING {reveal.warning}", file=sys.stderr)
 
-    fills = load_taker_fills(tape)
-    data_version = compute_version([(tape, "timestamp")], E.EDGE_MAP_VERSION)
-    tape_fp = fingerprint(tape, "timestamp")
-
-    in_split = fills.filter(pl.col("ts").dt.strftime("%Y-%m").is_in(months))
-    exclusions: dict[str, int] = {
-        "taker_rows_total": fills.height,
-        "month_outside_split": fills.height - in_split.height,
-    }
-    zero = in_split.filter(pl.col("shares").is_null() | (pl.col("shares") <= 0))
-    exclusions["zero_token_amount"] = zero.height
-    in_split = in_split.filter(~(pl.col("shares").is_null() | (pl.col("shares") <= 0)))
-
-    month_col = in_split.with_columns(pl.col("ts").dt.strftime("%Y-%m").alias("_m"))
-    unknown_share: dict[str, float | None] = {}
-    for m in months:
-        sub = month_col.filter(pl.col("_m") == m)
-        unknown_share[m] = (
-            float(sub.filter(pl.col("phase") == "unknown").height) / sub.height if sub.height else None
-        )
-
-    split_years = sorted({m[:4] for m in months})
-    kick = (
-        in_split.filter(pl.col("kickoff_utc").is_not_null())
-        .select("match_id", pl.col("kickoff_utc").dt.year().cast(pl.String).alias("ky"))
-        .unique()
-    )
-    kickoff_outside = int(
-        kick.filter(~pl.col("ky").is_in(split_years)).select(pl.col("match_id").n_unique()).item()
-    ) if kick.height else 0
-
-    inputs = in_split.select(list(E.INPUT_COLUMNS))
-    entries, core_counts = E.buyer_entries(inputs, params)
-    exclusions.update(core_counts)
-
+    entries = split_data["entries"]
     digest_short = data_version.split(":", 1)[-1]
-    destination = Path(args.out) if args.out else default_out_dir(split, params_digest, digest_short)
+    destination = (
+        Path(args.out)
+        if args.out
+        else default_out_dir(split, params_digest, layout_digest(reg), digest_short)
+    )
     destination.mkdir(parents=True, exist_ok=True)
 
     tables: dict[str, dict] = {}
@@ -379,67 +537,85 @@ def run(args: argparse.Namespace) -> dict:
         tables[name] = {"rows": int(frame.height), "sha256": _sha256_file(path)}
         return frame
 
-    primary = _with_candidates(E.bucket_table(entries, params, primary_dims), params)
-    monthly = E.monthly_table(entries, primary_dims)
+    monthly = E.monthly_table(entries, primary_dims, params)
     stab = E.stability(monthly, primary_dims, params)
-    primary = primary.join(stab, on=list(primary_dims), how="left", coalesce=True)
-    if split == "check":
-        primary = primary.with_columns(
-            (pl.col("candidate_estimate") & pl.col("stable").fill_null(False)).alias("candidate_check")
+    if split == "estimate":
+        primary = _table(entries, params, primary_dims, split=split)
+        primary = primary.join(stab, on=list(primary_dims), how="left", coalesce=True)
+    else:
+        est_primary = _table(est_data["entries"], params, primary_dims, split="estimate")
+        emit(ESTIMATE_PRIMARY_FILE, est_primary, {"split": "estimate", "role": "candidate_source"})
+        check_table = E.bucket_table(entries, params, primary_dims).join(
+            stab, on=list(primary_dims), how="left", coalesce=True
+        )
+        cand = est_primary.select([*primary_dims, "candidate_estimate"])
+        primary = (
+            check_table.join(cand, on=list(primary_dims), how="left", coalesce=True)
+            .with_columns(pl.col("candidate_estimate").fill_null(False))
+            .with_columns(
+                (pl.col("candidate_estimate") & pl.col("stable").fill_null(False)).alias("candidate_check")
+            )
         )
     emit(PRIMARY_FILE, primary)
     emit(
         ONEWAY_LEAGUE_FILE,
-        _with_candidates(E.bucket_table(entries, params, ("league",)), params),
+        _table(entries, params, ("league",), split=split),
         {"label": "exploratory"},
     )
     emit(
         ONEWAY_LIQUIDITY_FILE,
-        _with_candidates(E.bucket_table(entries, params, ("liquidity_band",)), params),
+        _table(entries, params, ("liquidity_band",), split=split),
         {"label": "exploratory"},
     )
     emit(MONTHLY_FILE, monthly)
     emit(STABILITY_FILE, stab)
     sensitivity_summary: dict[str, dict] = {}
-    for name, p_var, dated in _variants(reg, params):
-        if dated:
-            ent_var, counts_var = E.buyer_entries(inputs, p_var, fee_rate_fn=dated_fee_rate)
-        else:
-            ent_var, counts_var = E.buyer_entries(inputs, p_var)
-        table = _with_candidates(E.bucket_table(ent_var, p_var, primary_dims), p_var)
+    for name, built in split_data["variants"].items():
+        ent_var = built["entries"]
+        table = _table(ent_var, built["params"], primary_dims, split=split)
         emit(f"sens_{name}.parquet", table, {"sensitivity": name})
         sensitivity_summary[name] = {
-            "params_hash": E.params_hash(p_var),
+            "params_hash": E.params_hash(built["params"]),
             "entries": int(ent_var.height),
-            "kept": counts_var["kept"],
+            "kept": built["counts"]["kept"],
             "eligible_cells": int(table["eligible"].sum()),
-            "candidate_cells": int(table["candidate_estimate"].sum()),
+            "candidate_cells": int(table["candidate_estimate"].sum()) if split == "estimate" else None,
         }
 
     manifest = {
         "schema": MANIFEST_SCHEMA,
         "edge_map_version": E.EDGE_MAP_VERSION,
         "split": split,
+        "split_by": SPLIT_BY,
         "months": months,
         "registration": {
             "path": str(reg_path.resolve()),
-            "sha256": reg_sha,
+            "sha256": reg_file_sha,
+            "registration_hash": reg_digest,
             "status": reg.get("status"),
             "universe": reg["universe"],
             "version": reg["version"],
         },
+        "layout_digest": layout_digest(reg),
         "params_hash": params_digest,
         "params": reg["params"],
         "primary_dims": list(primary_dims),
         "data_version": data_version,
         "inputs": {"tape": {"path": str(tape.resolve()), "fingerprint": tape_fp.as_list()}},
         "git": {"sha": git_sha, "dirty": git_dirty, "dirty_scope": "tracked files"},
-        "exclusions": exclusions,
-        "unknown_phase_share_by_month": unknown_share,
-        "matches_in_split_kicking_off_outside_split_year": kickoff_outside,
+        "exclusions": split_data["exclusions"],
+        "matches_in_both_splits": matches_in_both,
+        "fills_outside_kickoff_month": split_data["fills_outside_kickoff_month"],
+        "unknown_phase_share_by_month": split_data["unknown_share"],
+        "matches_in_split_kicking_off_outside_split_year": split_data["kickoff_outside"],
         "entries": int(entries.height),
-        "matches": int(entries["match_id"].n_unique()) if entries.height else 0,
+        "matches": split_data["matches"],
         "outputs": tables,
+        "candidate_source": (
+            {"file": ESTIMATE_PRIMARY_FILE, "split": "estimate", "matches": est_data["matches"], "entries": int(est_data["entries"].height), "exclusions": est_data["exclusions"]}
+            if split == "check"
+            else None
+        ),
         "exploratory": [ONEWAY_LEAGUE_FILE, ONEWAY_LIQUIDITY_FILE],
         "sensitivities": sensitivity_summary,
         "reveal": reveal_record,
@@ -460,7 +636,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reveal", action="store_true", help="required for --split check; records the reveal")
     parser.add_argument("--tape", type=Path, default=None, help="trader_tape_events parquet (default config.TRADER_TAPE_EVENTS_PATH)")
     parser.add_argument("--ledger", type=Path, default=None, help="holdout ledger (default: registration 'ledger' under the repo root)")
-    parser.add_argument("--out", type=Path, default=None, help="output directory (default var/challenge/edge_map/<split>_<params>_<data>)")
+    parser.add_argument("--out", type=Path, default=None, help="output directory (default var/challenge/edge_map/<split>_<params>_<layout>_<data>)")
     return parser
 
 
@@ -470,6 +646,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         result = run(args)
     except (CliError, ValueError, FileNotFoundError) as exc:
         print(f"challenge_edge_map: {exc}", file=sys.stderr)
+        return 2
+    except KeyError as exc:
+        print(f"challenge_edge_map: missing key {exc}", file=sys.stderr)
         return 2
     print(f"wrote {result['out_dir'] / MANIFEST_FILE}")
     return 0

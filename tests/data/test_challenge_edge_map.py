@@ -396,13 +396,70 @@ def test_stability_share_and_flag():
     assert b["stable"] is False
 
 
-def test_stability_null_when_no_qualifying_month():
+def test_stability_null_share_and_not_stable_when_no_qualifying_month():
+    """docs-003: zero qualifying months is not available for share, and never stable."""
     monthly = pl.DataFrame(
         {"price_band": ["A"], "month": ["2026-01"], "n_entries": [3], "edge_mean": [0.2]}
     )
     row = stability(monthly, ("price_band",), EdgeMapParams()).row(0, named=True)
     assert row["n_months_qualifying"] == 0
-    assert row["share_positive"] is None and row["stable"] is None
+    assert row["share_positive"] is None
+    assert row["stable"] is False
+
+
+def _stab_row(qualifying: list[float], params: EdgeMapParams | None = None) -> dict:
+    """One cell ('A') whose qualifying months have the given edge means, plus one thin month."""
+    months = [f"2026-{i + 1:02d}" for i in range(len(qualifying))]
+    monthly = pl.DataFrame(
+        {
+            "price_band": ["A"] * len(qualifying),
+            "month": months,
+            "n_entries": [60] * len(qualifying),
+            "edge_mean": qualifying,
+        }
+    )
+    return stability(monthly, ("price_band",), params or EdgeMapParams()).row(0, named=True)
+
+
+def test_stability_zero_qualifying_months_not_stable():
+    monthly = pl.DataFrame(
+        {"price_band": ["A", "A"], "month": ["2026-01", "2026-02"], "n_entries": [10, 49], "edge_mean": [0.3, 0.3]}
+    )
+    row = stability(monthly, ("price_band",), EdgeMapParams()).row(0, named=True)
+    assert row["n_months_qualifying"] == 0
+    assert row["share_positive"] is None
+    assert row["stable"] is False
+
+
+def test_stability_one_qualifying_positive_month_is_not_stable():
+    row = _stab_row([0.25])
+    assert row["n_months_qualifying"] == 1
+    assert row["share_positive"] == pytest.approx(1.0)
+    assert row["stable"] is False
+
+
+def test_stability_two_qualifying_positive_months_is_not_stable():
+    row = _stab_row([0.25, 0.10])
+    assert row["n_months_qualifying"] == 2
+    assert row["share_positive"] == pytest.approx(1.0)
+    assert row["stable"] is False
+
+
+def test_stability_three_qualifying_months_needs_share_threshold():
+    assert _stab_row([0.25, 0.10, 0.05])["stable"] is True  # 3/3 positive
+    assert _stab_row([0.25, 0.10, -0.05])["stable"] is True  # 2/3 >= 2/3
+    assert _stab_row([0.25, -0.10, -0.05])["stable"] is False  # 1/3 < 2/3
+
+
+def test_stable_min_months_is_a_registered_parameter():
+    lowered = EdgeMapParams(stable_min_months=1)
+    assert _stab_row([0.25], lowered)["stable"] is True
+    with pytest.raises(ValueError, match="stable_min_months"):
+        stability(
+            pl.DataFrame({"price_band": ["A"], "month": ["2026-01"], "n_entries": [60], "edge_mean": [0.2]}),
+            ("price_band",),
+            EdgeMapParams(stable_min_months=0),
+        )
 
 
 # ----------------------------------------------------------------- params hash
@@ -424,6 +481,7 @@ def test_params_hash_stable_and_sensitive_to_every_field():
         EdgeMapParams(seed=1),
         EdgeMapParams(stable_share=0.5),
         EdgeMapParams(stable_min_entries=49),
+        EdgeMapParams(stable_min_months=2),
         EdgeMapParams(grid=BucketGrid(price_edges=(0.05, 0.5, 0.95))),
         EdgeMapParams(grid=BucketGrid(inplay_minutes_edges=(0.0, 30.0, math.inf))),
     ]

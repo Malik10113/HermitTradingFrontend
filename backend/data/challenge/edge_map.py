@@ -96,6 +96,7 @@ class EdgeMapParams:
     seed: int = 20261219
     stable_share: float = 2 / 3
     stable_min_entries: int = 50
+    stable_min_months: int = 3  # qualifying months needed before a cell can be stable (docs-003)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -485,10 +486,15 @@ def mark_candidates(table: pl.DataFrame, params: EdgeMapParams) -> pl.DataFrame:
 def stability(monthly: pl.DataFrame, dims: Sequence[str], params: EdgeMapParams) -> pl.DataFrame:
     """Per cell: qualifying months (>= stable_min_entries), share with edge > 0, stable flag.
 
-    With no qualifying month, ``share_positive`` and ``stable`` are null.
+    ``stable`` is True only when the cell has at least ``stable_min_months`` qualifying
+    months AND ``share_positive >= stable_share``. With no qualifying month,
+    ``share_positive`` is null (not available) and ``stable`` is False. One or two
+    qualifying months can never make a cell stable when ``stable_min_months`` is 3.
     """
     dims = _check_dims(dims)
     _require(monthly, ("n_entries", "edge_mean", *dims), "monthly")
+    if params.stable_min_months < 1:
+        raise ValueError(f"edge_map: stable_min_months must be >= 1, got {params.stable_min_months}")
     qual = pl.col("n_entries") >= params.stable_min_entries
     out = (
         monthly.with_columns(
@@ -508,10 +514,12 @@ def stability(monthly: pl.DataFrame, dims: Sequence[str], params: EdgeMapParams)
             .alias("share_positive")
         )
         .with_columns(
-            pl.when(pl.col("n_months_qualifying") > 0)
-            .then(pl.col("share_positive") >= params.stable_share)
-            .otherwise(None)
-            .cast(pl.Boolean)
+            (
+                (pl.col("n_months_qualifying") > 0)
+                & (pl.col("n_months_qualifying") >= params.stable_min_months)
+                & (pl.col("share_positive") >= params.stable_share)
+            )
+            .fill_null(False)
             .alias("stable")
         )
         .drop("_npos")

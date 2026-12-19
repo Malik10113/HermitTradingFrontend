@@ -162,6 +162,7 @@ def build_params(reg: dict) -> E.EdgeMapParams:
         seed=int(p["seed"]),
         stable_share=float(p["stable_share"]),
         stable_min_entries=int(p["stable_min_entries"]),
+        stable_min_months=int(p["stable_min_months"]),
     )
 
 

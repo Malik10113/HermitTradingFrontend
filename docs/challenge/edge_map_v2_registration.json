@@ -3,26 +3,86 @@
   "version": "challenge.edge2.registration.v1",
   "status": "proposed",
   "created": "2026-12-19",
-  "months_loaded": ["2024-10", "2024-11", "2024-12", "2025-01", "2025-02", "2025-03", "2025-04", "2025-05", "2025-06", "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12"],
-  "scored_months": ["2025-01", "2025-02", "2025-03", "2025-04", "2025-05", "2025-06", "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12"],
+  "months_loaded": [
+    "2024-10",
+    "2024-11",
+    "2024-12",
+    "2025-01",
+    "2025-02",
+    "2025-03",
+    "2025-04",
+    "2025-05",
+    "2025-06",
+    "2025-07",
+    "2025-08",
+    "2025-09",
+    "2025-10",
+    "2025-11",
+    "2025-12"
+  ],
+  "scored_months": [
+    "2025-01",
+    "2025-02",
+    "2025-03",
+    "2025-04",
+    "2025-05",
+    "2025-06",
+    "2025-07",
+    "2025-08",
+    "2025-09",
+    "2025-10",
+    "2025-11",
+    "2025-12"
+  ],
   "split": "expanding_window_monthly_step_fit_months_before_m",
   "min_train_months": 3,
-  "fee": {"rate": 0.05, "multiplier": 1},
+  "fee": {
+    "rate": 0.05,
+    "multiplier": 1
+  },
   "flags": {
-    "fdr_q": 0.10,
-    "fdr_family": "per_method_variant",
+    "fdr_q": 0.1,
+    "fdr_family": "per_method_variant_and_estimand",
     "min_matches": 10,
     "stable_min_months": 3,
     "stable_share": 0.6666666666666666,
-    "stable_reference_sign": "pooled_edge"
+    "stable_reference_sign": "pooled_edge",
+    "qualifying_month": "cell has >= min_matches matches that month",
+    "flagged_estimands": "outcome-based only; *_predicted and halftime_drift* excluded"
   },
-  "methods": ["settle_match", "settle_fill", "clv_pooled", "outside_close", "inplay_markout", "goal_surprise", "poisson_cv", "halftime_drift"],
-  "calibrators": ["identity", "logistic", "beta", "spline"],
-  "horizons_min": [2, 5, 10],
+  "methods": [
+    "settle_match",
+    "settle_fill",
+    "clv_pooled",
+    "outside_close",
+    "inplay_markout",
+    "goal_surprise",
+    "poisson_cv",
+    "halftime_drift"
+  ],
+  "calibrators": [
+    "identity",
+    "logistic",
+    "beta",
+    "spline"
+  ],
+  "horizons_min": [
+    2,
+    5,
+    10
+  ],
   "outside_reference": {
     "pinnacle_fresh": "skipped: no free fresh Pinnacle close exists for 2025-08..2025-12 (football-data flags the 2025/26 Pinnacle closes stale; Zenodo CC-BY copy identical to football-data)",
     "betfair_exchange": "only outside reference after 2025-07-22"
   },
-  "open_items": ["define qualifying month for stable_min_months", "reconcile lifecycle source (espn_keyevents vs scoreboard backfill)", "confirm Betfair Exchange coverage for 2025-08..2025-12"],
-  "reveals": 0
+  "open_items": [
+    "diagnose implausible pre-2026 lifecycle rows",
+    "diagnose post-result prices labelled pre-match in 2025-09/10 tape",
+    "owner: confirm data gates"
+  ],
+  "reveals": 0,
+  "data_gates": {
+    "lifecycle_plausibility": "duration 100..180 min and kickoff date within 1 day of the key date",
+    "decided_kickoff_price": 0.97
+  }
 }

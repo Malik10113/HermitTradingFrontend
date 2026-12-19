@@ -89,7 +89,9 @@ does not add new parameters.
 - **Multiple comparisons:** BH at q = 0.10, applied per method variant (`FDR_Q`).
 - **Minimum size:** at least 10 matches per cell (`MIN_MATCHES`, owner lowered from 30 in v1).
 - **Stability:** a cell is stable when at least 3 qualifying months (`STABLE_MIN_MONTHS`) have the same sign as the
-  pooled edge, and that is at least 2/3 of them (`STABLE_SHARE`). **"Qualifying month" is not yet defined; see Open items.**
+  pooled edge, and that is at least 2/3 of them (`STABLE_SHARE`). A qualifying month is a month in which the cell has at
+  least `MIN_MATCHES` (10) matches, as implemented in `expanding._pool_group`. Only outcome-based estimands are flagged:
+  `*_predicted` rows and the half-time drift test are reported but never enter BH or stability (`expanding.flaggable`).
 - **Seed:** 20261219 (`SEED`), for any resampling.
 
 ## Outputs
@@ -135,11 +137,13 @@ does not add new parameters.
 
 ## Open items for the owner
 
-1. **Qualifying month.** Define what counts as a qualifying month for the stability rule. The brief says "≥3
-   qualifying months" but does not define one. v1 used at least 50 entries per cell.
-2. **Lifecycle source.** Reconcile `espn_keyevents` on 2025 lifecycle rows against the DATA_REGISTER scoreboard backfill.
-3. **Betfair Exchange coverage.** Confirm which 2025-08 to 2025-12 matches have Betfair Exchange closes in the
-   football-data files. Not measured for this document.
+1. **Qualifying month.** Resolved: ≥ `MIN_MATCHES` (10) matches in the cell that month (see Flags).
+2. **Lifecycle source.** Partly resolved: 177 of 874 pre-2026 lifecycle rows have implausible durations and 8 a kickoff
+   date mismatch; edge2 excludes them (`inputs.lifecycle_plausibility`). The cause is not diagnosed.
+3. **Betfair Exchange coverage.** Measured 2026-12-19: Betfair Exchange closes exist for 103–145 mapped matches per month
+   in 2025-08..2025-12 (before the lifecycle gate).
+6. **Decided-at-kickoff markets.** 73 of 694 gated 2025 matches have a kickoff YES price ≥ 0.97 on the eventual winner
+   (post-result trades labelled pre-match); edge2 excludes them (`inputs.market_decided_keys`). Owner to confirm the gate.
 4. **Empty months.** 2025-06 and 2025-07 are scored months with no tape entries. Confirm they should be reported as
    "not available" and left out of the stability count.
 5. **Registration.** The owner changes `status` to `registered` and adds a date. Any later check reveal needs a

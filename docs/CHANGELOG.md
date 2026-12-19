@@ -16,6 +16,22 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-19  edge2: C3 v2 edge-power study (eight estimators, expanding window, data gates)
+
+- **Changed:**
+  - **Package:** new `backend/data/challenge/edge2/`: inputs, P1–P4 pre-match estimators, I1–I4 in-play estimators,
+    calibrators, expanding-window runner, and `scripts/challenge_edge2.py`.
+  - **Data:** football-data closes, 2025 ESPN events from cache, and their register entries.
+  - **Gates:** lifecycle plausibility and decided-market gates.
+- **Why:** C3 v1 could not resolve ~1¢. Owner asked for every technique discussed, run 2025-only on an expanding window.
+- **Measured:** `--all` passed.
+  - **Run:** `var/challenge/edge2/4f81e82a8ae0` (6 scored months, 0 reveals).
+  - **Precision:** median CI ±0.33–0.59¢ for the CLV-style estimators with an identity calibrator, ±5.1¢ for
+    match-weighted settlement.
+  - **Flags:** 0 candidates survive a 300 s event-visibility lag.
+  - **Data defects:** 177+8 implausible lifecycle rows; 73 matches with post-result prices labelled pre-match.
+- **Notes:** `docs/SESSION_MASTER_2026-12-19_EDGE2_C3V2.md`.
+
 ## 2026-12-19  C3 edge map, measured spreads, C4 edge sweep, FP risk threshold
 
 - **Changed:** new `backend/data/challenge/spreads.py` + `scripts/challenge_spreads.py` (half-spread per band from L2);

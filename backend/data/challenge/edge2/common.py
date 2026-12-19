@@ -80,15 +80,17 @@ def cluster_mean(frame: pl.DataFrame, col: str, *, weight: str = "match",
     n = sub.height
     if n == 0:
         return math.nan, math.nan, 0, 0
-    g = sub.group_by(cluster).agg(pl.col(col).sum().alias("s"), pl.col(col).mean().alias("m"),
-                                  pl.len().alias("n"))
+    # Sort rows and clusters so float sums never depend on hash-group order (determinism).
+    sub = sub.sort([cluster, col])
+    g = sub.group_by(cluster, maintain_order=True).agg(
+        pl.col(col).sum().alias("s"), pl.col(col).mean().alias("m"), pl.len().alias("n"))
     k = g.height
     if weight == "match":
         m = g["m"].to_numpy()
         mean = float(m.mean())
         se = float(m.std(ddof=1) / math.sqrt(k)) if k >= 2 else math.nan
     else:
-        mean = float(sub[col].mean())
+        mean = float(sub[col].sum() / n)
         r = g["s"].to_numpy() - mean * g["n"].to_numpy()
         se = float(math.sqrt((r**2).sum() * k / (k - 1)) / n) if k >= 2 else math.nan
     return mean, se, n, k

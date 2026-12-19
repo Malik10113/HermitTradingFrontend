@@ -302,7 +302,8 @@ def test_predicted_and_selected_rows_exist_per_cell():
 
 def test_predicted_edge_is_model_edge_and_ignores_outcomes():
     cal = _shift(0.02, 0.005)
-    a, b = _season(), _season(flip=True)
+    # seed 2: wins are not split 50/50, so flipping outcomes must move the realised rows
+    a, b = _season(seed=2), _season(flip=True, seed=2)
     out_a = poisson._estimate(poisson._fit(a, {"calibrator": cal}), a, {"calibrator": cal})
     out_b = poisson._estimate(poisson._fit(b, {"calibrator": cal}), b, {"calibrator": cal})
     pa = _by_estimand(out_a, poisson.ESTIMAND_PREDICTED)

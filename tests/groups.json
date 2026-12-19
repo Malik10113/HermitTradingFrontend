@@ -117,7 +117,9 @@
         "backend/data/challenge/edge2/weighting.py",
         "scripts/fetch_football_data.py",
         "scripts/build_edge2_events.py",
-        "scripts/challenge_edge2.py"
+        "scripts/challenge_edge2.py",
+        "backend/data/challenge/edge2/clock.py",
+        "scripts/fetch_polymarket_clock.py"
       ],
       "tests": [
         "tests/data/test_edge2_calibrate.py",
@@ -132,7 +134,8 @@
         "tests/data/test_edge2_outside.py",
         "tests/data/test_edge2_poisson.py",
         "tests/data/test_edge2_surprise.py",
-        "tests/data/test_edge2_weighting.py"
+        "tests/data/test_edge2_weighting.py",
+        "tests/data/test_edge2_clock.py"
       ]
     }
   }

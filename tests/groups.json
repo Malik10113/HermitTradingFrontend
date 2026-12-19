@@ -97,6 +97,43 @@
         "tests/data/test_challenge_optimiser.py",
         "tests/data/test_challenge_optimise_cli.py"
       ]
+    },
+    "edge2": {
+      "owns": [
+        "backend/data/challenge/edge2/__init__.py",
+        "backend/data/challenge/edge2/calibrate.py",
+        "backend/data/challenge/edge2/clv.py",
+        "backend/data/challenge/edge2/common.py",
+        "backend/data/challenge/edge2/contracts.py",
+        "backend/data/challenge/edge2/events_cache.py",
+        "backend/data/challenge/edge2/expanding.py",
+        "backend/data/challenge/edge2/football_data.py",
+        "backend/data/challenge/edge2/halftime.py",
+        "backend/data/challenge/edge2/inplay.py",
+        "backend/data/challenge/edge2/inputs.py",
+        "backend/data/challenge/edge2/outside.py",
+        "backend/data/challenge/edge2/poisson.py",
+        "backend/data/challenge/edge2/surprise.py",
+        "backend/data/challenge/edge2/weighting.py",
+        "scripts/fetch_football_data.py",
+        "scripts/build_edge2_events.py",
+        "scripts/challenge_edge2.py"
+      ],
+      "tests": [
+        "tests/data/test_edge2_calibrate.py",
+        "tests/data/test_edge2_clv.py",
+        "tests/data/test_edge2_contracts.py",
+        "tests/data/test_edge2_events_cache.py",
+        "tests/data/test_edge2_expanding.py",
+        "tests/data/test_edge2_football_data.py",
+        "tests/data/test_edge2_halftime.py",
+        "tests/data/test_edge2_inplay.py",
+        "tests/data/test_edge2_inputs.py",
+        "tests/data/test_edge2_outside.py",
+        "tests/data/test_edge2_poisson.py",
+        "tests/data/test_edge2_surprise.py",
+        "tests/data/test_edge2_weighting.py"
+      ]
     }
   }
 }

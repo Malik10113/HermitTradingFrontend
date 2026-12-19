@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""C3 edge map: taker-buy entries from the trader tape, tables, estimate and check splits.
+
+Reads the per-fill tape (``trader_tape_events``), keeps the taker row of each fill
+(role = taker), maps it to ``backend.data.challenge.edge_map.INPUT_COLUMNS``, builds
+buyer entries for the registration's months and writes the primary, one-way,
+monthly, stability and sensitivity tables plus ``manifest.json``.
+
+Splits:
+
+- ``estimate``: the registration's ``estimate_months``. Never touches the holdout ledger.
+- ``check``: the registration's ``check_months``. Requires ``--reveal``; without it the
+  run exits 2 and writes nothing. With it, one reveal row is appended to the holdout
+  ledger (universe from the registration) **before** any check-month entry or table is
+  computed and before the output directory is created.
+
+Outputs are written atomically (temp file + replace) under the output directory. The
+parquet bytes are deterministic for fixed inputs; ``manifest.json`` carries the
+timestamps. Historical simulation only: nothing here is a profitability claim.
+
+Usage::
+
+    uv run python scripts/challenge_edge_map.py --registration docs/challenge/edge_map_registration.json --split estimate --tape /path/to/trader_tape_events.parquet
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import math
+import resource
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
+
+import numpy as np  # noqa: E402
+import polars as pl  # noqa: E402
+
+from backend import config  # noqa: E402
+from backend.data._parquet import write_metadata_file, write_table  # noqa: E402
+from backend.data.challenge import edge_map as E  # noqa: E402
+from backend.data.copy_trade.edge import ledger as L  # noqa: E402
+from backend.data.copy_trade.fee_regime import historical_sports_rate  # noqa: E402
+from backend.data.versions import compute_version, fingerprint  # noqa: E402
+
+REGISTRATION_VERSION = "challenge.edge_map.registration.v1"
+MANIFEST_SCHEMA = "challenge_edge_map_manifest_v1"
+MANIFEST_FILE = "manifest.json"
+STATEMENT = "historical simulation; no profitability claim"
+SPLITS = ("estimate", "check")
+BIG4_LEAGUES = ("epl", "bun", "lal", "fl1")
+# All four big-4 codes share one all-sports schedule in fee_regime.historical_sports_rate
+# (only Serie A and NCAAB differ), so one code is bound for the dated-fee sensitivity.
+DATED_FEE_LEAGUE = "epl"
+TRAILING_WINDOW_S = 3600
+_SECOND_SPAN = 1 << 33  # key stride per token; the tape spans far less than this
+REQUIRED_TAPE_COLUMNS = (
+    "role",
+    "timestamp",
+    "condition_id",
+    "match_key",
+    "token_symbol",
+    "side",
+    "price_yes",
+    "token_amount",
+    "usd_amount",
+    "phase",
+    "time_to_kickoff_s",
+    "actual_kickoff_utc",
+    "league",
+    "yes_settlement",
+)
+RAW_PHASES = ("pre_match", "in_play", "post_match", "unknown")
+PHASE_MAP = {"pre_match": "pre_match", "in_play": "in_play", "post_match": "post", "unknown": "unknown"}
+PRIMARY_FILE = "primary.parquet"
+MONTHLY_FILE = "monthly_primary.parquet"
+STABILITY_FILE = "stability_primary.parquet"
+ONEWAY_LEAGUE_FILE = "oneway_league.parquet"
+ONEWAY_LIQUIDITY_FILE = "oneway_liquidity.parquet"
+
+
+class CliError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------- registration
+
+
+def load_registration(path: Path) -> tuple[dict, str]:
+    raw = path.read_bytes()
+    reg = json.loads(raw)
+    if reg.get("version") != REGISTRATION_VERSION:
+        raise CliError(f"registration version must be {REGISTRATION_VERSION!r}, got {reg.get('version')!r}")
+    for key in ("universe", "estimate_months", "check_months", "params", "primary_dims", "sensitivities", "ledger"):
+        if key not in reg:
+            raise CliError(f"registration {path} is missing {key!r}")
+    return reg, hashlib.sha256(raw).hexdigest()
+
+
+def _num(value: object) -> float:
+    return math.inf if value == "inf" else float(value)
+
+
+def build_params(reg: dict) -> E.EdgeMapParams:
+    p = reg["params"]
+    g = p["grid"]
+    grid = E.BucketGrid(
+        price_edges=tuple(_num(x) for x in g["price_edges"]),
+        pre_minutes_edges=tuple(_num(x) for x in g["pre_minutes_edges"]),
+        inplay_minutes_edges=tuple(_num(x) for x in g["inplay_minutes_edges"]),
+        liquidity_edges_usd=tuple(_num(x) for x in g["liquidity_edges_usd"]),
+    )
+    return E.EdgeMapParams(
+        grid=grid,
+        fee_rate=float(p["fee_rate"]),
+        fee_multiplier=float(p["fee_multiplier"]),
+        half_spread=float(p["half_spread"]),
+        weight=p["weight"],
+        min_entries=int(p["min_entries"]),
+        min_matches=int(p["min_matches"]),
+        fdr_q=float(p["fdr_q"]),
+        n_boot=int(p["n_boot"]),
+        seed=int(p["seed"]),
+        stable_share=float(p["stable_share"]),
+        stable_min_entries=int(p["stable_min_entries"]),
+    )
+
+
+def dated_fee_rate(ts: datetime) -> float:
+    rate = historical_sports_rate(ts, DATED_FEE_LEAGUE)
+    if rate is None:
+        raise ValueError(f"edge_map: no dated fee rate for {ts.isoformat()}")
+    return float(rate)
+
+
+# ------------------------------------------------------------------- tape input
+
+
+def trailing_usd_1h(ts_s: np.ndarray, usd: np.ndarray, token: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """USD notional on the same token in the open window ``(t - 1h, t)``.
+
+    Excludes the fill itself and any other fill in the same second. Returns
+    ``(trailing, covered)``; ``covered`` is False when the window starts before the
+    first tape row, in which case the caller records the value as unavailable.
+    """
+    n = ts_s.shape[0]
+    if n == 0:
+        return np.zeros(0, dtype=float), np.zeros(0, dtype=bool)
+    base = int(ts_s.min())
+    off = ts_s - base
+    if int(off.max()) + TRAILING_WINDOW_S >= _SECOND_SPAN:
+        raise ValueError("edge_map: tape spans too long for the trailing-window key")
+    stride = token.astype(np.int64) * _SECOND_SPAN
+    key = stride + off
+    order = np.argsort(key, kind="stable")
+    sorted_key = key[order]
+    csum = np.concatenate([[0.0], np.cumsum(usd[order])])
+    hi = np.searchsorted(sorted_key, key, side="left")  # keys strictly before this fill
+    lo = np.searchsorted(sorted_key, stride + (off - TRAILING_WINDOW_S), side="right")  # keys <= t - 1h
+    trailing = np.maximum(csum[hi] - csum[lo], 0.0)
+    covered = off >= TRAILING_WINDOW_S
+    return trailing, covered
+
+
+def load_taker_fills(tape: Path) -> pl.DataFrame:
+    """Taker rows of the tape, mapped to the core's input columns (all months)."""
+    schema = pl.scan_parquet(tape).collect_schema().names()
+    missing = [c for c in REQUIRED_TAPE_COLUMNS if c not in schema]
+    if missing:
+        raise CliError(f"tape {tape} is missing column(s): {', '.join(missing)}")
+    raw = (
+        pl.scan_parquet(tape)
+        .select(REQUIRED_TAPE_COLUMNS)
+        .filter(pl.col("role") == "taker")
+        .collect()
+    )
+    if raw.height == 0:
+        raise CliError(f"tape {tape} has no taker rows")
+    for col in ("timestamp", "condition_id", "match_key", "token_symbol", "side", "price_yes", "usd_amount", "league"):
+        if raw[col].null_count():
+            raise CliError(f"tape column {col} has nulls on taker rows")
+    bad_league = sorted(set(raw["league"].unique().to_list()) - set(BIG4_LEAGUES))
+    if bad_league:
+        raise CliError(f"tape has league(s) outside the big-4 codes {list(BIG4_LEAGUES)}: {bad_league}")
+    bad_token = sorted(set(raw["token_symbol"].unique().to_list()) - {"YES", "NO"})
+    if bad_token:
+        raise CliError(f"tape token_symbol must be YES or NO, got {bad_token}")
+    bad_side = sorted(set(raw["side"].unique().to_list()) - {"BUY", "SELL"})
+    if bad_side:
+        raise CliError(f"tape side must be BUY or SELL, got {bad_side}")
+    bad_phase = sorted(set(raw["phase"].drop_nulls().unique().to_list()) - set(RAW_PHASES))
+    if bad_phase:
+        raise CliError(f"tape phase value(s) not recognised: {bad_phase}")
+
+    ts_s = raw["timestamp"].cast(pl.Int64).to_numpy()
+    token_code = (
+        raw.select((pl.col("condition_id") + pl.lit(":") + pl.col("token_symbol")).cast(pl.Categorical).to_physical())
+        .to_series()
+        .to_numpy()
+    )
+    usd = raw["usd_amount"].cast(pl.Float64).to_numpy()
+    trailing, covered = trailing_usd_1h(ts_s, usd, token_code)
+    phase = pl.col("phase")
+    return raw.select(
+        pl.from_epoch(pl.col("timestamp"), time_unit="s").dt.replace_time_zone("UTC").dt.cast_time_unit("us").alias("ts"),
+        pl.col("match_key").alias("match_id"),
+        (pl.col("condition_id") + pl.lit(":") + pl.col("token_symbol")).alias("token_id"),
+        (pl.col("token_symbol") == "YES").alias("is_yes"),
+        pl.col("price_yes").cast(pl.Float64),
+        pl.col("token_amount").cast(pl.Float64).alias("shares"),
+        pl.col("usd_amount").cast(pl.Float64).alias("usd"),
+        (pl.col("side") == "BUY").alias("taker_buy"),
+        pl.when(phase == "pre_match").then(pl.lit("pre_match"))
+        .when(phase == "in_play").then(pl.lit("in_play"))
+        .when(phase == "post_match").then(pl.lit("post"))
+        .otherwise(pl.lit("unknown")).alias("phase"),
+        pl.col("time_to_kickoff_s").cast(pl.Float64).alias("seconds_to_kickoff"),
+        pl.col("league"),
+        pl.col("yes_settlement").cast(pl.Float64).alias("yes_outcome"),
+        pl.Series(
+            "trailing_usd_1h", np.where(covered, trailing, np.nan), dtype=pl.Float64, nan_to_null=True
+        ),
+        pl.col("actual_kickoff_utc").alias("kickoff_utc"),
+    )
+
+
+# ----------------------------------------------------------------- manifest bits
+
+
+def _git(*args: str) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout if out.returncode == 0 else None
+
+
+def git_state() -> tuple[str, bool]:
+    sha = (_git("rev-parse", "HEAD") or "").strip() or "unknown"
+    dirty = bool((_git("status", "--porcelain", "--untracked-files=no") or "").strip())
+    return sha, dirty
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _peak_rss_mb() -> float:
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)  # KiB on Linux
+
+
+def default_out_dir(split: str, params_digest: str, data_digest: str) -> Path:
+    return Path(config.VAR_DIR) / "challenge" / "edge_map" / f"{split}_{params_digest[:12]}_{data_digest[:12]}"
+
+
+# ------------------------------------------------------------------------- run
+
+
+def _variants(reg: dict, params: E.EdgeMapParams) -> list[tuple[str, E.EdgeMapParams, bool]]:
+    """(name, params, dated_fee) for each sensitivity in the registration."""
+    out: list[tuple[str, E.EdgeMapParams, bool]] = []
+    for sens in reg["sensitivities"]:
+        name = sens["name"]
+        p = params
+        dated = False
+        if "fee" in sens:
+            if sens["fee"] != "dated":
+                raise CliError(f"sensitivity {name}: unsupported fee {sens['fee']!r}")
+            dated = True
+        if "half_spread" in sens:
+            p = dataclasses.replace(p, half_spread=float(sens["half_spread"]))
+        if "weight" in sens:
+            p = dataclasses.replace(p, weight=sens["weight"])
+        out.append((name, p, dated))
+    return out
+
+
+def _with_candidates(table: pl.DataFrame, params: E.EdgeMapParams) -> pl.DataFrame:
+    return E.mark_candidates(table, params)
+
+
+def run(args: argparse.Namespace) -> dict:
+    started = time.monotonic()
+    split = args.split
+    if split not in SPLITS:
+        raise CliError(f"--split must be one of {SPLITS}")
+    if split == "check" and not args.reveal:
+        raise CliError("the check split is gated: pass --reveal to record the holdout reveal and run it")
+    reg_path = Path(args.registration)
+    reg, reg_sha = load_registration(reg_path)
+    params = build_params(reg)
+    params_digest = E.params_hash(params)
+    months = list(reg["estimate_months"] if split == "estimate" else reg["check_months"])
+    primary_dims = tuple(reg["primary_dims"])
+    tape = Path(args.tape) if args.tape else Path(config.TRADER_TAPE_EVENTS_PATH)
+    if not tape.exists():
+        raise FileNotFoundError(f"tape not found: {tape}")
+    git_sha, git_dirty = git_state()
+
+    reveal_record = None
+    if split == "check":
+        ledger_path = Path(args.ledger) if args.ledger else REPO_ROOT / reg["ledger"]
+        reveal = L.record_reveal(
+            reg["universe"],
+            reg_sha,
+            "check",
+            variant=params_digest,
+            code_sha=git_sha,
+            code_dirty=git_dirty,
+            now_utc=datetime.now(timezone.utc).isoformat(),
+            path=ledger_path,
+        )
+        reveal_record = dataclasses.asdict(reveal)
+        reveal_record["ledger_path"] = str(ledger_path)
+        if reveal.warning:
+            print(f"challenge_edge_map: WARNING {reveal.warning}", file=sys.stderr)
+
+    fills = load_taker_fills(tape)
+    data_version = compute_version([(tape, "timestamp")], E.EDGE_MAP_VERSION)
+    tape_fp = fingerprint(tape, "timestamp")
+
+    in_split = fills.filter(pl.col("ts").dt.strftime("%Y-%m").is_in(months))
+    exclusions: dict[str, int] = {
+        "taker_rows_total": fills.height,
+        "month_outside_split": fills.height - in_split.height,
+    }
+    zero = in_split.filter(pl.col("shares").is_null() | (pl.col("shares") <= 0))
+    exclusions["zero_token_amount"] = zero.height
+    in_split = in_split.filter(~(pl.col("shares").is_null() | (pl.col("shares") <= 0)))
+
+    month_col = in_split.with_columns(pl.col("ts").dt.strftime("%Y-%m").alias("_m"))
+    unknown_share: dict[str, float | None] = {}
+    for m in months:
+        sub = month_col.filter(pl.col("_m") == m)
+        unknown_share[m] = (
+            float(sub.filter(pl.col("phase") == "unknown").height) / sub.height if sub.height else None
+        )
+
+    split_years = sorted({m[:4] for m in months})
+    kick = (
+        in_split.filter(pl.col("kickoff_utc").is_not_null())
+        .select("match_id", pl.col("kickoff_utc").dt.year().cast(pl.String).alias("ky"))
+        .unique()
+    )
+    kickoff_outside = int(
+        kick.filter(~pl.col("ky").is_in(split_years)).select(pl.col("match_id").n_unique()).item()
+    ) if kick.height else 0
+
+    inputs = in_split.select(list(E.INPUT_COLUMNS))
+    entries, core_counts = E.buyer_entries(inputs, params)
+    exclusions.update(core_counts)
+
+    digest_short = data_version.split(":", 1)[-1]
+    destination = Path(args.out) if args.out else default_out_dir(split, params_digest, digest_short)
+    destination.mkdir(parents=True, exist_ok=True)
+
+    tables: dict[str, dict] = {}
+
+    def emit(name: str, frame: pl.DataFrame, extra_meta: dict[str, str] | None = None) -> pl.DataFrame:
+        path = destination / name
+        meta = {"edge_map_version": E.EDGE_MAP_VERSION, "split": split, "params_hash": params_digest, "data_version": data_version}
+        if extra_meta:
+            meta.update(extra_meta)
+        write_table(frame.to_arrow(), path, metadata=meta)
+        tables[name] = {"rows": int(frame.height), "sha256": _sha256_file(path)}
+        return frame
+
+    primary = _with_candidates(E.bucket_table(entries, params, primary_dims), params)
+    monthly = E.monthly_table(entries, primary_dims)
+    stab = E.stability(monthly, primary_dims, params)
+    primary = primary.join(stab, on=list(primary_dims), how="left", coalesce=True)
+    if split == "check":
+        primary = primary.with_columns(
+            (pl.col("candidate_estimate") & pl.col("stable").fill_null(False)).alias("candidate_check")
+        )
+    emit(PRIMARY_FILE, primary)
+    emit(
+        ONEWAY_LEAGUE_FILE,
+        _with_candidates(E.bucket_table(entries, params, ("league",)), params),
+        {"label": "exploratory"},
+    )
+    emit(
+        ONEWAY_LIQUIDITY_FILE,
+        _with_candidates(E.bucket_table(entries, params, ("liquidity_band",)), params),
+        {"label": "exploratory"},
+    )
+    emit(MONTHLY_FILE, monthly)
+    emit(STABILITY_FILE, stab)
+    sensitivity_summary: dict[str, dict] = {}
+    for name, p_var, dated in _variants(reg, params):
+        if dated:
+            ent_var, counts_var = E.buyer_entries(inputs, p_var, fee_rate_fn=dated_fee_rate)
+        else:
+            ent_var, counts_var = E.buyer_entries(inputs, p_var)
+        table = _with_candidates(E.bucket_table(ent_var, p_var, primary_dims), p_var)
+        emit(f"sens_{name}.parquet", table, {"sensitivity": name})
+        sensitivity_summary[name] = {
+            "params_hash": E.params_hash(p_var),
+            "entries": int(ent_var.height),
+            "kept": counts_var["kept"],
+            "eligible_cells": int(table["eligible"].sum()),
+            "candidate_cells": int(table["candidate_estimate"].sum()),
+        }
+
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "edge_map_version": E.EDGE_MAP_VERSION,
+        "split": split,
+        "months": months,
+        "registration": {
+            "path": str(reg_path.resolve()),
+            "sha256": reg_sha,
+            "status": reg.get("status"),
+            "universe": reg["universe"],
+            "version": reg["version"],
+        },
+        "params_hash": params_digest,
+        "params": reg["params"],
+        "primary_dims": list(primary_dims),
+        "data_version": data_version,
+        "inputs": {"tape": {"path": str(tape.resolve()), "fingerprint": tape_fp.as_list()}},
+        "git": {"sha": git_sha, "dirty": git_dirty, "dirty_scope": "tracked files"},
+        "exclusions": exclusions,
+        "unknown_phase_share_by_month": unknown_share,
+        "matches_in_split_kicking_off_outside_split_year": kickoff_outside,
+        "entries": int(entries.height),
+        "matches": int(entries["match_id"].n_unique()) if entries.height else 0,
+        "outputs": tables,
+        "exploratory": [ONEWAY_LEAGUE_FILE, ONEWAY_LIQUIDITY_FILE],
+        "sensitivities": sensitivity_summary,
+        "reveal": reveal_record,
+        "statement": STATEMENT,
+        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "wall_s": round(time.monotonic() - started, 1),
+        "peak_rss_mb": _peak_rss_mb(),
+        "argv": sys.argv,
+    }
+    write_metadata_file(destination / MANIFEST_FILE, manifest)
+    return {"out_dir": destination, "manifest": manifest, "primary": primary}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--registration", type=Path, required=True, help="registration JSON")
+    parser.add_argument("--split", choices=SPLITS, required=True)
+    parser.add_argument("--reveal", action="store_true", help="required for --split check; records the reveal")
+    parser.add_argument("--tape", type=Path, default=None, help="trader_tape_events parquet (default config.TRADER_TAPE_EVENTS_PATH)")
+    parser.add_argument("--ledger", type=Path, default=None, help="holdout ledger (default: registration 'ledger' under the repo root)")
+    parser.add_argument("--out", type=Path, default=None, help="output directory (default var/challenge/edge_map/<split>_<params>_<data>)")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        result = run(args)
+    except (CliError, ValueError, FileNotFoundError) as exc:
+        print(f"challenge_edge_map: {exc}", file=sys.stderr)
+        return 2
+    print(f"wrote {result['out_dir'] / MANIFEST_FILE}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

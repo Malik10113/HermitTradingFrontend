@@ -15,13 +15,23 @@ _NAME = "clv_pooled"
 
 
 def _fit(train: Inputs, cfg: dict[str, Any]) -> Any:
+    """Fit the pooled calibrator on training tokens. With ``cfg["test_month"]`` set, any token dated
+    in or after the test month is a leak and raises ValueError; otherwise only tokens dated before
+    it are used (the runner never passes such tokens, so a raise surfaces a bug)."""
     factory = cfg["calibrator"]  # required: KeyError when absent
+    test_month = cfg.get("test_month")
+    if test_month is not None:
+        leaked = train.tokens.filter(pl.col("month").is_not_null() & (pl.col("month") >= test_month))
+        if leaked.height:
+            raise ValueError("clv_pooled: training tokens include the test month")
     tok = train.tokens.filter(
         pl.col("kickoff_price").is_not_null()
         & (pl.col("kickoff_price") > 0.01)
         & (pl.col("kickoff_price") < 0.99)
         & pl.col("outcome").is_not_null()
     )
+    if test_month is not None:
+        tok = tok.filter(pl.col("month").is_not_null() & (pl.col("month") < test_month))
     p = tok["kickoff_price"].to_numpy().astype(float)
     y = tok["outcome"].to_numpy().astype(float)
     groups = tok["match_key"].to_numpy()
@@ -35,6 +45,10 @@ def _fit(train: Inputs, cfg: dict[str, Any]) -> Any:
 
 
 def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
+    """Per (price_band, timing) cell. Per entry v = clv + calib; edge = weighted mean of v (equal to
+    mean clv + mean calib). se = sqrt(se_samp^2 + se_par^2), where se_samp is the cluster_mean se of
+    v (sampling variance of the test sample, including the calibration term) and se_par is the
+    weighted mean of the per-entry calibration se (conservative: perfectly correlated bound)."""
     weight = cfg.get("weight", "match")
     e = test.entries.filter(
         (pl.col("phase") == "pre_match")
@@ -51,16 +65,20 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
         pl.Series("calib", np.asarray(calib, dtype=float)),
         pl.Series("calib_se", np.asarray(calib_se, dtype=float)),
     )
+    e = e.with_columns((pl.col("clv") + pl.col("calib")).alias("v"))
     note = f"calibrator={state['kind']};n_train_tokens={state['n_tokens']}"
     rows: list[dict] = []
     cells = e.partition_by(["price_band", "timing"], as_dict=True, maintain_order=False)
     for key in sorted(cells, key=lambda k: (str(k[0]), str(k[1]))):
         cell = cells[key]
-        clv_m, clv_se, n_rows, k = cluster_mean(cell, "clv", weight=weight)
+        # Sampling part: the cell mean of the per-entry v = clv + calib, with its own variance.
+        # Parameter part: mean of the per-entry calibration se (perfectly correlated bound, since
+        # the Calibrator protocol exposes no gradient). se = sqrt(sampling^2 + parameter^2).
+        edge, samp_se, n_rows, k = cluster_mean(cell, "v", weight=weight)
+        clv_m, _, _, _ = cluster_mean(cell, "clv", weight=weight)
         calib_m, _, _, _ = cluster_mean(cell, "calib", weight=weight)
-        calib_se_m, _, _, _ = cluster_mean(cell, "calib_se", weight=weight)
-        edge = clv_m + calib_m
-        se = math.sqrt(clv_se**2 + calib_se_m**2) if math.isfinite(clv_se) and math.isfinite(calib_se_m) else math.nan
+        par_se, _, _, _ = cluster_mean(cell, "calib_se", weight=weight)
+        se = math.sqrt(samp_se**2 + par_se**2) if math.isfinite(samp_se) and math.isfinite(par_se) else math.nan
         rows.append({
             "method": _NAME,
             "estimand": "clv_plus_calibration",

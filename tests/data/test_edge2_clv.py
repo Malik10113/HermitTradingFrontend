@@ -179,3 +179,47 @@ def test_fill_and_match_weighting_differ_on_unbalanced_fixture():
     assert match["n_matches"] == fill["n_matches"] == 2
     assert match["n_entries"] == fill["n_entries"] == 4
     assert abs(match["edge"] - fill["edge"]) > 0.04
+
+
+class _VaryingCal:
+    """Calibrator whose bias and bias se both vary with the price it is asked about."""
+
+    kind = "varying"
+
+    def predict(self, p):
+        return np.asarray(p, dtype=float) + self.bias(p)[0]
+
+    def bias(self, p):
+        p = np.asarray(p, dtype=float)
+        return 0.1 * p, 0.01 + 0.02 * p
+
+
+def test_varying_bias_se():
+    out = _run(THREE, lambda p, y, g: _VaryingCal())
+    r = out.row(0, named=True)
+    kp = np.array([0.50, 0.60, 0.55])
+    clv_v = np.array([0.09, 0.14, 0.13])  # kickoff - price - fee for THREE
+    bias = 0.1 * kp
+    calib_se = 0.01 + 0.02 * kp
+    v = clv_v + bias
+    samp_se = v.std(ddof=1) / math.sqrt(len(v))  # cluster se of v, one entry per match
+    expected_se = math.sqrt(samp_se**2 + calib_se.mean() ** 2)
+    assert r["se"] == pytest.approx(expected_se, abs=1e-12)
+    assert r["edge"] == pytest.approx(v.mean(), abs=1e-12)
+    assert r["clv"] == pytest.approx(clv_v.mean(), abs=1e-12)
+    assert r["calib"] == pytest.approx(bias.mean(), abs=1e-12)
+    # The old rule (se of clv alone) would give a different value on this fixture.
+    old_se = math.sqrt((clv_v.std(ddof=1) / math.sqrt(3)) ** 2 + calib_se.mean() ** 2)
+    assert abs(r["se"] - old_se) > 1e-5
+
+
+def test_excludes_test_month():
+    factory = _factory(0.0, 0.0)
+    leaked = Inputs(entries=_entries([]), tokens=_tokens([_token(month="2025-03")]),
+                    snapshots=_empty_snapshots())
+    with pytest.raises(ValueError, match="include the test month"):
+        clv._fit(leaked, {"calibrator": factory, "test_month": "2025-03"})
+    clean = Inputs(entries=_entries([]), tokens=_tokens([_token(month="2025-02")]),
+                   snapshots=_empty_snapshots())
+    state = clv._fit(clean, {"calibrator": factory, "test_month": "2025-03"})
+    assert state["n_tokens"] == 1

@@ -138,3 +138,18 @@ def test_empty_input_returns_empty_estimates(method):
 
 def test_fit_returns_none():
     assert weighting._fit(_inputs(_two_match_frame()), {}) is None
+
+
+def test_se_values():
+    # Match A: 9 fills at edge 1.0; match B: 1 fill at edge 0.0 (price 0, fee 0, so edge = outcome).
+    rows = [{"match_key": "A", "outcome": 1.0, "price": 0.0, "fee": 0.0} for _ in range(9)]
+    rows.append({"match_key": "B", "outcome": 0.0, "price": 0.0, "fee": 0.0})
+    entries = _entries(rows)
+    m = _run(MATCH, entries).row(0, named=True)
+    f = _run(FILL, entries).row(0, named=True)
+    # Match-weighted: per-match means (1, 0): sd(ddof=1) = sqrt(0.5), se = sqrt(0.5) / sqrt(2) = 0.5.
+    assert m["edge"] == pytest.approx(0.5, abs=1e-12)
+    assert m["se"] == pytest.approx(0.5, abs=1e-12)
+    # Fill-weighted: row mean 0.9; sandwich sum of r^2 = 0.81 + 0.81, times k/(k-1) = 2, sqrt / 10 = 0.18.
+    assert f["edge"] == pytest.approx(0.9, abs=1e-12)
+    assert f["se"] == pytest.approx(0.18, abs=1e-12)

@@ -156,6 +156,12 @@ def _leg_probability(frame: pl.DataFrame) -> pl.Expr:
 
 
 def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
+    """Per (price_band, timing) cell. Quotes with non-finite devig probabilities are dropped before
+    one quote per match is chosen (sort by kickoff_date, odds_home, odds_draw, odds_away); duplicates
+    and entries without a usable close are counted in the note. Per entry v = clv + calib; edge =
+    weighted mean of v. se = sqrt(se_samp^2 + se_par^2), where se_samp is the cluster_mean se of v
+    (sampling variance including the calibration term) and se_par is the weighted mean of the
+    per-entry calibration se (conservative: perfectly correlated bound)."""
     if not state.get("usable"):
         return empty_estimates()
     source = state["source"]
@@ -171,11 +177,18 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
         return empty_estimates()
     probs = devig(out["odds_home"].to_numpy(), out["odds_draw"].to_numpy(),
                   out["odds_away"].to_numpy(), method)
-    ref = pl.DataFrame({
-        "match_key": out["match_key"].to_list(),
-        "p_home": probs[:, 0], "p_draw": probs[:, 1], "p_away": probs[:, 2],
-    }).drop_nulls(subset=["p_home", "p_draw", "p_away"]).unique(subset=["match_key"], keep="first",
-                                                                 maintain_order=True)
+    quotes = out.with_columns(
+        pl.Series("p_home", probs[:, 0]), pl.Series("p_draw", probs[:, 1]),
+        pl.Series("p_away", probs[:, 2]),
+    )
+    # Drop quotes whose devig probabilities are not all finite BEFORE choosing one per match, so a
+    # NaN quote never shadows a valid one. Among the valid quotes pick deterministically.
+    quotes = quotes.filter(pl.col("p_home").is_finite() & pl.col("p_draw").is_finite()
+                           & pl.col("p_away").is_finite())
+    quotes = quotes.sort(["kickoff_date", "odds_home", "odds_draw", "odds_away"], nulls_last=True)
+    n_duplicate_quotes = quotes.height - quotes["match_key"].n_unique()
+    ref = quotes.unique(subset=["match_key"], keep="first", maintain_order=True).select(
+        ["match_key", "p_home", "p_draw", "p_away"])
     joined = pre.join(ref, on="match_key", how="inner")
     dropped = pre.height - joined.height
     if joined.height == 0:
@@ -198,21 +211,26 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
         pl.Series("calib", frame["sign"].to_numpy() * np.asarray(bias, dtype=float)),
         pl.Series("se_calib", np.abs(np.asarray(bias_se, dtype=float))),
     )
+    frame = frame.with_columns((pl.col("clv") + pl.col("calib")).alias("v"))
     frame = assign_cells(frame)
 
     note_common = (f"devig={method}; source={source}; calibrator={getattr(cal, 'kind', '?')}; "
                    f"n_history_matches={state['n_history_matches']}; "
-                   f"dropped_no_outside_close={dropped}; weight={weight}; "
+                   f"dropped_no_outside_close={dropped}; "
+                   f"duplicate_outside_quotes={n_duplicate_quotes}; weight={weight}; "
                    "calib sign=+1 YES, -1 NO (leg probability inverted)")
     rows: list[dict] = []
     cells = frame.partition_by(["price_band", "timing"], as_dict=True, maintain_order=False)
     for band, timing in sorted(cells.keys()):
         sub = cells[(band, timing)]
-        clv, clv_se, n_rows, k = cluster_mean(sub, "clv", weight=weight)
+        # Sampling part: cell mean of per-entry v = clv + calib with its own variance. Parameter
+        # part: weighted mean of the per-entry calibration se (perfectly correlated bound: the
+        # Calibrator protocol exposes no gradient). se = sqrt(sampling^2 + parameter^2).
+        edge, samp_se, n_rows, k = cluster_mean(sub, "v", weight=weight)
+        clv, _, _, _ = cluster_mean(sub, "clv", weight=weight)
         calib, _, _, _ = cluster_mean(sub, "calib", weight=weight)
-        se_calib, _, _, _ = cluster_mean(sub, "se_calib", weight=weight)
-        edge = clv + calib
-        se = math.sqrt(clv_se**2 + se_calib**2) if math.isfinite(clv_se) and math.isfinite(se_calib) \
+        par_se, _, _, _ = cluster_mean(sub, "se_calib", weight=weight)
+        se = math.sqrt(samp_se**2 + par_se**2) if math.isfinite(samp_se) and math.isfinite(par_se) \
             else math.nan
         rows.append({
             "method": "outside_close",

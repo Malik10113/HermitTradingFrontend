@@ -1,6 +1,7 @@
 """edge2 outside tests (atom-owned; extend, do not delete the import smoke test)."""
 
 import datetime as dt
+import math
 
 
 import numpy as np
@@ -284,3 +285,80 @@ def test_missing_outside_source_is_rejected():
     with pytest.raises(ValueError):
         outside._fit(_inputs(_entries([]), history=_history([])),
                      {"calibrator": _factory, "test_month": "2025-03"})
+
+
+class _VaryingCal:
+    """Calibrator whose bias and bias se both vary with the leg probability it is asked about."""
+
+    kind = "varying"
+
+    def predict(self, q):
+        return np.asarray(q, dtype=float) + self.bias(q)[0]
+
+    def bias(self, q):
+        q = np.asarray(q, dtype=float)
+        return 0.1 * q, 0.01 + 0.02 * q
+
+
+def test_nan_quote_falls_through():
+    state = _usable_state()
+    entries = _entries([
+        {"match_key": "m1", "token": "YES", "leg": "home", "price": 0.40, "fee": 0.01},
+        {"match_key": "m2", "token": "YES", "leg": "home", "price": 0.40, "fee": 0.01},
+    ])
+    outs = pl.DataFrame({
+        "match_key": ["m1", "m1", "m2"], "source": ["pinnacle"] * 3,
+        "odds_home": [float("nan"), 2.0, 2.0], "odds_draw": [3.5] * 3, "odds_away": [4.0] * 3,
+        "stale": [False] * 3, "kickoff_date": [dt.date(2025, 3, 1)] * 3,
+    }, schema=OUTSIDE_SCHEMA)
+    est = outside._estimate(state, _inputs(entries, outs), _cfg())
+    row = est.row(0, named=True)
+    assert row["n_matches"] == 2
+    assert row["n_entries"] == 2
+    assert "dropped_no_outside_close=0" in row["note"]
+    assert "duplicate_outside_quotes=0" in row["note"]
+
+
+def test_duplicate_valid_quotes_are_counted_and_first_by_odds_is_used():
+    state = _usable_state()
+    entries = _entries([
+        {"match_key": "m1", "token": "YES", "leg": "home", "price": 0.40, "fee": 0.01},
+    ])
+    outs = pl.DataFrame({
+        "match_key": ["m1", "m1"], "source": ["pinnacle"] * 2,
+        "odds_home": [2.4, 2.0], "odds_draw": [3.5, 3.5], "odds_away": [4.0, 4.0],
+        "stale": [False] * 2, "kickoff_date": [dt.date(2025, 3, 1)] * 2,
+    }, schema=OUTSIDE_SCHEMA)
+    est = outside._estimate(state, _inputs(entries, outs), _cfg(weight="fill"))
+    row = est.row(0, named=True)
+    assert "duplicate_outside_quotes=1" in row["note"]
+    # Sorted by odds_home ascending, so the 2.0 quote is chosen: q = 0.48673363 (shin); cfg is shin.
+    assert row["clv"] == pytest.approx(0.48673363 - 0.41, abs=1e-6)
+
+
+def test_varying_bias_se():
+    hist = _history(_history_rows(200))
+    state = outside._fit(_inputs(_entries([]), history=hist),
+                         _cfg(devig="multiplicative", calibrator=lambda p, y, g: _VaryingCal()))
+    odds = [(2.0, 3.5, 4.0), (2.5, 3.4, 3.0), (3.0, 3.3, 2.6), (1.9, 3.6, 4.5)]
+    keys = [f"m{i}" for i in range(len(odds))]
+    outs = pl.DataFrame({
+        "match_key": keys, "source": ["pinnacle"] * 4,
+        "odds_home": [o[0] for o in odds], "odds_draw": [o[1] for o in odds],
+        "odds_away": [o[2] for o in odds], "stale": [False] * 4,
+        "kickoff_date": [dt.date(2025, 3, 1)] * 4,
+    }, schema=OUTSIDE_SCHEMA)
+    entries = _entries([
+        {"match_key": k, "token": "YES", "leg": "home", "price": 0.40, "fee": 0.01} for k in keys
+    ])
+    est = outside._estimate(state, _inputs(entries, outs), _cfg(devig="multiplicative",
+                                                               calibrator=lambda p, y, g: _VaryingCal()))
+    row = est.row(0, named=True)
+    # Multiplicative devig: q_home = (1/odds_home) / sum(1/odds).
+    q = np.array([(1.0 / o[0]) / sum(1.0 / x for x in o) for o in odds])
+    v = (q - 0.41) + 0.1 * q  # clv + calib, calib = +bias for YES
+    samp_se = v.std(ddof=1) / math.sqrt(len(v))
+    par_se = (0.01 + 0.02 * q).mean()
+    assert row["n_matches"] == 4
+    assert row["edge"] == pytest.approx(v.mean(), abs=1e-12)
+    assert row["se"] == pytest.approx(math.sqrt(samp_se**2 + par_se**2), abs=1e-12)

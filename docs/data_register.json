@@ -6,10 +6,10 @@
     "source": "Derived from ESPN public site/core API keyEvents (kickoff and end-regular-time wallclock)",
     "source_url": "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/summary",
     "retrieved": "2026-11-18",
-    "size_bytes": 54945,
+    "size_bytes": 48248,
     "license": "ESPN terms of service; personal research use only, not redistributable",
     "rebuild": "python scripts/build_match_lifecycle.py",
-    "notes": "One row per match: actual_kickoff_utc, actual_end_utc, source=espn_keyevents, precision=observed. Built by scripts/build_match_lifecycle.py; 2026 fixtures use data/events/espn/summary plus events/fixture_map.parquet (1,006/1,007 with both events); pre-2026 is backfilled through the ESPN scoreboard API. Rows without wallclock are omitted and phase is unknown, never a nominal duration. The derived file lives under var/; the local build is 54,945 bytes. A clean clone has no file until scripts/build_match_lifecycle.py runs. **Implausible pre-2026 rows (measured 2026-12-19, read-only):** of 874 matches with kickoff year <= 2025, 177 have actual_end - actual_kickoff outside 100..180 minutes (170 at 0 minutes, at impossible clock times such as epl-ars-ast-2025-01-18 kicking off 2025-01-19 04:55:54 UTC; a few span up to 72,006 minutes) and 8 have an actual kickoff date more than 1 day from the match-key date. The tape's phase and minute labels derive from these kickoffs, so such matches carry wrong pre-match/in-play labels. edge2 excludes them with `backend/data/challenge/edge2/inputs.py::lifecycle_plausibility`; C3 v1 (`backend/data/challenge/edge_map.py`) did not, so its 2025 timing cells include them. The cause (scoreboard backfill vs keyEvents wallclock) is not yet diagnosed."
+    "notes": "One row per match: actual_kickoff_utc, actual_end_utc, source=espn_keyevents, precision=observed. Built by scripts/build_match_lifecycle.py; 2026 fixtures use data/events/espn/summary plus events/fixture_map.parquet (1,006/1,007 with both events); pre-2026 is backfilled through the ESPN scoreboard API. Rows without wallclock are omitted and phase is unknown, never a nominal duration. The derived file lives under var/; the local build is 54,945 bytes. A clean clone has no file until scripts/build_match_lifecycle.py runs. **Implausible pre-2026 rows (measured 2026-12-19, read-only):** of 874 matches with kickoff year <= 2025, 177 have actual_end - actual_kickoff outside 100..180 minutes (170 at 0 minutes, at impossible clock times such as epl-ars-ast-2025-01-18 kicking off 2025-01-19 04:55:54 UTC; a few span up to 72,006 minutes) and 8 have an actual kickoff date more than 1 day from the match-key date. The tape's phase and minute labels derive from these kickoffs, so such matches carry wrong pre-match/in-play labels. edge2 excludes them with `backend/data/challenge/edge2/inputs.py::lifecycle_plausibility`; C3 v1 (`backend/data/challenge/edge_map.py`) did not, so its 2025 timing cells include them. The cause (scoreboard backfill vs keyEvents wallclock) is not yet diagnosed. **Rebuilt 2026-12-19 with builder lifecycle-1.1.0** (`lifecycle.observed_rejection`: duration 100\u2013180 min, kickoff within \u221230/+120 min of the ESPN header date, halftime 30\u201375 min, second half 0\u201340 min after halftime). Cause of the bad rows: the cached pre-2026 ESPN keyEvents wallclocks were ingest timestamps, not match time. 179 pre-2026 rows were rejected (177 duration, 2 header) and are now absent (phase unknown); 1,701 rows remain; no time was substituted."
   },
   {
     "name": "polymarket_epl_tape",
@@ -222,10 +222,10 @@
     "source": "derived from `football_data_closes` and `espn_match_lifecycle` by `scripts/fetch_football_data.py --build` (team codes: backend/data/challenge/edge2/team_codes.csv)",
     "source_url": null,
     "retrieved": "2026-12-19T01:44:34.479850+00:00",
-    "size_bytes": 101570,
+    "size_bytes": 288538,
     "license": "internal derived artifact; football-data.co.uk private-use terms apply",
     "rebuild": "uv run python scripts/fetch_football_data.py --build",
-    "notes": "outside.parquet: 1,391 source rows mapped to Polymarket match keys after requiring |football-data date - lifecycle kickoff date| <= 1 day and a plausible lifecycle (178 window keys excluded as implausible); fixtures dated >= 2026-01-01 are not written. outside_history.parquet: 11,070 rows (pinnacle fresh 8,427, pinnacle stale 635, betfair_exchange 2,008) as built 2026-12-19. Size covers both parquets."
+    "notes": "outside.parquet now carries closing sources (pinnacle, betfair_exchange) and pre-closing sources (avg_preclose, max_preclose, pinnacle_preclose, betfair_preclose; collected Friday/Tuesday afternoon before the fixture): 4,169 rows over 695 mapped matches after the lifecycle gate; outside_history.parquet 40,262 rows. Pinnacle rows dated >= 2025-07-23 are stale (football-data warning). Size covers both parquets."
   },
   {
     "name": "edge2_events_2025",
@@ -238,5 +238,17 @@
     "license": "internal derived artifact; contains ESPN-derived timestamps (ESPN terms: personal research use only, not redistributable)",
     "rebuild": "uv run python scripts/build_edge2_events.py",
     "notes": "4,439 rows over 694 matches (2024-08..2025-12 kickoffs) after the lifecycle plausibility gate: goal 1,979, penalty 231, red_card 147, halftime 694, second_half 694, kickoff 694; excluded matches by reason: duration_out_of_range 177, kickoff_date_mismatch 1, halftime_out_of_window 1, missing_halftime 1. Own goals credited to the side ESPN names (reproduces all 927 ESPN header finals; score_disagree 0). VAR-disallowed goals are not netted."
+  },
+  {
+    "name": "polymarket_trade_clock",
+    "kind": "raw",
+    "path": "var/external/polymarket_clock/ (trades/<condition_id>.parquet, clock.parquet, manifest.json)",
+    "source": "Polymarket public Data API v2 trades per condition (cursor-paged), fetched by scripts/fetch_polymarket_clock.py; only condition_id, transaction_hash, api_ts, price, size, side, outcome_index are stored (no wallet or profile fields)",
+    "source_url": "https://data-api.polymarket.com/v2/trades",
+    "retrieved": "2026-12-19",
+    "size_bytes": 95645585,
+    "license": "Polymarket public API terms; private research use; not redistributed",
+    "rebuild": "uv run python scripts/fetch_polymarket_clock.py --months 2024-08..2025-12 --build",
+    "notes": "3,051 conditions (kickoff 2024-08..2025-12), 1,517,397 API trade rows, clock.parquet 1,517,395 rows keyed by tx_fingerprint (top 64 bits of the tx hash, as backend.data.factors.tape._fingerprint_expr), 2 timestamp conflicts (min kept). Purpose: the SII-derived tape timestamps drift 0 to ~17 h from Polymarket's clock in 2024-10..2025-10 (prices match exactly by tx hash; measured 2026-12-19, recon R-TAPE); edge2 re-times fills by transaction via build_inputs(clock_path=...). Fetched in 2,726 s at ~0.5 s per page."
   }
 ]

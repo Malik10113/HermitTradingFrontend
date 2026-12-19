@@ -16,6 +16,18 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-19  C3 edge map, measured spreads, C4 edge sweep, FP risk threshold
+
+- **Changed:** new `backend/data/challenge/spreads.py` + `scripts/challenge_spreads.py` (half-spread per band from L2);
+  new `backend/data/challenge/edge_map.py` + `scripts/challenge_edge_map.py` (C3, estimate split; check split gated by
+  registered status and a ledger reveal); C3 pre-registration proposal + `docs/challenge/edge_map_registration.json`
+  (`status: proposed`); per-bet risk threshold note.
+- **Why:** next steps 1–3 of `docs/SESSION_MASTER_2026-12-18_CHALLENGE_C4.md`; owner: fees 1× only.
+- **Measured:** `--all` gate passed (197 s). Median half-spread 0.5¢ in every band. C4: 2.2–4.1 P(pass) points per 1¢
+  of edge; capped best 26.0% at zero edge. C3 estimate: 346,282 entries, 787 matches, 0 BH candidates, CIs ±5–20¢.
+  No reveal spent.
+- **Notes:** `docs/SESSION_MASTER_2026-12-19_C3_EDGE_MAP_AND_C4_SENSITIVITY.md`.
+
 ## 2026-12-19  stats_mc Monte Carlo gate and --with-stats
 
 - **Changed:**

@@ -424,3 +424,15 @@ def test_parse_months_ranges_and_lists():
     assert cli.parse_months("2025-03,2025-01") == ["2025-03", "2025-01"]
     with pytest.raises(Exception):
         cli.parse_months("2025-13")
+
+
+def test_predicted_and_halftime_estimands_never_flagged_or_stable():
+    from backend.data.challenge.edge2 import expanding as X
+
+    assert X.flaggable("settle_edge_match_weighted") and X.flaggable("poisson_selected_realised")
+    assert not X.flaggable("poisson_predicted") and not X.flaggable("halftime_drift_scorer_yes")
+    rows = [{"variant": "v", "method": "m", "estimand": "poisson_predicted", "price_band": "b",
+             "timing": "t", "n_entries": 50, "n_matches": 20, "edge": 0.05, "se": 0.001,
+             "month": m} for m in ("2025-01", "2025-02", "2025-03")]
+    g = X._pool_group(rows)
+    assert g["eligible"] is False and g["stable"] is False and g["edge"] is not None

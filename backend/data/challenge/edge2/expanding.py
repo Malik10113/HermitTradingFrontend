@@ -123,6 +123,14 @@ def _calibration_rows(train: Inputs, test: Inputs, month: str,
     return rows
 
 
+def flaggable(estimand: str | None) -> bool:
+    """Only outcome-based edge estimands enter BH and stability. Model predictions
+    (``*_predicted``: no test-month outcome) and the half-time price-drift efficiency test
+    (``halftime_drift*``: not an edge) are reported but never flagged."""
+    e = estimand or ""
+    return not (e.endswith("_predicted") or e.startswith("halftime_drift"))
+
+
 def _pool_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Pooled estimate over the contributing months of one (variant, cell) group."""
     contrib = [r for r in rows
@@ -143,8 +151,10 @@ def _pool_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
     out.update({
         "edge": edge, "se": se, "ci_lo": edge - 1.96 * se, "ci_hi": edge + 1.96 * se,
         "p_value": _nan_to_none(common.one_sided_p(edge, se)),
-        "eligible": out["n_matches"] >= MIN_MATCHES,
+        "eligible": out["n_matches"] >= MIN_MATCHES and flaggable(rows[0].get("estimand")),
     })
+    if not flaggable(rows[0].get("estimand")):
+        return out
     qualifying = [r for r in contrib if r["n_matches"] >= MIN_MATCHES]
     out["qualifying_months"] = len(qualifying)
     if qualifying:
@@ -163,9 +173,10 @@ def _pooled(monthly: pl.DataFrame) -> pl.DataFrame:
         row = dict(zip(_POOL_KEY, key))
         row.update(_pool_group(groups[key]))
         rows.append(row)
-    # Benjamini-Hochberg within each variant, over its eligible cells only.
-    for variant in sorted({r["variant"] for r in rows}):
-        idx = [i for i, r in enumerate(rows) if r["variant"] == variant and r["eligible"]]
+    # Benjamini-Hochberg within each (variant, estimand) family, over its eligible cells only.
+    for fam in sorted({(r["variant"], r["estimand"] or "") for r in rows}):
+        idx = [i for i, r in enumerate(rows)
+               if (r["variant"], r["estimand"] or "") == fam and r["eligible"]]
         flags = common.bh_flags([rows[i]["p_value"] for i in idx], FDR_Q)
         for i, flag in zip(idx, flags):
             rows[i]["bh_flag"] = bool(flag)

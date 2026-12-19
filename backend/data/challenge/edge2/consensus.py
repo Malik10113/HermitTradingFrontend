@@ -9,8 +9,11 @@ when the predicted per-share edge exceeds alpha, where the predicted edge is
 entry whose match has no usable ``avg_preclose`` quote is not selected.
 
 Timing: football-data collects pre-closing odds on Friday afternoons (weekend fixtures) and Tuesday
-afternoons (midweek). The exact minute is unknown, so only entries from the last 12 hours before
-kickoff (minute >= -720) are used, so that the snapshot predates the entry.
+afternoons (midweek). The exact minute is unknown, so only entries from the last 2 hours before
+kickoff (minute >= -120, ``CONSENSUS_WINDOW_MIN``) are used. This is an approximation, not a
+guarantee: it assumes the afternoon collection precedes kickoff minus 2 h, which holds for evening
+kickoffs but not for kickoffs earlier than the collection time plus 2 h. The collection time is not
+recorded, so that residual is a stated limit of the estimand.
 
 Estimands per alpha and (price_band, timing) cell:
   ``consensus_a{NN}_realised``  mean of ``outcome - price - fee`` over selected entries (estimate
@@ -41,7 +44,7 @@ METHOD_NAME = "consensus_select"
 SOURCE = "avg_preclose"
 DEVIG_METHOD = "multiplicative"
 DEFAULT_ALPHAS: tuple[float, ...] = (0.02, 0.05)
-MIN_MINUTE = -720.0  # last 12 h before kickoff; earlier entries may predate the odds snapshot
+CONSENSUS_WINDOW_MIN = 120  # last 2 h before kickoff (minutes); earlier entries may predate the snapshot
 
 
 def _alphas(cfg: dict[str, Any]) -> tuple[float, ...]:
@@ -87,7 +90,7 @@ def _frame(test: Inputs) -> tuple[pl.DataFrame, int] | None:
     """Pre-match entries in the timing window with a consensus, with q_token, the predicted edge
     and the realised edge. Returns (frame, entries without a usable consensus) or None."""
     pre = test.entries.filter(
-        (pl.col("phase") == "pre_match") & (pl.col("minute") >= MIN_MINUTE)
+        (pl.col("phase") == "pre_match") & (pl.col("minute") >= -CONSENSUS_WINDOW_MIN)
         & pl.col("outcome").is_not_null() & pl.col("fee").is_not_null())
     quotes = _quotes(test.outside)
     if quotes is None or pre.height == 0:
@@ -124,7 +127,7 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
         sel = frame.filter(pl.col("pred_edge") > alpha)
         if sel.height == 0:
             continue
-        note = (f"consensus={SOURCE}; devig={DEVIG_METHOD}; window_min>={MIN_MINUTE:g}; "
+        note = (f"consensus={SOURCE}; devig={DEVIG_METHOD}; window_min>=-{CONSENSUS_WINDOW_MIN}; "
                 f"alpha={alpha:g}; select=(q_token - price - fee) > alpha; fallback=none; "
                 f"entries_without_consensus={no_consensus}; weight={weight}; "
                 "predicted rows carry no p-value")

@@ -103,16 +103,32 @@ def test_entry_just_below_threshold_is_not_selected():
     assert out.height == 0
 
 
-def test_twelve_hour_window_excludes_entries_before_minus_720():
-    out = _run([_entry("m1", price=0.40, minute=-700.0), _entry("m2", price=0.40, minute=-800.0)],
+def test_window_constant_is_two_hours_and_stated_in_the_note():
+    assert consensus.CONSENSUS_WINDOW_MIN == 120
+    out = _run([_entry("m1", price=0.40, minute=-30.0)], [_quote("m1")])
+    assert "window_min>=-120" in _row(out, "consensus_a02_realised")["note"]
+
+
+def test_two_hour_window_includes_minus_119_and_excludes_minus_121():
+    # Snapshot is collected on the afternoon of the fixture's collection day, so an entry more than
+    # 2 h before kickoff may predate it: minus 121 min is out, minus 119 min is in.
+    out = _run([_entry("m1", price=0.40, minute=-119.0), _entry("m2", price=0.40, minute=-121.0)],
                [_quote("m1"), _quote("m2")])
-    assert _row(out, "consensus_a05_realised")["n_entries"] == 1
-    assert _row(out, "consensus_a05_realised")["timing"] == "pre:360-1440"
+    row = _row(out, "consensus_a02_realised")
+    assert row["n_entries"] == 1 and row["n_matches"] == 1
+    assert row["timing"] == "pre:60-360"
+    assert row["edge"] == pytest.approx(1.0 - 0.40 - _fee(0.40))  # the minus-119 entry, outcome 1
 
 
-def test_minus_720_is_inside_the_window_and_only_that_entry_counts():
-    out = _run([_entry("m1", price=0.40, minute=-720.0)], [_quote("m1")])
+def test_minus_120_is_inside_the_window_and_only_that_entry_counts():
+    out = _run([_entry("m1", price=0.40, minute=-120.0)], [_quote("m1")])
     assert _row(out, "consensus_a02_realised")["n_entries"] == 1
+    assert _row(out, "consensus_a02_realised")["timing"] == "pre:60-360"
+
+
+def test_entries_earlier_than_the_window_are_not_selected_at_any_alpha():
+    out = _run([_entry("m1", price=0.40, minute=-500.0)], [_quote("m1")])
+    assert out.height == 0
 
 
 def test_no_token_inverts_the_consensus():

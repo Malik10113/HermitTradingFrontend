@@ -4,7 +4,9 @@ every method on months < m and estimate on m; pool and flag (BH, MIN_MATCHES, st
 Output frames (polars):
 
 * ``monthly``: ESTIMATE_SCHEMA rows per (variant, test month) plus ``variant`` and ``month``.
-* ``pooled``: one row per (variant, method, estimand, price_band, timing) over the test months.
+* ``pooled``: one row per (variant, method, estimand, price_band, timing) over the test months,
+  with ``estimand_kind`` (outcome / price_path / predicted / efficiency; see ``estimand_kind``).
+  BH families are per (variant, estimand).
 * ``calibration``: one row per (test month, calibrator kind) with out-of-sample log loss and the
   Koning & Zijm (2022) tests fitted on the training tokens.
 * ``skips``: ``variant``, ``month`` and ``reason`` for every method, calibrator or input that was
@@ -36,9 +38,13 @@ from backend.data.challenge.edge2.contracts import (
 )
 
 _POOL_KEY = ("variant", "method", "estimand", "price_band", "timing")
+# Owner decision: only 2025 kickoff months are scored. Earlier months (2024) may still be training
+# months for a 2025 test month, but are never test months.
+SCORE_MIN_MONTH = "2025-01"
 _SKIP_SCHEMA = {"variant": pl.Utf8, "month": pl.Utf8, "reason": pl.Utf8}
 _POOLED_SCHEMA: dict[str, pl.DataType] = {
-    "variant": pl.Utf8, "method": pl.Utf8, "estimand": pl.Utf8, "price_band": pl.Utf8,
+    "variant": pl.Utf8, "method": pl.Utf8, "estimand": pl.Utf8, "estimand_kind": pl.Utf8,
+    "price_band": pl.Utf8,
     "timing": pl.Utf8, "n_entries": pl.Int64, "n_matches": pl.Int64, "months_n": pl.Int64,
     "edge": pl.Float64, "se": pl.Float64, "ci_lo": pl.Float64, "ci_hi": pl.Float64,
     "p_value": pl.Float64, "clv": pl.Float64, "calib": pl.Float64,  # edge = clv + calib when both exist
@@ -129,6 +135,29 @@ def _calibration_rows(train: Inputs, test: Inputs, month: str,
     return rows
 
 
+ESTIMAND_KINDS = ("outcome", "price_path", "predicted", "efficiency")
+
+
+def estimand_kind(estimand: str | None) -> str:
+    """Classify an estimand for the pooled output (``estimand_kind`` column):
+
+    * ``efficiency``: the half-time price-drift test (``halftime_drift*``), not an edge;
+    * ``predicted``: a model prediction of the edge (``*_predicted``), no test-month outcome;
+    * ``price_path``: an edge whose price is observed after entry (``clv``, ``markout``,
+      ``clv_plus_calibration``, ``*_clv_identity``), i.e. built from kickoff or horizon prices;
+    * ``outcome``: any other realised edge (``*_realised``, ``settle_*``, ``selected_realised``).
+
+    Unrecognised names are ``outcome``. BH families and ``flaggable`` are unchanged by this label."""
+    e = estimand or ""
+    if e.startswith("halftime_drift"):
+        return "efficiency"
+    if e.endswith("_predicted"):
+        return "predicted"
+    if "clv" in e or "markout" in e:
+        return "price_path"
+    return "outcome"
+
+
 def flaggable(estimand: str | None) -> bool:
     """Only outcome-based edge estimands enter BH and stability. Model predictions
     (``*_predicted``: no test-month outcome) and the half-time price-drift efficiency test
@@ -185,6 +214,7 @@ def _pooled(monthly: pl.DataFrame) -> pl.DataFrame:
     rows: list[dict[str, Any]] = []
     for key in sorted(groups, key=lambda k: tuple("" if x is None else x for x in k)):
         row = dict(zip(_POOL_KEY, key))
+        row["estimand_kind"] = estimand_kind(row["estimand"])
         row.update(_pool_group(groups[key]))
         rows.append(row)
     # Benjamini-Hochberg within each (variant, estimand) family, over its eligible cells only.
@@ -221,6 +251,11 @@ def run_expanding(inputs: Inputs, methods: Sequence[tuple[MethodSpec, dict[str, 
     cal_parts: list[dict[str, Any]] = []
 
     for m in test_months:
+        if m < SCORE_MIN_MONTH:  # still a training month for later test months; never scored
+            skips.append({"variant": "calibration", "month": m, "reason": "before_score_min_month"})
+            skips.extend({"variant": label, "month": m, "reason": "before_score_min_month"}
+                         for label in labels)
+            continue
         train = inputs.restrict({x for x in months if x < m})
         test = inputs.restrict({m})
         cal_parts.extend(_calibration_rows(train, test, m, skips))

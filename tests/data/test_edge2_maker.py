@@ -288,6 +288,22 @@ def test_maker_settle_realised_edge_and_clv_identity_values(two_months):
     assert c["n_matches"].to_list() == [1]
 
 
+def test_every_maker_row_states_the_fill_and_bounce_caveat(two_months):
+    # RES-004 / DATA-004: passive fills only, and maker CLV includes bid-ask bounce.
+    tape, lc = two_months
+    full = inputs.build_inputs(tape, MONTHS, lifecycle_path=lc, role="maker")
+    settle, clv = _methods()
+    cfg = {"maker_entries": full.entries}
+    s = settle.estimate(None, full, cfg)
+    c = clv.estimate(None, full, cfg)
+    assert s.height > 0 and c.height > 0  # the check below must not pass on empty frames
+    assert maker.MAKER_NOTE == ("passive fills only (conditional on being filled; queue position "
+                                "and unfilled orders unobserved); maker CLV includes bid-ask bounce")
+    for frame in (s, c):
+        assert all(maker.MAKER_NOTE in note for note in frame["note"].to_list())
+        assert all(note.startswith("maker;fee=0;") for note in frame["note"].to_list())
+
+
 def test_empty_test_months_give_empty_estimates(two_months):
     tape, lc = two_months
     full = inputs.build_inputs(tape, MONTHS, lifecycle_path=lc, role="maker")

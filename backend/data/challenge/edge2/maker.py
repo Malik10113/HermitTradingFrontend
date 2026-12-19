@@ -26,6 +26,10 @@ MAKER_SETTLE = "maker_settle"
 MAKER_CLV = "maker_clv"
 ESTIMAND_SETTLE = "maker_realised"
 ESTIMAND_CLV = "maker_clv_identity"
+# Stated on every maker row (RES-004 / DATA-004): the estimate is conditional on a fill, and the
+# maker CLV is not free of bid-ask bounce.
+MAKER_NOTE = ("passive fills only (conditional on being filled; queue position and unfilled orders "
+              "unobserved); maker CLV includes bid-ask bounce")
 
 
 def _maker_frame(cfg: dict[str, Any]) -> pl.DataFrame:
@@ -72,7 +76,7 @@ def _estimate_settle(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFr
         rows.append({
             "method": MAKER_SETTLE, "estimand": ESTIMAND_SETTLE, "price_band": pb, "timing": tm,
             "n_entries": int(n), "n_matches": int(k), "edge": mean, "se": se,
-            "note": f"maker;fee=0;weight={weight}",
+            "note": f"maker;fee=0;weight={weight}; {MAKER_NOTE}",
         })
     if not rows:
         return empty_estimates()
@@ -97,7 +101,7 @@ def _estimate_clv(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame
         rows.append({
             "method": MAKER_CLV, "estimand": ESTIMAND_CLV, "price_band": pb, "timing": tm,
             "n_entries": int(n), "n_matches": int(k), "edge": mean, "se": se,
-            "note": f"maker;fee=0;weight={weight}",
+            "note": f"maker;fee=0;weight={weight}; {MAKER_NOTE}",
         })
     if not rows:
         return empty_estimates()

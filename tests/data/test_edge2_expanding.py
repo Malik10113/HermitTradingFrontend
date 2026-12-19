@@ -253,6 +253,75 @@ def test_bh_flags_only_eligible_cells_within_a_variant():
     assert flags["0.35-0.50"] == (False, False)
 
 
+def test_score_min_month_is_2025_01_and_2024_months_are_never_scored():
+    assert expanding.SCORE_MIN_MONTH == "2025-01"
+    months = ["2024-10", "2024-11", "2024-12", "2025-01", "2025-02"]
+    rows = {m: [_row(0.02, 0.01, 12)] for m in months}
+    out = expanding.run_expanding(_inputs(months), [(_scripted(rows), {"variant": "s"})],
+                                  min_train=2)
+    assert sorted(out["monthly"]["month"].unique().to_list()) == ["2025-01", "2025-02"]
+    assert all(m >= "2025-01" for m in out["calibration"]["month"].to_list())
+    sk = out["skips"].to_dicts()
+    assert {"variant": "s", "month": "2024-12", "reason": "before_score_min_month"} in sk
+    assert {"variant": "calibration", "month": "2024-12",
+            "reason": "before_score_min_month"} in sk
+
+
+def test_2024_test_month_is_not_scored_but_still_trains_later_months():
+    months = ["2024-10", "2024-11", "2024-12", "2025-01", "2025-02"]
+    calls: list = []
+    expanding.run_expanding(_inputs(months), [(_spy(calls), {"variant": "spy"})], min_train=2)
+    fits = [c for c in calls if c[0] == "fit"]
+    ests = [c for c in calls if c[0] == "est"]
+    # 2024-12 is a test month only in the expanding schedule: it is skipped before fit or estimate.
+    assert [c[1] for c in fits] == ["2025-01", "2025-02"]
+    assert [c[1] for c in ests] == ["2025-01", "2025-02"]
+    # The 2025-01 fit sees the 2024 training months, which are not test months.
+    assert [c for c in fits if c[1] == "2025-01"][0][2] == ["2024-10", "2024-11", "2024-12"]
+
+
+def test_estimand_kind_classification():
+    k = expanding.estimand_kind
+    assert k("consensus_a02_realised") == "outcome"
+    assert k("maker_realised") == "outcome"
+    assert k("settle_edge_match_weighted") == "outcome"
+    assert k("poisson_selected_realised") == "outcome"
+    assert k("consensus_a02_predicted") == "predicted"
+    assert k("poisson_predicted") == "predicted"
+    assert k("clv_plus_calibration") == "price_path"
+    assert k("markout_5m_plus_calibration") == "price_path"
+    assert k("maker_clv_identity") == "price_path"
+    assert k("popular_side_clv_identity") == "price_path"
+    assert k("halftime_drift_scorer_yes") == "efficiency"
+    assert set(expanding.ESTIMAND_KINDS) == {"outcome", "price_path", "predicted", "efficiency"}
+
+
+def test_pooled_carries_estimand_kind_and_flags_are_unchanged_per_estimand():
+    def named(est, band, edge=0.02):
+        return {**_row(edge, 0.01, 12, band=band), "estimand": est}
+
+    rows = {"2025-04": [
+        named("consensus_a02_realised", "0.25-0.35"),
+        named("consensus_a02_predicted", "0.35-0.50"),
+        named("halftime_drift_scorer_yes", "0.50-0.65"),
+        named("clv_plus_calibration", "0.65-0.75"),
+    ]}
+    out = expanding.run_expanding(_inputs(_months(4)), [(_scripted(rows), {"variant": "k"})],
+                                  min_train=3)
+    kinds = {r["estimand"]: r["estimand_kind"] for r in out["pooled"].to_dicts()}
+    assert kinds == {"consensus_a02_realised": "outcome", "consensus_a02_predicted": "predicted",
+                     "halftime_drift_scorer_yes": "efficiency", "clv_plus_calibration": "price_path"}
+    assert out["pooled"].schema["estimand_kind"] == pl.Utf8
+    # Classification is a label only: the outcome-based row is still eligible and flagged.
+    by_est = {r["estimand"]: r for r in out["pooled"].to_dicts()}
+    assert by_est["consensus_a02_realised"]["eligible"] is True
+    assert by_est["consensus_a02_predicted"]["eligible"] is False
+    # flaggable() is unchanged: a price_path estimand is still eligible here (RES-001 was downgraded;
+    # the kind label is descriptive, not a flag gate).
+    assert by_est["clv_plus_calibration"]["eligible"] is True
+    assert all(r["estimand_kind"] is not None for r in out["pooled"].to_dicts())
+
+
 def test_empty_run_returns_typed_empty_frames():
     out = expanding.run_expanding(_inputs(_months(3)), [], min_train=3)
     assert out["monthly"].height == 0 and out["pooled"].height == 0

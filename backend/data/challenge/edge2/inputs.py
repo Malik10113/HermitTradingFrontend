@@ -18,7 +18,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import polars as pl
 
@@ -45,6 +45,12 @@ LIFECYCLE_COLS = ["match_key", "actual_kickoff_utc", "actual_end_utc"]
 # labelled pre-match (measured 2026-12-19: 73 of 694 gated 2025 matches, all on the eventual
 # winner, mostly 2025-09/10). Such matches are excluded as hindsight-contaminated.
 DECIDED_KICKOFF_PRICE = 0.97
+# Tape timestamps lag the public Polymarket clock by up to ~17 h in 2024-10..2025-10. With a clock
+# (``clock_path``), a match is kept only when at least this share of its taker rows joins to the
+# clock on ``tx_fingerprint``; the rest of its rows are not re-timed by guesswork.
+CLOCK_MIN_COVERAGE = 0.98
+CLOCK_COLS = ("tx_fingerprint", "api_ts", "n_api_rows", "conflict")
+_LAST_STATS: dict[str, Any] = {}
 _KEY_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})$")
 
 _TAPE_COLS = [
@@ -106,13 +112,82 @@ def lifecycle_exclusions(lifecycle_path: Path) -> pl.DataFrame:
     return lifecycle_plausibility(frame).filter(~pl.col("lifecycle_ok"))
 
 
-def _kept_taker_rows(tape: Path, months: list[str], keys: list[str]) -> pl.DataFrame:
+def load_clock(clock_path: Path) -> pl.DataFrame:
+    """Polymarket API clock (read-only): ``tx_fingerprint`` (UInt64) and ``api_ts`` (epoch s), one
+    row per fingerprint. The artifact must carry every :data:`CLOCK_COLS` column."""
+    path = Path(clock_path)
+    missing = [c for c in CLOCK_COLS if c not in pl.read_parquet_schema(path)]
+    if missing:
+        raise ValueError(f"edge2 inputs: clock {path} is missing columns {missing}")
+    clock = pl.read_parquet(path, columns=["tx_fingerprint", "api_ts"]).select(
+        pl.col("tx_fingerprint").cast(pl.UInt64), pl.col("api_ts").cast(pl.Int64))
+    if clock["tx_fingerprint"].drop_nulls().is_duplicated().any():
+        raise ValueError(f"edge2 inputs: clock {path} has duplicate tx_fingerprint rows")
+    return clock
+
+
+def _apply_clock(kept: pl.DataFrame, clock_path: Path, stats: dict[str, Any]) -> pl.DataFrame:
+    """Re-time kept taker rows with the API clock and recompute phase and kickoff prices.
+
+    Rows whose ``tx_fingerprint`` has no clock row are dropped. Coverage is matched rows / kept
+    rows per match; a match below :data:`CLOCK_MIN_COVERAGE` is dropped whole. Surviving rows take
+    ``api_ts`` as ``timestamp``; ``phase`` is recomputed from the corrected time (pre_match before
+    kickoff, in_play before the actual end, else post); ``close_price_yes`` becomes the YES price
+    of the last corrected taker print at or before kickoff for the condition (null if none)."""
+    clock = load_clock(clock_path)
+    flagged = kept.join(clock, on="tx_fingerprint", how="left", maintain_order="left").with_columns(
+        pl.col("api_ts").is_not_null().alias("_matched"))
+    cov = flagged.group_by("match_key").agg(
+        pl.len().alias("_n"), pl.col("_matched").sum().alias("_m"),
+    ).with_columns((pl.col("_m") / pl.col("_n")).alias("coverage"))
+    ok_keys = cov.filter(pl.col("coverage") >= CLOCK_MIN_COVERAGE)["match_key"].to_list()
+    matched_rows = int(flagged["_matched"].sum())
+    stats.update({
+        "clock_min_coverage": CLOCK_MIN_COVERAGE,
+        "rows_matched": matched_rows,
+        "rows_unmatched": kept.height - matched_rows,
+        "matches_in": cov.height,
+        "matches_dropped_low_coverage": cov.height - len(ok_keys),
+    })
+
+    out = flagged.filter(pl.col("_matched") & pl.col("match_key").is_in(ok_keys)).with_columns(
+        pl.col("api_ts").alias("timestamp"),
+    ).drop("api_ts", "_matched", "tx_fingerprint")
+    out = out.with_columns(
+        pl.when(pl.col("timestamp") < pl.col("kick_s")).then(pl.lit("pre_match"))
+        .when(pl.col("timestamp") < pl.col("end_s")).then(pl.lit("in_play"))
+        .otherwise(pl.lit("post")).alias("phase"),
+    )
+
+    trades = (
+        out.select("condition_id", pl.col("timestamp").alias("t_ref"),
+                   pl.col("price_yes").alias("py"), "log_index")
+        .sort(["t_ref", "log_index"])
+    )
+    kick_ref = (
+        out.group_by("condition_id").agg(pl.col("kick_s").first().alias("k_ref")).sort("k_ref")
+    )
+    kickoff = kick_ref.join_asof(
+        trades, left_on="k_ref", right_on="t_ref", by="condition_id", strategy="backward",
+    ).select("condition_id", pl.col("py").alias("kickoff_yes"))
+    return out.join(kickoff, on="condition_id", how="left", maintain_order="left").with_columns(
+        pl.col("kickoff_yes").alias("close_price_yes"),
+    ).drop("kickoff_yes")
+
+
+def last_build_stats() -> dict[str, Any]:
+    """Counts recorded by the most recent :func:`build_inputs` call (a copy; empty before any)."""
+    return dict(_LAST_STATS)
+
+
+def _kept_taker_rows(tape: Path, months: list[str], keys: list[str],
+                     extra: Sequence[str] = ()) -> pl.DataFrame:
     """Taker rows with a known settlement and a kickoff, whose kickoff month is in ``months`` and
     whose match_key is in ``keys`` (the lifecycle-plausible matches)."""
     kick_month = pl.col("actual_kickoff_utc").dt.strftime("%Y-%m")
     return (
         pl.scan_parquet(tape)
-        .select(_TAPE_COLS)
+        .select([*_TAPE_COLS, *extra])
         .filter(
             pl.col("role") == "taker",
             pl.col("settlement_known").fill_null(False),
@@ -262,10 +337,16 @@ def market_decided_keys(cond: pl.DataFrame) -> list[str]:
 
 def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path | None,
                  events_path: Path | None = None, outside_path: Path | None = None,
-                 outside_history_path: Path | None = None) -> Inputs:
+                 outside_history_path: Path | None = None,
+                 clock_path: Path | None = None) -> Inputs:
     """Inputs for the kickoff ``months``. A match whose lifecycle is implausible or absent, or
     whose market looks decided at kickoff (:func:`market_decided_keys`), is dropped from entries, tokens, snapshots, events and outside. ``outside_history`` is returned
-    whole (not cut to the test month): the runner cuts it with ``Inputs.history_before``."""
+    whole (not cut to the test month): the runner cuts it with ``Inputs.history_before``.
+
+    With ``clock_path`` the tape timestamps are replaced by the API clock before anything is
+    derived (see :func:`_apply_clock`); without it the output is exactly the tape-clock output.
+    Counts of the run are kept for :func:`last_build_stats`."""
+    _LAST_STATS.clear()
     months = common.check_months(months)
     if lifecycle_path is None:
         raise ValueError("lifecycle_path is required")
@@ -274,17 +355,25 @@ def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path
     _require(events_path, "match events")
     _require(outside_path, "outside closes")
     _require(outside_history_path, "outside history")
+    _require(clock_path, "polymarket clock (var/external/polymarket_clock)")
 
     lifecycle = pl.read_parquet(Path(lifecycle_path), columns=LIFECYCLE_COLS)
     plausible = lifecycle_plausibility(lifecycle).filter(pl.col("lifecycle_ok"))["match_key"]
 
-    kept = _kept_taker_rows(Path(tape_path), months, plausible.to_list())
+    extra = ("tx_fingerprint",) if clock_path is not None else ()
+    kept = _kept_taker_rows(Path(tape_path), months, plausible.to_list(), extra)
+    stats: dict[str, Any] = {"clock_used": clock_path is not None, "rows_in": kept.height}
+    if clock_path is not None:
+        kept = _apply_clock(kept, Path(clock_path), stats)
+    stats["matches_after_clock"] = kept["match_key"].n_unique()
+    # Sorted: polars group_by order is not stable across runs, and tokens must be deterministic.
     cond = kept.group_by("condition_id").agg(
         pl.col("match_key").first(), pl.col("leg").first(), pl.col("league").first(),
         pl.col("month").first(), pl.col("kick_s").first(), pl.col("end_s").first(),
         pl.col("close_price_yes").first(), pl.col("yes_settlement").first(),
-    )
+    ).sort("condition_id")
     decided = market_decided_keys(cond)
+    stats["matches_decided_dropped"] = len(decided)
     if decided:
         kept = kept.filter(~pl.col("match_key").is_in(decided))
         cond = cond.filter(~pl.col("match_key").is_in(decided))
@@ -327,6 +416,7 @@ def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path
             .collect().cast(OUTSIDE_HISTORY_SCHEMA)
         )
 
+    _LAST_STATS.update(stats)
     return Inputs(
         entries=entries,
         tokens=tokens.cast(TOKEN_SCHEMA),

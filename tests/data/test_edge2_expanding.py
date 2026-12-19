@@ -369,6 +369,9 @@ def _write_tape(path: Path, rows: list[dict]) -> Path:
         pl.from_epoch(pl.col("actual_end_utc"), time_unit="s").dt.replace_time_zone("UTC")
         .cast(pl.Datetime("us", "UTC")),
     )
+    if rows and "tx_fingerprint" in rows[0]:  # only the clock tests carry fingerprints
+        frame = frame.with_columns(
+            pl.Series("tx_fingerprint", [r["tx_fingerprint"] for r in rows], dtype=pl.UInt64))
     frame.write_parquet(path)
     return path
 
@@ -401,9 +404,14 @@ def _cli_args(tmp_path: Path, months: str) -> list[str]:
     missing = tmp_path / "absent.parquet"
     return ["--months", months, "--tape", str(tape), "--lifecycle", str(lifecycle),
             "--events", str(missing), "--outside", str(missing),
-            "--outside-history", str(missing), "--min-train", "3",
+            "--outside-history", str(missing), "--clock", str(missing), "--min-train", "3",
             "--out-root", str(tmp_path / "out"), "--calibrators", "identity,logistic",
             "--horizons", "2,5"]
+
+
+def _set_flag(argv: list[str], flag: str, value: str) -> list[str]:
+    i = argv.index(flag)
+    return [*argv[:i], flag, value, *argv[i + 2:]]
 
 
 def test_cli_end_to_end_writes_all_outputs_and_manifest(tmp_path):
@@ -423,7 +431,9 @@ def test_cli_end_to_end_writes_all_outputs_and_manifest(tmp_path):
     assert manifest["statement"] == "2025 kickoff months only; no holdout reveal"
     assert manifest["edge2_version"]
     assert manifest["test_months"] == ["2025-04"]
-    assert set(manifest["omitted_optional_inputs"]) == {"events", "outside", "outside_history"}
+    assert set(manifest["omitted_optional_inputs"]) == {"events", "outside", "outside_history",
+                                                        "clock"}
+    assert manifest["input_stats"]["clock_used"] is False
     assert set(manifest["outputs"]) == {"monthly.parquet", "pooled.parquet",
                                         "calibration.parquet", "skips.parquet", "summary.md"}
     for name, info in manifest["outputs"].items():
@@ -436,6 +446,64 @@ def test_cli_end_to_end_writes_all_outputs_and_manifest(tmp_path):
     skips = pl.read_parquet(run_dir / "skips.parquet")
     assert "missing input: outside, outside_history" in skips["reason"].to_list()
     assert "missing input: events" in skips["reason"].to_list()
+
+
+def _assert_same_frame(a: pl.DataFrame, b: pl.DataFrame, label: str) -> None:
+    """Same columns and values: floats within 1e-9 relative (two plain runs already differ at
+    1e-16 in clv_pooled se, which is not a clock effect), everything else exactly; NaN == NaN."""
+    assert a.columns == b.columns and a.shape == b.shape, label
+    for col in a.columns:
+        x, y = a[col], b[col]
+        if x.dtype in (pl.Float32, pl.Float64):
+            np.testing.assert_allclose(x.to_numpy(), y.to_numpy(), rtol=1e-9, atol=1e-12,
+                                       equal_nan=True, err_msg=f"{label}.{col}")
+        else:
+            assert x.equals(y), f"{label}.{col}"
+
+
+def test_cli_clock_is_applied_recorded_and_changes_the_run_key(tmp_path):
+    cli = _load_cli()
+    rows = _tape_rows()
+    for i, r in enumerate(rows):
+        r["tx_fingerprint"] = 10_000 + i
+    # Own filename: _cli_args writes tape.parquet without fingerprints.
+    tape = _write_tape(tmp_path / "tx_tape.parquet", rows)
+    clock = tmp_path / "clock.parquet"
+    # An identity clock: every row matches and the API time equals the tape time, so the outputs
+    # must be the same as without a clock.
+    pl.DataFrame({
+        "tx_fingerprint": pl.Series([r["tx_fingerprint"] for r in rows], dtype=pl.UInt64),
+        "api_ts": pl.Series([r["timestamp"] for r in rows], dtype=pl.Int64),
+        "n_api_rows": pl.Series([1] * len(rows), dtype=pl.Int64),
+        "conflict": pl.Series([False] * len(rows), dtype=pl.Boolean),
+    }).write_parquet(clock)
+
+    base = _cli_args(tmp_path, "2025-01..2025-04")
+    base = _set_flag(base, "--tape", str(tape))
+    with_clock = _set_flag(_set_flag(base, "--clock", str(clock)), "--out-root",
+                           str(tmp_path / "out_clock"))
+    assert cli.main(base) == 0
+    assert cli.main(with_clock) == 0
+
+    (plain_dir,) = [p for p in (tmp_path / "out").iterdir() if p.is_dir()]
+    (clock_dir,) = [p for p in (tmp_path / "out_clock").iterdir() if p.is_dir()]
+    assert plain_dir.name.partition("-")[0] != clock_dir.name.partition("-")[0]
+
+    manifest = json.loads((clock_dir / "manifest.json").read_text())
+    assert "clock" not in manifest["omitted_optional_inputs"]
+    assert manifest["inputs"]["clock"]["path"] == str(clock)
+    assert manifest["params"]["paths"]["clock"] == str(clock)
+    stats = manifest["input_stats"]
+    assert stats["clock_used"] is True
+    assert stats["rows_in"] == len(rows)
+    assert stats["rows_matched"] == len(rows)
+    assert stats["rows_unmatched"] == 0
+    assert stats["matches_dropped_low_coverage"] == 0
+    plain = json.loads((plain_dir / "manifest.json").read_text())
+    assert plain["input_stats"]["clock_used"] is False
+    for name in ("monthly", "pooled", "calibration", "skips"):
+        _assert_same_frame(pl.read_parquet(clock_dir / f"{name}.parquet"),
+                           pl.read_parquet(plain_dir / f"{name}.parquet"), name)
 
 
 def test_cli_rejects_months_after_2025_12_before_writing(tmp_path):

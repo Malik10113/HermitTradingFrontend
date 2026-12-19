@@ -426,3 +426,183 @@ def test_market_decided_keys_flags_post_result_kickoff_prices():
     assert I.market_decided_keys(cond) == ["a"]
     assert I.market_decided_keys(cond.head(0)) == []
     assert I.DECIDED_KICKOFF_PRICE == 0.97
+
+
+# --- API clock (re-timing with the Polymarket clock) ----------------------------------------------
+#
+# A clock artifact maps each tape ``tx_fingerprint`` to the Polymarket API timestamp. These tests
+# write synthetic clocks and tapes that carry a ``tx_fingerprint`` column; nothing is read from
+# var/ or the sibling repo.
+
+MI = "epl-iii-jjj-2025-03-01"  # identity-clock match
+M50 = "epl-u50-aaa-2025-03-01"  # 50 matched rows plus one unmatched row
+M97 = "epl-c97-aaa-2025-03-01"  # coverage 97 / 100: dropped
+M98 = "epl-c98-bbb-2025-03-01"  # coverage 98 / 100: kept
+
+
+def _tx(rows: list[dict], start: int) -> list[dict]:
+    """Attach tx fingerprints ``start``, ``start + 1``, ... to tape rows (as key ``tx``)."""
+    return [{**r, "tx": start + i} for i, r in enumerate(rows)]
+
+
+def _write_tape_fp(path, rows: list[dict]):
+    """Tape in the usual schema plus a UInt64 ``tx_fingerprint`` column taken from key ``tx``."""
+    frame = _epoch_frame(_TAPE_SCHEMA, rows)
+    frame = frame.with_columns(
+        pl.Series("tx_fingerprint", [r["tx"] for r in rows], dtype=pl.UInt64))
+    frame.write_parquet(path)
+    return path
+
+
+def _write_clock(path, pairs: list[tuple[int, int]]):
+    """Clock artifact from (tx_fingerprint, api_ts epoch s) pairs, one row each, no conflicts."""
+    pl.DataFrame({
+        "tx_fingerprint": pl.Series([t for t, _ in pairs], dtype=pl.UInt64),
+        "api_ts": pl.Series([a for _, a in pairs], dtype=pl.Int64),
+        "n_api_rows": pl.Series([1] * len(pairs), dtype=pl.Int64),
+        "conflict": pl.Series([False] * len(pairs), dtype=pl.Boolean),
+    }).write_parquet(path)
+    return path
+
+
+def _block(cond: str, match: str, n_matched: int, n_unmatched: int, tx0: int):
+    """BUY YES in-play taker rows at K+60+i. The first ``n_matched`` have clock rows (timestamps
+    unchanged); the rest have none. Returns (tape rows with ``tx``, clock pairs)."""
+    rows, clock = [], []
+    for i in range(n_matched + n_unmatched):
+        rows.append(_fill(cond, match, K + 60 + i, "YES", "BUY", 0.30, 0.30, phase="in_play", log=i))
+        if i < n_matched:
+            clock.append((tx0 + i, K + 60 + i))
+    return _tx(rows, tx0), clock
+
+
+def test_clock_retimes_rows_and_flips_pre_match_to_in_play(tmp_path, lc):
+    # Tape stamps the row 10 min before kickoff; the API clock says 1 min after kickoff.
+    rows = _tx([
+        _fill("cT", MA, K - 600, "YES", "BUY", 0.41, 0.41, phase="pre_match", log=0),
+        _fill("cT", MA, K - 500, "YES", "BUY", 0.42, 0.42, phase="pre_match", log=1),
+    ], 100)
+    tape = _write_tape_fp(tmp_path / "tape.parquet", rows)
+    clock = _write_clock(tmp_path / "clock.parquet", [(100, K + 60), (101, K - 500)])
+
+    tape_only = inputs.build_inputs(tape, MONTH, lifecycle_path=lc)
+    assert tape_only.entries["phase"].to_list() == ["pre_match", "pre_match"]
+
+    out = inputs.build_inputs(tape, MONTH, lifecycle_path=lc, clock_path=clock)
+    e = out.entries.sort("minute")
+    assert e["phase"].to_list() == ["pre_match", "in_play"]
+    assert e["minute"].to_list() == pytest.approx([-500 / 60, 1.0])
+    assert e["ts"].to_list()[1] == datetime.fromtimestamp(K + 60, UTC).replace(tzinfo=UTC)
+
+
+def test_kickoff_price_is_recomputed_from_corrected_times(tmp_path, lc):
+    # The 0.999 print really traded at K+500 (after kickoff), but the tape stamps it K-100, so the
+    # tape's close is 0.999 and the match looks decided. With the clock the last print at or before
+    # kickoff is the 0.40 trade.
+    rows = _tx([
+        _fill("cK", MU, K - 300, "YES", "BUY", 0.40, 0.40, phase="pre_match", close=0.999, log=0),
+        _fill("cK", MU, K - 100, "YES", "SELL", 0.999, 0.999, phase="pre_match", close=0.999, log=1),
+    ], 200)
+    tape = _write_tape_fp(tmp_path / "tape.parquet", rows)
+    clock = _write_clock(tmp_path / "clock.parquet", [(200, K - 300), (201, K + 500)])
+
+    tape_only = inputs.build_inputs(tape, MONTH, lifecycle_path=lc)
+    assert MU not in tape_only.tokens["match_key"].to_list()  # decided on the tape clock
+
+    out = inputs.build_inputs(tape, MONTH, lifecycle_path=lc, clock_path=clock)
+    t = out.tokens.filter(pl.col("match_key") == MU).sort("token")
+    assert t["token"].to_list() == ["NO", "YES"]
+    assert t["kickoff_price"].to_list() == pytest.approx([0.60, 0.40])
+    e = out.entries.filter(pl.col("match_key") == MU)
+    assert e["kickoff_price"].to_list() == pytest.approx([0.40])
+    assert e["phase"].to_list() == ["pre_match"]
+
+
+def test_unmatched_rows_are_dropped_and_counted(tmp_path):
+    lc50 = _plausible_lifecycle(tmp_path / "lc50.parquet", keys=[M50])
+    rows, clock_pairs = _block("c50", M50, 50, 1, tx0=5000)
+    tape = _write_tape_fp(tmp_path / "tape.parquet", rows)
+    clock = _write_clock(tmp_path / "clock.parquet", clock_pairs)
+
+    out = inputs.build_inputs(tape, MONTH, lifecycle_path=lc50, clock_path=clock)
+    e = out.entries
+    assert e.height == 50
+    # The unmatched row would sit at minute 110/60; it must not appear.
+    assert max(e["minute"].to_list()) == pytest.approx(109 / 60)
+    stats = inputs.last_build_stats()
+    assert stats["clock_used"] is True
+    assert stats["rows_in"] == 51
+    assert stats["rows_matched"] == 50
+    assert stats["rows_unmatched"] == 1
+    assert stats["matches_dropped_low_coverage"] == 0
+
+
+def test_coverage_gate_drops_0_97_and_keeps_0_98(tmp_path):
+    lc = _plausible_lifecycle(tmp_path / "lc.parquet", keys=[M97, M98])
+    rows97, clock97 = _block("c97", M97, 97, 3, tx0=1000)
+    rows98, clock98 = _block("c98", M98, 98, 2, tx0=2000)
+    tape = _write_tape_fp(tmp_path / "tape.parquet", rows97 + rows98)
+    clock = _write_clock(tmp_path / "clock.parquet", clock97 + clock98)
+
+    out = inputs.build_inputs(tape, MONTH, lifecycle_path=lc, clock_path=clock)
+    assert set(out.entries["match_key"].to_list()) == {M98}
+    assert out.entries.height == 98
+    assert M97 not in out.tokens["match_key"].to_list()
+    assert M97 not in out.snapshots["match_key"].to_list()
+    stats = inputs.last_build_stats()
+    assert stats["matches_in"] == 2
+    assert stats["matches_dropped_low_coverage"] == 1
+    assert stats["clock_min_coverage"] == inputs.CLOCK_MIN_COVERAGE == 0.98
+
+
+def test_identity_clock_reproduces_the_tape_clock_output(tmp_path):
+    # A tape whose phases and kickoff close are already consistent: an identity clock must not
+    # change any frame, and no clock must equal the default call.
+    rows = _tx([
+        _fill("cI", MI, K - 600, "YES", "BUY", 0.42, 0.42, phase="pre_match", close=0.42, log=0),
+        _fill("cI", MI, K + 60, "YES", "BUY", 0.44, 0.44, phase="in_play", close=0.42, log=1),
+        _fill("cI", MI, K + 300, "NO", "BUY", 0.56, 0.44, phase="in_play", close=0.42, log=2),
+        _fill("cI", MI, K + 900, "YES", "SELL", 0.46, 0.46, phase="in_play", close=0.42, log=3),
+    ], 300)
+    lci = _plausible_lifecycle(tmp_path / "lci.parquet", keys=[MI])
+    tape = _write_tape_fp(tmp_path / "tape.parquet", rows)
+    clock = _write_clock(tmp_path / "clock.parquet", [(r["tx"], r["timestamp"]) for r in rows])
+
+    base = inputs.build_inputs(tape, MONTH, lifecycle_path=lci)
+    none = inputs.build_inputs(tape, MONTH, lifecycle_path=lci, clock_path=None)
+    timed = inputs.build_inputs(tape, MONTH, lifecycle_path=lci, clock_path=clock)
+    for name in ("entries", "tokens", "snapshots"):
+        assert getattr(none, name).equals(getattr(base, name)), name
+        assert getattr(timed, name).equals(getattr(base, name)), name
+    assert inputs.last_build_stats()["clock_used"] is True
+    inputs.build_inputs(tape, MONTH, lifecycle_path=lci)
+    assert inputs.last_build_stats()["clock_used"] is False
+
+
+def test_missing_clock_file_and_bad_clock_are_rejected(tmp_path, lc):
+    tape = _write_tape_fp(tmp_path / "tape.parquet", _tx([
+        _fill("cM", MA, K + 60, "YES", "BUY", 0.3, 0.3, phase="in_play", log=0)], 1))
+    with pytest.raises(FileNotFoundError, match="absent_clock.parquet"):
+        inputs.build_inputs(tape, MONTH, lifecycle_path=lc,
+                            clock_path=tmp_path / "absent_clock.parquet")
+    bad = tmp_path / "bad_clock.parquet"
+    pl.DataFrame({"tx_fingerprint": pl.Series([1], dtype=pl.UInt64)}).write_parquet(bad)
+    with pytest.raises(ValueError, match="missing columns"):
+        inputs.load_clock(bad)
+    dup = _write_clock(tmp_path / "dup_clock.parquet", [(7, K), (7, K + 1)])
+    with pytest.raises(ValueError, match="duplicate"):
+        inputs.load_clock(dup)
+
+
+def test_kickoff_price_ties_on_one_second_take_the_last_log_index(tmp_path):
+    rows = _tx([
+        _fill("cS1", MU, K - 100, "YES", "BUY", 0.30, 0.30, phase="pre_match", log=0),
+        _fill("cS1", MU, K - 100, "YES", "SELL", 0.35, 0.35, phase="pre_match", log=1),
+        _fill("cS1", MU, K + 60, "YES", "BUY", 0.36, 0.36, phase="in_play", log=2),
+    ], 400)
+    tape = _write_tape_fp(tmp_path / "tape.parquet", rows)
+    clock = _write_clock(tmp_path / "clock.parquet", [(400, K - 100), (401, K - 100), (402, K + 60)])
+    lcu = _plausible_lifecycle(tmp_path / "lcu.parquet", keys=[MU])
+    out = inputs.build_inputs(tape, MONTH, lifecycle_path=lcu, clock_path=clock)
+    yes = out.tokens.filter(pl.col("token") == "YES")
+    assert yes["kickoff_price"].to_list() == pytest.approx([0.35])

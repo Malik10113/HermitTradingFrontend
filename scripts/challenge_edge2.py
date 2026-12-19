@@ -32,7 +32,7 @@ from backend.data.challenge.edge2 import common, expanding  # noqa: E402
 from backend.data.challenge.edge2 import clv, halftime, inplay, outside, poisson, surprise, weighting  # noqa: E402
 from backend.data.challenge.edge2.calibrate import FACTORIES  # noqa: E402
 from backend.data.challenge.edge2.contracts import HORIZONS_MIN, VERSION, MethodSpec  # noqa: E402
-from backend.data.challenge.edge2.inputs import build_inputs  # noqa: E402
+from backend.data.challenge.edge2.inputs import build_inputs, last_build_stats  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MONTHS = "2024-10..2025-12"
@@ -237,6 +237,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         default=Path(config.VAR_DIR) / "external/football_data/outside.parquet")
     parser.add_argument("--outside-history", type=Path,
                         default=Path(config.VAR_DIR) / "external/football_data/outside_history.parquet")
+    parser.add_argument("--clock", type=Path,
+                        default=Path(config.VAR_DIR) / "external/polymarket_clock/clock.parquet",
+                        help="API clock artifact (tx_fingerprint -> api_ts); omitted when missing")
     parser.add_argument("--min-train", type=int, default=3)
     parser.add_argument("--out-root", type=Path, default=Path(config.VAR_DIR) / "challenge/edge2")
     parser.add_argument("--calibrators", type=_names, default=_names("identity,logistic,beta,spline"))
@@ -254,7 +257,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     optional = {"events": args.events, "outside": args.outside,
-                "outside_history": args.outside_history}
+                "outside_history": args.outside_history, "clock": args.clock}
     omitted = [name for name, p in optional.items() if not p.exists()]
     present = {name: (p if p.exists() else None) for name, p in optional.items()}
 
@@ -262,6 +265,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         inputs = build_inputs(
             args.tape, months, lifecycle_path=args.lifecycle, events_path=present["events"],
             outside_path=present["outside"], outside_history_path=present["outside_history"],
+            clock_path=present["clock"],
         )
     except FileNotFoundError as exc:
         print(f"challenge_edge2: {exc}", file=sys.stderr)
@@ -276,6 +280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "tape": _fingerprint(args.tape), "lifecycle": _fingerprint(args.lifecycle),
         "events": _fingerprint(present["events"]), "outside": _fingerprint(present["outside"]),
         "outside_history": _fingerprint(present["outside_history"]),
+        "clock": _fingerprint(present["clock"]),
     }
     params = {
         "months": months, "min_train": args.min_train, "calibrators": args.calibrators,
@@ -283,7 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "variants": labels,
         "paths": {"tape": str(args.tape), "lifecycle": str(args.lifecycle),
                   "events": str(args.events), "outside": str(args.outside),
-                  "outside_history": str(args.outside_history)},
+                  "outside_history": str(args.outside_history), "clock": str(args.clock)},
     }
     git = _git_state()
     key = run_key(params, fingerprints, VERSION, git["sha"], git["dirty"])
@@ -313,6 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "git": git,
         "inputs": fingerprints,
         "omitted_optional_inputs": omitted,
+        "input_stats": last_build_stats(),
         "months_requested": months,
         "months_loaded": loaded,
         "test_months": test_months,

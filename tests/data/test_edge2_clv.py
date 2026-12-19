@@ -1,7 +1,181 @@
 """edge2 clv tests (atom-owned; extend, do not delete the import smoke test)."""
 
+import math
+
+import numpy as np
+import polars as pl
+import pytest
+
 from backend.data.challenge.edge2 import clv
+from backend.data.challenge.edge2.common import PRE_LABELS, PRICE_LABELS
+from backend.data.challenge.edge2.contracts import ENTRY_SCHEMA, SNAPSHOT_SCHEMA, TOKEN_SCHEMA, Inputs
 
 
 def test_clv_imports():
     assert clv.__doc__
+
+
+# ---- synthetic fixtures -------------------------------------------------------------------------
+
+class _StubCal:
+    def __init__(self, bias_v: float, se_v: float):
+        self.kind = "stub"
+        self._b = bias_v
+        self._s = se_v
+
+    def predict(self, p):
+        return np.asarray(p, dtype=float) + self._b
+
+    def bias(self, p):
+        p = np.asarray(p, dtype=float)
+        return np.full(p.shape, self._b), np.full(p.shape, self._s)
+
+
+def _factory(bias_v: float, se_v: float, seen: list | None = None):
+    def make(p, y, groups):
+        if seen is not None:
+            seen.append((np.asarray(p), np.asarray(y), np.asarray(groups)))
+        return _StubCal(bias_v, se_v)
+
+    return make
+
+
+def _entry(**kw) -> dict:
+    row = {c: None for c in ENTRY_SCHEMA}
+    row.update(match_key="m0", token="yes", leg="home", league="EPL", month="2025-01",
+               phase="pre_match", minute=-30.0, price=0.40, outcome=1.0, fee=0.0,
+               kickoff_price=0.50, price_band=PRICE_LABELS[3], timing=PRE_LABELS[1])
+    row.update(kw)
+    return row
+
+
+def _entries(rows: list[dict]) -> pl.DataFrame:
+    return pl.DataFrame([_entry(**r) for r in rows], schema=ENTRY_SCHEMA)
+
+
+def _token(**kw) -> dict:
+    row = {c: None for c in TOKEN_SCHEMA}
+    row.update(match_key="tr", token="yes", leg="home", league="EPL", month="2025-01",
+               kickoff_price=0.5, outcome=1.0)
+    row.update(kw)
+    return row
+
+
+def _tokens(rows: list[dict]) -> pl.DataFrame:
+    return pl.DataFrame([_token(**r) for r in rows], schema=TOKEN_SCHEMA)
+
+
+def _empty_snapshots() -> pl.DataFrame:
+    return pl.DataFrame(schema=SNAPSHOT_SCHEMA)
+
+
+def _run(rows: list[dict], factory, *, weight: str = "match", train: list[dict] | None = None) -> pl.DataFrame:
+    train = train if train is not None else [_token()]
+    state = clv._fit(
+        Inputs(entries=_entries([]), tokens=_tokens(train), snapshots=_empty_snapshots()),
+        {"calibrator": factory},
+    )
+    test = Inputs(entries=_entries(rows), tokens=_tokens([]), snapshots=_empty_snapshots())
+    return clv._estimate(state, test, {"calibrator": factory, "weight": weight})
+
+
+# Three pre-match entries in one (price_band, timing) cell, one per match.
+# clv = kickoff - price - fee: 0.50-0.40-0.01 = 0.09, 0.60-0.45-0.01 = 0.14, 0.55-0.40-0.02 = 0.13.
+THREE = [
+    dict(match_key="a", price=0.40, kickoff_price=0.50, fee=0.01),
+    dict(match_key="b", price=0.45, kickoff_price=0.60, fee=0.01),
+    dict(match_key="c", price=0.40, kickoff_price=0.55, fee=0.02),
+]
+# Sample variance of (0.09, 0.14, 0.13) is 0.0007 (ddof=1); se of the mean over k=3 is sqrt(0.0007 / 3).
+CLV_MEAN = 0.12
+CLV_VAR_OF_MEAN = 0.0007 / 3
+
+
+# ---- tests --------------------------------------------------------------------------------------
+
+def test_stub_bias_and_se_compose():
+    out = _run(THREE, _factory(0.01, 0.002))
+    assert out.height == 1
+    r = out.row(0, named=True)
+    assert r["method"] == "clv_pooled"
+    assert r["estimand"] == "clv_plus_calibration"
+    assert r["n_entries"] == 3
+    assert r["n_matches"] == 3
+    assert r["clv"] == pytest.approx(CLV_MEAN, abs=1e-12)
+    assert r["calib"] == pytest.approx(0.01, abs=1e-12)
+    assert r["edge"] == pytest.approx(CLV_MEAN + 0.01, abs=1e-12)
+    assert r["se"] == pytest.approx(math.sqrt(CLV_VAR_OF_MEAN + 0.002**2), abs=1e-12)
+    assert r["note"] == "calibrator=stub;n_train_tokens=1"
+
+
+def test_identity_stub_edge_is_clv_mean():
+    out = _run(THREE, _factory(0.0, 0.0))
+    r = out.row(0, named=True)
+    assert r["edge"] == pytest.approx(CLV_MEAN, abs=1e-12)
+    assert r["clv"] == pytest.approx(CLV_MEAN, abs=1e-12)
+    assert r["calib"] == pytest.approx(0.0, abs=1e-12)
+    assert r["se"] == pytest.approx(math.sqrt(CLV_VAR_OF_MEAN), abs=1e-12)
+
+
+def test_in_play_and_null_or_boundary_kickoff_excluded():
+    excluded = [
+        # in-play: same cell, huge clv, must still be dropped by the phase filter
+        dict(match_key="x1", phase="in_play", price=0.40, kickoff_price=0.90, fee=0.0),
+        dict(match_key="x2", kickoff_price=None),
+        dict(match_key="x3", kickoff_price=0.01),  # boundary: strictly greater than 0.01
+        dict(match_key="x4", kickoff_price=0.99),  # boundary: strictly less than 0.99
+        dict(match_key="x5", kickoff_price=0.995),
+    ]
+    out = _run(THREE + excluded, _factory(0.01, 0.002))
+    r = out.row(0, named=True)
+    assert r["n_entries"] == 3
+    assert r["n_matches"] == 3
+    assert r["clv"] == pytest.approx(CLV_MEAN, abs=1e-12)
+    assert r["edge"] == pytest.approx(CLV_MEAN + 0.01, abs=1e-12)
+
+
+def test_fit_uses_only_interior_kickoffs_with_known_outcome():
+    seen: list = []
+    train = [
+        _token(match_key="m0", kickoff_price=0.01, outcome=1.0),   # excluded: boundary
+        _token(match_key="m0", kickoff_price=0.99, outcome=0.0),   # excluded: boundary
+        _token(match_key="m1", kickoff_price=0.30, outcome=0.0),   # kept
+        _token(match_key="m3", kickoff_price=0.50, outcome=None),  # excluded: null outcome
+        _token(match_key="m4", kickoff_price=None, outcome=1.0),   # excluded: null kickoff
+        _token(match_key="m2", kickoff_price=0.50, outcome=1.0),   # kept
+    ]
+    state = clv._fit(
+        Inputs(entries=_entries([]), tokens=_tokens(train), snapshots=_empty_snapshots()),
+        {"calibrator": _factory(0.0, 0.0, seen)},
+    )
+    assert len(seen) == 1
+    p, y, groups = seen[0]
+    assert list(p) == [0.30, 0.50]
+    assert list(y) == [0.0, 1.0]
+    assert list(groups) == ["m1", "m2"]
+    assert state["n_tokens"] == 2
+    assert state["n_matches"] == 2
+
+
+def test_missing_calibrator_cfg_raises_key_error():
+    inputs = Inputs(entries=_entries([]), tokens=_tokens([_token()]), snapshots=_empty_snapshots())
+    with pytest.raises(KeyError):
+        clv._fit(inputs, {})
+
+
+def test_fill_and_match_weighting_differ_on_unbalanced_fixture():
+    # Same price band and timing. Match a: three rows with clv +0.10. Match b: one row with clv -0.10.
+    # match-weighted mean = (0.10 + -0.10) / 2 = 0.00; fill-weighted mean = (0.30 - 0.10) / 4 = 0.05.
+    rows = [
+        dict(match_key="a", price=0.40, kickoff_price=0.50),
+        dict(match_key="a", price=0.40, kickoff_price=0.50),
+        dict(match_key="a", price=0.40, kickoff_price=0.50),
+        dict(match_key="b", price=0.40, kickoff_price=0.30),
+    ]
+    match = _run(rows, _factory(0.0, 0.0), weight="match").row(0, named=True)
+    fill = _run(rows, _factory(0.0, 0.0), weight="fill").row(0, named=True)
+    assert match["edge"] == pytest.approx(0.0, abs=1e-12)
+    assert fill["edge"] == pytest.approx(0.05, abs=1e-12)
+    assert match["n_matches"] == fill["n_matches"] == 2
+    assert match["n_entries"] == fill["n_entries"] == 4
+    assert abs(match["edge"] - fill["edge"]) > 0.04

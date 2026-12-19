@@ -1,0 +1,79 @@
+league,code,football_data_name
+bun,aug,Augsburg
+bun,b04,Leverkusen
+bun,bay,Bayern Munich
+bun,dor,Dortmund
+bun,ein,Ein Frankfurt
+bun,fre,Freiburg
+bun,hei,Heidenheim
+bun,hof,Hoffenheim
+bun,hsv,Hamburg
+bun,koe,FC Koln
+bun,lei,RB Leipzig
+bun,mai,Mainz
+bun,moe,M'gladbach
+bun,pau,St Pauli
+bun,stu,Stuttgart
+bun,uni,Union Berlin
+bun,wer,Werder Bremen
+bun,wol,Wolfsburg
+epl,ars,Arsenal
+epl,ast,Aston Villa
+epl,bou,Bournemouth
+epl,bre,Brentford
+epl,bri,Brighton
+epl,bur,Burnley
+epl,che,Chelsea
+epl,cry,Crystal Palace
+epl,eve,Everton
+epl,ful,Fulham
+epl,ips,Ipswich
+epl,lee,Leeds
+epl,lei,Leicester
+epl,liv,Liverpool
+epl,mac,Man City
+epl,mun,Man United
+epl,new,Newcastle
+epl,not,Nott'm Forest
+epl,sou,Southampton
+epl,sun,Sunderland
+epl,tot,Tottenham
+epl,wes,West Ham
+epl,wol,Wolves
+fl1,aja,Auxerre
+fl1,ang,Angers
+fl1,asm,Monaco
+fl1,hac,Le Havre
+fl1,lil,Lille
+fl1,lor,Lorient
+fl1,met,Metz
+fl1,nan,Nantes
+fl1,ogc,Nice
+fl1,olm,Marseille
+fl1,pfc,Paris FC
+fl1,psg,Paris SG
+fl1,rcl,Lens
+fl1,ren,Rennes
+fl1,sbr,Brest
+fl1,str,Strasbourg
+fl1,tou,Toulouse
+lal,ala,Alaves
+lal,bar,Barcelona
+lal,bet,Betis
+lal,bil,Ath Bilbao
+lal,cel,Celta
+lal,elc,Elche
+lal,esp,Espanol
+lal,get,Getafe
+lal,gir,Girona
+lal,lev,Levante
+lal,mad,Ath Madrid
+lal,mal,Mallorca
+lal,osa,Osasuna
+lal,ovi,Oviedo
+lal,ray,Vallecano
+lal,rea,Real Madrid
+lal,rso,Sociedad
+lal,sev,Sevilla
+lal,val,Valencia
+lal,vil,Villarreal

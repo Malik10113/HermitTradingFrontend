@@ -1,7 +1,426 @@
-"""edge2 expanding tests (atom-owned; extend, do not delete the import smoke test)."""
+"""edge2 expanding tests (atom-owned; extend, do not delete the import smoke test).
 
-from backend.data.challenge.edge2 import expanding
+Synthetic frames and scripted methods only: nothing here reads the network, the sibling repo or
+var/. The CLI is loaded from its file path and run in-process against a tmp_path tape."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+import pytest
+
+from backend.data.challenge.edge2 import common, expanding
+from backend.data.challenge.edge2.calibrate import FACTORIES
+from backend.data.challenge.edge2.common import empty_estimates, estimates_frame
+from backend.data.challenge.edge2.contracts import (
+    ENTRY_SCHEMA,
+    FDR_Q,
+    MIN_MATCHES,
+    SNAPSHOT_SCHEMA,
+    STABLE_SHARE,
+    TOKEN_SCHEMA,
+    Inputs,
+    MethodSpec,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CLI_PATH = REPO_ROOT / "scripts" / "challenge_edge2.py"
+
+
+def _months(k: int) -> list[str]:
+    return [f"2025-{i:02d}" for i in range(1, k + 1)]
+
+
+def _inputs(months: list[str], n: int = 40, seed: int = 7) -> Inputs:
+    """One token per synthetic match, ``n`` matches per month, mixed outcomes and legs."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for mi, m in enumerate(months):
+        p = rng.uniform(0.15, 0.85, n)
+        y = (rng.uniform(size=n) < p).astype(float)
+        for i in range(n):
+            rows.append({
+                "match_key": f"k-{m}-{i:03d}", "condition_id": f"c-{m}-{i:03d}", "token": "YES",
+                "leg": ["home", "draw", "away"][i % 3], "league": "EPL", "month": m,
+                "kickoff_price": float(p[i]), "outcome": float(y[i]),
+            })
+    tokens = pl.DataFrame(rows, schema=TOKEN_SCHEMA)
+    return Inputs(entries=pl.DataFrame(schema=ENTRY_SCHEMA), tokens=tokens,
+                  snapshots=pl.DataFrame(schema=SNAPSHOT_SCHEMA))
+
+
+def _row(edge, se, n, *, band="0.35-0.50", timing="pre:15-60", n_entries=None) -> dict:
+    return {"method": "scripted", "estimand": "e", "price_band": band, "timing": timing,
+            "n_entries": n_entries if n_entries is not None else 2 * n, "n_matches": n,
+            "edge": edge, "se": se, "clv": None, "calib": None, "note": ""}
+
+
+def _scripted(rows_by_month: dict[str, list[dict]], name: str = "scripted") -> MethodSpec:
+    def fit(train, cfg):
+        return None
+
+    def estimate(state, test, cfg):
+        rows = rows_by_month.get(cfg["test_month"], [])
+        return estimates_frame(rows) if rows else empty_estimates()
+
+    return MethodSpec(name=name, phase="both", fit=fit, estimate=estimate)
+
+
+def _spy(calls: list) -> MethodSpec:
+    def fit(train, cfg):
+        calls.append(("fit", cfg["test_month"], train.months()))
+        return None
+
+    def estimate(state, test, cfg):
+        calls.append(("est", cfg["test_month"], test.months()))
+        return empty_estimates()
+
+    return MethodSpec(name="spy", phase="both", fit=fit, estimate=estimate)
 
 
 def test_expanding_imports():
     assert expanding.__doc__
+
+
+# --- split discipline -------------------------------------------------------------------------
+
+def test_expanding_never_trains_on_test_month_and_respects_min_train():
+    months = _months(6)
+    calls: list = []
+    out = expanding.run_expanding(_inputs(months), [(_spy(calls), {})], min_train=3)
+    fits = [c for c in calls if c[0] == "fit"]
+    ests = [c for c in calls if c[0] == "est"]
+    assert [c[1] for c in fits] == ["2025-04", "2025-05", "2025-06"]
+    for _, m, train_months in fits:
+        assert m not in train_months
+        assert all(x < m for x in train_months)
+        assert train_months == [x for x in months if x < m]
+    assert [c[2] for c in ests] == [["2025-04"], ["2025-05"], ["2025-06"]]
+    assert len(fits[0][2]) == 3
+    assert out["monthly"].height == 0 and out["pooled"].height == 0
+
+
+def test_min_train_is_honoured_when_larger():
+    calls: list = []
+    expanding.run_expanding(_inputs(_months(6)), [(_spy(calls), {})], min_train=4)
+    assert [c[1] for c in calls if c[0] == "fit"] == ["2025-05", "2025-06"]
+    first_train = [c for c in calls if c[0] == "fit"][0][2]
+    assert len(first_train) == 4
+
+
+def test_months_beyond_2025_12_are_rejected():
+    with pytest.raises(ValueError, match="2026"):
+        expanding.run_expanding(_inputs(["2025-11", "2025-12", "2026-01"]), [], min_train=1)
+
+
+def test_min_train_must_be_positive():
+    with pytest.raises(ValueError):
+        expanding.run_expanding(_inputs(_months(4)), [], min_train=0)
+
+
+def test_duplicate_variant_labels_are_rejected():
+    a = _scripted({}, name="dup")
+    with pytest.raises(ValueError, match="duplicate"):
+        expanding.run_expanding(_inputs(_months(4)), [(a, {}), (a, {})], min_train=3)
+
+
+def test_variant_label_comes_from_cfg_and_distinguishes_same_method():
+    rows = {"2025-04": [_row(0.01, 0.01, 12)]}
+    spec = _scripted(rows)
+    out = expanding.run_expanding(
+        _inputs(_months(4)), [(spec, {"variant": "a"}), (spec, {"variant": "b"})], min_train=3)
+    assert sorted(out["monthly"]["variant"].unique().to_list()) == ["a", "b"]
+    assert out["monthly"].columns[-2:] == ["variant", "month"]
+
+
+# --- skips ------------------------------------------------------------------------------------
+
+def test_needs_missing_is_skipped_and_recorded_without_calling_the_method():
+    calls: list = []
+    spec = _spy(calls)
+    needy = MethodSpec(name="needy", phase="in_play", fit=spec.fit, estimate=spec.estimate,
+                       needs=("events",))
+    out = expanding.run_expanding(_inputs(_months(4)), [(needy, {"variant": "needy"})], min_train=3)
+    assert calls == []
+    sk = out["skips"].to_dicts()
+    assert sk == [{"variant": "needy", "month": "2025-04", "reason": "missing input: events"}]
+    assert out["monthly"].height == 0
+
+
+def test_value_and_key_errors_are_recorded_and_the_run_continues():
+    rows = {"2025-04": [_row(0.01, 0.01, 12)], "2025-06": [_row(0.02, 0.01, 12)]}
+
+    def fit(train, cfg):
+        return None
+
+    def estimate(state, test, cfg):
+        m = cfg["test_month"]
+        if m == "2025-05":
+            raise ValueError("no usable cells")
+        if m == "2025-06" and cfg.get("raise_key"):
+            raise KeyError("calibrator")
+        return estimates_frame(rows.get(m, [])) if rows.get(m) else empty_estimates()
+
+    spec = MethodSpec(name="flaky", phase="both", fit=fit, estimate=estimate)
+    out = expanding.run_expanding(_inputs(_months(6)), [(spec, {"variant": "flaky"})], min_train=3)
+    sk = out["skips"].filter(pl.col("variant") == "flaky").to_dicts()
+    assert sk == [{"variant": "flaky", "month": "2025-05", "reason": "no usable cells"}]
+    assert sorted(out["monthly"]["month"].unique().to_list()) == ["2025-04", "2025-06"]
+
+    keyed = MethodSpec(name="keyed", phase="both", fit=fit, estimate=estimate)
+    out2 = expanding.run_expanding(_inputs(_months(6)),
+                                   [(keyed, {"variant": "keyed", "raise_key": True})], min_train=3)
+    reasons = {r["month"]: r["reason"] for r in out2["skips"].to_dicts()}
+    assert reasons["2025-05"] == "no usable cells"
+    assert reasons["2025-06"] == "'calibrator'"
+
+
+def test_other_exceptions_propagate():
+    def fit(train, cfg):
+        raise RuntimeError("engine broke")
+
+    spec = MethodSpec(name="boom", phase="both", fit=fit,
+                      estimate=lambda s, t, c: expanding.common.empty_estimates())
+    with pytest.raises(RuntimeError, match="engine broke"):
+        expanding.run_expanding(_inputs(_months(4)), [(spec, {})], min_train=3)
+
+
+# --- pooling ----------------------------------------------------------------------------------
+
+def test_pooled_weights_and_se_follow_the_formula_on_two_months():
+    # Test months 04, 05 contribute; 06 has no se and is excluded from the pool.
+    rows = {
+        "2025-04": [_row(0.02, 0.01, 12, n_entries=30)],
+        "2025-05": [_row(0.06, 0.02, 8, n_entries=20)],
+        "2025-06": [_row(0.50, None, 50, n_entries=99)],
+    }
+    out = expanding.run_expanding(_inputs(_months(6)), [(_scripted(rows), {"variant": "v"})],
+                                  min_train=3)
+    (p,) = out["pooled"].to_dicts()
+    assert p["months_n"] == 2
+    assert p["n_matches"] == 20 and p["n_entries"] == 50
+    assert p["edge"] == pytest.approx((12 * 0.02 + 8 * 0.06) / 20)
+    assert p["se"] == pytest.approx(np.sqrt(12**2 * 0.01**2 + 8**2 * 0.02**2) / 20)
+    assert p["ci_lo"] == pytest.approx(p["edge"] - 1.96 * p["se"])
+    assert p["ci_hi"] == pytest.approx(p["edge"] + 1.96 * p["se"])
+    assert p["p_value"] == pytest.approx(common.one_sided_p(p["edge"], p["se"]))
+    assert p["eligible"] is True
+    assert p["qualifying_months"] == 1  # only 04 has >= MIN_MATCHES matches
+    assert p["stable"] is False
+
+
+def _stable_run(edges_ns: dict[str, tuple[float, int]], n_months: int) -> dict:
+    rows = {m: [_row(e, 0.01, n)] for m, (e, n) in edges_ns.items()}
+    return expanding.run_expanding(_inputs(_months(n_months)), [(_scripted(rows), {"variant": "s"})],
+                                   min_train=3)["pooled"].to_dicts()[0]
+
+
+def test_stable_requires_three_qualifying_months_with_two_thirds_same_sign():
+    assert STABLE_SHARE == pytest.approx(2 / 3)
+    # Three qualifying months, two positive and one negative, pooled positive: share 2/3.
+    three = _stable_run({"2025-04": (0.03, 10), "2025-05": (0.03, 10), "2025-06": (-0.01, 10)}, 6)
+    assert three["qualifying_months"] == 3
+    assert three["same_sign_share"] == pytest.approx(2 / 3)
+    assert three["stable"] is True
+    # Four qualifying months, two of each sign: share 1/2, not stable.
+    four = _stable_run({"2025-04": (0.03, 10), "2025-05": (0.03, 10), "2025-06": (-0.01, 10),
+                        "2025-07": (-0.01, 10)}, 7)
+    assert four["qualifying_months"] == 4
+    assert four["same_sign_share"] == pytest.approx(0.5)
+    assert four["stable"] is False
+    # Only two qualifying months (third has 5 matches): not stable whatever the sign share.
+    two = _stable_run({"2025-04": (0.03, 10), "2025-05": (0.03, 10), "2025-06": (-0.01, 5)}, 6)
+    assert two["qualifying_months"] == 2
+    assert two["stable"] is False
+
+
+def test_bh_flags_only_eligible_cells_within_a_variant():
+    p_eligible = common.one_sided_p(0.0134, 0.01)
+    assert 0.05 < p_eligible <= FDR_Q  # the eligible cell alone is flagged at q = 0.10
+    rows = {"2025-04": [
+        _row(0.0134, 0.01, 50, band="0.25-0.35"),         # eligible, p ~ 0.09
+        _row(0.0, 0.1, MIN_MATCHES - 1, band="0.35-0.50"),  # ineligible, p = 0.5
+    ]}
+    out = expanding.run_expanding(_inputs(_months(4)), [(_scripted(rows), {"variant": "b"})],
+                                  min_train=3)
+    flags = {r["price_band"]: (r["eligible"], r["bh_flag"]) for r in out["pooled"].to_dicts()}
+    assert flags["0.25-0.35"] == (True, True)
+    assert flags["0.35-0.50"] == (False, False)
+
+
+def test_empty_run_returns_typed_empty_frames():
+    out = expanding.run_expanding(_inputs(_months(3)), [], min_train=3)
+    assert out["monthly"].height == 0 and out["pooled"].height == 0
+    assert out["skips"].height == 0 and out["calibration"].height == 0
+
+
+# --- calibration table ------------------------------------------------------------------------
+
+def test_calibration_table_has_one_row_per_month_and_kind():
+    out = expanding.run_expanding(_inputs(_months(5), n=60), [], min_train=3)
+    cal = out["calibration"]
+    assert out["skips"].height == 0, out["skips"].to_dicts()
+    assert cal.height == 2 * len(FACTORIES)
+    assert set(zip(cal["month"].to_list(), cal["kind"].to_list())) == {
+        (m, k) for m in ("2025-04", "2025-05") for k in FACTORIES}
+    assert cal["n_train_matches"].to_list()[0] == 60 * 3
+    assert cal["n_matches"].to_list()[0] == 60
+    assert cal["kz_p_calibrated"].null_count() == 0
+    assert cal["kz_p_covariates"].null_count() == 0
+    assert cal["logloss_mean"].is_finite().all()
+
+
+# --- build_variants (CLI module) --------------------------------------------------------------
+
+def _load_cli():
+    spec = importlib.util.spec_from_file_location("htf_challenge_edge2", CLI_PATH)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_build_variants_labels_are_unique_and_complete():
+    cli = _load_cli()
+    variants = cli.build_variants(["identity", "logistic", "beta", "spline"], [2, 5, 10],
+                                  ["pinnacle", "betfair_exchange"])
+    labels = [cfg["variant"] for _, cfg in variants]
+    assert len(labels) == len(set(labels))
+    expected = {"settle_match", "settle_fill", "goal_surprise", "halftime_drift"}
+    expected |= {f"clv_pooled:{c}" for c in ("identity", "logistic", "beta", "spline")}
+    expected |= {f"outside_close:{s}:{c}" for s in ("pinnacle", "betfair_exchange")
+                 for c in ("identity", "logistic")}
+    expected |= {f"inplay_markout:{h}m:{c}" for h in (2, 5, 10) for c in ("identity", "logistic")}
+    expected |= {f"poisson_cv:{c}" for c in ("identity", "logistic")}
+    assert set(labels) == expected
+    assert len(labels) == 20
+    by_label = {cfg["variant"]: cfg for _, cfg in variants}
+    assert by_label["inplay_markout:5m:identity"]["horizon_min"] == 5
+    assert by_label["outside_close:pinnacle:logistic"]["outside_source"] == "pinnacle"
+    assert by_label["clv_pooled:spline"]["calibrator"] is FACTORIES["spline"]
+
+
+def test_build_variants_restricts_the_identity_logistic_pair_and_validates():
+    cli = _load_cli()
+    variants = cli.build_variants(["beta"], [2], ["pinnacle"])
+    labels = {cfg["variant"] for _, cfg in variants}
+    assert labels == {"settle_match", "settle_fill", "goal_surprise", "halftime_drift",
+                      "clv_pooled:beta"}
+    with pytest.raises(ValueError):
+        cli.build_variants(["nope"], [2], ["pinnacle"])
+    with pytest.raises(ValueError):
+        cli.build_variants(["identity"], [7], ["pinnacle"])
+
+
+# --- CLI end to end ---------------------------------------------------------------------------
+
+_K0 = int(datetime(2025, 1, 15, 12, 0, tzinfo=UTC).timestamp())
+
+
+def _tape_rows() -> list[dict]:
+    rows = []
+    for mi, month in enumerate(["01", "02", "03", "04"]):
+        for i in range(4):
+            kick = _K0 + mi * 31 * 86400 + i * 3600
+            end = kick + 7200
+            cond, match = f"c{month}{i}", f"k{month}{i}"
+            yes = float(i % 2 == 0)
+            price = 0.30 + 0.10 * i
+            base = {"condition_id": cond, "match_key": match, "leg": ["home", "draw", "away"][i % 3],
+                    "league": "EPL", "role": "taker", "side": "BUY", "actual_kickoff_utc": kick,
+                    "actual_end_utc": end, "close_price_yes": price, "yes_settlement": yes,
+                    "settlement_known": True}
+            t_pre, t_in = kick - 600, kick + 60
+            rows += [
+                {**base, "timestamp": t_pre, "log_index": 0, "token_symbol": "YES",
+                 "exec_price": price, "price_yes": price, "phase": "pre_match",
+                 "token_settlement": yes},
+                {**base, "timestamp": t_pre, "log_index": 1, "token_symbol": "NO",
+                 "exec_price": 1 - price, "price_yes": price, "phase": "pre_match",
+                 "token_settlement": 1 - yes},
+                {**base, "timestamp": t_in, "log_index": 2, "token_symbol": "YES",
+                 "exec_price": price + 0.02, "price_yes": price + 0.02, "phase": "in_play",
+                 "token_settlement": yes},
+            ]
+    return rows
+
+
+def _write_tape(path: Path, rows: list[dict]) -> Path:
+    schema = {
+        "condition_id": pl.Utf8, "match_key": pl.Utf8, "leg": pl.Utf8, "league": pl.Utf8,
+        "timestamp": pl.Int64, "log_index": pl.Int32, "role": pl.Utf8, "side": pl.Utf8,
+        "token_symbol": pl.Utf8, "exec_price": pl.Float64, "price_yes": pl.Float64,
+        "phase": pl.Utf8, "actual_kickoff_utc": pl.Int64, "actual_end_utc": pl.Int64,
+        "close_price_yes": pl.Float64, "token_settlement": pl.Float64,
+        "yes_settlement": pl.Float64, "settlement_known": pl.Boolean,
+    }
+    frame = pl.DataFrame({c: [r[c] for r in rows] for c in schema}, schema=schema)
+    frame = frame.with_columns(
+        pl.from_epoch(pl.col("actual_kickoff_utc"), time_unit="s").dt.replace_time_zone("UTC")
+        .cast(pl.Datetime("us", "UTC")),
+        pl.from_epoch(pl.col("actual_end_utc"), time_unit="s").dt.replace_time_zone("UTC")
+        .cast(pl.Datetime("us", "UTC")),
+    )
+    frame.write_parquet(path)
+    return path
+
+
+def _cli_args(tmp_path: Path, months: str) -> list[str]:
+    tape = _write_tape(tmp_path / "tape.parquet", _tape_rows())
+    lifecycle = tmp_path / "lifecycle.parquet"
+    lifecycle.write_bytes(b"not read by the study")
+    missing = tmp_path / "absent.parquet"
+    return ["--months", months, "--tape", str(tape), "--lifecycle", str(lifecycle),
+            "--events", str(missing), "--outside", str(missing),
+            "--outside-history", str(missing), "--min-train", "3",
+            "--out-root", str(tmp_path / "out"), "--calibrators", "identity,logistic",
+            "--horizons", "2,5"]
+
+
+def test_cli_end_to_end_writes_all_outputs_and_manifest(tmp_path):
+    cli = _load_cli()
+    rc = cli.main(_cli_args(tmp_path, "2025-01..2025-04"))
+    assert rc == 0
+    (run_dir,) = [p for p in (tmp_path / "out").iterdir() if p.is_dir()]
+    assert len(run_dir.name) == 12
+    for name in ("monthly", "pooled", "calibration", "skips"):
+        assert (run_dir / f"{name}.parquet").exists()
+    assert (run_dir / "summary.md").exists()
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["reveals"] == 0
+    assert manifest["statement"] == "2025 kickoff months only; no holdout reveal"
+    assert manifest["edge2_version"]
+    assert manifest["test_months"] == ["2025-04"]
+    assert set(manifest["omitted_optional_inputs"]) == {"events", "outside", "outside_history"}
+    assert set(manifest["outputs"]) == {"monthly.parquet", "pooled.parquet",
+                                        "calibration.parquet", "skips.parquet", "summary.md"}
+    for name, info in manifest["outputs"].items():
+        assert len(info["sha256"]) == 64
+        if name.endswith(".parquet"):
+            assert pl.read_parquet(run_dir / name).height == info["rows"]
+    summary = (run_dir / "summary.md").read_text()
+    assert "holdout reveals: 0" in summary
+    assert "profit" not in summary.lower()
+    skips = pl.read_parquet(run_dir / "skips.parquet")
+    assert "missing input: outside, outside_history" in skips["reason"].to_list()
+    assert "missing input: events" in skips["reason"].to_list()
+
+
+def test_cli_rejects_months_after_2025_12_before_writing(tmp_path):
+    cli = _load_cli()
+    rc = cli.main(_cli_args(tmp_path, "2025-11..2026-01"))
+    assert rc != 0
+    assert not (tmp_path / "out").exists()
+
+
+def test_parse_months_ranges_and_lists():
+    cli = _load_cli()
+    assert cli.parse_months("2025-11..2026-01") == ["2025-11", "2025-12", "2026-01"]
+    assert cli.parse_months("2025-03,2025-01") == ["2025-03", "2025-01"]
+    with pytest.raises(Exception):
+        cli.parse_months("2025-13")

@@ -50,6 +50,10 @@ DECIDED_KICKOFF_PRICE = 0.97
 # clock on ``tx_fingerprint``; the rest of its rows are not re-timed by guesswork.
 CLOCK_MIN_COVERAGE = 0.98
 CLOCK_COLS = ("tx_fingerprint", "api_ts", "n_api_rows", "conflict")
+# Round-3 order flow (both sides of the condition's taker prints, seconds are integer epoch s):
+FLOW_WINDOW_S = 1800  # ofi_30 window (ts - 1800, ts): own row and same-second prints excluded
+TREND_LOOKBACK_S = 3600  # trend_60: last print at or before ts - 3600 s
+USD_MICRO = 1_000_000  # flow is summed in integer micro-USD so window differences are exact
 _LAST_STATS: dict[str, Any] = {}
 _KEY_DATE = re.compile(r"(\d{4}-\d{2}-\d{2})$")
 
@@ -354,6 +358,110 @@ def market_decided_keys(cond: pl.DataFrame) -> list[str]:
     return sorted(set(bad.drop_nulls().to_list()))
 
 
+def _flow_table(kept: pl.DataFrame) -> pl.DataFrame:
+    """Signed taker USD flow of every kept print, per (condition_id, ts), both sides of the market.
+
+    Sign is the flow into YES: BUY YES and SELL NO are +1, SELL YES and BUY NO are -1. USD is
+    ``usd_amount`` in integer micro-USD. Output is sorted by ``ts`` (globally, as the as-of join
+    needs) with the running sums ``cs`` (signed) and ``cu`` (USD) per condition in time order.
+    Rows with an unexpected side or token, or a null USD amount, are not counted."""
+    yes = pl.col("token_symbol") == "YES"
+    no = pl.col("token_symbol") == "NO"
+    side_sign = pl.when(pl.col("side") == "BUY").then(1).when(pl.col("side") == "SELL").then(-1)
+    token_sign = pl.when(yes).then(1).when(no).then(-1)
+    sign = side_sign * token_sign
+    usd = (pl.col("usd_amount") * USD_MICRO).round(0).cast(pl.Int64)
+    return (
+        kept.filter(sign.is_not_null() & pl.col("usd_amount").is_not_null())
+        .select("condition_id", pl.col("timestamp").cast(pl.Int64).alias("ts"),
+                (sign.cast(pl.Int64) * usd).alias("sgn"), usd.alias("usd"))
+        .group_by("condition_id", "ts")
+        .agg(pl.col("sgn").sum(), pl.col("usd").sum())
+        .sort("ts")
+        .with_columns(
+            pl.col("sgn").cum_sum().over("condition_id").alias("cs"),
+            pl.col("usd").cum_sum().over("condition_id").alias("cu"),
+        )
+        .select("condition_id", "ts", "cs", "cu")
+    )
+
+
+def _cum_at(queries: pl.DataFrame, flow: pl.DataFrame) -> pl.DataFrame:
+    """For ``queries`` (``rid``, ``condition_id``, Int64 ``q``): running (cs, cu) of the last flow
+    second <= q in the same condition; 0 when the condition has no flow up to q."""
+    left = queries.sort("q")
+    right = flow.select("condition_id", pl.col("ts").alias("q"), "cs", "cu").sort("q")
+    j = left.join_asof(right, on="q", by="condition_id", strategy="backward")
+    return j.select("rid", pl.col("cs").fill_null(0), pl.col("cu").fill_null(0))
+
+
+def _last_price(queries: pl.DataFrame, trades: pl.DataFrame) -> pl.DataFrame:
+    """For ``queries`` (``rid``, ``condition_id``, Int64 ``q``): YES price of the last taker print
+    at or before q (``trades`` sorted by ``t_ref``, ``log_index`` order); null when none."""
+    right = trades.select("condition_id", pl.col("t_ref").alias("q"), "price_yes").sort("q")
+    j = queries.sort("q").join_asof(right, on="q", by="condition_id", strategy="backward")
+    return j.select("rid", pl.col("price_yes").alias("py"))
+
+
+def _add_flow(entries: pl.DataFrame, kept: pl.DataFrame, trades: pl.DataFrame,
+              *, has_usd: bool) -> pl.DataFrame:
+    """Attach ``ofi_30`` and ``trend_60`` (see contracts.ENTRY_SCHEMA) to every entry row.
+
+    ``kept`` and ``trades`` are the taker prints of the condition (both sides), after clock
+    re-timing and the decided-market filter, so maker entries read the same price path. Windows are
+    integer seconds: strictly before ``ts`` is ``<= ts - 1``. Without a ``usd_amount`` column the
+    tape cannot give USD weights, so ``ofi_30`` is null for every row (recorded in build stats)."""
+    if entries.height == 0:
+        return entries.with_columns(pl.lit(None, pl.Float64).alias("ofi_30"),
+                                    pl.lit(None, pl.Float64).alias("trend_60"))
+    base = entries.with_row_index("rid").select(
+        "rid", "condition_id", "token", pl.col("ts_s").cast(pl.Int64).alias("ts_s"))
+    sign_no = pl.col("token") == "NO"
+
+    def q(offset: int) -> pl.DataFrame:
+        return base.select("rid", "condition_id", (pl.col("ts_s") + offset).alias("q"))
+
+    if has_usd:
+        flow = _flow_table(kept)
+        hi = _cum_at(q(-1), flow)
+        lo = _cum_at(q(-FLOW_WINDOW_S), flow)
+        win = hi.join(lo, on="rid", suffix="_lo").select(
+            "rid",
+            (pl.col("cs") - pl.col("cs_lo")).alias("s"),
+            (pl.col("cu") - pl.col("cu_lo")).alias("u"),
+        )
+        ofi = (
+            base.select("rid", "token").join(win, on="rid", how="left", maintain_order="left")
+            .with_columns(
+                pl.when(pl.col("u") > 0)
+                .then(pl.col("s").cast(pl.Float64) / pl.col("u").cast(pl.Float64))
+                .otherwise(pl.lit(None, pl.Float64)).alias("_ofi"))
+            .with_columns(pl.when(sign_no).then(-pl.col("_ofi")).otherwise(pl.col("_ofi"))
+                          .alias("ofi_30"))
+            .select("rid", "ofi_30")
+        )
+    else:
+        ofi = base.select("rid", pl.lit(None, pl.Float64).alias("ofi_30"))
+
+    now = _last_price(q(-1), trades).rename({"py": "py_now"})
+    then = _last_price(q(-TREND_LOOKBACK_S), trades).rename({"py": "py_then"})
+    trend = (
+        now.join(then, on="rid", how="left", maintain_order="left")
+        .join(base.select("rid", "token"), on="rid", how="left", maintain_order="left")
+        .with_columns(
+            pl.when(pl.col("token") == "NO")
+            .then(-(pl.col("py_now") - pl.col("py_then")))
+            .otherwise(pl.col("py_now") - pl.col("py_then")).alias("trend_60"))
+        .select("rid", "trend_60")
+    )
+    feats = ofi.join(trend, on="rid", how="left", maintain_order="left")
+    return (
+        entries.with_row_index("rid")
+        .join(feats, on="rid", how="left", maintain_order="left")
+        .drop("rid")
+    )
+
+
 def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path | None,
                  events_path: Path | None = None, outside_path: Path | None = None,
                  outside_history_path: Path | None = None,
@@ -388,9 +496,12 @@ def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path
     lifecycle = pl.read_parquet(Path(lifecycle_path), columns=LIFECYCLE_COLS)
     plausible = lifecycle_plausibility(lifecycle).filter(pl.col("lifecycle_ok"))["match_key"]
 
-    extra = ("tx_fingerprint",) if clock_path is not None else ()
+    has_usd = "usd_amount" in pl.read_parquet_schema(Path(tape_path))
+    extra = (("tx_fingerprint",) if clock_path is not None else ()) + (
+        ("usd_amount",) if has_usd else ())
     kept = _kept_taker_rows(Path(tape_path), months, plausible.to_list(), extra)
-    stats: dict[str, Any] = {"clock_used": clock_path is not None, "rows_in": kept.height}
+    stats: dict[str, Any] = {"clock_used": clock_path is not None, "rows_in": kept.height,
+                             "flow_usd_column": has_usd}
     if clock_path is not None:
         kept = _apply_clock(kept, Path(clock_path), stats)
     stats["matches_after_clock"] = kept["match_key"].n_unique()
@@ -426,6 +537,8 @@ def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path
         entries = _entries(maker, tokens, trades, maker=True)
     else:
         entries = _entries(kept, tokens, trades)
+    # Order flow reads the taker prints of both sides, so maker entries get the same features.
+    entries = _add_flow(entries, kept, trades, has_usd=has_usd)
     snapshots = _snapshots(cond, trades)
 
     events_out: pl.DataFrame | None = None

@@ -98,3 +98,9 @@ def test_estimates_frame_nan_becomes_null():
     fr = C.estimates_frame([{"method": "m", "estimand": "e", "price_band": "x", "timing": "t",
                              "n_entries": 1, "n_matches": 1, "edge": 0.1, "se": float("nan")}])
     assert fr["se"][0] is None and fr["ci_lo"][0] is None and fr["p_value"][0] is None
+
+
+def test_entry_schema_round3_flow_columns_are_float64_and_last():
+    assert list(K.ENTRY_SCHEMA)[-2:] == ["ofi_30", "trend_60"]
+    assert K.ENTRY_SCHEMA["ofi_30"] == pl.Float64
+    assert K.ENTRY_SCHEMA["trend_60"] == pl.Float64

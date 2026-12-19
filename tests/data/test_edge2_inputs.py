@@ -38,6 +38,7 @@ _TAPE_SCHEMA = {
     "condition_id": pl.Utf8, "match_key": pl.Utf8, "leg": pl.Utf8, "league": pl.Utf8,
     "timestamp": pl.Int64, "log_index": pl.Int32, "role": pl.Utf8, "side": pl.Utf8,
     "token_symbol": pl.Utf8, "exec_price": pl.Float64, "price_yes": pl.Float64, "phase": pl.Utf8,
+    "usd_amount": pl.Float64,
     "actual_kickoff_utc": pl.Datetime("us", "UTC"), "actual_end_utc": pl.Datetime("us", "UTC"),
     "close_price_yes": pl.Float64, "token_settlement": pl.Float64, "yes_settlement": pl.Float64,
     "settlement_known": pl.Boolean,
@@ -46,13 +47,14 @@ _TAPE_SCHEMA = {
 
 def _fill(cond: str, match: str, t: int, token: str, side: str, price: float, price_yes: float,
           *, phase: str = "in_play", kick: int = K, end: int = END, close: float = 0.40,
-          yes_settle: float = 1.0, role: str = "taker", log: int = 0, known: bool = True) -> dict:
+          yes_settle: float = 1.0, role: str = "taker", log: int = 0, known: bool = True,
+          usd: float = 1.0) -> dict:
     """One tape row. ``price`` is the row's token price; ``price_yes`` the YES print at ``t``."""
     tok_settle = yes_settle if token == "YES" else 1.0 - yes_settle
     return {
         "condition_id": cond, "match_key": match, "leg": "home", "league": "EPL",
         "timestamp": t, "log_index": log, "role": role, "side": side, "token_symbol": token,
-        "exec_price": price, "price_yes": price_yes, "phase": phase,
+        "exec_price": price, "price_yes": price_yes, "phase": phase, "usd_amount": usd,
         "actual_kickoff_utc": kick, "actual_end_utc": end, "close_price_yes": close,
         "token_settlement": tok_settle, "yes_settlement": yes_settle, "settlement_known": known,
     }
@@ -606,3 +608,124 @@ def test_kickoff_price_ties_on_one_second_take_the_last_log_index(tmp_path):
     out = inputs.build_inputs(tape, MONTH, lifecycle_path=lcu, clock_path=clock)
     yes = out.tokens.filter(pl.col("token") == "YES")
     assert yes["kickoff_price"].to_list() == pytest.approx([0.35])
+
+
+# --- round 3: ofi_30 and trend_60 --------------------------------------------------------------
+
+MZ = "epl-zzz-yyy-2025-03-01"  # not in ALL_KEYS: _flow_build adds it to the lifecycle
+
+
+def _at(frame: pl.DataFrame, t: int, token: str) -> pl.DataFrame:
+    return frame.filter((pl.col("ts").dt.epoch("s") == t) & (pl.col("token") == token))
+
+
+def _one(frame: pl.DataFrame, t: int, token: str, col: str):
+    rows = _at(frame, t, token)
+    assert rows.height == 1, (t, token, rows.height)
+    return rows[col][0]
+
+
+def _flow_build(tmp_path, rows: list[dict], *, drop_usd: bool = False):
+    tape = _epoch_frame(_TAPE_SCHEMA, rows)
+    if drop_usd:
+        tape = tape.drop("usd_amount")
+    tape.write_parquet(tmp_path / "tape.parquet")
+    lc = _plausible_lifecycle(tmp_path / "lifecycle.parquet", keys=[*ALL_KEYS, MZ])
+    return inputs.build_inputs(tmp_path / "tape.parquet", MONTH, lifecycle_path=lc).entries
+
+
+def test_ofi_sign_conventions_own_row_and_same_second_exclusion(tmp_path):
+    rows = [
+        _fill("cF", MA, K + 900, "YES", "BUY", 0.50, 0.50, usd=3.0, log=0),   # +3 into YES
+        _fill("cF", MA, K + 910, "NO", "BUY", 0.50, 0.50, usd=1.0, log=1),    # BUY NO: -1
+        _fill("cF", MA, K + 920, "YES", "SELL", 0.50, 0.50, usd=2.0, log=2),  # SELL YES: -2
+        _fill("cF", MA, K + 930, "NO", "SELL", 0.50, 0.50, usd=4.0, log=3),   # SELL NO: +4
+        _fill("cF", MA, K + 1000, "YES", "BUY", 0.50, 0.50, usd=5.0, log=4),  # the entry itself
+        _fill("cF", MA, K + 1000, "YES", "SELL", 0.50, 0.50, usd=2.0, log=5),  # same second
+    ]
+    e = _flow_build(tmp_path, rows)
+    # YES entry at K+1000: window holds 3 - 1 - 2 + 4 = 4 over 3 + 1 + 2 + 4 = 10 USD.
+    assert _one(e, K + 1000, "YES", "ofi_30") == pytest.approx(0.4)
+    # NO entry at K+910 sees only the YES buy at K+900 (+3 of 3 USD) -> flipped to -1 for NO.
+    assert _one(e, K + 910, "NO", "ofi_30") == pytest.approx(-1.0)
+    # YES entry at K+900 has no flow in (K-900, K+900) -> null, not 0.
+    assert _one(e, K + 900, "YES", "ofi_30") is None
+
+
+def test_ofi_no_token_entry_flips_sign_of_the_same_flow(tmp_path):
+    rows = [
+        _fill("cG", MA, K + 900, "YES", "BUY", 0.50, 0.50, usd=3.0, log=0),
+        _fill("cG", MA, K + 1000, "NO", "BUY", 0.50, 0.50, usd=5.0, log=1),
+        _fill("cG", MA, K + 1100, "YES", "BUY", 0.50, 0.50, usd=5.0, log=2),
+    ]
+    e = _flow_build(tmp_path, rows)
+    # NO entry at K+1000: window holds the YES buy at K+900 (+3 of 3 USD, yes-equivalent +1.0);
+    # flipped for the NO token -> -1.0.
+    assert _one(e, K + 1000, "NO", "ofi_30") == pytest.approx(-1.0)
+    # YES entry at K+1100: window holds +3 (YES buy K+900) and -5 (NO buy K+1000, BUY NO = -1);
+    # own row excluded. (3 - 5) / (3 + 5) = -0.25.
+    assert _one(e, K + 1100, "YES", "ofi_30") == pytest.approx(-0.25)
+
+
+def test_ofi_window_boundary_is_open_at_1800_seconds(tmp_path):
+    rows = [
+        _fill("cB", MU, K + 1000, "YES", "BUY", 0.50, 0.50, usd=1.0, log=0),         # the entry
+        _fill("cB", MU, K - 800, "YES", "BUY", 0.50, 0.50, usd=1000.0, log=1, phase="pre_match"),
+        _fill("cB", MU, K - 799, "YES", "SELL", 0.50, 0.50, usd=1.0, log=2, phase="pre_match"),
+    ]
+    e = _flow_build(tmp_path, rows)
+    # t - 1800 = K - 800 is excluded (open), K - 799 is in: -1 of 1 USD -> -1.0, not 0.998.
+    assert _one(e, K + 1000, "YES", "ofi_30") == pytest.approx(-1.0)
+
+
+def test_ofi_null_when_no_usd_in_window(tmp_path):
+    rows = [
+        _fill("cZ", MZ, K + 1000, "YES", "BUY", 0.50, 0.50, usd=1.0, log=0),         # alone
+        _fill("cY", MR, K + 500, "YES", "BUY", 0.50, 0.50, usd=0.0, log=0),          # zero USD
+        _fill("cY", MR, K + 1000, "YES", "BUY", 0.50, 0.50, usd=1.0, log=1),
+    ]
+    e = _flow_build(tmp_path, rows)
+    # No other print in cZ: the only row is the entry itself, so there is no window flow.
+    assert e.filter(pl.col("condition_id") == "cZ")["ofi_30"].to_list() == [None]
+    # cY: a zero-USD print in the window gives total USD 0 -> null, not a division by zero.
+    assert e.filter((pl.col("condition_id") == "cY") & (pl.col("ts").dt.epoch("s") == K + 1000))[
+        "ofi_30"].to_list() == [None]
+
+
+def test_trend_uses_last_print_before_t_and_last_print_at_or_before_t_minus_hour(tmp_path):
+    rows = [
+        _fill("cT", MR, K - 3000, "YES", "SELL", 0.20, 0.20, log=0, phase="pre_match"),
+        _fill("cT", MR, K - 2600, "YES", "SELL", 0.30, 0.30, log=1, phase="pre_match"),  # boundary
+        _fill("cT", MR, K - 2599, "YES", "SELL", 0.35, 0.35, log=2, phase="pre_match"),  # after
+        _fill("cT", MR, K + 950, "YES", "SELL", 0.50, 0.50, log=3),
+        _fill("cT", MR, K + 1000, "YES", "BUY", 0.50, 0.50, log=4),                  # the entry
+        _fill("cT", MR, K + 1000, "YES", "SELL", 0.90, 0.90, log=5),                 # same second
+        _fill("cT", MR, K + 1000, "NO", "BUY", 0.50, 0.50, log=6),                   # NO entry
+    ]
+    e = _flow_build(tmp_path, rows)
+    # YES: last print before K+1000 is 0.50 (K+950); last at or before K-2600 is 0.30 -> +0.20.
+    assert _one(e, K + 1000, "YES", "trend_60") == pytest.approx(0.20)
+    # NO token: price 1 - py, so the trend is the negative of the YES trend.
+    assert _one(e, K + 1000, "NO", "trend_60") == pytest.approx(-0.20)
+
+
+def test_trend_is_null_without_a_print_at_or_before_the_hour_mark(tmp_path):
+    rows = [
+        _fill("cN", MZ, K - 2000, "YES", "SELL", 0.30, 0.30, log=0, phase="pre_match"),  # too late
+        _fill("cN", MZ, K + 1000, "YES", "BUY", 0.50, 0.50, log=1),
+    ]
+    e = _flow_build(tmp_path, rows)
+    assert _one(e, K + 1000, "YES", "trend_60") is None
+
+
+def test_order_flow_columns_exist_without_a_usd_column(tmp_path):
+    rows = [
+        _fill("cT", MR, K - 3000, "YES", "SELL", 0.20, 0.20, log=0, phase="pre_match"),
+        _fill("cT", MR, K + 950, "YES", "SELL", 0.50, 0.50, log=1),
+        _fill("cT", MR, K + 1000, "YES", "BUY", 0.50, 0.50, log=2),
+    ]
+    e = _flow_build(tmp_path, rows, drop_usd=True)
+    assert e.columns == list(ENTRY_SCHEMA)
+    assert _one(e, K + 1000, "YES", "ofi_30") is None  # no USD weights on the tape
+    assert _one(e, K + 1000, "YES", "trend_60") == pytest.approx(0.30)
+    assert inputs.last_build_stats()["flow_usd_column"] is False

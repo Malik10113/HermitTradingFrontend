@@ -47,6 +47,12 @@ ENTRY_SCHEMA: dict[str, pl.DataType] = {
     "ref_price_2": pl.Float64, "ref_price_5": pl.Float64, "ref_price_10": pl.Float64,  # see REF_WINDOW_S
     "home_score": pl.Int64, "away_score": pl.Int64,  # score visible at ts; null without events
     "price_band": pl.Utf8, "timing": pl.Utf8,  # from common.assign_cells
+    # Round 3 (order flow). Both use taker prints of the same condition, both tokens, kept rows only.
+    # ofi_30: (signed USD flow over (ts - 1800 s, ts), positive = into the entry's token) / (total USD
+    #   over that window); null when that USD total is 0. Own row and same-second prints are excluded.
+    # trend_60: entry-token price at the last print strictly before ts, minus the entry-token price at
+    #   the last print at or before ts - 3600 s; null if either is missing.
+    "ofi_30": pl.Float64, "trend_60": pl.Float64,
 }
 TOKEN_SCHEMA: dict[str, pl.DataType] = {
     "match_key": pl.Utf8, "condition_id": pl.Utf8, "token": pl.Utf8, "leg": pl.Utf8, "league": pl.Utf8,

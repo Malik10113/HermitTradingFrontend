@@ -7,6 +7,7 @@ are passed explicitly, so nothing reads the sibling repository or ``var/``.
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,7 +18,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from backend.data.challenge import spreads as S
-from backend.data.lifecycle import LIFECYCLE_SCHEMA
+from backend.data.lifecycle import LIFECYCLE_SCHEMA, lifecycle_version
 
 REPO = Path(__file__).resolve().parents[2]
 MONTH = "2026-04"
@@ -150,6 +151,26 @@ def test_wide_half_spread_excluded_from_quantiles(tmp_path):
     assert got["half_spread_median"] == pytest.approx(0.02, abs=1e-12)
 
 
+def test_half_spread_exactly_quarter_is_kept(tmp_path):
+    # Mid 0.50, half-spread exactly WIDE_HALF_SPREAD: wide is strictly above 0.25.
+    rows = [_row("tok-q", BASE_MS, 0.25, 0.75)]
+    root = _store(tmp_path, rows)
+    df = S.half_spread_bands([MONTH], books_dir=root, leagues=("epl",))
+    got = _band(df, 0.50, "all")
+    assert got["n_excluded_wide"] == 0
+    assert got["n_snapshots"] == 1
+    assert got["half_spread_median"] == pytest.approx(0.25, abs=1e-12)
+
+
+def test_snapshot_at_kickoff_is_in_play(tmp_path):
+    rows = [_row("tok-k", KICKOFF_MS, 0.49, 0.51)]
+    root = _store(tmp_path, rows)
+    col = S.collect([MONTH], books_dir=root, leagues=("epl",), kickoff_ms_by_match={MATCH_A: KICKOFF_MS})
+    df = S.summarise(col, weight="snapshot")
+    assert _band(df, 0.50, "in_play")["n_snapshots"] == 1
+    assert _band(df, 0.50, "pre_match")["n_snapshots"] == 0
+
+
 def test_non_moneyline_and_unlisted_league_excluded(tmp_path):
     root = tmp_path / "orderbooks"
     _write_store(
@@ -167,14 +188,33 @@ def test_non_moneyline_and_unlisted_league_excluded(tmp_path):
 
 
 def test_duplicate_token_timestamp_counted_once(tmp_path):
+    # Same (token, ts), both mid 0.50. The row with the lower indexed_at_ms (half 0.02)
+    # is kept; the later row (half 0.10) is listed first so file order cannot decide it.
     rows = [
-        _row("tok-d", BASE_MS, 0.49, 0.51, indexed=1, book_hash="a"),
-        _row("tok-d", BASE_MS, 0.49, 0.51, indexed=2, book_hash="b"),
+        _row("tok-d", BASE_MS, 0.40, 0.60, indexed=2, book_hash="b"),
+        _row("tok-d", BASE_MS, 0.48, 0.52, indexed=1, book_hash="a"),
     ]
     root = _store(tmp_path, rows)
     col = S.collect([MONTH], books_dir=root, leagues=("epl",))
     assert col.month_stats[0]["duplicates_dropped"] == 1
-    assert _band(S.summarise(col), 0.50, "all")["n_snapshots"] == 1
+    got = _band(S.summarise(col), 0.50, "all")
+    assert got["n_snapshots"] == 1
+    assert got["half_spread_median"] == pytest.approx(0.02, abs=1e-12)
+
+
+def test_duplicate_tie_on_all_keys_resolves_deterministically(tmp_path):
+    # Identical token, ts, indexed_at_ms and book_hash: best_bid then best_ask decide
+    # the kept row (lower bid first), so repeated runs keep the same half-spread.
+    rows = [
+        _row("tok-t", BASE_MS, 0.48, 0.52, indexed=5, book_hash="same"),
+        _row("tok-t", BASE_MS, 0.40, 0.60, indexed=5, book_hash="same"),
+    ]
+    root = _store(tmp_path, rows)
+    seen = set()
+    for _ in range(3):
+        col = S.collect([MONTH], books_dir=root, leagues=("epl",))
+        seen.add(round(_band(S.summarise(col), 0.50, "all")["half_spread_median"], 9))
+    assert seen == {0.1}  # kept row is bid 0.40 / ask 0.60
 
 
 def test_token_hour_weighting(tmp_path):
@@ -372,3 +412,124 @@ def test_cli_missing_store_exits_2(tmp_path, capsys):
     )
     assert code == 2
     assert "polymarket_orderbooks_compact" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: config-keyed out dir, manifest truth, holdout and phase notes
+# ---------------------------------------------------------------------------
+
+HOLDOUT_LINE = "quote spreads only; no outcome or edge metric; no holdout implication"
+
+
+def _lifecycle(path: Path, match_key: str, kickoff_ms: int, version: str = "test") -> Path:
+    kickoff = datetime.fromtimestamp(kickoff_ms / 1000, tz=timezone.utc)
+    table = pa.Table.from_pylist(
+        [
+            {
+                "match_key": match_key,
+                "actual_kickoff_utc": kickoff,
+                "actual_end_utc": kickoff,
+                "source": "espn_keyevents",
+                "precision": "observed",
+                "lifecycle_version": version,
+            }
+        ],
+        schema=LIFECYCLE_SCHEMA,
+    ).replace_schema_metadata({"lifecycle_version": version})
+    pq.write_table(table, path)
+    return path
+
+
+def _full_store(root: Path, rows: list[dict]) -> None:
+    for league in S.DEFAULT_LEAGUES:
+        _write_store(root, rows if league == "epl" else [], league=league)
+
+
+def _out_kwargs(**overrides) -> dict:
+    kw = dict(
+        leagues=("epl",),
+        books_dir=Path("/unused/books"),
+        lifecycle_path=Path("/unused/lifecycle.parquet"),
+        weights=["snapshot"],
+        lo=0.10,
+        hi=0.90,
+        width=0.05,
+    )
+    kw.update(overrides)
+    return kw
+
+
+def test_default_out_dir_keyed_on_full_configuration():
+    cli = _load_cli()
+    base = cli.default_out_dir([MONTH], **_out_kwargs())
+    assert cli.default_out_dir([MONTH], **_out_kwargs()) == base
+    two = cli.default_out_dir([MONTH], **_out_kwargs(leagues=("epl", "lal")))
+    assert two != base
+    assert cli.default_out_dir([MONTH], **_out_kwargs(leagues=("lal", "epl"))) == two  # a set, not an order
+    assert cli.default_out_dir([MONTH], **_out_kwargs(books_dir=Path("/unused/other"))) != base
+    assert cli.default_out_dir([MONTH], **_out_kwargs(lifecycle_path=Path("/unused/other.parquet"))) != base
+    assert cli.default_out_dir([MONTH], **_out_kwargs(hi=0.80)) != base
+    assert cli.default_out_dir([MONTH], **_out_kwargs(width=0.10)) != base
+    assert cli.default_out_dir([MONTH], **_out_kwargs(weights=["token_hour"])) != base
+    assert cli.default_out_dir(["2026-05"], **_out_kwargs()) != base
+
+
+def test_cli_default_out_dirs_differ_by_league(tmp_path, monkeypatch):
+    cli = _load_cli()
+    monkeypatch.setattr(cli.config, "VAR_DIR", tmp_path / "var")
+    root = tmp_path / "orderbooks"
+    _full_store(root, [_row("tok-a", BASE_MS + 1000, 0.49, 0.51)])
+    lc = _lifecycle(tmp_path / "lifecycle.parquet", MATCH_A, KICKOFF_MS)
+    first = cli.run([MONTH], weight="snapshot", out_dir=None, leagues=["epl"], books_dir=root, lifecycle_path=lc)
+    second = cli.run(
+        [MONTH], weight="snapshot", out_dir=None, leagues=["epl", "lal"], books_dir=root, lifecycle_path=lc
+    )
+    assert first["out_dir"] != second["out_dir"]
+    assert first["out_dir"].parent == tmp_path / "var" / "challenge" / "spreads"
+    assert (second["out_dir"] / "bands.parquet").exists()
+
+
+def test_cli_manifest_records_truth_fields(tmp_path):
+    cli = _load_cli()
+    root = tmp_path / "orderbooks"
+    _full_store(root, [_row("tok-a", BASE_MS + 1000, 0.49, 0.51)])
+    lc = _lifecycle(tmp_path / "lifecycle.parquet", MATCH_A, KICKOFF_MS, version="test-v7")
+    out = tmp_path / "out"
+    code = cli.main(
+        ["--month", MONTH, "--out", str(out), "--books-dir", str(root), "--lifecycle-path", str(lc)]
+    )
+    assert code == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["holdout_note"] == HOLDOUT_LINE
+    assert manifest["phase"]["lifecycle_version"] == "test-v7"
+    assert manifest["phase"]["lifecycle_version"] == lifecycle_version(lc)
+    assert manifest["phase"]["joined"] is True
+    assert manifest["phase"]["match_keys_with_kickoff"] == 1
+    assert "descriptive only" in manifest["phase"]["note"]
+    sig = inspect.signature(S.collect).parameters
+    assert manifest["grid"]["lo"] == sig["lo"].default
+    assert manifest["grid"]["hi"] == sig["hi"].default
+    assert manifest["grid"]["width"] == sig["width"].default
+    assert manifest["grid"]["bands"] == 16
+
+
+def test_cli_manifest_not_joined_when_no_store_key_matches(tmp_path):
+    cli = _load_cli()
+    root = tmp_path / "orderbooks"
+    _full_store(root, [_row("tok-a", BASE_MS + 1000, 0.49, 0.51)])  # match A in the store
+    lc = _lifecycle(tmp_path / "lifecycle.parquet", MATCH_C, KICKOFF_MS)  # lifecycle has only match C
+    out = tmp_path / "out"
+    code = cli.main(
+        ["--month", MONTH, "--out", str(out), "--books-dir", str(root), "--lifecycle-path", str(lc)]
+    )
+    assert code == 0
+    phase = json.loads((out / "manifest.json").read_text())["phase"]
+    assert phase["lifecycle_rows"] == 1
+    assert phase["match_keys_with_kickoff"] == 0
+    assert phase["joined"] is False
+
+
+def test_module_docstring_states_holdout_and_phase_limits():
+    assert HOLDOUT_LINE in S.__doc__
+    assert "observed kickoff" in S.__doc__
+    assert "may not gate a decision-time quantity" in S.__doc__

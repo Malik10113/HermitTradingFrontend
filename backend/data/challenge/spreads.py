@@ -9,7 +9,8 @@ Definitions (also recorded in the manifest by the CLI):
 
 - Rows: moneyline markets of the listed leagues only.  Duplicate ``(token_id,
   timestamp_ms)`` rows are counted once (first by ``indexed_at_ms``, then
-  ``book_hash``).
+  ``book_hash``, then ``best_bid``, then ``best_ask``; nulls last, so the kept row
+  is deterministic).
 - Invalid: a null side, a crossed book (``ask < bid``) or a side outside (0, 1).
   Null-side rows have no mid, so no band; they appear only in the run-level
   manifest totals.  Crossed/outside rows whose mid lies in the grid are counted
@@ -30,6 +31,9 @@ Definitions (also recorded in the manifest by the CLI):
   ``all`` includes ``post`` rows, which have no row of their own.
 - Missing values are null, never 0.  If the store holds no rows at all for the
   requested months, the result is an empty frame with the output schema.
+- Phase labels use the observed kickoff (ESPN keyEvents), which is known only after
+  the match; they are descriptive and may not gate a decision-time quantity.
+- Holdout: quote spreads only; no outcome or edge metric; no holdout implication.
 
 Pure Python; no nautilus import; read-only.
 """
@@ -50,6 +54,10 @@ SPREADS_VERSION = "challenge.spreads.v1"
 WIDE_HALF_SPREAD = 0.25
 IN_PLAY_WINDOW_S = 10800
 STORE_NAME = "polymarket_orderbooks_compact"
+HOLDOUT_NOTE = "quote spreads only; no outcome or edge metric; no holdout implication"
+DEFAULT_LO = 0.10
+DEFAULT_HI = 0.90
+DEFAULT_WIDTH = 0.05
 DEFAULT_LEAGUES: tuple[str, ...] = ("epl", "lal", "bun", "fl1")
 OUTPUT_PHASES: tuple[str, ...] = ("pre_match", "in_play", "unknown", "all")
 WEIGHTS: tuple[str, ...] = ("snapshot", "token_hour")
@@ -201,7 +209,8 @@ def _month_pass(
         SELECT * EXCLUDE (rn) FROM (
             SELECT *, row_number() OVER (
                 PARTITION BY token_id, timestamp_ms
-                ORDER BY indexed_at_ms NULLS LAST, book_hash NULLS LAST) AS rn
+                ORDER BY indexed_at_ms NULLS LAST, book_hash NULLS LAST,
+                         best_bid NULLS LAST, best_ask NULLS LAST) AS rn
             FROM src
         ) WHERE rn = 1
         """
@@ -308,9 +317,9 @@ def collect(
     *,
     books_dir: Path | None = None,
     leagues: Sequence[str] = DEFAULT_LEAGUES,
-    lo: float = 0.10,
-    hi: float = 0.90,
-    width: float = 0.05,
+    lo: float = DEFAULT_LO,
+    hi: float = DEFAULT_HI,
+    width: float = DEFAULT_WIDTH,
     kickoff_ms_by_match: Mapping[str, int] | None = None,
 ) -> Collected:
     """Read the store once for ``months`` and return the summarisable tables."""
@@ -387,9 +396,9 @@ def summarise(
     col: Collected,
     *,
     weight: Literal["snapshot", "token_hour"] = "snapshot",
-    lo: float = 0.10,
-    hi: float = 0.90,
-    width: float = 0.05,
+    lo: float = DEFAULT_LO,
+    hi: float = DEFAULT_HI,
+    width: float = DEFAULT_WIDTH,
 ) -> pl.DataFrame:
     """Band x phase summary of a :func:`collect` result for one weight mode.
 
@@ -469,9 +478,9 @@ def half_spread_bands(
     *,
     books_dir: Path | None = None,
     leagues: Sequence[str] = DEFAULT_LEAGUES,
-    lo: float = 0.10,
-    hi: float = 0.90,
-    width: float = 0.05,
+    lo: float = DEFAULT_LO,
+    hi: float = DEFAULT_HI,
+    width: float = DEFAULT_WIDTH,
     weight: Literal["snapshot", "token_hour"] = "snapshot",
     kickoff_ms_by_match: Mapping[str, int] | None = None,
 ) -> pl.DataFrame:

@@ -8,8 +8,13 @@ the output directory:
   ``weight_mode``.  ``--weight both`` writes the snapshot and token-hour rows
   together.
 - ``manifest.json``: version, months, source path, per-month file size and
-  mtime_ns, row and exclusion counts, phase-join status, git SHA, UTC
-  ``generated_at`` and peak RSS.
+  mtime_ns, row and exclusion counts, phase-join status and lifecycle version,
+  the band grid actually used, ``holdout_note``, git SHA, UTC ``generated_at`` and
+  peak RSS.
+
+The default output directory is keyed on every input that changes the result
+(months, leagues, store root, lifecycle path, grid, weight modes), so two runs
+with different configuration never write to the same directory.
 
 Both files are written atomically (temp file + replace).  The only side effect is
 the output directory; ``match_lifecycle`` is read (and built offline if absent,
@@ -42,20 +47,47 @@ import polars as pl  # noqa: E402
 from backend import config  # noqa: E402
 from backend.data._parquet import write_metadata_file, write_table  # noqa: E402
 from backend.data.challenge import spreads as S  # noqa: E402
+from backend.data.lifecycle import lifecycle_version  # noqa: E402
 
 MANIFEST_SCHEMA = "challenge_spreads_manifest_v1"
 BANDS_FILE = "bands.parquet"
 MANIFEST_FILE = "manifest.json"
 WEIGHT_CHOICES = ("snapshot", "token_hour", "both")
+HOLDOUT_NOTE = S.HOLDOUT_NOTE
+PHASE_NOTE = (
+    "phase labels use the observed kickoff and are descriptive only; "
+    "they may not gate a decision-time quantity"
+)
 
 
 class CliError(Exception):
     pass
 
 
-def default_out_dir(months: Sequence[str]) -> Path:
-    key = json.dumps({"months": sorted(set(months)), "version": S.SPREADS_VERSION}, sort_keys=True)
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+def default_out_dir(
+    months: Sequence[str],
+    *,
+    leagues: Sequence[str],
+    books_dir: Path,
+    lifecycle_path: Path,
+    weights: Sequence[str],
+    lo: float,
+    hi: float,
+    width: float,
+) -> Path:
+    """Output directory keyed on every input that changes the result.  Pure: no I/O."""
+    key = {
+        "months": sorted(set(months)),
+        "version": S.SPREADS_VERSION,
+        "leagues": sorted(set(leagues)),
+        "books_dir": str(Path(books_dir).resolve()),
+        "lifecycle_path": str(Path(lifecycle_path).resolve()),
+        "grid": {"lo": lo, "hi": hi, "width": width},
+        "weights": sorted(set(weights)),
+        "wide_half_spread": S.WIDE_HALF_SPREAD,
+        "in_play_window_s": S.IN_PLAY_WINDOW_S,
+    }
+    digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()[:12]
     return Path(config.VAR_DIR) / "challenge" / "spreads" / digest
 
 
@@ -118,19 +150,40 @@ def run(
         raise CliError("at least one --month is required")
     month_list = sorted(set(months))
     weights = ["snapshot", "token_hour"] if weight == "both" else [weight]
+    lo, hi, width = S.DEFAULT_LO, S.DEFAULT_HI, S.DEFAULT_WIDTH
+    nb = S._validate_grid(lo, hi, width)
+    lifecycle_file = Path(lifecycle_path) if lifecycle_path is not None else Path(config.LIFECYCLE_PATH)
 
     # Check the store before any lifecycle work: a missing store fails fast.
     root = S.store_root(books_dir)
-    kickoffs = S.kickoffs_from_lifecycle(lifecycle_path)
+    kickoffs = S.kickoffs_from_lifecycle(lifecycle_file)
     col = S.collect(
         month_list,
         books_dir=root,
         leagues=leagues,
+        lo=lo,
+        hi=hi,
+        width=width,
         kickoff_ms_by_match=kickoffs,
     )
-    bands = pl.concat([S.summarise(col, weight=w) for w in weights], how="vertical")
+    bands = pl.concat(
+        [S.summarise(col, weight=w, lo=lo, hi=hi, width=width) for w in weights], how="vertical"
+    )
 
-    destination = Path(out_dir) if out_dir is not None else default_out_dir(month_list)
+    destination = (
+        Path(out_dir)
+        if out_dir is not None
+        else default_out_dir(
+            month_list,
+            leagues=leagues,
+            books_dir=root,
+            lifecycle_path=lifecycle_file,
+            weights=weights,
+            lo=lo,
+            hi=hi,
+            width=width,
+        )
+    )
     destination.mkdir(parents=True, exist_ok=True)
     bands_path = destination / BANDS_FILE
     write_table(
@@ -139,11 +192,14 @@ def run(
         metadata={"spreads_version": S.SPREADS_VERSION, "months": ",".join(month_list), "weights": ",".join(weights)},
     )
 
+    keys_total = sum(int(m["match_keys"]) for m in col.month_stats)
+    keys_joined = sum(int(m["match_keys_with_kickoff"]) for m in col.month_stats)
     manifest = {
         "schema": MANIFEST_SCHEMA,
         "version": S.SPREADS_VERSION,
         "months": month_list,
         "weights": weights,
+        "holdout_note": HOLDOUT_NOTE,
         "source": {
             "kind": "compact",
             "name": S.STORE_NAME,
@@ -152,21 +208,25 @@ def run(
             "filter": "market_type = 'moneyline'",
         },
         "grid": {
-            "lo": 0.10,
-            "hi": 0.90,
-            "width": 0.05,
-            "bands": round((0.90 - 0.10) / 0.05),
+            "lo": lo,
+            "hi": hi,
+            "width": width,
+            "bands": nb,
             "wide_half_spread": S.WIDE_HALF_SPREAD,
             "in_play_window_s": S.IN_PLAY_WINDOW_S,
             "band_index_rounding_decimals": 9,
         },
         "phase": {
             "source": "match_lifecycle",
-            "lifecycle_path": str(lifecycle_path) if lifecycle_path else str(config.LIFECYCLE_PATH),
+            "lifecycle_path": str(lifecycle_file),
+            "lifecycle_version": lifecycle_version(lifecycle_file),
             "lifecycle_rows": len(kickoffs),
-            "joined": bool(kickoffs),
+            "match_keys": keys_total,
+            "match_keys_with_kickoff": keys_joined,
+            "joined": keys_joined > 0,
             "match_key_source": "moneyline market_slug up to YYYY-MM-DD",
             "unknown_when": "no verified match_lifecycle row",
+            "note": PHASE_NOTE,
         },
         "totals": _totals(col.month_stats),
         "months_detail": col.month_stats,
@@ -186,7 +246,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--month", action="append", default=[], help="YYYY-MM (repeatable)")
     parser.add_argument("--weight", choices=WEIGHT_CHOICES, default="both")
-    parser.add_argument("--out", type=Path, default=None, help="output directory (default var/challenge/spreads/<sha12>)")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="output directory (default var/challenge/spreads/<sha12>, keyed on the full configuration)",
+    )
     parser.add_argument("--league", action="append", default=[], help="league (repeatable; default all four)")
     parser.add_argument("--books-dir", type=Path, default=None, help="store root (default config.BOOKS_DIR)")
     parser.add_argument("--lifecycle-path", type=Path, default=None, help="match_lifecycle parquet (default config)")

@@ -411,11 +411,14 @@ def test_cli_end_to_end_writes_all_outputs_and_manifest(tmp_path):
     rc = cli.main(_cli_args(tmp_path, "2025-01..2025-04"))
     assert rc == 0
     (run_dir,) = [p for p in (tmp_path / "out").iterdir() if p.is_dir()]
-    assert len(run_dir.name) == 12
+    head, _, suffix = run_dir.name.partition("-")
+    assert len(head) == 12 and set(head) <= set("0123456789abcdef")
+    assert suffix in ("", "dirty")
     for name in ("monthly", "pooled", "calibration", "skips"):
         assert (run_dir / f"{name}.parquet").exists()
     assert (run_dir / "summary.md").exists()
     manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert (suffix == "dirty") == bool(manifest["git"]["dirty"])  # the key records the dirty flag
     assert manifest["reveals"] == 0
     assert manifest["statement"] == "2025 kickoff months only; no holdout reveal"
     assert manifest["edge2_version"]
@@ -460,3 +463,65 @@ def test_predicted_and_halftime_estimands_never_flagged_or_stable():
              "month": m} for m in ("2025-01", "2025-02", "2025-03")]
     g = X._pool_group(rows)
     assert g["eligible"] is False and g["stable"] is False and g["edge"] is not None
+
+
+# --- F5-CAL: pooled decomposition, YES-only calibration rows, code-aware run key ---------------
+
+def _row_cc(clv_v, calib_v, n, *, band="0.35-0.50", timing="pre:15-60") -> dict:
+    return {"method": "scripted", "estimand": "clv_plus_calibration", "price_band": band,
+            "timing": timing, "n_entries": 2 * n, "n_matches": n, "edge": clv_v + calib_v,
+            "se": 0.01, "clv": clv_v, "calib": calib_v, "note": ""}
+
+
+def test_pooled_clv_and_calib_use_edge_weights_and_decompose_edge():
+    rows = {"2025-04": [_row_cc(0.02, 0.01, 12)], "2025-05": [_row_cc(0.06, -0.02, 8)]}
+    out = expanding.run_expanding(_inputs(_months(6)), [(_scripted(rows), {"variant": "v"})],
+                                  min_train=3)
+    assert set(out["pooled"].columns) >= {"clv", "calib"}
+    (p,) = out["pooled"].to_dicts()
+    assert p["clv"] == pytest.approx((12 * 0.02 + 8 * 0.06) / 20, abs=1e-12)
+    assert p["calib"] == pytest.approx((12 * 0.01 + 8 * -0.02) / 20, abs=1e-12)
+    assert abs(p["edge"] - (p["clv"] + p["calib"])) <= 1e-12
+
+
+def test_pooled_clv_and_calib_are_null_when_every_month_is_null():
+    rows = {"2025-04": [_row(0.02, 0.01, 12)], "2025-05": [_row(0.06, 0.02, 8)]}
+    out = expanding.run_expanding(_inputs(_months(6)), [(_scripted(rows), {"variant": "v"})],
+                                  min_train=3)
+    (p,) = out["pooled"].to_dicts()
+    assert p["edge"] is not None
+    assert p["clv"] is None and p["calib"] is None
+
+
+def test_calibration_rows_use_yes_tokens_only():
+    tokens = pl.DataFrame([
+        {"match_key": "a", "condition_id": "c", "token": "YES", "leg": "home", "league": "L",
+         "month": "2025-01", "kickoff_price": 0.30, "outcome": 0.0},
+        {"match_key": "a", "condition_id": "c", "token": "NO", "leg": "home", "league": "L",
+         "month": "2025-01", "kickoff_price": 0.70, "outcome": 1.0},
+        {"match_key": "b", "condition_id": "d", "token": "YES", "leg": "draw", "league": "L",
+         "month": "2025-01", "kickoff_price": 0.50, "outcome": 1.0},
+    ], schema=TOKEN_SCHEMA)
+    kept = expanding._tokens_for_calibration(tokens)
+    assert kept["token"].to_list() == ["YES", "YES"]
+    assert kept["kickoff_price"].to_list() == [0.30, 0.50]
+    assert expanding._leg_covariates(kept).tolist() == [[0.0, 0.0], [1.0, 0.0]]
+
+
+def _run_key_module():
+    return _load_cli()
+
+
+def test_run_key_changes_with_git_sha_and_adds_dirty_suffix():
+    cli = _run_key_module()
+    params = {"months": ["2025-01"], "variants": ["settle_match"]}
+    fp = {"tape": None}
+    k_a = cli.run_key(params, fp, "v1", "a" * 40, False)
+    k_b = cli.run_key(params, fp, "v1", "b" * 40, False)
+    assert k_a != k_b  # a different HEAD is a different run directory
+    assert k_a == cli.run_key(params, fp, "v1", "a" * 40, False)  # deterministic
+    assert len(k_a) == 12 and "-" not in k_a
+    k_dirty = cli.run_key(params, fp, "v1", "a" * 40, True)
+    assert k_dirty.endswith("-dirty") and k_dirty != k_a
+    assert k_dirty[:-len("-dirty")] != k_a
+    assert cli.run_key(params, fp, "v1", None, None) != k_a  # unknown git state is a distinct key

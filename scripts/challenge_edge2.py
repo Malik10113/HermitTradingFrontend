@@ -3,8 +3,9 @@
 
 Loads the kickoff-month inputs, runs every variant with ``expanding.run_expanding`` and writes
 ``monthly.parquet``, ``pooled.parquet``, ``calibration.parquet``, ``skips.parquet``,
-``summary.md`` and ``manifest.json`` into ``<out-root>/<12-hex key>/``. The key hashes the
-argv-derived parameters, the input fingerprints and the edge2 code version. Refuses months outside
+``summary.md`` and ``manifest.json`` into ``<out-root>/<key>/`` (``<12-hex key>``, plus ``-dirty`` when
+the git tree is dirty). The key hashes the argv-derived parameters, the input fingerprints, the edge2
+code version, and the git HEAD sha and dirty flag (see ``run_key``). Refuses months outside
 2024-08..2025-12 before any input is read. No holdout reveal is made.
 """
 
@@ -138,8 +139,21 @@ def _git(*args: str) -> str | None:
 
 def _git_state() -> dict[str, Any]:
     sha = _git("rev-parse", "HEAD")
-    status = _git("status", "--porcelain", "--untracked-files=no")
+    status = _git("status", "--porcelain")
     return {"sha": sha, "dirty": None if status is None else bool(status)}
+
+
+def run_key(params: dict[str, Any], fingerprints: dict[str, Any], code_version: str,
+            git_sha: str | None, git_dirty: bool | None) -> str:
+    """Output-directory key: 12 hex chars of SHA-256 over the parameters, input fingerprints, code
+    version, git HEAD sha and dirty flag. A dirty tree appends ``-dirty``, so edits to the code
+    never reuse a directory written by a clean run of another commit."""
+    payload = json.dumps({
+        "params": params, "inputs": fingerprints, "code_version": code_version,
+        "git": {"sha": git_sha, "dirty": git_dirty},
+    }, sort_keys=True, separators=(",", ":"))
+    key = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+    return f"{key}-dirty" if git_dirty else key
 
 
 def _sha256(path: Path) -> str:
@@ -271,9 +285,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                   "events": str(args.events), "outside": str(args.outside),
                   "outside_history": str(args.outside_history)},
     }
-    key_payload = json.dumps({"params": params, "inputs": fingerprints, "code_version": VERSION},
-                             sort_keys=True, separators=(",", ":"))
-    key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:12]
+    git = _git_state()
+    key = run_key(params, fingerprints, VERSION, git["sha"], git["dirty"])
     out_dir = Path(args.out_root) / key
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -297,7 +310,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "edge2_version": VERSION,
         "argv": list(argv) if argv is not None else sys.argv[1:],
         "params": params,
-        "git": _git_state(),
+        "git": git,
         "inputs": fingerprints,
         "omitted_optional_inputs": omitted,
         "months_requested": months,

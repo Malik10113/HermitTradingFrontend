@@ -185,6 +185,31 @@ FACTORIES: dict[str, CalibratorFactory] = {
 }
 
 
+def token_bias(calibrator: Calibrator, p: np.ndarray, is_yes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Bias and bias se of a calibrator fitted on YES rows only, applied to token prices ``p``.
+
+    YES token at price p: fair = g(p), so bias = g(p) - p with the calibrator's se at p.
+    NO token at price p = 1 - p_yes: fair = 1 - g(1 - p), so bias = -(g(1 - p) - (1 - p)) with the
+    same se evaluated at 1 - p. Returns arrays shaped like ``p``."""
+    pa = np.asarray(p, dtype=float)
+    yes = np.asarray(is_yes, dtype=bool)
+    if yes.shape != pa.shape:
+        raise ValueError("edge2 calibrate: p and is_yes must have the same shape")
+    flat = pa.ravel()
+    flag = yes.ravel()
+    d = np.zeros(flat.shape)
+    s = np.zeros(flat.shape)
+    if flag.any():
+        dy, sy = calibrator.bias(flat[flag])
+        d[flag] = np.asarray(dy, dtype=float).ravel()
+        s[flag] = np.asarray(sy, dtype=float).ravel()
+    if (~flag).any():
+        dn, sn = calibrator.bias(1.0 - flat[~flag])
+        d[~flag] = -np.asarray(dn, dtype=float).ravel()
+        s[~flag] = np.asarray(sn, dtype=float).ravel()
+    return d.reshape(pa.shape), s.reshape(pa.shape)
+
+
 def _gammaincc(a: float, x: float) -> float:
     """Regularized upper incomplete gamma Q(a, x): series for x < a+1, Lentz continued fraction
     otherwise (Numerical Recipes gser/gcf)."""
@@ -231,11 +256,48 @@ def _chi2_sf(x: float, df: int) -> float:
     return _gammaincc(df / 2.0, x / 2.0)
 
 
+def _restricted_wald(beta: np.ndarray, V: np.ndarray, idx: list[int],
+                     rhs: np.ndarray) -> tuple[float | None, float | None, int]:
+    """Wald statistic for H0: beta[idx] = rhs with covariance ``V``; returns (chi2, p, rank).
+
+    The restricted covariance M = R V R' is rescaled to unit diagonal, eigen-decomposed, and only
+    eigen-directions above numpy's matrix_rank tolerance are kept (a pseudo-inverse). ``rank`` is the
+    number kept. If rank < number of restrictions the statistic is undefined and (None, None, rank)
+    is returned; a p-value is never fabricated. chi2 >= 0 by construction."""
+    k = V.shape[0]
+    q = len(idx)
+    R = np.zeros((q, k))
+    R[np.arange(q), idx] = 1.0
+    diff = R @ beta - rhs
+    M = R @ V @ R.T
+    M = 0.5 * (M + M.T)
+    dg = np.diag(M)
+    if not (np.all(np.isfinite(dg)) and np.all(np.isfinite(M))):
+        return None, None, 0
+    pos = dg > 0.0
+    if not pos.all():
+        return None, None, int(pos.sum())
+    z = 1.0 / np.sqrt(dg)
+    Mn = M * np.outer(z, z)
+    lam, U = np.linalg.eigh(Mn)
+    tol = max(q, 1) * np.finfo(float).eps * max(float(lam.max()), 0.0)
+    keep = lam > tol
+    rank = int(keep.sum())
+    if rank < q:
+        return None, None, rank
+    w = U.T @ (diff * z)
+    chi2 = float(np.sum(w[keep] ** 2 / lam[keep]))
+    return chi2, _chi2_sf(chi2, q), rank
+
+
 def koning_zijm_test(p: np.ndarray, y: np.ndarray, groups: np.ndarray,
                      covariates: np.ndarray | None = None, *, knots: int = 4) -> dict:
     """Wald tests (match-clustered) on logit(Y) = b0 + b1*logit(p) + spline terms + gamma'w.
     Returns {"b0","b1","chi2_calibrated","p_calibrated","chi2_nonlinear","p_nonlinear",
-    "chi2_covariates","p_covariates","n","n_groups"}; covariate keys are None without w."""
+    "chi2_covariates","p_covariates","n","n_groups","rank_used","reason","rank_deficient_tests"};
+    covariate keys are None without w. ``rank_used`` maps each test to the rank of its restricted
+    covariance. A test whose rank is below its number of restrictions gets a None chi2 and p-value,
+    and ``reason`` is "rank_deficient" (otherwise None). Fit on YES rows only (the caller's duty)."""
     pc, yy, inv, G = _check_inputs(p, y, groups)
     n = pc.size
     if knots < 3:
@@ -254,31 +316,35 @@ def koning_zijm_test(p: np.ndarray, y: np.ndarray, groups: np.ndarray,
         blocks.append(W)
         n_w = W.shape[1]
     X = np.hstack(blocks)
+    # Column scaling is exact (the fit and the Wald statistic are invariant to it) and keeps the
+    # Newton system and the sandwich covariance well conditioned; beta and V are mapped back below.
+    scale = np.sqrt(np.mean(X**2, axis=0))
+    scale[~(scale > 0.0)] = 1.0
     start = np.zeros(X.shape[1])
     start[1] = 1.0
-    beta, V = _fit_logit(X, yy, inv, G, start=start)
+    beta_s, V_s = _fit_logit(X / scale, yy, inv, G, start=start * scale)
+    beta = beta_s / scale
+    V = V_s / np.outer(scale, scale)
 
     nonlinear_idx = list(range(2, n_base))
     gamma_idx = list(range(n_base, n_base + n_w))
 
-    def wald(idx: list[int], rhs: np.ndarray) -> tuple[float, float]:
-        R = np.zeros((len(idx), X.shape[1]))
-        R[np.arange(len(idx)), idx] = 1.0
-        diff = R @ beta - rhs
-        M = R @ V @ R.T
-        try:
-            chi2 = float(diff @ np.linalg.solve(M, diff))
-        except np.linalg.LinAlgError as exc:
-            raise ValueError("edge2 calibrate: singular Wald covariance") from exc
-        return chi2, _chi2_sf(chi2, len(idx))
+    def wald(idx: list[int], rhs: np.ndarray) -> tuple[float | None, float | None, int]:
+        return _restricted_wald(beta, V, idx, rhs)
 
     cal_idx = [0, 1] + nonlinear_idx + gamma_idx
     cal_rhs = np.zeros(len(cal_idx))
     cal_rhs[1] = 1.0  # b1 = 1 under calibration
-    chi2_cal, p_cal = wald(cal_idx, cal_rhs)
-    chi2_nl, p_nl = wald(nonlinear_idx, np.zeros(len(nonlinear_idx)))
+    chi2_cal, p_cal, rank_cal = wald(cal_idx, cal_rhs)
+    chi2_nl, p_nl, rank_nl = wald(nonlinear_idx, np.zeros(len(nonlinear_idx)))
+    rank_used = {"calibrated": rank_cal, "nonlinear": rank_nl}
+    deficient = [name for name, idx, rk in (("calibrated", cal_idx, rank_cal),
+                                            ("nonlinear", nonlinear_idx, rank_nl)) if rk < len(idx)]
     if gamma_idx:
-        chi2_w, p_w = wald(gamma_idx, np.zeros(len(gamma_idx)))
+        chi2_w, p_w, rank_w = wald(gamma_idx, np.zeros(len(gamma_idx)))
+        rank_used["covariates"] = rank_w
+        if rank_w < len(gamma_idx):
+            deficient.append("covariates")
     else:
         chi2_w, p_w = None, None
     return {
@@ -287,6 +353,9 @@ def koning_zijm_test(p: np.ndarray, y: np.ndarray, groups: np.ndarray,
         "chi2_nonlinear": chi2_nl, "p_nonlinear": p_nl,
         "chi2_covariates": chi2_w, "p_covariates": p_w,
         "n": int(n), "n_groups": int(G),
+        "rank_used": rank_used,
+        "reason": "rank_deficient" if deficient else None,
+        "rank_deficient_tests": deficient,
     }
 
 

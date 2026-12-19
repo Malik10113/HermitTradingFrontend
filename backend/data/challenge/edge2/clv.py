@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from backend.data.challenge.edge2.calibrate import token_bias
 from backend.data.challenge.edge2.common import cluster_mean, empty_estimates, estimates_frame
 from backend.data.challenge.edge2.contracts import Inputs, MethodSpec
 
@@ -15,9 +16,11 @@ _NAME = "clv_pooled"
 
 
 def _fit(train: Inputs, cfg: dict[str, Any]) -> Any:
-    """Fit the pooled calibrator on training tokens. With ``cfg["test_month"]`` set, any token dated
-    in or after the test month is a leak and raises ValueError; otherwise only tokens dated before
-    it are used (the runner never passes such tokens, so a raise surfaces a bug)."""
+    """Fit the pooled calibrator on training YES tokens only (each binary market appears once, so
+    the NO token, a mirror image of the YES row, is never a second observation). With
+    ``cfg["test_month"]`` set, any token dated in or after the test month is a leak and raises
+    ValueError; otherwise only tokens dated before it are used (the runner never passes such tokens,
+    so a raise surfaces a bug)."""
     factory = cfg["calibrator"]  # required: KeyError when absent
     test_month = cfg.get("test_month")
     if test_month is not None:
@@ -25,7 +28,8 @@ def _fit(train: Inputs, cfg: dict[str, Any]) -> Any:
         if leaked.height:
             raise ValueError("clv_pooled: training tokens include the test month")
     tok = train.tokens.filter(
-        pl.col("kickoff_price").is_not_null()
+        (pl.col("token") == "YES")
+        & pl.col("kickoff_price").is_not_null()
         & (pl.col("kickoff_price") > 0.01)
         & (pl.col("kickoff_price") < 0.99)
         & pl.col("outcome").is_not_null()
@@ -48,7 +52,8 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
     """Per (price_band, timing) cell. Per entry v = clv + calib; edge = weighted mean of v (equal to
     mean clv + mean calib). se = sqrt(se_samp^2 + se_par^2), where se_samp is the cluster_mean se of
     v (sampling variance of the test sample, including the calibration term) and se_par is the
-    weighted mean of the per-entry calibration se (conservative: perfectly correlated bound)."""
+    weighted mean of the per-entry calibration se (conservative: perfectly correlated bound).
+    The calibration term is the YES-fitted map applied per token via ``calibrate.token_bias``."""
     weight = cfg.get("weight", "match")
     e = test.entries.filter(
         (pl.col("phase") == "pre_match")
@@ -59,7 +64,8 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
     if e.height == 0:
         return empty_estimates()
     kp = e["kickoff_price"].to_numpy().astype(float)
-    calib, calib_se = state["calibrator"].bias(kp)
+    is_yes = (e["token"] == "YES").to_numpy()
+    calib, calib_se = token_bias(state["calibrator"], kp, is_yes)
     e = e.with_columns(
         (pl.col("kickoff_price") - pl.col("price") - pl.col("fee")).alias("clv"),
         pl.Series("calib", np.asarray(calib, dtype=float)),

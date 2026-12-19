@@ -42,7 +42,7 @@ def _factory(bias_v: float, se_v: float, seen: list | None = None):
 
 def _entry(**kw) -> dict:
     row = {c: None for c in ENTRY_SCHEMA}
-    row.update(match_key="m0", token="yes", leg="home", league="EPL", month="2025-01",
+    row.update(match_key="m0", token="YES", leg="home", league="EPL", month="2025-01",
                phase="pre_match", minute=-30.0, price=0.40, outcome=1.0, fee=0.0,
                kickoff_price=0.50, price_band=PRICE_LABELS[3], timing=PRE_LABELS[1])
     row.update(kw)
@@ -55,7 +55,7 @@ def _entries(rows: list[dict]) -> pl.DataFrame:
 
 def _token(**kw) -> dict:
     row = {c: None for c in TOKEN_SCHEMA}
-    row.update(match_key="tr", token="yes", leg="home", league="EPL", month="2025-01",
+    row.update(match_key="tr", token="YES", leg="home", league="EPL", month="2025-01",
                kickoff_price=0.5, outcome=1.0)
     row.update(kw)
     return row
@@ -223,3 +223,35 @@ def test_excludes_test_month():
                    snapshots=_empty_snapshots())
     state = clv._fit(clean, {"calibrator": factory, "test_month": "2025-03"})
     assert state["n_tokens"] == 1
+
+
+# ---- F5-CAL: YES-only fit, mirror bias on NO tokens ---------------------------------------------
+
+def test_fit_uses_yes_rows_only_and_drops_mirror_no_rows():
+    seen: list = []
+    train = [
+        _token(match_key="m1", token="YES", kickoff_price=0.30, outcome=0.0),
+        _token(match_key="m1", token="NO", kickoff_price=0.70, outcome=1.0),  # mirror: excluded
+        _token(match_key="m2", token="YES", kickoff_price=0.50, outcome=1.0),
+        _token(match_key="m2", token="NO", kickoff_price=0.50, outcome=0.0),  # mirror: excluded
+    ]
+    state = clv._fit(Inputs(entries=_entries([]), tokens=_tokens(train), snapshots=_empty_snapshots()),
+                     {"calibrator": _factory(0.0, 0.0, seen)})
+    p, y, groups = seen[0]
+    assert list(p) == [0.30, 0.50]
+    assert list(y) == [0.0, 1.0]
+    assert list(groups) == ["m1", "m2"]
+    assert state["n_tokens"] == 2 and state["n_matches"] == 2
+
+
+def test_calibration_term_on_no_token_is_the_mirror_of_the_yes_map():
+    # _VaryingCal: bias(p) = 0.1 p. YES at 0.60 -> +0.06. NO at 0.40 (= 1 - 0.60) -> fair price is
+    # 1 - g(0.60), so bias = -(0.1 * 0.60) = -0.06 (a naive bias(0.40) = +0.04 would be wrong).
+    yes = _run([dict(match_key="a", token="YES", price=0.40, kickoff_price=0.60, fee=0.0)],
+               lambda p, y, g: _VaryingCal()).row(0, named=True)
+    no = _run([dict(match_key="b", token="NO", price=0.40, kickoff_price=0.40, fee=0.0)],
+              lambda p, y, g: _VaryingCal()).row(0, named=True)
+    assert yes["calib"] == pytest.approx(0.06, abs=1e-12)
+    assert no["calib"] == pytest.approx(-0.06, abs=1e-12)
+    assert no["clv"] == pytest.approx(0.0, abs=1e-12)
+    assert no["edge"] == pytest.approx(-0.06, abs=1e-12)

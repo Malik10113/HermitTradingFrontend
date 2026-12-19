@@ -9,6 +9,7 @@ import numpy as np
 import polars as pl
 
 from backend.data.challenge.edge2 import common as C
+from backend.data.challenge.edge2.calibrate import token_bias
 from backend.data.challenge.edge2.contracts import HORIZONS_MIN, INPLAY_MINUTES_EDGES, Inputs, MethodSpec
 
 NAME = "inplay_markout"
@@ -43,7 +44,8 @@ def _fit(train: Inputs, cfg: dict[str, Any]) -> Any:
     _horizon(cfg)  # the calibrator is fitted for the same study config; reject a bad h early
     factory = _factory(cfg)
     snaps = train.snapshots.filter(
-        (pl.col("price") > PRICE_LO) & (pl.col("price") < PRICE_HI)
+        (pl.col("token") == "YES")  # YES rows only: the NO row mirrors the same market
+        & (pl.col("price") > PRICE_LO) & (pl.col("price") < PRICE_HI)
         & pl.col("outcome").is_not_null()
         & pl.col("minute").is_finite() & (pl.col("minute") > 0)
     ).with_columns(_bucket(pl.col("minute")).alias("bucket"))
@@ -95,6 +97,7 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
 
     ref = rows[ref_col].to_numpy()
     bucket = rows["bucket"].to_numpy()
+    is_yes = (rows["token"] == "YES").to_numpy()
     calib = np.full(rows.height, np.nan)
     calib_se = np.full(rows.height, np.nan)
     for b, label in enumerate(C.INPLAY_LABELS):
@@ -102,7 +105,7 @@ def _estimate(state: Any, test: Inputs, cfg: dict[str, Any]) -> pl.DataFrame:
         mask = bucket == b
         if cal is None or not mask.any():
             continue
-        d, s = cal.bias(ref[mask])
+        d, s = token_bias(cal, ref[mask], is_yes[mask])
         calib[mask] = d
         calib_se[mask] = s
     rows = rows.with_columns(pl.Series("calib", calib), pl.Series("calib_se", calib_se)).filter(

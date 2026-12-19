@@ -41,7 +41,8 @@ _POOLED_SCHEMA: dict[str, pl.DataType] = {
     "variant": pl.Utf8, "method": pl.Utf8, "estimand": pl.Utf8, "price_band": pl.Utf8,
     "timing": pl.Utf8, "n_entries": pl.Int64, "n_matches": pl.Int64, "months_n": pl.Int64,
     "edge": pl.Float64, "se": pl.Float64, "ci_lo": pl.Float64, "ci_hi": pl.Float64,
-    "p_value": pl.Float64, "eligible": pl.Boolean, "bh_flag": pl.Boolean,
+    "p_value": pl.Float64, "clv": pl.Float64, "calib": pl.Float64,  # edge = clv + calib when both exist
+    "eligible": pl.Boolean, "bh_flag": pl.Boolean,
     "qualifying_months": pl.Int64, "same_sign_share": pl.Float64, "stable": pl.Boolean,
 }
 _CAL_SCHEMA: dict[str, pl.DataType] = {
@@ -64,8 +65,10 @@ def _nan_to_none(x: float) -> float | None:
 
 
 def _tokens_for_calibration(tokens: pl.DataFrame) -> pl.DataFrame:
+    """YES tokens only: each binary market is one observation (the NO row is its mirror image)."""
     return tokens.filter(
-        pl.col("kickoff_price").is_not_null()
+        (pl.col("token") == "YES")
+        & pl.col("kickoff_price").is_not_null()
         & (pl.col("kickoff_price") > 0.01)
         & (pl.col("kickoff_price") < 0.99)
         & pl.col("outcome").is_not_null()
@@ -73,7 +76,7 @@ def _tokens_for_calibration(tokens: pl.DataFrame) -> pl.DataFrame:
 
 
 def _leg_covariates(tokens: pl.DataFrame) -> np.ndarray:
-    """One-hot covariates for the Koning & Zijm test: draw and away, with home as the base leg."""
+    """One-hot covariates for the Koning & Zijm test on YES tokens: draw and away, home is the base."""
     leg = tokens["leg"].to_list()
     return np.column_stack([
         np.array([x == "draw" for x in leg], dtype=float),
@@ -96,6 +99,9 @@ def _calibration_rows(train: Inputs, test: Inputs, month: str,
             "kz_chi2_nonlinear": res["chi2_nonlinear"], "kz_p_nonlinear": res["p_nonlinear"],
             "kz_chi2_covariates": res["chi2_covariates"], "kz_p_covariates": res["p_covariates"],
         }
+        if res["reason"]:  # p-values are None for the rank-deficient tests; say so, never fill 1.0
+            skips.append({"variant": "calibration:koning_zijm", "month": month,
+                          "reason": f"{res['reason']}: {','.join(res['rank_deficient_tests'])}"})
     except (ValueError, KeyError) as exc:
         skips.append({"variant": "calibration:koning_zijm", "month": month, "reason": str(exc)})
     p_te = te["kickoff_price"].to_numpy().astype(float)
@@ -141,6 +147,7 @@ def _pool_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "n_matches": int(sum(r["n_matches"] for r in contrib)),
         "months_n": len(contrib),
         "edge": None, "se": None, "ci_lo": None, "ci_hi": None, "p_value": None,
+        "clv": None, "calib": None,
         "eligible": False, "bh_flag": False, "qualifying_months": 0,
         "same_sign_share": None, "stable": False,
     }
@@ -153,6 +160,13 @@ def _pool_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "p_value": _nan_to_none(common.one_sided_p(edge, se)),
         "eligible": out["n_matches"] >= MIN_MATCHES and flaggable(rows[0].get("estimand")),
     })
+    # Decomposition parts use the same n_matches weights as edge, over the contributing months where
+    # the part is present; null when no month has it. With both present in every month,
+    # edge == clv + calib to floating-point precision.
+    for col in ("clv", "calib"):
+        present = [r for r in contrib if _finite(r.get(col))]
+        w_part = float(sum(r["n_matches"] for r in present))
+        out[col] = (sum(r["n_matches"] * float(r[col]) for r in present) / w_part) if present else None
     if not flaggable(rows[0].get("estimand")):
         return out
     qualifying = [r for r in contrib if r["n_matches"] >= MIN_MATCHES]

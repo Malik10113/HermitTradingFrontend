@@ -61,7 +61,7 @@ UTC = dt.timezone.utc
 
 def _entry(**kw):
     base = dict(
-        match_key="m", condition_id="c", token="t", leg="home", league="L",
+        match_key="m", condition_id="c", token="YES", leg="home", league="L",
         ts=dt.datetime(2025, 1, 1, 20, tzinfo=UTC), month="2025-01", phase="in_play",
         minute=28.0, price=0.45, outcome=1.0, fee=0.0, kickoff_price=None,
         ref_price_2=None, ref_price_5=None, ref_price_10=None,
@@ -76,7 +76,7 @@ def _entries(rows):
 
 
 def _snap(match_key, minute, price, outcome):
-    return dict(match_key=match_key, condition_id="c", token="t", leg="home", month="2025-01",
+    return dict(match_key=match_key, condition_id="c", token="YES", leg="home", month="2025-01",
                 minute=minute, price=price, outcome=outcome, home_score=None, away_score=None)
 
 
@@ -264,3 +264,30 @@ def test_se_adds_sampling_of_clv_plus_calib_with_calibration_parameter_term_by_h
     assert r["se"] == pytest.approx(math.sqrt(0.018), abs=1e-12)
     # the old formula sqrt(se_clv^2 + mean(calib_se)^2) = sqrt(0.01 + 0.0036) would be wrong here
     assert r["se"] != pytest.approx(math.sqrt(0.01 + 0.06**2))
+
+
+# ---- F5-CAL: YES-only calibration fit, mirror bias on NO entries --------------------------------
+
+def test_no_snapshots_do_not_train_the_calibrator():
+    base_snaps = _training_snaps()
+    mirror = _snaps([{**_snap(f"n{i}", 10.0, 0.5, 1.0), "token": "NO"} for i in range(40)])
+    base = inplay._fit(_inputs(_entries([]), base_snaps), _cfg())
+    more = inplay._fit(_inputs(_entries([]), pl.concat([base_snaps, mirror])), _cfg())
+    assert more["buckets"]["inplay:0-30"].c == pytest.approx(base["buckets"]["inplay:0-30"].c)
+    assert more["matches"] == base["matches"]
+
+
+def test_no_entry_gets_the_mirror_calibration_term():
+    # VaryingCal: bias(p) = 0.2 (p - 0.5). YES ref 0.70 -> +0.04. NO ref 0.30 (= 1 - 0.70) -> fair
+    # 1 - g(0.70), so bias = -(0.2 * 0.20) = -0.04. Both rows sit in the (30,60] bucket at h = 5.
+    state = inplay._fit(_inputs(_entries([]), _training_snaps()), {"calibrator": vary_factory})
+    entries = _entries([
+        _entry(match_key="y1", token="YES", minute=28.0, price=0.45, fee=0.0, ref_price_5=0.70),
+        _entry(match_key="n1", token="NO", minute=28.0, price=0.45, fee=0.0, ref_price_5=0.30),
+    ])
+    out = inplay._estimate(state, _inputs(entries, _training_snaps()),
+                           {"calibrator": vary_factory, "horizon_min": 5})
+    r = _row_for(out, "inplay:0-30")
+    assert r["calib"] == pytest.approx(0.0, abs=1e-12)
+    assert r["clv"] == pytest.approx(((0.70 - 0.45) + (0.30 - 0.45)) / 2, abs=1e-12)
+    assert r["n_entries"] == 2

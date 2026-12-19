@@ -181,15 +181,16 @@ def last_build_stats() -> dict[str, Any]:
 
 
 def _kept_taker_rows(tape: Path, months: list[str], keys: list[str],
-                     extra: Sequence[str] = ()) -> pl.DataFrame:
-    """Taker rows with a known settlement and a kickoff, whose kickoff month is in ``months`` and
-    whose match_key is in ``keys`` (the lifecycle-plausible matches)."""
+                     extra: Sequence[str] = (), role: str = "taker") -> pl.DataFrame:
+    """Rows of ``role`` ("taker" by default; "maker" for the passive-fill study) with a known
+    settlement and a kickoff, whose kickoff month is in ``months`` and whose match_key is in
+    ``keys`` (the lifecycle-plausible matches)."""
     kick_month = pl.col("actual_kickoff_utc").dt.strftime("%Y-%m")
     return (
         pl.scan_parquet(tape)
         .select([*_TAPE_COLS, *extra])
         .filter(
-            pl.col("role") == "taker",
+            pl.col("role") == role,
             pl.col("settlement_known").fill_null(False),
             pl.col("actual_kickoff_utc").is_not_null(),
             kick_month.is_in(months),
@@ -219,8 +220,25 @@ def _tokens(cond: pl.DataFrame) -> pl.DataFrame:
     return pl.concat([yes, no]).select(list(TOKEN_SCHEMA)).cast(TOKEN_SCHEMA)
 
 
-def _entries(kept: pl.DataFrame, tokens: pl.DataFrame, trades: pl.DataFrame) -> pl.DataFrame:
-    """Taker BUYs in pre-match or in-play, with fee and reference prices (no scores yet)."""
+def _retime_maker(rows: pl.DataFrame, clock_path: Path) -> pl.DataFrame:
+    """Maker rows re-timed with the API clock, as the taker rows are in :func:`_apply_clock`:
+    ``timestamp`` becomes ``api_ts`` and ``phase`` is recomputed. Maker rows without a clock row are
+    dropped (the match-level coverage gate is applied on the taker price path, not here)."""
+    clock = load_clock(clock_path)
+    out = rows.join(clock, on="tx_fingerprint", how="inner", maintain_order="left").with_columns(
+        pl.col("api_ts").alias("timestamp")).drop("api_ts", "tx_fingerprint")
+    return out.with_columns(
+        pl.when(pl.col("timestamp") < pl.col("kick_s")).then(pl.lit("pre_match"))
+        .when(pl.col("timestamp") < pl.col("end_s")).then(pl.lit("in_play"))
+        .otherwise(pl.lit("post")).alias("phase"),
+    )
+
+
+def _entries(kept: pl.DataFrame, tokens: pl.DataFrame, trades: pl.DataFrame,
+             *, maker: bool = False) -> pl.DataFrame:
+    """BUYs in pre-match or in-play, with fee and reference prices (no scores yet). Taker rows
+    carry the 1x taker fee. ``maker=True`` marks passive buys: Polymarket charges takers only, so
+    their fee is 0.0 (the reference prices are still read from the taker price path)."""
     ent = (
         kept.filter(
             pl.col("side") == "BUY",
@@ -237,7 +255,8 @@ def _entries(kept: pl.DataFrame, tokens: pl.DataFrame, trades: pl.DataFrame) -> 
         pl.from_epoch(pl.col("ts_s"), time_unit="s").dt.replace_time_zone("UTC")
         .cast(pl.Datetime("us", "UTC")).alias("ts"),
         ((pl.col("ts_s") - pl.col("kick_s")).cast(pl.Float64) / 60.0).alias("minute"),
-        (FEE_RATE * pl.col("price") * (1.0 - pl.col("price"))).alias("fee"),
+        (pl.lit(0.0) if maker
+         else FEE_RATE * pl.col("price") * (1.0 - pl.col("price"))).alias("fee"),
     ).join(
         tokens.select("condition_id", "token", "kickoff_price"),
         on=["condition_id", "token"], how="left",
@@ -338,14 +357,23 @@ def market_decided_keys(cond: pl.DataFrame) -> list[str]:
 def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path | None,
                  events_path: Path | None = None, outside_path: Path | None = None,
                  outside_history_path: Path | None = None,
-                 clock_path: Path | None = None) -> Inputs:
+                 clock_path: Path | None = None, role: str = "taker") -> Inputs:
     """Inputs for the kickoff ``months``. A match whose lifecycle is implausible or absent, or
     whose market looks decided at kickoff (:func:`market_decided_keys`), is dropped from entries, tokens, snapshots, events and outside. ``outside_history`` is returned
     whole (not cut to the test month): the runner cuts it with ``Inputs.history_before``.
 
     With ``clock_path`` the tape timestamps are replaced by the API clock before anything is
     derived (see :func:`_apply_clock`); without it the output is exactly the tape-clock output.
-    Counts of the run are kept for :func:`last_build_stats`."""
+    Counts of the run are kept for :func:`last_build_stats`.
+
+    ``role="taker"`` (default, unchanged): entries are taker BUYs, fee = 1x taker fee.
+    ``role="maker"``: entries are the maker BUYs (the maker bought the token passively) on the
+    same matches and conditions, fee = 0.0 because Polymarket charges takers only. Tokens,
+    snapshots, reference prices, scores, clock re-timing and gates are still built from the taker
+    rows (the price path); a maker row whose condition has no taker row on that path is dropped.
+    Any other ``role`` raises ValueError."""
+    if role not in ("taker", "maker"):
+        raise ValueError(f"edge2 inputs: role must be 'taker' or 'maker', got {role!r}")
     _LAST_STATS.clear()
     months = common.check_months(months)
     if lifecycle_path is None:
@@ -386,7 +414,18 @@ def build_inputs(tape_path: Path, months: Sequence[str], *, lifecycle_path: Path
         .drop("log_index")
     )
 
-    entries = _entries(kept, tokens, trades)
+    if role == "maker":
+        maker_raw = _kept_taker_rows(Path(tape_path), months, plausible.to_list(), extra,
+                                     role="maker")
+        maker = maker_raw.filter(pl.col("match_key").is_in(keys)
+                                 & pl.col("condition_id").is_in(cond["condition_id"].to_list()))
+        if clock_path is not None:
+            maker = _retime_maker(maker, Path(clock_path))  # also drops tx_fingerprint
+        stats.update({"role": role, "maker_rows_in": maker_raw.height,
+                      "maker_rows_kept": maker.height})
+        entries = _entries(maker, tokens, trades, maker=True)
+    else:
+        entries = _entries(kept, tokens, trades)
     snapshots = _snapshots(cond, trades)
 
     events_out: pl.DataFrame | None = None

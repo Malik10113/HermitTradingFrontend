@@ -30,7 +30,7 @@ import polars as pl  # noqa: E402
 from backend import config  # noqa: E402
 from backend.data.challenge.edge2 import common, expanding  # noqa: E402
 from backend.data.challenge.edge2 import clv, halftime, inplay, outside, poisson, surprise, weighting  # noqa: E402
-from backend.data.challenge.edge2 import conditional, consensus, flow, maker  # noqa: E402
+from backend.data.challenge.edge2 import conditional, consensus, flow, maker, sentiment  # noqa: E402
 from backend.data.challenge.edge2.calibrate import FACTORIES  # noqa: E402
 from backend.data.challenge.edge2.contracts import HORIZONS_MIN, VERSION, MethodSpec  # noqa: E402
 from backend.data.challenge.edge2.inputs import build_inputs, last_build_stats  # noqa: E402
@@ -123,6 +123,8 @@ def build_variants(calibrators: Sequence[str], horizons: Sequence[int],
         add(spec, f"r2:{spec.name}", needs_maker_entries=True)
     for spec in flow.METHODS:
         add(spec, f"r3:{spec.name}")
+    for spec in sentiment.METHODS:
+        add(spec, f"r4:{spec.name}")
 
     labels = [cfg["variant"] for _, cfg in out]
     dup = sorted({x for x in labels if labels.count(x) > 1})

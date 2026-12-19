@@ -123,7 +123,8 @@
         "backend/data/challenge/edge2/conditional.py",
         "backend/data/challenge/edge2/consensus.py",
         "backend/data/challenge/edge2/maker.py",
-        "backend/data/challenge/edge2/flow.py"
+        "backend/data/challenge/edge2/flow.py",
+        "backend/data/challenge/edge2/sentiment.py"
       ],
       "tests": [
         "tests/data/test_edge2_calibrate.py",
@@ -143,7 +144,8 @@
         "tests/data/test_edge2_conditional.py",
         "tests/data/test_edge2_consensus.py",
         "tests/data/test_edge2_maker.py",
-        "tests/data/test_edge2_flow.py"
+        "tests/data/test_edge2_flow.py",
+        "tests/data/test_edge2_sentiment.py"
       ]
     }
   }

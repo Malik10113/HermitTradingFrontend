@@ -69,7 +69,7 @@
     "size_bytes": 1550607921,
     "license": "Predexon API terms of service; not redistributable",
     "rebuild": "v1 reads coverage only; L2 replay is deferred to v2",
-    "notes": "Predexon L2 snapshots, 2026-01-01..2026-10-21 (17,182,464 rows; no 2026-06/07 partitions because the Big-4 seasons are off). Snapshots carry depth but no queue position. v1 reads coverage and the latest snapshot at or before a decision; tick-by-tick L2 replay is deferred to v2. Read-only; not redistributed. Freshness study (measured 2026-12-15; `var/edge/freshness/freshness_summary.json`, written by `scripts/edge_freshness.py`; staleness 60 s; 16,106,035 gaps over 35,834 token-months): gap median 15.0 s, p90 3199.7 s, share of gaps > 60 s 0.372, share of token-time fresh 0.016. Quiet-book rule (owner decision, 2026-12-15): a snapshot stays valid until the next taker print on the token, capped at 6 h. Change-driven probe (measured 2026-12-15): in-play median print-to-snapshot lag 2\u20133 s; pre-match 21\u201327 s; 3\u20135 % of pre-match prints have no snapshot within 1 h."
+    "notes": "Predexon L2 snapshots, 2026-01-01..2026-10-21 (17,182,464 rows; no 2026-06/07 partitions because the Big-4 seasons are off). Snapshots carry depth but no queue position. v1 reads coverage and the latest snapshot at or before a decision; in addition (C3 F2 scope change), `backend/data/challenge/spreads.py`, run by `scripts/challenge_spreads.py`, reads every snapshot's `best_bid`, `best_ask`, `timestamp_ms`, `indexed_at_ms` and `book_hash` read-only to build measured half-spread distributions per mid-price band, written under `var/challenge/spreads/`; quote-side only, no outcome or edge metric. Tick-by-tick L2 replay is deferred to v2. Read-only; not redistributed. Freshness study (measured 2026-12-15; `var/edge/freshness/freshness_summary.json`, written by `scripts/edge_freshness.py`; staleness 60 s; 16,106,035 gaps over 35,834 token-months): gap median 15.0 s, p90 3199.7 s, share of gaps > 60 s 0.372, share of token-time fresh 0.016. Quiet-book rule (owner decision, 2026-12-15): a snapshot stays valid until the next taker print on the token, capped at 6 h. Change-driven probe (measured 2026-12-15): in-play median print-to-snapshot lag 2\u20133 s; pre-match 21\u201327 s; 3\u20135 % of pre-match prints have no snapshot within 1 h."
   },
   {
     "name": "espn_fixture_map",
@@ -202,5 +202,41 @@
     "license": "internal derived artifact; contains ESPN-derived timestamps (ESPN terms: personal research use only, not redistributable)",
     "rebuild": "uv run python scripts/edge_latency.py --out var/edge/latency",
     "notes": "2,977 goal rows (season 2026), 625 with a null lag. **Measured property (2026-12-15):** the market-reaction lag relative to the ESPN event wallclock: the first YES move of at least 0.03 within \u00b1120 s, minus the wallclock. Median \u22121 s and p95 12 s across all leagues. This is **not** ESPN's publication delay; publication latency is unmeasured and needs live capture. The registered lag stays 0, and a 12 s p95 proxy is a sensitivity variant. Full method, table and decision: `docs/EVENT_SOURCE_LATENCY.md`. The size is `lags.parquet` alone; `summary.json` sits alongside it."
+  },
+  {
+    "name": "football_data_closes",
+    "kind": "raw",
+    "path": "var/external/football_data/*.csv",
+    "source": "football-data.co.uk season CSVs (E0, SP1, D1, F1; seasons 2019/20-2025/26), Pinnacle closing 1X2 (PSCH/PSCD/PSCA) and Betfair Exchange closing 1X2",
+    "source_url": "https://www.football-data.co.uk/data.php",
+    "retrieved": "2026-12-19T01:44:34.479850+00:00",
+    "size_bytes": 4616700,
+    "license": "football-data.co.uk: free for private individuals only, not for commercial or data-training products; owner accepted these terms for a one-off private-research download on 2026-12-19; not redistributed",
+    "rebuild": "uv run python scripts/fetch_football_data.py --build",
+    "notes": "28 CSVs. The publisher warns Pinnacle odds since 2025-07-23 are systematically out of date; those rows carry stale=true and are excluded from edge2 primary runs. A 2026-12-19 search found no free fresh Pinnacle close for Aug-Dec 2025 (recon notes in the 1219-edge2 run)."
+  },
+  {
+    "name": "edge2_outside_closes",
+    "kind": "derived",
+    "path": "var/external/football_data/outside.parquet",
+    "source": "derived from `football_data_closes` and `espn_match_lifecycle` by `scripts/fetch_football_data.py --build` (team codes: backend/data/challenge/edge2/team_codes.csv)",
+    "source_url": null,
+    "retrieved": "2026-12-19T01:44:34.479850+00:00",
+    "size_bytes": 105069,
+    "license": "internal derived artifact; football-data.co.uk private-use terms apply",
+    "rebuild": "uv run python scripts/fetch_football_data.py --build",
+    "notes": "outside.parquet: 1,747 source rows mapped to Polymarket match keys (all 874 lifecycle keys in the 2024-08..2025-12 window mapped); outside_history.parquet: 11,070 rows (pinnacle fresh 8,427, pinnacle stale 635, betfair_exchange 2,008). Size covers both parquets."
+  },
+  {
+    "name": "edge2_events_2025",
+    "kind": "derived",
+    "path": "var/edge2/events_2025.parquet",
+    "source": "derived from the cached ESPN summaries `var/raw/espn/summary` (lifecycle backfill cache) and `espn_match_lifecycle` by `scripts/build_edge2_events.py`",
+    "source_url": null,
+    "retrieved": "built 2026-12-19",
+    "size_bytes": 44515,
+    "license": "internal derived artifact; contains ESPN-derived timestamps (ESPN terms: personal research use only, not redistributable)",
+    "rebuild": "uv run python scripts/build_edge2_events.py",
+    "notes": "5546 rows over 874 matches (2024-08..2025-12 kickoffs): goal 2,484, penalty 273, red_card 169, halftime 873, second_half 873, kickoff 874; own goals credited to the side ESPN names (reproduces all 927 ESPN header finals; score_disagree 0). VAR-disallowed goals are not netted."
   }
 ]

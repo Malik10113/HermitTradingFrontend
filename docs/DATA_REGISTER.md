@@ -6,7 +6,7 @@ This file is generated from [`docs/data_register.json`](data_register.json). Do 
 
 `data/` is gitignored, so a clone contains no datasets. Every path below must be restored from its source or rebuilt from the recorded command. `verify` reports `MISSING` when a path is absent and `SIZE_DRIFT` when the measured size differs from the registered size by more than 10%.
 
-Registered: **17 datasets** (10 raw, 7 derived), **11.1 GB** on disk at registration.
+Registered: **20 datasets** (11 raw, 9 derived), **11.1 GB** on disk at registration.
 
 ## Datasets
 
@@ -29,6 +29,9 @@ Registered: **17 datasets** (10 raw, 7 derived), **11.1 GB** on disk at registra
 | `edge_layers` | derived | `var/edge/` | 650.5 MB | trader_tape_events, match_lifecycle, espn_match_events, espn_fixture_map, polymarket_sii_markets (token map), polymarket_orderbooks_compact (read-only, as-of) | built 2026-12-15, layer version sha256:7f4d65e6…f30048 | Internal derived artifact |
 | `polymarket_events` | raw | `../FundedBetBacktesting/data/results/polymarket_events.parquet` | 63.4 KB | sibling-repo results table of mapped Polymarket events (match spine). The upstream source URL and builder are not recorded in this repo. | not recorded; file mtime 2026-12-02, measured 2026-12-15 | not recorded in this repo; owner to confirm. This repo does not redistribute it. |
 | `edge_latency_lags` | derived | `var/edge/latency/lags.parquet` | 32.6 KB | derived from `trader_tape_events` (YES prints) and `espn_match_events` goal rows by `scripts/edge_latency.py` (method `tape_jump_vs_wallclock`). The ESPN-derived timestamps fall under the ESPN terms of service (personal research use only). | built 2026-12-15 (local mtime 03:17) | internal derived artifact; contains ESPN-derived timestamps (ESPN terms: personal research use only, not redistributable) |
+| `football_data_closes` | raw | `var/external/football_data/*.csv` | 4.6 MB | football-data.co.uk season CSVs (E0, SP1, D1, F1; seasons 2019/20-2025/26), Pinnacle closing 1X2 (PSCH/PSCD/PSCA) and Betfair Exchange closing 1X2 | 2026-12-19T01:44:34.479850+00:00 | football-data.co.uk: free for private individuals only, not for commercial or data-training products; owner accepted these terms for a one-off private-research download on 2026-12-19; not redistributed |
+| `edge2_outside_closes` | derived | `var/external/football_data/outside.parquet` | 105.1 KB | derived from `football_data_closes` and `espn_match_lifecycle` by `scripts/fetch_football_data.py --build` (team codes: backend/data/challenge/edge2/team_codes.csv) | 2026-12-19T01:44:34.479850+00:00 | internal derived artifact; football-data.co.uk private-use terms apply |
+| `edge2_events_2025` | derived | `var/edge2/events_2025.parquet` | 44.5 KB | derived from the cached ESPN summaries `var/raw/espn/summary` (lifecycle backfill cache) and `espn_match_lifecycle` by `scripts/build_edge2_events.py` | built 2026-12-19 | internal derived artifact; contains ESPN-derived timestamps (ESPN terms: personal research use only, not redistributable) |
 
 ## Re-download and rebuild notes
 
@@ -476,6 +479,51 @@ At fill level 6,318,556 sells carry naked quantity, 5,791,317 of them fully nake
   uv run python scripts/edge_latency.py --out var/edge/latency
   ```
 - **Notes:** 2,977 goal rows (season 2026), 625 with a null lag. **Measured property (2026-12-15):** the market-reaction lag relative to the ESPN event wallclock: the first YES move of at least 0.03 within ±120 s, minus the wallclock. Median −1 s and p95 12 s across all leagues. This is **not** ESPN's publication delay; publication latency is unmeasured and needs live capture. The registered lag stays 0, and a 12 s p95 proxy is a sensitivity variant. Full method, table and decision: `docs/EVENT_SOURCE_LATENCY.md`. The size is `lags.parquet` alone; `summary.json` sits alongside it.
+
+### `football_data_closes`
+
+- **Path:** `var/external/football_data/*.csv`
+- **Kind:** raw
+- **Source:** football-data.co.uk season CSVs (E0, SP1, D1, F1; seasons 2019/20-2025/26), Pinnacle closing 1X2 (PSCH/PSCD/PSCA) and Betfair Exchange closing 1X2 <https://www.football-data.co.uk/data.php>
+- **Retrieved:** 2026-12-19T01:44:34.479850+00:00
+- **Size:** 4.6 MB (4,616,700 bytes)
+- **License:** football-data.co.uk: free for private individuals only, not for commercial or data-training products; owner accepted these terms for a one-off private-research download on 2026-12-19; not redistributed
+- **Re-download / rebuild:**
+
+  ```bash
+  uv run python scripts/fetch_football_data.py --build
+  ```
+- **Notes:** 28 CSVs. The publisher warns Pinnacle odds since 2025-07-23 are systematically out of date; those rows carry stale=true and are excluded from edge2 primary runs. A 2026-12-19 search found no free fresh Pinnacle close for Aug-Dec 2025 (recon notes in the 1219-edge2 run).
+
+### `edge2_outside_closes`
+
+- **Path:** `var/external/football_data/outside.parquet`
+- **Kind:** derived
+- **Source:** derived from `football_data_closes` and `espn_match_lifecycle` by `scripts/fetch_football_data.py --build` (team codes: backend/data/challenge/edge2/team_codes.csv)
+- **Retrieved:** 2026-12-19T01:44:34.479850+00:00
+- **Size:** 105.1 KB (105,069 bytes)
+- **License:** internal derived artifact; football-data.co.uk private-use terms apply
+- **Re-download / rebuild:**
+
+  ```bash
+  uv run python scripts/fetch_football_data.py --build
+  ```
+- **Notes:** outside.parquet: 1,747 source rows mapped to Polymarket match keys (all 874 lifecycle keys in the 2024-08..2025-12 window mapped); outside_history.parquet: 11,070 rows (pinnacle fresh 8,427, pinnacle stale 635, betfair_exchange 2,008). Size covers both parquets.
+
+### `edge2_events_2025`
+
+- **Path:** `var/edge2/events_2025.parquet`
+- **Kind:** derived
+- **Source:** derived from the cached ESPN summaries `var/raw/espn/summary` (lifecycle backfill cache) and `espn_match_lifecycle` by `scripts/build_edge2_events.py`
+- **Retrieved:** built 2026-12-19
+- **Size:** 44.5 KB (44,515 bytes)
+- **License:** internal derived artifact; contains ESPN-derived timestamps (ESPN terms: personal research use only, not redistributable)
+- **Re-download / rebuild:**
+
+  ```bash
+  uv run python scripts/build_edge2_events.py
+  ```
+- **Notes:** 5546 rows over 874 matches (2024-08..2025-12 kickoffs): goal 2,484, penalty 273, red_card 169, halftime 873, second_half 873, kickoff 874; own goals credited to the side ESPN names (reproduces all 927 ESPN header finals; score_disagree 0). VAR-disallowed goals are not netted.
 
 ---
 

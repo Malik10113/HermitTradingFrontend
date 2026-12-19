@@ -34,7 +34,7 @@ import duckdb
 
 from backend import config
 from backend.data import sources
-from backend.data.lifecycle import extract_wallclocks
+from backend.data.lifecycle import duration_rejection, observed_row
 from backend.data.timeutil import as_utc, parse_iso_utc
 
 # Polymarket's league codes map to ESPN's competition slugs.
@@ -144,6 +144,13 @@ class LifecycleBackfillReport:
     preserved_existing: int = 0
     concurrency: int = DEFAULT_CONCURRENCY
     coalesced: int = 0
+    # Implausible observations (see lifecycle.observed_rejection) and carried
+    # rows re-checked from cache.  Rejected payloads write no row.
+    implausible: int = 0
+    implausible_reasons: dict[str, int] = field(default_factory=dict)
+    carried_rederived: int = 0
+    carried_unverified: int = 0
+    carried_dropped: int = 0
     errors: list[str] = field(default_factory=list)
     leagues: list[str] = field(default_factory=list)
     from_date: str | None = None
@@ -166,6 +173,11 @@ class LifecycleBackfillReport:
             "preserved_existing": self.preserved_existing,
             "concurrency": self.concurrency,
             "coalesced": self.coalesced,
+            "implausible": self.implausible,
+            "implausible_reasons": dict(sorted(self.implausible_reasons.items())),
+            "carried_rederived": self.carried_rederived,
+            "carried_unverified": self.carried_unverified,
+            "carried_dropped": self.carried_dropped,
             "errors": list(self.errors),
             "leagues": list(self.leagues),
             "from_date": self.from_date,
@@ -181,6 +193,95 @@ class BackfillResult:
     rows: list[dict[str, Any]]
     report: LifecycleBackfillReport
     input_files: list[Path]
+    # Carried rows that survived re-validation; a rebuild keeps only these.
+    carried: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _count_implausible(report: LifecycleBackfillReport, reason: str) -> None:
+    report.implausible += 1
+    report.implausible_reasons[reason] = report.implausible_reasons.get(reason, 0) + 1
+
+
+def _cached_payload(
+    fixture: Fixture,
+    *,
+    scoreboard_root: Path,
+    source_root: Path,
+    summary_root: Path,
+) -> dict[str, Any] | None:
+    """Cached ESPN summary for ``fixture``; never fetches.
+
+    The event is found through the cached scoreboard for the fixture's date.  A
+    missing scoreboard, an unmatched event or a missing summary yields ``None``.
+    """
+    espn_league = ESPN_LEAGUE_SLUGS[fixture.league]
+    scoreboard = _read_gzip_json(
+        scoreboard_root / f"{espn_league}_{fixture.event_date.isoformat()}.json.gz"
+    )
+    if scoreboard is None:
+        return None
+    event = _unique_event(fixture, _parse_scoreboard(scoreboard))
+    if event is None:
+        return None
+    for path in (
+        source_root / f"{fixture.league}_{event.event_id}.json.gz",
+        summary_root / f"{espn_league}_{event.event_id}.json.gz",
+    ):
+        payload = _read_gzip_json(path)
+        if payload is not None:
+            return payload
+    return None
+
+
+def _revalidate_carried(
+    carried: Iterable[Mapping[str, Any]],
+    spine: Mapping[str, Fixture],
+    *,
+    scoreboard_root: Path,
+    source_root: Path,
+    summary_root: Path,
+    report: LifecycleBackfillReport,
+) -> list[dict[str, Any]]:
+    """Re-derive or re-check rows already in the artifact, from cache only.
+
+    A carried row with a cached summary is replaced by the row derived from it
+    (or dropped when that payload is incomplete or implausible).  A carried row
+    without one is kept only if its kickoff-to-end duration is plausible.
+    """
+    kept: list[dict[str, Any]] = []
+    for row in sorted(carried, key=lambda item: str(item["match_key"])):
+        key = str(row["match_key"])
+        fixture = spine.get(key)
+        payload = (
+            _cached_payload(
+                fixture,
+                scoreboard_root=scoreboard_root,
+                source_root=source_root,
+                summary_root=summary_root,
+            )
+            if fixture is not None
+            else None
+        )
+        if payload is not None:
+            derived, reason = observed_row(payload, key)
+            if derived is not None:
+                kept.append(derived)
+                report.carried_rederived += 1
+                continue
+            report.carried_dropped += 1
+            if reason != "incomplete" and reason is not None:
+                _count_implausible(report, reason)
+            continue
+        reason = duration_rejection(
+            as_utc(row["actual_kickoff_utc"]), as_utc(row["actual_end_utc"])
+        )
+        if reason is None:
+            kept.append(dict(row))
+            report.carried_unverified += 1
+            continue
+        report.carried_dropped += 1
+        _count_implausible(report, reason)
+    return kept
 
 
 class HttpError(RuntimeError):
@@ -507,11 +608,15 @@ def run_backfill(
     max_retries: int = DEFAULT_MAX_RETRIES,
     retry_backoff_s: float = DEFAULT_RETRY_BACKOFF_S,
     today: date | None = None,
+    carried_rows: Iterable[Mapping[str, Any]] = (),
 ) -> BackfillResult:
     """Fetch missing pre-2026 lifecycles and return rows plus counters.
 
     ``skip_match_keys`` are fixtures already covered by an observed cached
     summary or by an existing lifecycle artifact; they are never re-fetched.
+    ``carried_rows`` are rows already in the artifact: they are re-validated from
+    cached payloads only (see :func:`_revalidate_carried`) and returned in
+    ``BackfillResult.carried``.
     ``concurrency`` parallelises summary fetches inside each date group; the
     rate limiter is shared, so the configured delay is global rather than per
     worker.  Rows and counters are aggregated in the main thread.
@@ -540,6 +645,7 @@ def run_backfill(
     )
 
     fixtures = _event_fixtures(events, selected)
+    spine = {item.match_key: item for item in fixtures}
     if from_date is not None:
         fixtures = [item for item in fixtures if item.event_date >= from_date]
     if to_date is not None:
@@ -578,7 +684,7 @@ def run_backfill(
         event: EspnEvent,
         league_code: str,
         espn_league: str,
-    ) -> tuple[str, dict[str, Any] | None, Path | None, str | None]:
+    ) -> tuple[str, dict[str, Any] | None, Path | None, str | None, str | None]:
         try:
             (payload, summary_path), coalesced = coalescer.run(
                 f"summary:{espn_league}:{event.event_id}",
@@ -600,6 +706,7 @@ def run_backfill(
                 None,
                 None,
                 f"summary {league_code} event {event.event_id}: {exc}",
+                None,
             )
         if coalesced:
             with report_lock:
@@ -610,22 +717,14 @@ def run_backfill(
                 None,
                 summary_path,
                 f"summary {league_code} event {event.event_id}: fetch failed",
+                None,
             )
-        kickoff, end = extract_wallclocks(payload)
-        if kickoff is None or end is None:
-            return "incomplete", None, summary_path, None
-        return (
-            "row",
-            {
-                "match_key": fixture.match_key,
-                "actual_kickoff_utc": kickoff,
-                "actual_end_utc": end,
-                "source": "espn_keyevents",
-                "precision": "observed",
-            },
-            summary_path,
-            None,
-        )
+        row, reason = observed_row(payload, fixture.match_key)
+        if row is None:
+            if reason == "incomplete":
+                return "incomplete", None, summary_path, None, None
+            return "implausible", None, summary_path, None, reason
+        return "row", row, summary_path, None, None
 
     grouped: dict[tuple[str, date], list[Fixture]] = {}
     for fixture in candidates:
@@ -682,13 +781,15 @@ def run_backfill(
                     for fixture, event in matched
                 ]
 
-            for kind, row, summary_path, error in outcomes:
+            for kind, row, summary_path, error, reason in outcomes:
                 if summary_path is not None:
                     input_files.append(summary_path)
                 if error is not None:
                     errors.append(error)
                 if kind == "incomplete":
                     report.incomplete += 1
+                elif kind == "implausible" and reason is not None:
+                    _count_implausible(report, reason)
                 elif kind == "row" and row is not None:
                     rows.append(row)
                     report.rows_written += 1
@@ -698,6 +799,14 @@ def run_backfill(
 
     report.requests = requester.request_count
     rows.sort(key=lambda item: item["match_key"])
+    carried = _revalidate_carried(
+        carried_rows,
+        spine,
+        scoreboard_root=scoreboard_root,
+        source_root=source_root,
+        summary_root=summary_root,
+        report=report,
+    )
     report.errors = sorted(errors)
     # Include every cache file for the selected leagues, not only the ones read
     # this run, so a no-op rerun computes the same lifecycle version.
@@ -706,7 +815,9 @@ def run_backfill(
     )
     # Deterministic input order and no duplicate fingerprints.
     unique_inputs = sorted({path for path in input_files}, key=str)
-    return BackfillResult(rows=rows, report=report, input_files=unique_inputs)
+    return BackfillResult(
+        rows=rows, report=report, input_files=unique_inputs, carried=carried
+    )
 
 
 def _cached_input_files(

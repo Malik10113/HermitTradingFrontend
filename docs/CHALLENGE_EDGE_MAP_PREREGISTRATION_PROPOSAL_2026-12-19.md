@@ -1,0 +1,207 @@
+# Edge map (C3) — pre-registration PROPOSAL (2026-12-19)
+
+> **PROPOSED — NOT REGISTERED. No reveal has been spent.** This is a dated version of
+> `docs/CHALLENGE_EDGE_MAP_PREREGISTRATION_DRAFT_2026-12-18.md`. The draft is unchanged.
+> Every **TBD by owner** field in the draft is filled below with a value marked
+> `PROPOSED (orchestrator, 2026-12-19)` and a one-line reason. These fills are proposals, not decisions.
+>
+> **Machine-readable source of truth:** `docs/challenge/edge_map_registration.json`. Its `status` is `proposed`.
+> The owner registers this file by changing `status` to `registered` and adding a date. After that, any change
+> needs a new dated version of this document, not an edit.
+>
+> Nothing here is a result. Nothing here says a bucket is or will be profitable, tradeable, or allowed by any
+> firm. The check months have not been computed.
+
+## Question
+
+Across football moneyline markets on Polymarket, does any bucket show a realised win rate above the
+entry price after fee and half-spread? If so, does it hold on later months, and how stable is it month
+to month?
+
+This is the C3 component in `docs/SESSION_MASTER_2026-12-18_CHALLENGE_PIVOT.md`. The prior evidence is
+null or mixed. Pre-match soccer prices sit about 0.7¢ from sharp closing lines, and the taker fee is
+1.25¢ a share at 50¢ (REPORT.md, "Sports prices" section). The one new residual, +0.64¢, is third-party and not
+out of sample (same section).
+
+## Datasets (DATA_REGISTER ids)
+
+| Use | Dataset id | Notes |
+|---|---|---|
+| Entry prices, fills, volume | `polymarket_football_tape` | Fills at YES-normalised prices with USD notional. **No fee column in the tape** (recon, see Amendments). The fee is taken from the published formula. |
+| Outcome and settlement | `polymarket_results_markets`, `polymarket_events` | `polymarket_events` has no recorded upstream source; owner to confirm (DATA_REGISTER). |
+| Market-to-match map | `polymarket_sii_markets`, `espn_fixture_map` | Token and event mapping. |
+| Kickoff and phase | `espn_match_lifecycle` | Missing row means `phase = unknown`. Excluded from phase-based buckets, never given a nominal kickoff. |
+| In-play minute and score state | `espn_match_events` | ESPN terms: personal research use only; outputs stay internal. **Score state not available for 2025 (ESPN match events are 2026-only). In-play score state is dropped from v1.** |
+| Liquidity and book depth | `polymarket_orderbooks_compact` | L2 store covers 2026-01-01..2026-10-21. **No L2 for 2025.** Liquidity uses the trailing tape notional (see Buckets), not the book. |
+
+**Tape coverage (DATA_REGISTER, `edge_layers` note, measured 2026-12-15).** 23 tape months from 2024-08 to
+2026-10, with none in 2025-06, 2025-07, 2026-06 or 2026-07. For 2025 that is 10 of 12 months: 2025-01 to 2025-05
+and 2025-08 to 2025-12 are present. **2025-06 and 2025-07 are treated as missing:** no entries from them are
+estimated, and nothing is interpolated or filled from neighbouring months. The treatment of matches that depend on
+those months is in Split.
+
+**Kickoff provenance.** 2026 kickoffs come from ESPN summary `keyEvents` wallclock. Pre-2026 lifecycle rows are
+backfilled through the ESPN scoreboard API (DATA_REGISTER, `espn_match_lifecycle`). Recorded figures for 2025
+kickoffs are in Amendments; they are not estimated here.
+
+## Estimand
+
+For a bucket `b`, with entries `i` in `b`:
+
+- `win_i` is 1 if the bought token settles at $1, else 0 (settlement from the mapped results table).
+- `fill_i = price_i + half_spread_i` (the entry price after half-spread).
+- `fee_i` is the per-share taker fee, `fee_rate × p × (1 − p)`. The fee multiplier is 1 in the primary
+  (see Metrics and Amendments for the multiplier-2 point).
+
+> **edge_b = mean(win_i) − mean(fill_i) − mean(fee_i)**, in probability units (per share).
+
+Buys only in this draft. Short NO positions are a separate estimand and are not pre-registered here.
+The estimand is measured per share, not per dollar. A per-dollar variant needs its own owner decision.
+
+**Proposed entry definition (PROPOSED (orchestrator, 2026-12-19)).** Entries are taker BUY fills only. The token bought
+is YES or NO. The price of the bought token is `price_yes` (YES) or `1 − price_yes` (NO). The outcome is
+`yes_settlement` (YES) or `1 − yes_settlement` (NO). Reason: C4 policies are market (taker) buys.
+
+## Buckets
+
+| Dimension | Definition | Cut points |
+|---|---|---|
+| Price band | Fill price in the bucket, `[lo, hi)` | **PROPOSED (orchestrator, 2026-12-19):** edges 0.05, 0.15, 0.25, 0.35, 0.50, 0.65, 0.75, 0.85, 0.95. Reason: brackets C4 prices of 30¢ and 84¢ and FP's ≤85¢ cap. Prices outside [0.05, 0.95) are excluded and counted. |
+| Minutes to kickoff | Entry time minus kickoff, from `espn_match_lifecycle` | **PROPOSED (orchestrator, 2026-12-19):** pre-match edges 0, 15, 60, 360, 1440, inf minutes → labels `pre:0-15`, `pre:15-60`, `pre:60-360`, `pre:360-1440`, `pre:1440+`. Reason: a fixed set of horizons chosen before any result. |
+| In-play state | Minute bin after kickoff; pre-match is its own level | **PROPOSED (orchestrator, 2026-12-19):** in-play edges 0, 30, 60, inf minutes → `inplay:0-30`, `inplay:30-60`, `inplay:60+`. **Score state dropped from v1:** not available for 2025 (0 rows in 2025). Reason: a bucket cannot be estimated from data that does not exist for the estimate split. |
+| League | Competition from the tape's league code | **PROPOSED (orchestrator, 2026-12-19):** one level per league code. Exploratory, one-way table, separate BH family. |
+| Liquidity | Trailing 1 h USD notional on the same token before the fill (fill itself excluded) | **PROPOSED (orchestrator, 2026-12-19):** edges 0, 1000, 10000, inf USD → `liq:<1k`, `liq:1k-10k`, `liq:10k+`; null → `liq:unknown`. Reason: fixed before any result is seen. Exploratory, one-way table. |
+
+**Primary family (PROPOSED (orchestrator, 2026-12-19)).** Price band × timing: 8 × 8 = 64 cells. League and
+liquidity are one-way tables, labelled exploratory, with a separate BH family. Reason: keeps the tested family small.
+
+Pre-match, in-play and unknown phase are reported as separate strata. Rows with `phase = unknown` are reported
+as a count and excluded from the edge estimate. Excluded rows are counted per reason (`not_taker_buy`,
+`phase_unknown`, `phase_post`, `null_outcome`, `price_out_of_grid`, `kept`) and never imputed.
+
+## Split
+
+- **Estimate (PROPOSED (orchestrator, 2026-12-19)):** fill months (UTC) 2025-01 to 2025-05 and 2025-08 to 2025-12,
+  the months present in the tape. Split is by **fill month**, not kickoff. Reason: the tape is indexed by fill.
+  - 2025-06 and 2025-07 have no tape rows. Nothing is imputed. Matches with fills in those months simply have fewer
+    entries. The manifest counts them. Reason: the estimate uses data that exists; no neighbour is borrowed.
+  - Recorded: 59 matches with 2025 fills kick off in 2026. They are counted in the manifest and kept under their
+    fill month.
+- **Check (PROPOSED (orchestrator, 2026-12-19)):** 2026-01 to 2026-05, 2026-08, 2026-09, 2026-10 (8 months). The
+  draft's rule is "every month after 2025 in the tape"; the register's edge-layer test months are 2026-01 to 05, 08
+  and 09 (940 matches). The proposal adds 2026-10, which is in the tape and unrevealed under this universe. Reason:
+  it follows the draft's rule and keeps the 2026-10 month that the register does not list.
+- Matches are the unit of resampling. No match appears in both sets.
+
+**Holdout ledger (PROPOSED (orchestrator, 2026-12-19)).** Checking the later months is **one counted reveal**. Before any
+check-month metric is computed, one row is appended to the existing append-only ledger `var/edge/holdout_ledger.jsonl`
+via `backend/data/copy_trade/edge/ledger.py`, keyed by `(universe, strategy_hash, split)`, with
+**universe `polymarket_football_edge_map_c3`** and naming this reveal. Reason: sharing the copy-trade universe would
+silently return old reveal records. `strategy_hash` is the hash of the registered bucket grid. A second reveal with the
+same key warns (soft warning, AGENTS.md §12); it is not blocked. Estimate-split metrics are not a reveal.
+
+## Metrics
+
+Per bucket, per split:
+
+1. `n` entries and `n` distinct matches.
+2. `edge_b` with a 95% **unadjusted** match-cluster percentile bootstrap interval. **PROPOSED (orchestrator, 2026-12-19):**
+   `n_boot = 2000`, seed `20261219`. Reason: outcomes are correlated within a match, so the resampling unit is the match.
+3. Sensitivities (registered in the JSON `sensitivities`), each with its own interval:
+   - `fee_dated`: the dated historical rate (`fee_regime.historical_sports_rate`).
+   - `half_spread_0005`: subtract a constant 0.005.
+   - `shares_weight`: share-weighted entries.
+4. Month-by-month: `edge_b` and its interval for each check month. Report the sign and the count of positive
+   months.
+5. The share of check months with positive edge. **PROPOSED (orchestrator, 2026-12-19): pass threshold ≥ 2/3 of check months that
+   have ≥ 50 entries in the cell.** Reason: the 2/3 share and 50-entry minimum are fixed in the frozen module contract before any result.
+
+The report must show every month, not only the mean. A mean that comes from one month is reported as that.
+
+**Fee multiplier (point for the owner).** The draft's Estimand and Metrics say "test at multiplier 1 and 2". The frozen
+spec and the registration JSON register multiplier 1 only, with no multiplier-2 sensitivity. This proposal follows the
+spec and does not add a multiplier-2 row to the JSON. The owner decides whether to add it as a sensitivity before
+registration (see Amendments).
+
+**Eligibility (PROPOSED (orchestrator, 2026-12-19)).** `n_entries ≥ 500` and `n_matches ≥ 30` on the estimate split.
+Reason: thresholds fixed before any result. Ineligible cells keep their interval and p-value where `n_matches ≥ 2`,
+otherwise they are null and marked "not available". Never 0.
+
+## Multiple comparisons
+
+The bucket grid is large, so most cells will look positive by chance. The proposal:
+
+- Report every cell, with its `n`, interval and monthly sign. No cell is dropped.
+- **Adjusted quantity: p-values.** Each cell gets a one-sided match-level bootstrap p-value for H0: `edge_b` ≤ 0,
+  computed as `(k + 1)/(B + 1)` where `k` is the count of resampled means ≤ 0 and `B = 2000`, on the estimate split.
+  The p-values are adjusted across eligible primary cells with Benjamini–Hochberg.
+  **FDR level (PROPOSED (orchestrator, 2026-12-19)): q = 0.10.** Reason: a conventional level set before any result; BH controls the false
+  discovery rate on p-values, so it is not applied to intervals.
+- **Intervals are unadjusted.** They are labelled "unadjusted 95%" and are not simultaneous intervals.
+- A cell that passes the adjusted test is a candidate. It is not a finding until the owner reviews it and
+  decides what to do next.
+
+## Decision rules
+
+- **Candidate bucket (PROPOSED (orchestrator, 2026-12-19)):** eligible on the estimate split (`n_entries ≥ 500`,
+  `n_matches ≥ 30`), BH-rejected at q = 0.10 among eligible primary cells, and `edge > 0` in at least 2/3 of check
+  months that have ≥ 50 entries in the cell. Reason: the same thresholds as the frozen contract.
+- Stability is reported, not only the mean. A bucket with a strong mean and unstable months is recorded as
+  unstable.
+- If no bucket is a candidate, the report says so. A null result is a valid result.
+- Any candidate goes to the working loop (session master): a qualitative read, a structural reason, and a
+  check of whether a firm rule bans the bucket.
+
+## Known limits
+
+- **Fee in the tape: absent.** The tape has no fee column (recon). Fees come from the published formula. The primary
+  uses the current 0.05 rate; the dated historical rate is a sensitivity (see Amendments).
+- **L2 coverage: absent for 2025.** No L2 book exists for 2025. Bucket definitions use trailing tape notional, not depth.
+  The primary subtracts no half-spread because a taker BUY price already crosses the spread. The sensitivity subtracts 0.005.
+- **In-play score state: absent for 2025.** In-play buckets are by minute only; score-state buckets are dropped from v1.
+- **In-play rules: unknown.** No firm states an in-play rule (REPORT.md, "Eight firms publish rules" section). This study measures market data only.
+  It does not test whether a firm allows the trade.
+- **No delay model.** The copy study shows a one-cent delay can remove a gain (REPORT.md, "Sports prices" section). This draft has
+  no delay, so any estimate is an upper bound on what a late entrant could get.
+- **Draws and 1X2.** Each outcome is one token. No sharp draw benchmark exists (REPORT.md, "Sports prices" section).
+- **Historical only.** The output is a historical simulation of prices. It is not a backtest of a strategy and
+  not an entry rule.
+- **Data licence.** ESPN-derived fields are personal research use only and are not redistributed.
+
+## Amendments to the draft
+
+Recorded facts from recon, cited as given (not re-measured in this proposal).
+
+1. **Dated sports fee.** The dated Polymarket sports fee is 0 before 2026-02-18
+   (`backend/data/copy_trade/fee_regime.py:259`, `historical_sports_rate`). The primary therefore uses the current
+   0.05 rate, and the dated rate is a sensitivity.
+2. **No fee column in the tape.** The fee is taken from the published formula.
+3. **No 2025 L2 book.** The store covers 2026-01-01..2026-10-21 only. A taker BUY price already crosses the spread, so the
+   primary subtracts no half-spread. The sensitivity subtracts 0.005, the 2026 all-snapshot median half-spread from a
+   one-month probe. The full measurement is a separate artifact.
+4. **In-play score state not available for 2025.** ESPN match events are 2026-only (0 rows in 2025). In-play score-state
+   buckets are dropped in v1.
+5. **2025 lifecycle provenance.** 787 matches kick off in 2025. Every lifecycle row has `source = espn_keyevents`.
+   Unknown phase is 3.4% of 2025 fills (62,927 / 1,850,153) and 5.3% of matches (47 / 889), concentrated in
+   2025-01 (29.0%), 02 (25.7%) and 03 (17.7%). Per-fill phase in 2025: pre 67.1%, in-play 26.5%, unknown 3.4%, post 3.0%.
+   **Flag for the owner:** DATA_REGISTER describes pre-2026 rows as backfilled via the ESPN scoreboard API, but the
+   `source` field on those rows reads `espn_keyevents`. Reconcile before registration.
+6. **Split is by fill month.** 59 matches with 2025 fills kick off in 2026 and are counted in the manifest.
+7. **2025 tape size.** 1,850,153 fills. Taker BUY 385,375; taker SELL 1,464,778.
+8. **Prior reveals on the check months.** Check months 2026-01..05, 08 and 09 each already carry 13 reveal rows under the
+   copy-trade universe. C3 uses its own universe, `polymarket_football_edge_map_c3`, so those rows are not read. The
+   prior use of those months is disclosed here. 2026-10 is unrevealed.
+9. **Fixed before results.** Liquidity cut points and every threshold in this proposal were fixed before any C3
+   result was computed.
+
+## Outputs
+
+- A table per bucket and split with the metrics above.
+- A monthly stability table.
+- A run manifest with the data versions, split list, seed, resample count, fee convention and the excluded-row counts.
+- The output goes under `var/` and is never committed.
+
+## Changes to this draft
+
+Any change after the owner registers this file needs a new dated version, not an edit. This proposal is itself a dated
+version of the 2026-12-18 draft, which is not modified.

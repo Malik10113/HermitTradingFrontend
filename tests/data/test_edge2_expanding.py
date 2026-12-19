@@ -297,9 +297,9 @@ def test_build_variants_labels_are_unique_and_complete():
                  for c in ("identity", "logistic")}
     expected |= {f"inplay_markout:{h}m:{c}" for h in (2, 5, 10) for c in ("identity", "logistic")}
     expected |= {f"poisson_cv:{c}" for c in ("identity", "logistic")}
-    expected |= {"r1:side_split", "r1:leg_split", "r1:trend_fade", "r1:late_favourite", "r2:consensus_select", "r2:maker_settle", "r2:maker_clv"}
+    expected |= {"r1:side_split", "r1:leg_split", "r1:trend_fade", "r1:late_favourite", "r2:consensus_select", "r2:maker_settle", "r2:maker_clv", "r3:ofi_split", "r3:trend_split"}
     assert set(labels) == expected
-    assert len(labels) == 27
+    assert len(labels) == 29
     assert all(cfg.get("needs_maker_entries") for _, cfg in variants
                if cfg["variant"].startswith("r2:maker"))
     by_label = {cfg["variant"]: cfg for _, cfg in variants}
@@ -313,7 +313,7 @@ def test_build_variants_restricts_the_identity_logistic_pair_and_validates():
     variants = cli.build_variants(["beta"], [2], ["pinnacle"])
     labels = {cfg["variant"] for _, cfg in variants}
     assert labels == {"settle_match", "settle_fill", "goal_surprise", "halftime_drift",
-                      "clv_pooled:beta"} | {"r1:side_split", "r1:leg_split", "r1:trend_fade", "r1:late_favourite", "r2:consensus_select", "r2:maker_settle", "r2:maker_clv"}
+                      "clv_pooled:beta"} | {"r1:side_split", "r1:leg_split", "r1:trend_fade", "r1:late_favourite", "r2:consensus_select", "r2:maker_settle", "r2:maker_clv", "r3:ofi_split", "r3:trend_split"}
     with pytest.raises(ValueError):
         cli.build_variants(["nope"], [2], ["pinnacle"])
     with pytest.raises(ValueError):

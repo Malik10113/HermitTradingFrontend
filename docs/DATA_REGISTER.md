@@ -12,7 +12,7 @@ Registered: **17 datasets** (10 raw, 7 derived), **11.1 GB** on disk at registra
 
 | Name | Kind | Path | Size | Source | Retrieved | License |
 |---|---|---|---:|---|---|---|
-| `espn_match_lifecycle` | derived | `var/lifecycle/match_lifecycle.parquet` | 54.9 KB | Derived from ESPN public site/core API keyEvents (kickoff and end-regular-time wallclock) | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
+| `espn_match_lifecycle` | derived | `var/lifecycle/match_lifecycle.parquet` | 48.2 KB | Derived from ESPN public site/core API keyEvents (kickoff and end-regular-time wallclock) | 2026-11-18 | ESPN terms of service; personal research use only, not redistributable |
 | `polymarket_epl_tape` | raw | `../FundedBetBacktesting/data/polymarket/epl/epl_moneyline_tape.parquet` | 173.1 MB | Derived from SII sports trades + market metadata (EPL moneyline) | 2026-11-18 | MIT (upstream SII data); this repo does not redistribute it |
 | `polymarket_football_tape` | raw | `../FundedBetBacktesting/data/polymarket/football/football_moneyline_tape.parquet` | 378.3 MB | Derived from SII sports trades + market metadata (Big-4 moneyline) | 2026-12-02 | MIT (upstream SII data); this repo does not redistribute it |
 | `polymarket_sii_markets` | raw | `../FundedBetBacktesting/data/polymarket/sii/markets.parquet` | 545.5 MB | SII Polymarket market metadata | 2026-11-18 | MIT (upstream SII metadata); this repo does not redistribute it |
@@ -38,14 +38,14 @@ Registered: **17 datasets** (10 raw, 7 derived), **11.1 GB** on disk at registra
 - **Kind:** derived
 - **Source:** Derived from ESPN public site/core API keyEvents (kickoff and end-regular-time wallclock) <https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/summary>
 - **Retrieved:** 2026-11-18
-- **Size:** 54.9 KB (54,945 bytes)
+- **Size:** 48.2 KB (48,248 bytes)
 - **License:** ESPN terms of service; personal research use only, not redistributable
 - **Re-download / rebuild:**
 
   ```bash
   python scripts/build_match_lifecycle.py
   ```
-- **Notes:** One row per match: actual_kickoff_utc, actual_end_utc, source=espn_keyevents, precision=observed. Built by scripts/build_match_lifecycle.py; 2026 fixtures use data/events/espn/summary plus events/fixture_map.parquet (1,006/1,007 with both events); pre-2026 is backfilled through the ESPN scoreboard API. Rows without wallclock are omitted and phase is unknown, never a nominal duration. The derived file lives under var/; the local build is 54,945 bytes. A clean clone has no file until scripts/build_match_lifecycle.py runs. **Implausible pre-2026 rows (measured 2026-12-19, read-only):** of 874 matches with kickoff year <= 2025, 177 have actual_end - actual_kickoff outside 100..180 minutes (170 at 0 minutes, at impossible clock times such as epl-ars-ast-2025-01-18 kicking off 2025-01-19 04:55:54 UTC; a few span up to 72,006 minutes) and 8 have an actual kickoff date more than 1 day from the match-key date. The tape's phase and minute labels derive from these kickoffs, so such matches carry wrong pre-match/in-play labels.
+- **Notes:** One row per match: actual_kickoff_utc, actual_end_utc, source=espn_keyevents, precision=observed. Built by scripts/build_match_lifecycle.py; 2026 fixtures use data/events/espn/summary plus events/fixture_map.parquet (1,006/1,007 with both events); pre-2026 is backfilled through the ESPN scoreboard API. Rows without wallclock are omitted and phase is unknown, never a nominal duration. The derived file lives under var/; the local build is 54,945 bytes. A clean clone has no file until scripts/build_match_lifecycle.py runs. **Implausible pre-2026 rows (measured 2026-12-19, read-only):** of 874 matches with kickoff year <= 2025, 177 have actual_end - actual_kickoff outside 100..180 minutes (170 at 0 minutes, at impossible clock times such as epl-ars-ast-2025-01-18 kicking off 2025-01-19 04:55:54 UTC; a few span up to 72,006 minutes) and 8 have an actual kickoff date more than 1 day from the match-key date. The tape's phase and minute labels derive from these kickoffs, so such matches carry wrong pre-match/in-play labels. **Rebuilt 2026-12-19 with builder lifecycle-1.1.0** (`lifecycle.observed_rejection`: duration 100–180 min, kickoff within −30/+120 min of the ESPN header date, halftime 30–75 min, second half 0–40 min after halftime). Cause of the bad rows: the cached pre-2026 ESPN keyEvents wallclocks were ingest timestamps, not match time. 179 pre-2026 rows were rejected (177 duration, 2 header) and are now absent (phase unknown); 1,701 rows remain; no time was substituted.
 
 ### `polymarket_epl_tape`
 

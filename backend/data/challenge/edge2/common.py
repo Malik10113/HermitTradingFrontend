@@ -49,10 +49,16 @@ def check_months(months: Iterable[str]) -> list[str]:
 
 
 def assign_cells(entries: pl.DataFrame) -> pl.DataFrame:
-    """Drop prices outside [0.05, 0.95) and add ``price_band`` and ``timing`` (C3 labels).
+    """Drop prices outside [0.05, 0.95), rows with a null/non-finite minute, phases other than
+    pre_match (minute < 0) / in_play (minute >= 0), and add ``price_band`` and ``timing`` (C3 labels).
     ``minute`` < 0 is pre-match (minutes to kickoff = -minute)."""
     lo, hi = PRICE_EDGES[0], PRICE_EDGES[-1]
-    kept = entries.filter((pl.col("price") >= lo) & (pl.col("price") < hi))
+    kept = entries.filter(
+        (pl.col("price") >= lo) & (pl.col("price") < hi)
+        & pl.col("minute").is_not_null() & pl.col("minute").is_finite()
+        & (((pl.col("phase") == "pre_match") & (pl.col("minute") < 0))
+           | ((pl.col("phase") == "in_play") & (pl.col("minute") >= 0)))
+    )
     pre = _band(-pl.col("minute"), PRE_MINUTES_EDGES, PRE_LABELS)
     inplay = _band(pl.col("minute"), INPLAY_MINUTES_EDGES, INPLAY_LABELS)
     return kept.with_columns(
@@ -105,7 +111,11 @@ def estimates_frame(rows: list[dict]) -> pl.DataFrame:
         r.setdefault("ci_lo", e - 1.96 * s if ok else None)
         r.setdefault("ci_hi", e + 1.96 * s if ok else None)
         r.setdefault("p_value", one_sided_p(e, s) if ok else None)
-        out.append({k: r.get(k) for k in ESTIMATE_SCHEMA})
+        row = {k: r.get(k) for k in ESTIMATE_SCHEMA}
+        for k, v in row.items():  # NaN is never stored: a missing value is null
+            if isinstance(v, float) and not math.isfinite(v):
+                row[k] = None
+        out.append(row)
     return pl.DataFrame(out, schema=ESTIMATE_SCHEMA)
 
 

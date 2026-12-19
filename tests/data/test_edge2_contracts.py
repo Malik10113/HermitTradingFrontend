@@ -34,7 +34,8 @@ def test_cluster_mean_match_vs_fill():
     m, se, n, k = C.cluster_mean(df, "x", weight="match")
     assert (m, n, k) == (0.5, 10, 2) and math.isclose(se, 0.5)
     f, fse, _, _ = C.cluster_mean(df, "x", weight="fill")
-    assert math.isclose(f, 0.9) and fse > 0
+    # sandwich: residual sums 9*(1-0.9)=0.9 and -0.9; sqrt((0.81*2)*2/1)/10 = 0.18
+    assert math.isclose(f, 0.9) and math.isclose(fse, 0.18)
     with pytest.raises(ValueError):
         C.cluster_mean(df, "x", weight="nope")
 
@@ -77,3 +78,23 @@ def test_method_stubs_expose_specs():
     names = [m.METHOD.name for m in (clv, halftime, inplay, outside, poisson, surprise)]
     names += [s.name for s in weighting.METHODS]
     assert len(set(names)) == len(names) == 8
+
+
+def test_assign_cells_drops_null_minute_unknown_phase_and_wrong_sign():
+    df = pl.DataFrame({"price": [0.3] * 4, "phase": ["pre_match", "unknown", "pre_match", "in_play"],
+                       "minute": [None, -5.0, 3.0, -1.0]}, schema_overrides={"minute": pl.Float64})
+    assert C.assign_cells(df).height == 0
+
+
+def test_assign_cells_half_open_edges():
+    df = pl.DataFrame({"price": [0.15, 0.35, 0.95 - 1e-9], "phase": ["pre_match"] * 3,
+                       "minute": [-15.0, -60.0, -1440.0]})
+    out = C.assign_cells(df)
+    assert out["price_band"].to_list() == ["0.15-0.25", "0.35-0.50", "0.85-0.95"]
+    assert out["timing"].to_list() == ["pre:15-60", "pre:60-360", "pre:1440+"]
+
+
+def test_estimates_frame_nan_becomes_null():
+    fr = C.estimates_frame([{"method": "m", "estimand": "e", "price_band": "x", "timing": "t",
+                             "n_entries": 1, "n_matches": 1, "edge": 0.1, "se": float("nan")}])
+    assert fr["se"][0] is None and fr["ci_lo"][0] is None and fr["p_value"][0] is None

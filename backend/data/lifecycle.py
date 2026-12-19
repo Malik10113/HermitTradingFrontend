@@ -96,6 +96,115 @@ def extract_wallclocks(
     return kickoff, end
 
 
+
+# Plausibility gates for an observed ESPN payload (lifecycle-1.1.0).  A cached
+# keyEvents feed can carry ingest-time wallclocks, all within seconds of each
+# other, instead of match time; those payloads fail these windows and yield no
+# row, so the match reads as ``phase = unknown`` instead of a false lifecycle.
+DURATION_WINDOW_MINUTES = (100.0, 180.0)
+# One-sided on purpose: a kickoff delayed beyond the header time is real, an
+# early wallclock more than 30 minutes before the header is not.
+HEADER_WINDOW_MINUTES = (-30.0, 120.0)
+HALFTIME_WINDOW_MINUTES = (30.0, 75.0)
+SECOND_HALF_WINDOW_MINUTES = (0.0, 40.0)
+REJECTION_REASONS = ("duration", "header", "halftime", "second_half")
+
+
+def _minutes_between(later: datetime, earlier: datetime) -> float:
+    return (as_utc(later) - as_utc(earlier)).total_seconds() / 60.0
+
+
+def _within(value: float, window: tuple[float, float]) -> bool:
+    return window[0] <= value <= window[1]
+
+
+def _header_date(payload: dict[str, Any]) -> datetime | None:
+    header = payload.get("header")
+    if not isinstance(header, dict):
+        return None
+    competition = next(
+        (item for item in (header.get("competitions") or ()) if isinstance(item, dict)),
+        None,
+    )
+    if competition is None:
+        return None
+    raw = competition.get("date")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return parse_iso_utc(raw)
+    except ValueError:
+        return None
+
+
+def duration_rejection(kickoff: datetime, end: datetime) -> str | None:
+    """``"duration"`` when kickoff-to-end is outside the plausible window."""
+    if not _within(_minutes_between(end, kickoff), DURATION_WINDOW_MINUTES):
+        return "duration"
+    return None
+
+
+def observed_rejection(payload: object | None, kickoff: datetime, end: datetime) -> str | None:
+    """Reason code when an observed payload is implausible, else ``None``.
+
+    Checks, in order: ``duration`` (end - kickoff within 100..180 min),
+    ``header`` (kickoff - ``header.competitions[0].date`` within -30..+120 min;
+    skipped when the header has no date), ``halftime`` (halftime - kickoff within
+    30..75 min) and ``second_half`` (start of second half - halftime within
+    0..40 min).  Missing optional events never reject.  No timestamp is ever
+    substituted: a rejected payload produces no row.
+    """
+    if not isinstance(payload, dict):
+        return None
+    kickoff = as_utc(kickoff)
+    end = as_utc(end)
+    reason = duration_rejection(kickoff, end)
+    if reason is not None:
+        return reason
+    header = _header_date(payload)
+    if header is not None and not _within(
+        _minutes_between(kickoff, header), HEADER_WINDOW_MINUTES
+    ):
+        return "header"
+    halftime = extract_event_wallclock(payload, "halftime")
+    if halftime is not None and not _within(
+        _minutes_between(halftime, kickoff), HALFTIME_WINDOW_MINUTES
+    ):
+        return "halftime"
+    second_half = extract_event_wallclock(payload, "start-2nd-half")
+    if halftime is not None and second_half is not None and not _within(
+        _minutes_between(second_half, halftime), SECOND_HALF_WINDOW_MINUTES
+    ):
+        return "second_half"
+    return None
+
+
+def observed_row(
+    payload: object | None, match_key: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validated observation row for ``match_key``, or ``(None, reason)``.
+
+    ``reason`` is ``"incomplete"`` when kickoff or end is missing, otherwise one
+    of :data:`REJECTION_REASONS`.
+    """
+    kickoff, end = extract_wallclocks(payload)
+    if kickoff is None or end is None:
+        return None, "incomplete"
+    reason = observed_rejection(payload, kickoff, end)
+    if reason is not None:
+        return None, reason
+    return (
+        {
+            "match_key": match_key,
+            "actual_kickoff_utc": kickoff,
+            "actual_end_utc": end,
+            "source": "espn_keyevents",
+            "precision": "observed",
+        },
+        None,
+    )
+
+
 def extract_event_wallclock(payload: object | None, event_type: str) -> datetime | None:
     """Earliest observed wallclock for one ``keyEvents`` type, or ``None``.
 
@@ -266,32 +375,28 @@ def build_match_lifecycle(
     missing = 0
     incomplete = 0
     invalid = 0
+    implausible = 0
+    implausible_reasons: dict[str, int] = {}
     for match_key, league, event_id in fixtures:
         path = cache_dir / f"{league}_{event_id}.json.gz"
         payload = _read_summary(path)
         if payload is None:
             missing += 1
             continue
-        kickoff, end_observed = extract_wallclocks(payload)
-        if kickoff is None or end_observed is None:
+        row, reason = observed_row(payload, match_key)
+        if reason == "incomplete":
             incomplete += 1
             continue
-        if end_observed < kickoff:
-            invalid += 1
+        if reason is not None:
+            implausible += 1
+            implausible_reasons[reason] = implausible_reasons.get(reason, 0) + 1
             continue
-        rows.append(
-            {
-                "match_key": match_key,
-                "actual_kickoff_utc": kickoff,
-                "actual_end_utc": end_observed,
-                "source": "espn_keyevents",
-                "precision": "observed",
-            }
-        )
+        if row is not None:
+            rows.append(row)
 
     offline_by_key = {row["match_key"]: row for row in rows}
     existing_by_key: dict[str, dict[str, Any]] = {}
-    carried_rows: list[dict[str, Any]] = []
+    preserved_count = 0
     backfill_report: dict[str, Any] | None = None
     backfill_inputs: list[Path] = []
     if backfill:
@@ -299,7 +404,6 @@ def build_match_lifecycle(
             key = row["match_key"]
             if key not in offline_by_key:
                 existing_by_key.setdefault(key, row)
-        carried_rows = list(existing_by_key.values())
 
         result = lifecycle_backfill.run_backfill(
             events_path=events_path,
@@ -317,16 +421,24 @@ def build_match_lifecycle(
             fetcher=fetcher,
             sleep=sleep if sleep is not None else __import__("time").sleep,
             today=today,
+            carried_rows=list(existing_by_key.values()),
         )
         backfill_inputs = result.input_files
+        # Carried rows are re-derived from cached payloads or re-checked for
+        # duration by the backfill; only the rows it keeps survive a rebuild.
+        existing_by_key = {row["match_key"]: row for row in result.carried}
+        preserved_count = len(existing_by_key)
         added_by_key: dict[str, dict[str, Any]] = {}
         for row in result.rows:
             key = row["match_key"]
             if key not in offline_by_key and key not in existing_by_key:
                 added_by_key[key] = row
         result.report.rows_written = len(added_by_key)
-        result.report.preserved_existing = len(existing_by_key)
+        result.report.preserved_existing = preserved_count
         backfill_report = result.report.as_dict()
+        implausible += result.report.implausible
+        for reason, count in result.report.implausible_reasons.items():
+            implausible_reasons[reason] = implausible_reasons.get(reason, 0) + count
         existing_by_key.update(added_by_key)
 
     merged: dict[str, dict[str, Any]] = {}
@@ -390,9 +502,11 @@ def build_match_lifecycle(
         "missing_summary": missing,
         "incomplete": incomplete,
         "invalid": invalid,
+        "implausible": implausible,
+        "implausible_reasons": dict(sorted(implausible_reasons.items())),
         "backfill": "espn_scoreboard" if backfill else "offline_cache_only",
         "backfill_report": backfill_report,
-        "preserved_existing": len(carried_rows),
+        "preserved_existing": preserved_count,
         "built_on": built_on,
         "lifecycle_version_date": built_on,
         "staged": stage,

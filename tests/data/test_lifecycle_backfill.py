@@ -967,3 +967,137 @@ def test_fetch_json_rejects_invalid_json() -> None:
             opener=opener,
             sleep=lambda _seconds: None,
         )
+
+
+# --- lifecycle-1.1.0: carried rows are re-validated from cache, never fetched ---
+
+
+def _write_existing_rows(env: Env, rows: list[dict[str, Any]]) -> None:
+    table = pa.Table.from_pylist(
+        [
+            {
+                "match_key": row["match_key"],
+                "actual_kickoff_utc": utc(row["kickoff"]),
+                "actual_end_utc": utc(row["end"]),
+                "source": "espn_keyevents",
+                "precision": "observed",
+                "lifecycle_version": "sha256:prior",
+            }
+            for row in rows
+        ],
+        schema=lifecycle.LIFECYCLE_SCHEMA,
+    )
+    write_table(table, env.lifecycle, {})
+
+
+def _implausible_payload() -> dict[str, Any]:
+    # eid 704493 shape: header 2025-01-18 17:30Z, every keyEvent within ~1 s on
+    # 2025-01-19 04:55Z (ingest time, not match time).
+    return {
+        "header": {"competitions": [{"date": "2025-01-18T17:30Z"}]},
+        "keyEvents": [
+            {"type": {"type": "kickoff"}, "wallclock": "2025-01-19T04:55:54Z"},
+            {"type": {"type": "end-regular-time"}, "wallclock": "2025-01-19T04:55:55Z"},
+        ],
+    }
+
+
+def test_carried_implausible_row_with_cached_summary_is_dropped(env: Env) -> None:
+    key = "epl-aaa-bbb-2025-01-18"
+    _write_events(
+        env.events,
+        [_event_row(key, "epl", date(2025, 1, 18), "burnley", "newcastle united", "bur", "new")],
+    )
+    _write_existing_rows(
+        env,
+        [{"match_key": key, "kickoff": "2025-01-19T04:55:54Z", "end": "2025-01-19T04:55:55Z"}],
+    )
+    _write_summary(
+        env.scoreboard,
+        "eng.1_2025-01-18",
+        _scoreboard("2025-01-18T17:30Z", ("704493", "Burnley", "Newcastle United", "BUR", "NEW")),
+    )
+    _write_summary(env.source_summary, "epl_704493", _implausible_payload())
+    failing = FailingFetcher()
+
+    result = lifecycle.build_match_lifecycle(
+        backfill=True,
+        fetcher=failing,
+        delay_s=0.0,
+        sleep=lambda _seconds: None,
+        today=date(2026, 11, 18),
+    )
+
+    assert failing.calls == 0
+    assert result["rows"] == 0
+    assert lifecycle.lifecycle_for(key) is None
+    assert result["implausible"] == 1
+    assert result["implausible_reasons"] == {"duration": 1}
+    assert result["backfill_report"]["carried_dropped"] == 1
+    assert result["backfill_report"]["implausible_reasons"] == {"duration": 1}
+
+
+def test_carried_row_is_rederived_from_cached_summary(env: Env) -> None:
+    key = "epl-aaa-bbb-2025-12-30"
+    _write_events(
+        env.events,
+        [_event_row(key, "epl", date(2025, 12, 30), "burnley", "newcastle united", "bur", "new")],
+    )
+    # The stored row is plausible but differs from the cached payload.
+    _write_existing_rows(
+        env,
+        [{"match_key": key, "kickoff": "2025-12-30T18:00:00Z", "end": "2025-12-30T19:50:00Z"}],
+    )
+    _write_summary(
+        env.scoreboard,
+        "eng.1_2025-12-30",
+        _scoreboard("2025-12-30T19:30Z", ("9001", "Burnley", "Newcastle United", "BUR", "NEW")),
+    )
+    _write_summary(
+        env.backfill_summary,
+        "eng.1_9001",
+        _summary("2025-12-30T19:30:00Z", "2025-12-30T21:20:00Z"),
+    )
+    failing = FailingFetcher()
+
+    result = lifecycle.build_match_lifecycle(
+        backfill=True,
+        fetcher=failing,
+        delay_s=0.0,
+        sleep=lambda _seconds: None,
+        today=date(2026, 11, 18),
+    )
+
+    assert failing.calls == 0
+    assert result["backfill_report"]["carried_rederived"] == 1
+    row = lifecycle.lifecycle_for(key)
+    assert row is not None
+    assert row.actual_kickoff_utc == utc("2025-12-30T19:30:00Z")
+    assert row.actual_end_utc == utc("2025-12-30T21:20:00Z")
+
+
+def test_carried_row_without_summary_must_pass_duration(env: Env) -> None:
+    _write_existing_rows(
+        env,
+        [
+            {"match_key": "epl-plausible-2025-01-18", "kickoff": "2025-01-18T15:00:00Z", "end": "2025-01-18T16:50:00Z"},
+            {"match_key": "epl-zero-2025-01-18", "kickoff": "2025-01-18T15:00:00Z", "end": "2025-01-18T15:00:30Z"},
+        ],
+    )
+    failing = FailingFetcher()
+
+    result = lifecycle.build_match_lifecycle(
+        backfill=True,
+        fetcher=failing,
+        delay_s=0.0,
+        sleep=lambda _seconds: None,
+        today=date(2026, 11, 18),
+    )
+
+    assert failing.calls == 0
+    assert result["rows"] == 1
+    assert lifecycle.lifecycle_for("epl-plausible-2025-01-18") is not None
+    assert lifecycle.lifecycle_for("epl-zero-2025-01-18") is None
+    assert result["backfill_report"]["carried_unverified"] == 1
+    assert result["backfill_report"]["carried_dropped"] == 1
+    assert result["implausible_reasons"] == {"duration": 1}

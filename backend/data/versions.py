@@ -24,7 +24,7 @@ BUILDER_VERSION = "bars-1.0.0"
 # a missing dataset now hashes like a present one and existing production
 # versions stay valid; do not bump this without a real schema change.
 VERSION_SCHEMA = "relpath-1"
-LIFECYCLE_BUILDER_VERSION = "lifecycle-1.0.0"
+LIFECYCLE_BUILDER_VERSION = "lifecycle-1.1.0"
 SETTLEMENT_BUILDER_VERSION = "settlement-1.0.0"
 INSTRUMENT_INDEX_BUILDER_VERSION = "instruments-1.0.0"
 FACTOR_BUILDER_VERSION = "trader_factors_v2"

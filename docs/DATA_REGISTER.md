@@ -45,7 +45,7 @@ Registered: **17 datasets** (10 raw, 7 derived), **11.1 GB** on disk at registra
   ```bash
   python scripts/build_match_lifecycle.py
   ```
-- **Notes:** One row per match: actual_kickoff_utc, actual_end_utc, source=espn_keyevents, precision=observed. Built by scripts/build_match_lifecycle.py; 2026 fixtures use data/events/espn/summary plus events/fixture_map.parquet (1,006/1,007 with both events); pre-2026 is backfilled through the ESPN scoreboard API. Rows without wallclock are omitted and phase is unknown, never a nominal duration. The derived file lives under var/; the local build is 54,945 bytes. A clean clone has no file until scripts/build_match_lifecycle.py runs.
+- **Notes:** One row per match: actual_kickoff_utc, actual_end_utc, source=espn_keyevents, precision=observed. Built by scripts/build_match_lifecycle.py; 2026 fixtures use data/events/espn/summary plus events/fixture_map.parquet (1,006/1,007 with both events); pre-2026 is backfilled through the ESPN scoreboard API. Rows without wallclock are omitted and phase is unknown, never a nominal duration. The derived file lives under var/; the local build is 54,945 bytes. A clean clone has no file until scripts/build_match_lifecycle.py runs. **Implausible pre-2026 rows (measured 2026-12-19, read-only):** of 874 matches with kickoff year <= 2025, 177 have actual_end - actual_kickoff outside 100..180 minutes (170 at 0 minutes, at impossible clock times such as epl-ars-ast-2025-01-18 kicking off 2025-01-19 04:55:54 UTC; a few span up to 72,006 minutes) and 8 have an actual kickoff date more than 1 day from the match-key date. The tape's phase and minute labels derive from these kickoffs, so such matches carry wrong pre-match/in-play labels.
 
 ### `polymarket_epl_tape`
 

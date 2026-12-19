@@ -50,8 +50,8 @@ For a bucket `b`, with entries `i` in `b`:
 
 - `win_i` is 1 if the bought token settles at $1, else 0 (settlement from the mapped results table).
 - `fill_i = price_i + half_spread_i` (the entry price after half-spread).
-- `fee_i` is the per-share taker fee, `fee_rate × p × (1 − p)`. The fee multiplier is 1 in the primary
-  (see Metrics and Amendments for the multiplier-2 point).
+- `fee_i` is the per-share taker fee, `fee_rate × p × (1 − p)`. The fee multiplier is 1 (owner decision
+  2026-12-19: 1× only, no 2× sensitivity).
 
 > **edge_b = mean(win_i) − mean(fill_i) − mean(fee_i)**, in probability units (per share).
 
@@ -118,10 +118,8 @@ Per bucket, per split:
 
 The report must show every month, not only the mean. A mean that comes from one month is reported as that.
 
-**Fee multiplier (point for the owner).** The draft's Estimand and Metrics say "test at multiplier 1 and 2". The frozen
-spec and the registration JSON register multiplier 1 only, with no multiplier-2 sensitivity. This proposal follows the
-spec and does not add a multiplier-2 row to the JSON. The owner decides whether to add it as a sensitivity before
-registration (see Amendments).
+**Fee multiplier (owner decision, 2026-12-19).** Fees are 1× only. The draft's "test at multiplier 1 and 2" is
+withdrawn: no multiplier-2 row or sensitivity exists in this proposal, the JSON, or later work.
 
 **Eligibility (PROPOSED (orchestrator, 2026-12-19)).** `n_entries ≥ 500` and `n_matches ≥ 30` on the estimate split.
 Reason: thresholds fixed before any result. Ineligible cells keep their interval and p-value where `n_matches ≥ 2`,

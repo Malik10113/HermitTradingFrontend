@@ -5,14 +5,107 @@ import type {
   ExecutionSection,
   IndicatorInstance,
   RiskSection,
+  Sizing,
   StrategySection,
 } from "../api/types";
 import { defaultExecution } from "./execution";
 
+export type SizingMode = "fixed_stake" | "risk_pct" | "balance_pct";
+
+export const SIZING_MODES: readonly SizingMode[] = ["fixed_stake", "risk_pct", "balance_pct"];
+
 export interface SizingState {
-  mode: "fixed_stake" | "risk_pct";
+  mode: SizingMode;
   value: number;
   bankroll: number;
+  /** Optional; undefined means "not set" and is omitted from the payload. */
+  minStakeUsd?: number;
+  /** Optional; undefined means "not set" and is omitted from the payload. */
+  maxStakePct?: number;
+}
+
+function finiteOrUndefined(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+/** Whether a sizing mode sends a bankroll (risk % and balance % both need a base). */
+export function sizingUsesBankroll(mode: SizingMode): boolean {
+  return mode === "risk_pct" || mode === "balance_pct";
+}
+
+/**
+ * The `risk.sizing` payload for a rail state. Caps are optional and omitted
+ * when unset: no null or zero placeholders are ever sent.
+ */
+export function sizingToPayload(state: SizingState): Sizing {
+  const payload: Sizing = { mode: state.mode, value: state.value };
+  if (sizingUsesBankroll(state.mode)) payload.bankroll_usd = state.bankroll;
+  const minStake = finiteOrUndefined(state.minStakeUsd);
+  if (minStake !== undefined) payload.min_stake_usd = minStake;
+  const maxPct = finiteOrUndefined(state.maxStakePct);
+  if (maxPct !== undefined) payload.max_stake_pct = maxPct;
+  return payload;
+}
+
+/**
+ * Reads a `risk.sizing` payload (preset, shared URL or advanced JSON) back into
+ * rail state. Returns null when there is no usable numeric value.
+ */
+export function sizingFromPayload(raw: unknown): SizingState | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const value = finiteOrUndefined(record.value);
+  if (value === undefined) return null;
+  const mode: SizingMode =
+    record.mode === "risk_pct" || record.mode === "balance_pct" ? record.mode : "fixed_stake";
+  return {
+    mode,
+    value,
+    bankroll: finiteOrUndefined(record.bankroll_usd) ?? 1000,
+    minStakeUsd: finiteOrUndefined(record.min_stake_usd),
+    maxStakePct: finiteOrUndefined(record.max_stake_pct),
+  };
+}
+
+/** Reads the rail's remembered sizing (the SizingState shape) from storage. */
+export function sizingFromStored(raw: unknown): SizingState | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const value = finiteOrUndefined(record.value);
+  if (value === undefined) return null;
+  const mode: SizingMode =
+    record.mode === "risk_pct" || record.mode === "balance_pct" ? record.mode : "fixed_stake";
+  return {
+    mode,
+    value,
+    bankroll: finiteOrUndefined(record.bankroll) ?? 1000,
+    minStakeUsd: finiteOrUndefined(record.minStakeUsd),
+    maxStakePct: finiteOrUndefined(record.maxStakePct),
+  };
+}
+
+/**
+ * Validation message for the rail's sizing controls, or null when valid. Mirrors
+ * the backend bounds: balance % in (0, 100], minimum stake > 0, maximum stake %
+ * in (0, 100]. Unset caps (undefined) are valid.
+ */
+export function sizingControlError(state: SizingState): string | null {
+  if (!Number.isFinite(state.value) || state.value <= 0) {
+    return "Sizing value must be greater than zero.";
+  }
+  if (state.mode === "balance_pct" && state.value > 100) {
+    return "Balance % must be at most 100.";
+  }
+  if (state.minStakeUsd !== undefined && !(state.minStakeUsd > 0)) {
+    return "Minimum stake must be greater than zero.";
+  }
+  if (
+    state.maxStakePct !== undefined &&
+    !(state.maxStakePct > 0 && state.maxStakePct <= 100)
+  ) {
+    return "Maximum stake % must be greater than 0 and at most 100.";
+  }
+  return null;
 }
 
 /**
@@ -134,11 +227,7 @@ export function buildBacktestConfig(args: BuildConfigArgs): BacktestConfig {
 
   const risk: RiskSection = {
     ...(advancedRisk as Partial<RiskSection>),
-    sizing: {
-      mode: args.sizing.mode,
-      value: args.sizing.value,
-      ...(args.sizing.mode === "risk_pct" ? { bankroll_usd: args.sizing.bankroll } : {}),
-    },
+    sizing: sizingToPayload(args.sizing),
     max_trades: args.maxTrades,
   };
 

@@ -325,10 +325,44 @@ export function validateBacktestConfig(
       const sizing = risk.sizing;
       if (!isRecord(sizing)) {
         issues.push({ path: "risk.sizing", message: "sizing is required" });
-      } else if (sizing.mode !== "fixed_stake" && sizing.mode !== "risk_pct") {
-        issues.push({ path: "risk.sizing.mode", message: "sizing mode must be fixed_stake or risk_pct" });
+      } else if (
+        sizing.mode !== "fixed_stake" &&
+        sizing.mode !== "risk_pct" &&
+        sizing.mode !== "balance_pct"
+      ) {
+        issues.push({
+          path: "risk.sizing.mode",
+          message: "sizing mode must be fixed_stake, risk_pct or balance_pct",
+        });
       } else if (typeof sizing.value !== "number" || !Number.isFinite(sizing.value) || sizing.value <= 0) {
         issues.push({ path: "risk.sizing.value", message: "sizing value must be greater than zero" });
+      } else if (sizing.mode === "balance_pct" && sizing.value > 100) {
+        issues.push({ path: "risk.sizing.value", message: "balance % must be at most 100" });
+      }
+      if (isRecord(sizing)) {
+        if (sizing.min_stake_usd !== undefined) {
+          const minStake = sizing.min_stake_usd;
+          if (typeof minStake !== "number" || !Number.isFinite(minStake) || minStake <= 0) {
+            issues.push({
+              path: "risk.sizing.min_stake_usd",
+              message: "min_stake_usd must be greater than zero when set",
+            });
+          }
+        }
+        if (sizing.max_stake_pct !== undefined) {
+          const maxPct = sizing.max_stake_pct;
+          if (
+            typeof maxPct !== "number" ||
+            !Number.isFinite(maxPct) ||
+            maxPct <= 0 ||
+            maxPct > 100
+          ) {
+            issues.push({
+              path: "risk.sizing.max_stake_pct",
+              message: "max_stake_pct must be greater than 0 and at most 100 when set",
+            });
+          }
+        }
       }
       if (risk.max_trades !== undefined) {
         const maxTrades = risk.max_trades;

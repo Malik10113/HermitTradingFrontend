@@ -16,6 +16,10 @@ import {
   RAIL_DEFAULT_FEE_BPS,
   RAIL_DEFAULT_MAX_TRADES,
   RAIL_DEFAULT_SIZING,
+  sizingControlError,
+  sizingFromPayload,
+  sizingFromStored,
+  sizingUsesBankroll,
   type SizingState,
 } from "../lib/config";
 import {
@@ -71,6 +75,13 @@ interface RailDefaults {
 
 const RAIL_DEFAULTS_KEY = "htf.strategy.defaults";
 
+/** An empty optional number input means "not set", never 0. */
+function optionalNumber(text: string): number | undefined {
+  if (text.trim() === "") return undefined;
+  const value = Number(text);
+  return Number.isFinite(value) ? value : undefined;
+}
+
 function readRailDefaults(): RailDefaults {
   const fallback: RailDefaults = {
     feeBps: RAIL_DEFAULT_FEE_BPS,
@@ -85,14 +96,7 @@ function readRailDefaults(): RailDefaults {
     return {
       feeBps:
         typeof parsed.feeBps === "number" && parsed.feeBps >= 0 ? parsed.feeBps : fallback.feeBps,
-      sizing:
-        parsed.sizing && typeof parsed.sizing.value === "number"
-          ? {
-              mode: parsed.sizing.mode === "risk_pct" ? "risk_pct" : "fixed_stake",
-              value: parsed.sizing.value,
-              bankroll: parsed.sizing.bankroll ?? 1000,
-            }
-          : fallback.sizing,
+      sizing: sizingFromStored(parsed.sizing) ?? fallback.sizing,
       maxTrades:
         typeof parsed.maxTrades === "number" && parsed.maxTrades >= 1
           ? parsed.maxTrades
@@ -324,27 +328,14 @@ export function StrategyRail(props: StrategyRailProps) {
     const strategy = asRecord(root.strategy);
     const execution = asRecord(root.execution);
     const risk = asRecord(root.risk);
-    const sizingValue = asRecord(risk.sizing);
-
     if (strategy.direction === "long" || strategy.direction === "short" || strategy.direction === "both") {
       setDirection(strategy.direction);
     }
     if (typeof execution.fee_bps === "number" && Number.isFinite(execution.fee_bps)) {
       setFeeBps(execution.fee_bps);
     }
-    const mode = sizingValue.mode === "risk_pct" ? "risk_pct" : "fixed_stake";
-    if (typeof sizingValue.value === "number" && Number.isFinite(sizingValue.value)) {
-      setSizing({
-        mode,
-        value: sizingValue.value,
-        bankroll:
-          typeof sizingValue.bankroll_usd === "number" && Number.isFinite(sizingValue.bankroll_usd)
-            ? sizingValue.bankroll_usd
-            : typeof sizingValue.bankroll === "number"
-              ? sizingValue.bankroll
-              : 1000,
-      });
-    }
+    const hydratedSizing = sizingFromPayload(risk.sizing);
+    if (hydratedSizing) setSizing(hydratedSizing);
     if (typeof risk.max_trades === "number" && risk.max_trades >= 1) {
       setMaxTrades(risk.max_trades);
     }
@@ -459,6 +450,8 @@ export function StrategyRail(props: StrategyRailProps) {
     sizing.mode,
     sizing.value,
     sizing.bankroll,
+    sizing.minStakeUsd,
+    sizing.maxStakePct,
     maxTrades,
     indicators,
   ]);
@@ -468,12 +461,15 @@ export function StrategyRail(props: StrategyRailProps) {
     onStrategyJson(prettyConfig(config));
   };
 
+  const sizingError = sizingControlError(sizing);
+
   const runDisabled =
     !instrumentId ||
     !from ||
     !to ||
     from > to ||
     submitting ||
+    sizingError !== null ||
     (advanced && (!advancedValue || advancedIssues.length > 0)) ||
     (!advanced && !builtin);
 
@@ -814,20 +810,28 @@ export function StrategyRail(props: StrategyRailProps) {
             >
               <option value="fixed_stake">Fixed stake (USD)</option>
               <option value="risk_pct">Risk % of bankroll</option>
+              <option value="balance_pct">Balance % (compounding)</option>
             </select>
             <input
               className="input-numeric py-1"
               type="number"
               min={0.01}
-              step={sizing.mode === "risk_pct" ? 0.1 : 1}
+              max={sizing.mode === "balance_pct" ? 100 : undefined}
+              step={sizing.mode === "fixed_stake" ? 1 : 0.1}
               value={sizing.value}
               onChange={(event) =>
                 setSizing((current) => ({ ...current, value: Number(event.target.value) }))
               }
-              aria-label={sizing.mode === "fixed_stake" ? "Stake in USD" : "Risk percent"}
+              aria-label={
+                sizing.mode === "fixed_stake"
+                  ? "Stake in USD"
+                  : sizing.mode === "risk_pct"
+                    ? "Risk percent"
+                    : "Balance percent"
+              }
             />
           </div>
-          {sizing.mode === "risk_pct" ? (
+          {sizingUsesBankroll(sizing.mode) ? (
             <label className="block">
               <span className="label">Bankroll USD</span>
               <input
@@ -842,6 +846,53 @@ export function StrategyRail(props: StrategyRailProps) {
                 aria-label="Bankroll in USD"
               />
             </label>
+          ) : null}
+          <fieldset className="space-y-1">
+            <legend className="label">Stake caps</legend>
+            <div className="grid grid-cols-2 gap-1.5">
+              <label className="block">
+                <span className="text-[10px] text-ink-faint">Minimum stake USD</span>
+                <input
+                  className="input-numeric mt-1"
+                  type="number"
+                  min={0}
+                  step="any"
+                  placeholder="Not set"
+                  value={sizing.minStakeUsd ?? ""}
+                  onChange={(event) =>
+                    setSizing((current) => ({
+                      ...current,
+                      minStakeUsd: optionalNumber(event.target.value),
+                    }))
+                  }
+                  aria-label="Minimum stake in USD"
+                />
+              </label>
+              <label className="block">
+                <span className="text-[10px] text-ink-faint">Maximum stake %</span>
+                <input
+                  className="input-numeric mt-1"
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="any"
+                  placeholder="Not set"
+                  value={sizing.maxStakePct ?? ""}
+                  onChange={(event) =>
+                    setSizing((current) => ({
+                      ...current,
+                      maxStakePct: optionalNumber(event.target.value),
+                    }))
+                  }
+                  aria-label="Maximum stake percent"
+                />
+              </label>
+            </div>
+          </fieldset>
+          {sizingError ? (
+            <p className="text-[10px] text-negative" role="alert">
+              {sizingError}
+            </p>
           ) : null}
           <label className="block">
             <span className="label">Maximum trades</span>
@@ -858,9 +909,16 @@ export function StrategyRail(props: StrategyRailProps) {
           <p className="text-[10px] leading-relaxed text-ink-faint">
             {sizing.mode === "fixed_stake"
               ? `Stake ${fmtUsd(sizing.value)} per entry.`
-              : `Risk ${fmtNumber(sizing.value, 2)}% of ${fmtUsd(sizing.bankroll)} bankroll per entry.`}{" "}
+              : sizing.mode === "risk_pct"
+                ? `Risk ${fmtNumber(sizing.value, 2)}% of ${fmtUsd(sizing.bankroll)} bankroll per entry.`
+                : `Stake ${fmtNumber(sizing.value, 2)}% of current equity per entry; equity starts at ${fmtUsd(sizing.bankroll)}.`}{" "}
             One position per instrument; no pyramiding. Fractional Kelly is not offered in v1.
           </p>
+          {sizing.mode === "balance_pct" ? (
+            <p className="text-[10px] leading-relaxed text-ink-faint">
+              Stake is a % of current equity; caps limit the minimum and maximum stake.
+            </p>
+          ) : null}
           {preflight?.sizing ? (
             <dl
               className="grid grid-cols-2 gap-x-3 gap-y-1 rounded border border-line px-1.5 py-1 text-[10px]"

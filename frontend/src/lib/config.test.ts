@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { buildBacktestConfig, type SizingState, type BuildConfigArgs } from "../lib/config";
+import {
+  buildBacktestConfig,
+  sizingControlError,
+  sizingFromPayload,
+  sizingFromStored,
+  sizingToPayload,
+  type SizingState,
+  type BuildConfigArgs,
+} from "../lib/config";
+import { validateConfigJson } from "./strategyValidation";
 
 const sizing: SizingState = { mode: "fixed_stake", value: 100, bankroll: 1000 };
 
@@ -82,6 +91,108 @@ describe("backtest config builder", () => {
       args({ sizing: { mode: "risk_pct", value: 2, bankroll: 5000 } }),
     );
     expect(config.risk.sizing).toEqual({ mode: "risk_pct", value: 2, bankroll_usd: 5000 });
+  });
+
+  it("sends balance-pct sizing with a bankroll base and no stake caps when unset", () => {
+    const config = buildBacktestConfig(
+      args({ sizing: { mode: "balance_pct", value: 2, bankroll: 1000 } }),
+    );
+    expect(config.risk.sizing).toEqual({ mode: "balance_pct", value: 2, bankroll_usd: 1000 });
+    expect(Object.keys(config.risk.sizing)).not.toContain("min_stake_usd");
+    expect(Object.keys(config.risk.sizing)).not.toContain("max_stake_pct");
+  });
+
+  it("round-trips balance-pct sizing with caps through payload and rail state", () => {
+    const state: SizingState = {
+      mode: "balance_pct",
+      value: 2,
+      bankroll: 1000,
+      minStakeUsd: 1,
+      maxStakePct: 5,
+    };
+    const config = buildBacktestConfig(args({ sizing: state }));
+    expect(config.risk.sizing).toEqual({
+      mode: "balance_pct",
+      value: 2,
+      bankroll_usd: 1000,
+      min_stake_usd: 1,
+      max_stake_pct: 5,
+    });
+    // Reopening the payload (preset or shared URL) restores the same rail state...
+    const restored = sizingFromPayload(JSON.parse(JSON.stringify(config.risk.sizing)));
+    expect(restored).toEqual(state);
+    // ...and rebuilding the config reproduces the identical payload.
+    const rebuilt = buildBacktestConfig(args({ sizing: restored ?? state }));
+    expect(rebuilt.risk.sizing).toEqual(config.risk.sizing);
+  });
+
+  it("round-trips capless sizing without inventing cap fields", () => {
+    const state: SizingState = { mode: "risk_pct", value: 2, bankroll: 5000 };
+    const payload = sizingToPayload(state);
+    expect(payload).toEqual({ mode: "risk_pct", value: 2, bankroll_usd: 5000 });
+    const restored = sizingFromPayload(JSON.parse(JSON.stringify(payload)));
+    expect(restored).toEqual(state);
+    expect(restored?.minStakeUsd).toBeUndefined();
+    expect(restored?.maxStakePct).toBeUndefined();
+  });
+
+  it("omits unset or empty caps and never sends null or zero placeholders", () => {
+    const payload = sizingToPayload({
+      mode: "fixed_stake",
+      value: 100,
+      bankroll: 1000,
+      minStakeUsd: undefined,
+      maxStakePct: undefined,
+    });
+    expect(payload).toEqual({ mode: "fixed_stake", value: 100 });
+    expect(Object.keys(payload)).toEqual(["mode", "value"]);
+    const stored = sizingFromStored(
+      JSON.parse(JSON.stringify({ mode: "fixed_stake", value: 100, bankroll: 1000 })),
+    );
+    expect(stored).toEqual({ mode: "fixed_stake", value: 100, bankroll: 1000 });
+    expect(sizingToPayload(stored as SizingState)).not.toHaveProperty("max_stake_pct");
+  });
+
+  it("rejects out-of-range sizing values and caps in the rail", () => {
+    const base: SizingState = { mode: "balance_pct", value: 2, bankroll: 1000 };
+    expect(sizingControlError(base)).toBeNull();
+    expect(sizingControlError({ ...base, value: 100 })).toBeNull();
+    expect(sizingControlError({ ...base, value: 0 })).not.toBeNull();
+    expect(sizingControlError({ ...base, value: 100.5 })).not.toBeNull();
+    expect(sizingControlError({ ...base, value: Number.NaN })).not.toBeNull();
+    expect(sizingControlError({ ...base, minStakeUsd: 0 })).not.toBeNull();
+    expect(sizingControlError({ ...base, minStakeUsd: -1 })).not.toBeNull();
+    expect(sizingControlError({ ...base, maxStakePct: 0 })).not.toBeNull();
+    expect(sizingControlError({ ...base, maxStakePct: 101 })).not.toBeNull();
+    expect(sizingControlError({ ...base, maxStakePct: 5, minStakeUsd: 1 })).toBeNull();
+    // Caps apply to every mode, not only balance %.
+    expect(
+      sizingControlError({ mode: "fixed_stake", value: 100, bankroll: 1000, maxStakePct: 150 }),
+    ).not.toBeNull();
+  });
+
+  it("validates advanced JSON balance-pct sizing and caps with field paths", () => {
+    const base = buildBacktestConfig(args());
+    const issuePaths = (sizing: unknown) =>
+      validateConfigJson(
+        JSON.stringify({ ...base, risk: { ...base.risk, sizing } }),
+        [],
+      ).issues.map((i) => i.path);
+    // Baseline: the builder's own output validates cleanly, so any issue below is the sizing.
+    expect(issuePaths({ mode: "fixed_stake", value: 100 })).toEqual([]);
+    expect(issuePaths({ mode: "balance_pct", value: 150 })).toContain("risk.sizing.value");
+    expect(issuePaths({ mode: "balance_pct", value: 2, min_stake_usd: 0 })).toContain(
+      "risk.sizing.min_stake_usd",
+    );
+    expect(issuePaths({ mode: "balance_pct", value: 2, max_stake_pct: 101 })).toContain(
+      "risk.sizing.max_stake_pct",
+    );
+    expect(issuePaths({ mode: "balance_pct", value: 2, max_stake_pct: null })).toContain(
+      "risk.sizing.max_stake_pct",
+    );
+    expect(
+      issuePaths({ mode: "balance_pct", value: 2, bankroll_usd: 1000, min_stake_usd: 1, max_stake_pct: 5 }),
+    ).not.toContain("risk.sizing.value");
   });
 
   it("forces zero fees for the Frictionless profile", () => {

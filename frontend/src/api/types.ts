@@ -313,9 +313,14 @@ export type RuleNode =
   | { [comparator in Comparator]?: [Operand, Operand] };
 
 export interface Sizing {
-  mode: "fixed_stake" | "risk_pct";
+  /** balance_pct: value is a % of current equity (bankroll + realised PnL), 0 < value <= 100. */
+  mode: "fixed_stake" | "risk_pct" | "balance_pct";
   value: number;
   bankroll_usd?: number;
+  /** Optional absolute minimum stake per bet, USD. Omitted when unset. */
+  min_stake_usd?: number;
+  /** Optional maximum stake per bet, % of the sizing basis, in (0, 100]. Omitted when unset. */
+  max_stake_pct?: number;
 }
 
 export interface RiskSection {

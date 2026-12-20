@@ -208,31 +208,67 @@ def collect_cross_operands(tree: Mapping[str, Any] | None, out: set[str]) -> Non
 # Sizing
 
 
-def stake_for(sizing: SizingConfig, reference_price: float) -> float:
-    """Stake in USD for one entry at ``reference_price``."""
+def stake_for(
+    sizing: SizingConfig, reference_price: float, equity_usd: float | None = None
+) -> float:
+    """Stake in USD for one entry at ``reference_price``.
+
+    ``equity_usd`` is the current equity (``bankroll_usd`` plus realised PnL of
+    closed trades). It defaults to ``bankroll_usd``, the equity before any
+    trade. ``balance_pct`` sizes from it; ``max_stake_pct`` caps every mode
+    against it. The result is never raised above the cap.
+    """
     if not (0.0 < float(reference_price) < 1.0):
         raise ValueError(f"reference_price must be in (0, 1), got {reference_price!r}")
+    equity = float(sizing.bankroll_usd if equity_usd is None else equity_usd)
     if sizing.mode == "fixed_stake":
-        return float(sizing.value)
-    if sizing.mode == "risk_pct":
-        return float(sizing.bankroll_usd) * float(sizing.value) / 100.0
-    raise ValueError(f"unknown sizing mode {sizing.mode!r}")
+        stake = float(sizing.value)
+    elif sizing.mode == "risk_pct":
+        stake = float(sizing.bankroll_usd) * float(sizing.value) / 100.0
+    elif sizing.mode == "balance_pct":
+        stake = max(equity, 0.0) * float(sizing.value) / 100.0
+    else:
+        raise ValueError(f"unknown sizing mode {sizing.mode!r}")
+    if sizing.max_stake_pct is not None:
+        stake = min(stake, max(equity, 0.0) * float(sizing.max_stake_pct) / 100.0)
+    return stake
+
+
+def stake_below_minimum(sizing: SizingConfig, stake: float) -> bool:
+    """True when ``min_stake_usd`` is set and ``stake`` is under it (skip, never upsize)."""
+    return sizing.min_stake_usd is not None and float(stake) < float(sizing.min_stake_usd)
 
 
 def compute_sizing(
-    sizing: SizingConfig, reference_price: float, instrument: Any
+    sizing: SizingConfig,
+    reference_price: float,
+    instrument: Any,
+    equity_usd: float | None = None,
 ) -> Quantity | None:
     """Contracts for one entry: stake / price, floored to the size increment.
 
-    The result is at least one size increment (0.01) when a stake is positive;
-    ``None`` only when the instrument cannot represent a positive quantity.
+    Without caps the result is at least one size increment (0.01) when a stake
+    is positive. With ``balance_pct``, ``min_stake_usd`` or ``max_stake_pct``
+    the floor is never rounded up, so a capped stake is not upsized: a stake
+    smaller than one increment returns ``None``. ``None`` is also returned when
+    the stake is non-positive, below ``min_stake_usd``, or the instrument cannot
+    represent a positive quantity.
     """
-    stake = stake_for(sizing, reference_price)
+    stake = stake_for(sizing, reference_price, equity_usd)
+    if stake <= 0.0 or stake_below_minimum(sizing, stake):
+        return None
     increment = float(instrument.size_increment)
     if increment <= 0.0:
         return None
     raw = stake / float(reference_price)
     steps = math.floor(raw / increment + 1e-9)
+    capped = (
+        sizing.mode == "balance_pct"
+        or sizing.min_stake_usd is not None
+        or sizing.max_stake_pct is not None
+    )
+    if steps < 1 and capped:
+        return None
     contracts = max(steps, 1) * increment
     contracts = round(contracts, int(instrument.size_precision))
     try:
@@ -243,13 +279,16 @@ def compute_sizing(
 
 
 def position_sizing(
-    sizing: SizingConfig, reference_price: float, instrument: Any
+    sizing: SizingConfig,
+    reference_price: float,
+    instrument: Any,
+    equity_usd: float | None = None,
 ) -> dict[str, Any]:
     """Pre-trade size and exposure summary (no fees, no profitability claim)."""
-    quantity = compute_sizing(sizing, reference_price, instrument)
+    quantity = compute_sizing(sizing, reference_price, instrument, equity_usd)
     if quantity is None:
         return {
-            "stake_usd": stake_for(sizing, reference_price),
+            "stake_usd": stake_for(sizing, reference_price, equity_usd),
             "contracts": None,
             "notional_usd": None,
             "max_loss_usd": None,
@@ -260,7 +299,7 @@ def position_sizing(
     notional = contracts * float(reference_price)
     payout = contracts * 1.0
     return {
-        "stake_usd": stake_for(sizing, reference_price),
+        "stake_usd": stake_for(sizing, reference_price, equity_usd),
         "contracts": contracts,
         "notional_usd": round(notional, 6),
         "max_loss_usd": round(notional, 6),
@@ -469,6 +508,8 @@ class RuleStrategy(Strategy):
         self._pending: OrderIntent | None = None
         self._position: PositionState | None = None
         self.trades: list[dict[str, Any]] = []
+        #: Sum of ``pnl_usd`` over closed trades; current equity is bankroll + this.
+        self._realised_pnl_usd = 0.0
         self._diagnostics = {
             "bars": 0,
             "signals_generated": 0,
@@ -479,6 +520,7 @@ class RuleStrategy(Strategy):
             "early_exits": 0,
             "ambiguous_entries": 0,
             "insufficient_stake": 0,
+            "stake_below_min": 0,
             "missing_quote": 0,
             "wrong_instrument_quote": 0,
             "unexpected_fills": 0,
@@ -697,7 +739,13 @@ class RuleStrategy(Strategy):
             # here would oversell (or undersell) the position.
             quantity = instrument.make_qty(self._position.quantity)
         else:
-            quantity = compute_sizing(self.run_config.risk.sizing, reference, instrument)
+            sizing = self.run_config.risk.sizing
+            equity = self._equity_usd()
+            if stake_below_minimum(sizing, stake_for(sizing, reference, equity)):
+                # Skip the entry; never upsize a stake to reach the minimum.
+                self._diagnostics["stake_below_min"] += 1
+                return
+            quantity = compute_sizing(sizing, reference, instrument, equity)
         if quantity is None:
             self._diagnostics["insufficient_stake"] += 1
             return
@@ -964,6 +1012,7 @@ class RuleStrategy(Strategy):
             "pnl_usd": round(pnl - fees, 6),
         }
         self.trades.append(record)
+        self._realised_pnl_usd += float(record["pnl_usd"])
         self._holding_periods_ns.append(max(ts_ns - position.entry_ts_ns, 0))
         self._diagnostics["trades_completed"] += 1
         self._diagnostics["early_exits"] += 1
@@ -971,6 +1020,10 @@ class RuleStrategy(Strategy):
         self._entry_ts_ns = None
 
     # -- helpers ----------------------------------------------------------
+
+    def _equity_usd(self) -> float:
+        """Current equity: the configured bankroll plus realised PnL of closed trades."""
+        return float(self.run_config.risk.sizing.bankroll_usd) + self._realised_pnl_usd
 
     def _update_indicators(self, bar_dict: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         if self._indicators is _NO_INDICATORS:
@@ -1070,5 +1123,6 @@ __all__ = [
     "evaluate_condition",
     "normalise_indicator_values",
     "position_sizing",
+    "stake_below_minimum",
     "stake_for",
 ]

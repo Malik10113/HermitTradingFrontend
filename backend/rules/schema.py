@@ -133,9 +133,24 @@ class ExecutionConfig(BaseModel):
 
 
 class SizingConfig(BaseModel):
-    mode: Literal["fixed_stake", "risk_pct"] = "fixed_stake"
+    """Stake sizing.
+
+    ``fixed_stake``: ``value`` USD per entry.
+    ``risk_pct``: ``value`` % of the fixed starting ``bankroll_usd``.
+    ``balance_pct``: ``value`` % of current equity (``bankroll_usd`` plus the
+    realised PnL of closed trades so far).
+
+    ``min_stake_usd`` and ``max_stake_pct`` apply to every mode when set. The
+    cap is a percentage of current equity. A stake below ``min_stake_usd`` is
+    skipped, never upsized. ``None`` fields are excluded from the canonical,
+    hashed JSON, so configs that do not set them keep their existing hashes.
+    """
+
+    mode: Literal["fixed_stake", "risk_pct", "balance_pct"] = "fixed_stake"
     value: float = Field(default=100.0, gt=0)
     bankroll_usd: float = Field(default=1000.0, gt=0, validation_alias=AliasChoices("bankroll_usd", "bankroll_gbp"))
+    min_stake_usd: float | None = Field(default=None, gt=0)
+    max_stake_pct: float | None = Field(default=None, gt=0, le=100)
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
@@ -147,8 +162,8 @@ class SizingConfig(BaseModel):
 
     @model_validator(mode="after")
     def _risk_pct(self) -> "SizingConfig":
-        if self.mode == "risk_pct" and self.value > 100:
-            raise ValueError("risk_pct value must be <= 100")
+        if self.mode in ("risk_pct", "balance_pct") and self.value > 100:
+            raise ValueError(f"{self.mode} value must be <= 100")
         return self
 
 

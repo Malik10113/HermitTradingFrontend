@@ -171,6 +171,26 @@ describe("backtest config builder", () => {
     ).not.toBeNull();
   });
 
+  it("bounds risk % to (0, 100] in the rail and the advanced JSON validator", () => {
+    const risk: SizingState = { mode: "risk_pct", value: 2, bankroll: 1000 };
+    expect(sizingControlError(risk)).toBeNull();
+    expect(sizingControlError({ ...risk, value: 100 })).toBeNull();
+    expect(sizingControlError({ ...risk, value: 150 })).not.toBeNull();
+    expect(sizingControlError({ ...risk, value: 0 })).not.toBeNull();
+
+    const base = buildBacktestConfig(args());
+    const issues = validateConfigJson(
+      JSON.stringify({ ...base, risk: { ...base.risk, sizing: { mode: "risk_pct", value: 150 } } }),
+      [],
+    ).issues;
+    expect(issues.map((i) => i.path)).toContain("risk.sizing.value");
+    const ok = validateConfigJson(
+      JSON.stringify({ ...base, risk: { ...base.risk, sizing: { mode: "risk_pct", value: 100 } } }),
+      [],
+    ).issues;
+    expect(ok.map((i) => i.path)).not.toContain("risk.sizing.value");
+  });
+
   it("validates advanced JSON balance-pct sizing and caps with field paths", () => {
     const base = buildBacktestConfig(args());
     const issuePaths = (sizing: unknown) =>

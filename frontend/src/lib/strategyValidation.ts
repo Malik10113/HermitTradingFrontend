@@ -338,6 +338,8 @@ export function validateBacktestConfig(
         issues.push({ path: "risk.sizing.value", message: "sizing value must be greater than zero" });
       } else if (sizing.mode === "balance_pct" && sizing.value > 100) {
         issues.push({ path: "risk.sizing.value", message: "balance % must be at most 100" });
+      } else if (sizing.mode === "risk_pct" && sizing.value > 100) {
+        issues.push({ path: "risk.sizing.value", message: "risk % must be at most 100" });
       }
       if (isRecord(sizing)) {
         if (sizing.min_stake_usd !== undefined) {

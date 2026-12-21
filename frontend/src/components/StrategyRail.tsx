@@ -916,7 +916,8 @@ export function StrategyRail(props: StrategyRailProps) {
           </p>
           {sizing.mode === "balance_pct" ? (
             <p className="text-[10px] leading-relaxed text-ink-faint">
-              Stake is a % of current equity; caps limit the minimum and maximum stake.
+              Stake is a % of current equity (bankroll + realised P&L). Optional caps: minimum
+              stake (USD) and maximum stake (% of equity).
             </p>
           ) : null}
           {preflight?.sizing ? (

@@ -86,8 +86,8 @@ export function sizingFromStored(raw: unknown): SizingState | null {
 
 /**
  * Validation message for the rail's sizing controls, or null when valid. Mirrors
- * the backend bounds: balance % in (0, 100], minimum stake > 0, maximum stake %
- * in (0, 100]. Unset caps (undefined) are valid.
+ * the backend bounds: risk % and balance % in (0, 100], minimum stake > 0,
+ * maximum stake % in (0, 100]. Unset caps (undefined) are valid.
  */
 export function sizingControlError(state: SizingState): string | null {
   if (!Number.isFinite(state.value) || state.value <= 0) {
@@ -95,6 +95,9 @@ export function sizingControlError(state: SizingState): string | null {
   }
   if (state.mode === "balance_pct" && state.value > 100) {
     return "Balance % must be at most 100.";
+  }
+  if (state.mode === "risk_pct" && state.value > 100) {
+    return "Risk % must be at most 100.";
   }
   if (state.minStakeUsd !== undefined && !(state.minStakeUsd > 0)) {
     return "Minimum stake must be greater than zero.";

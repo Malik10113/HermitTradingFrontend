@@ -217,6 +217,11 @@ def stake_for(
     closed trades). It defaults to ``bankroll_usd``, the equity before any
     trade. ``balance_pct`` sizes from it; ``max_stake_pct`` caps every mode
     against it. The result is never raised above the cap.
+
+    ``balance_pct`` compounds only when trades close in-strategy. Under
+    ``settlement = hold_to_expiry`` a single-instrument run holds one position
+    to expiry and never re-enters, so the only entry is ``value`` percent of
+    ``bankroll_usd`` (equity before any trade). No expiry booking is simulated.
     """
     if not (0.0 < float(reference_price) < 1.0):
         raise ValueError(f"reference_price must be in (0, 1), got {reference_price!r}")
@@ -275,7 +280,16 @@ def compute_sizing(
         quantity = instrument.make_qty(contracts, round_down=True)
     except Exception:  # noqa: BLE001 - below the venue increment / bad precision
         return None
-    return quantity if float(quantity) > 0.0 else None
+    if float(quantity) <= 0.0:
+        return None
+    # The minimum applies to the executed notional (floored contracts x price),
+    # not the pre-floor stake: flooring can drop a stake under min_stake_usd.
+    # Skip such an entry; never round up to reach the minimum.
+    if sizing.min_stake_usd is not None:
+        executed = float(quantity) * float(reference_price)
+        if executed + 1e-9 < float(sizing.min_stake_usd):
+            return None
+    return quantity
 
 
 def position_sizing(
@@ -741,11 +755,17 @@ class RuleStrategy(Strategy):
         else:
             sizing = self.run_config.risk.sizing
             equity = self._equity_usd()
-            if stake_below_minimum(sizing, stake_for(sizing, reference, equity)):
+            stake = stake_for(sizing, reference, equity)
+            if stake_below_minimum(sizing, stake):
                 # Skip the entry; never upsize a stake to reach the minimum.
                 self._diagnostics["stake_below_min"] += 1
                 return
             quantity = compute_sizing(sizing, reference, instrument, equity)
+            if quantity is None and sizing.min_stake_usd is not None and stake > 0.0:
+                # The stake cleared min_stake_usd before flooring, but the executed
+                # notional (floored contracts x price) did not: same skip bucket.
+                self._diagnostics["stake_below_min"] += 1
+                return
         if quantity is None:
             self._diagnostics["insufficient_stake"] += 1
             return

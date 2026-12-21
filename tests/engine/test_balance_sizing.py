@@ -104,6 +104,20 @@ def test_capped_stake_below_one_increment_is_not_upsized(primary):
     assert float(compute_sizing(legacy, 0.99, primary)) == pytest.approx(0.01)
 
 
+def test_min_stake_executed(primary):
+    # 10 USD at 0.30 floors to 33.33 contracts = 9.999 USD executed: below the
+    # 10 USD minimum, so the entry is skipped. Flooring never rounds up.
+    floored_below = SizingConfig(mode="fixed_stake", value=10.0, min_stake_usd=10.0)
+    assert compute_sizing(floored_below, 0.3, primary) is None
+    assert position_sizing(floored_below, 0.3, primary)["contracts"] is None
+
+    # 10.01 USD at 0.30 floors to 33.36 contracts = 10.008 USD: still allowed.
+    cleared = SizingConfig(mode="fixed_stake", value=10.01, min_stake_usd=10.0)
+    quantity = compute_sizing(cleared, 0.3, primary)
+    assert float(quantity) == pytest.approx(33.36)
+    assert float(quantity) * 0.3 >= 10.0
+
+
 def test_position_sizing_reports_no_order_below_the_minimum(primary):
     summary = position_sizing(SizingConfig(value=5.0, min_stake_usd=10.0), 0.5, primary)
     assert summary["contracts"] is None
@@ -219,6 +233,48 @@ def test_stake_below_min_is_skipped_and_counted(primary, complement):
     assert strategy.submitted == []
     assert strategy.diagnostics()["stake_below_min"] == 1
     assert strategy.diagnostics()["insufficient_stake"] == 0
+
+
+def test_executed_notional_below_min_is_skipped_and_counted(primary, complement):
+    # The pre-floor stake (10 USD) clears the minimum, but 33.33 contracts at 0.30
+    # execute 9.999 USD. The strategy must place no order and count the skip.
+    config = make_config(
+        long_entry={"gt": ["close", 0]},
+        direction="long",
+        sizing=SizingConfig(mode="fixed_stake", value=10.0, min_stake_usd=10.0),
+    )
+    strategy = make_strategy(config, primary, complement)
+    strategy.on_bar(make_bar(TS0, 0.3))
+    strategy.on_quote(make_quote(TS0 + BAR, bid=0.299, ask=0.301))
+
+    assert strategy.submitted == []
+    assert strategy.diagnostics()["stake_below_min"] == 1
+    assert strategy.diagnostics()["insufficient_stake"] == 0
+
+
+def test_hold_to_expiry_balance_pct_first_entry_is_value_pct_of_bankroll(primary, complement):
+    # Under hold_to_expiry the position is never closed in-strategy, so there is
+    # no compounding: the only entry is value% of bankroll_usd (200 contracts
+    # = 100 USD at 0.50), and no second entry follows while it is held.
+    config = make_config(
+        long_entry={"gt": ["close", 0]},
+        direction="long",
+        settlement="hold_to_expiry",
+        sizing=SizingConfig(mode="balance_pct", value=10.0, bankroll_usd=1000.0),
+    )
+    strategy = make_strategy(config, primary, complement)
+    strategy.on_bar(make_bar(TS0, 0.5))
+    strategy.on_quote(make_quote(TS0 + BAR, bid=0.498, ask=0.50))
+    buy = strategy.submitted[-1]
+    assert buy["quantity"] == pytest.approx(200.0)  # 10% of 1000 / 0.50
+    strategy.on_order_filled(
+        fill_event(instrument_id=PRIMARY_ID, is_buy=True, quantity="200.00", price="0.500", ts=TS0 + 2 * BAR)
+    )
+    for step in range(3, 7):
+        strategy.on_bar(make_bar(TS0 + step * BAR, 0.6))
+        strategy.on_quote(make_quote(TS0 + (step + 1) * BAR, bid=0.598, ask=0.60))
+    assert len(strategy.submitted) == 1
+    assert strategy.trades == []
 
 
 def test_max_stake_pct_limits_the_strategy_order_to_current_equity(primary, complement):

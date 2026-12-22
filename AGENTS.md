@@ -320,7 +320,8 @@ Until it lands, run the suite for the area you touched directly:
     implementation/test commands itself. All exploration goes to
     `recon`/`explore` subagents and all file edits, tests, trail notes/checks,
     commits, and pushes go to `implementer`/`general` subagents (pinned to
-    `opencode-go/deepseek-v4.1-flash#high`). Even single-atom tasks or tasks
+    `opencode-go/deepseek-v4.1-flash#high`; see the subagent-model rule
+    below when the parent runs on `claude-agent`). Even single-atom tasks or tasks
     that fail the `/parallel` gate must be delegated to a single `implementer`
     subagent in the main checkout (Tier B) rather than executed by the
     orchestrator. Push and update trails after each discrete change via
@@ -337,6 +338,14 @@ Until it lands, run the suite for the area you touched directly:
     choice is per attempt — attempt 1 is the pinned flash model; a second
     attempt on the same atom may raise it only together with a narrower write
     set.
+  - **Subagent model on `claude-agent`:** when the parent session's model is
+    from the `claude-agent` provider, every subagent role that
+    `opencode.jsonc` pins to `opencode-go/deepseek-v4.1-flash#high`
+    (`explore`, `general`, `recon`, `implementer`, `reviewer`, and any
+    other DeepSeek-pinned role) is launched with an explicit
+    `model: "claude-agent/haiku#high"` instead. The config pin still applies
+    for parents on other providers. A second attempt that raises the model
+    (see **defer**) starts from Haiku, not DeepSeek.
   - **wrapup**: write one master doc for the session, delete redundant session
     docs, update trails, push.
 

@@ -33,6 +33,13 @@ All non-orchestration subagents (`recon`, `implementer`, `reviewer`, `explore`, 
 **DeepSeek V4.1 Flash 1017** (`opencode-go/deepseek-v4.1-flash#high`). Never spend the
 orchestrator's model on a child session.
 
+**Parent on `claude-agent` (AGENTS.md §11):** when the master's own model is from the
+`claude-agent` provider, every role in the table above (and `explore`/`general`) is launched
+with an explicit `model: "claude-agent/haiku#high"` instead of the DeepSeek pin, and the ledger
+records that model. Everything below that says "the pinned flash model" then means Haiku #high;
+a second attempt that raises the model starts from Haiku. Parents on other providers keep the
+DeepSeek pin.
+
 Model choice is per **attempt**, not per session: attempt 1 always uses the pinned flash model.
 Only a second attempt on the *same atom* may name a stronger model, and that attempt must also
 carry a narrower write set; record `model` on the ledger task. Never swap models mid-attempt and

@@ -27,7 +27,8 @@ skill's directory.
 
 Before reading raw source files or dispatching recon subagents, query `.trail/` (`trail ask`,
 `trail grep`, `trail skeleton`, `trail callers`). Only dispatch `recon` subagents
-(`opencode-go/deepseek-v4.1-flash#high`) when the graph and existing session context do not name
+(`opencode-go/deepseek-v4.1-flash#high`, or `claude-agent/haiku#high` when the master runs on
+`claude-agent`; see SKILL.md) when the graph and existing session context do not name
 the exact symbols and contracts needed to decompose the work.
 
 When dispatching recon:

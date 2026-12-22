@@ -2,7 +2,8 @@
 
 One file per read-only recon agent, written by the master before dispatch, stored at
 `/tmp/opencode/parallel/<run>/briefs/<recon-id>.md`. Recon agents run on `agent: recon`
-(`opencode-go/deepseek-v4.1-flash#high`).
+(`opencode-go/deepseek-v4.1-flash#high`; `claude-agent/haiku#high` when the master runs on
+`claude-agent`).
 
 Partition recon scopes before dispatch so no two recon agents inspect overlapping directories,
 modules, or upstream subsystems. Do not dispatch recon for areas already covered by `trail` or an

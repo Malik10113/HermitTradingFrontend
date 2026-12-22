@@ -13,7 +13,9 @@ stop multi-worktree dispatch: when `defer` is active, delegate the task to a sin
 subagent in the main checkout (Tier B); otherwise implement it normally in this session.
 
 Enforce its context-discipline rules:
-- Use `opencode-go/deepseek-v4.1-flash#high` (`recon`, `implementer`, `reviewer`) for all non-orchestration subagents.
+- Use `opencode-go/deepseek-v4.1-flash#high` (`recon`, `implementer`, `reviewer`) for all non-orchestration subagents —
+  unless the parent runs on the `claude-agent` provider, in which case pass `model: "claude-agent/haiku#high"` for every
+  one of those roles (AGENTS.md §11, "Subagent model on `claude-agent`").
 - Partition recon scopes with zero overlap and cap recon reports at ≤ 1,500 tokens (extended notes on disk).
 - Cap executor reports at ≤ 500 tokens (detailed notes on disk).
 - Give every atom a `budget_s` (plan field 6 and the brief's `## Budget`); supervise in flight with

@@ -202,5 +202,17 @@
     "license": "internal derived artifact; contains ESPN-derived timestamps (ESPN terms: personal research use only, not redistributable)",
     "rebuild": "uv run python scripts/edge_latency.py --out var/edge/latency",
     "notes": "2,977 goal rows (season 2026), 625 with a null lag. **Measured property (2026-12-15):** the market-reaction lag relative to the ESPN event wallclock: the first YES move of at least 0.03 within ±120 s, minus the wallclock. Median −1 s and p95 12 s across all leagues. This is **not** ESPN's publication delay; publication latency is unmeasured and needs live capture. The registered lag stays 0, and a 12 s p95 proxy is a sensitivity variant. Full method, table and decision: `docs/EVENT_SOURCE_LATENCY.md`. The size is `lags.parquet` alone; `summary.json` sits alongside it."
+  },
+  {
+    "name": "irreplaceable_backup",
+    "kind": "derived",
+    "path": "var/backup/",
+    "source": "Built by scripts/backup_irreplaceable.py: one .tar.zst of the state this repo cannot re-create, with MANIFEST.json (per-file size, sha256, group, git sha, exclusions), RESTORE.md and a copy of docs/data_register.json. Group: append_only_state (var/app.db via the SQLite backup API, every holdout/dev ledger under var/).",
+    "source_url": null,
+    "retrieved": "2026-12-25T21:04:27Z (archive stamp)",
+    "size_bytes": 84241,
+    "license": "Private app state. Never committed, pushed or shared.",
+    "rebuild": "uv run --no-sync python scripts/backup_irreplaceable.py   (writes var/backup/hermit-irreplaceable-<UTC stamp>.tar.zst and .sha256; --dry-run lists the files). Restore: see RESTORE.md inside the archive.",
+    "notes": "Built 2026-12-25: hermit-irreplaceable-20261225T210427Z.tar.zst, 84,129 bytes, sha256 f70b58272d46dcd9f79f5169fffc95368946e783e5d0b4493811783275639759; 4 files, 190,010 bytes uncompressed. OFF-MACHINE COPY: pending; the owner copies the .tar.zst and .sha256 to their own storage and checks the sha256 there. A copy on this disk alone is not a backup. Not included: the sibling repository's data (back it up there), credentials, raw API caches and outputs with deterministic rebuild commands. Re-run after any new ledger reveal."
   }
 ]

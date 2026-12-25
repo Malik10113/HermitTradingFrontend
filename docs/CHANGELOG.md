@@ -16,6 +16,15 @@ measured. Keep entries short enough to scan; link the commit or PR.
 
 ---
 
+## 2026-12-25  Irreplaceable-data backup bundle (.tar.zst)
+
+- **Changed:** `scripts/backup_irreplaceable.py` writes `var/backup/hermit-irreplaceable-<stamp>.tar.zst` + `.sha256` with MANIFEST.json and RESTORE.md. Register: new `irreplaceable_backup`.
+- **Why:** the holdout/dev ledgers and `var/app.db` cannot be rebuilt by any command. Git is not the backup (`var/` is never committed).
+- **Measured:** bundle 84,129 bytes, 4 files (190,010 bytes raw), sha256 `f70b5827…9759`. `pytest tests/tooling/test_backup_irreplaceable.py`: 2 passed.
+- **Notes:** Off-machine copy is pending (owner). MANIFEST.json holds every file hash. Excludes the sibling repository's data, credentials and anything with a rebuild command.
+
+---
+
 ## 2026-12-19  Lifecycle builder 1.1.0: reject ingest-time wallclocks
 
 - **Changed:** `backend/data/lifecycle.py` `observed_rejection` (duration 100–180 min, kickoff within −30/+120 min of

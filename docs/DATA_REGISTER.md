@@ -6,7 +6,7 @@ This file is generated from [`docs/data_register.json`](data_register.json). Do 
 
 `data/` is gitignored, so a clone contains no datasets. Every path below must be restored from its source or rebuilt from the recorded command. `verify` reports `MISSING` when a path is absent and `SIZE_DRIFT` when the measured size differs from the registered size by more than 10%.
 
-Registered: **17 datasets** (10 raw, 7 derived), **11.1 GB** on disk at registration.
+Registered: **18 datasets** (10 raw, 8 derived), **11.1 GB** on disk at registration.
 
 ## Datasets
 
@@ -29,6 +29,7 @@ Registered: **17 datasets** (10 raw, 7 derived), **11.1 GB** on disk at registra
 | `edge_layers` | derived | `var/edge/` | 650.5 MB | trader_tape_events, match_lifecycle, espn_match_events, espn_fixture_map, polymarket_sii_markets (token map), polymarket_orderbooks_compact (read-only, as-of) | built 2026-12-15, layer version sha256:7f4d65e6…f30048 | Internal derived artifact |
 | `polymarket_events` | raw | `../FundedBetBacktesting/data/results/polymarket_events.parquet` | 63.4 KB | sibling-repo results table of mapped Polymarket events (match spine). The upstream source URL and builder are not recorded in this repo. | not recorded; file mtime 2026-12-02, measured 2026-12-15 | not recorded in this repo; owner to confirm. This repo does not redistribute it. |
 | `edge_latency_lags` | derived | `var/edge/latency/lags.parquet` | 32.6 KB | derived from `trader_tape_events` (YES prints) and `espn_match_events` goal rows by `scripts/edge_latency.py` (method `tape_jump_vs_wallclock`). The ESPN-derived timestamps fall under the ESPN terms of service (personal research use only). | built 2026-12-15 (local mtime 03:17) | internal derived artifact; contains ESPN-derived timestamps (ESPN terms: personal research use only, not redistributable) |
+| `irreplaceable_backup` | derived | `var/backup/` | 84.2 KB | Built by scripts/backup_irreplaceable.py: one .tar.zst of the state this repo cannot re-create, with MANIFEST.json (per-file size, sha256, group, git sha, exclusions), RESTORE.md and a copy of docs/data_register.json. Group: append_only_state (var/app.db via the SQLite backup API, every holdout/dev ledger under var/). | 2026-12-25T21:04:27Z (archive stamp) | Private app state. Never committed, pushed or shared. |
 
 ## Re-download and rebuild notes
 
@@ -476,6 +477,21 @@ At fill level 6,318,556 sells carry naked quantity, 5,791,317 of them fully nake
   uv run python scripts/edge_latency.py --out var/edge/latency
   ```
 - **Notes:** 2,977 goal rows (season 2026), 625 with a null lag. **Measured property (2026-12-15):** the market-reaction lag relative to the ESPN event wallclock: the first YES move of at least 0.03 within ±120 s, minus the wallclock. Median −1 s and p95 12 s across all leagues. This is **not** ESPN's publication delay; publication latency is unmeasured and needs live capture. The registered lag stays 0, and a 12 s p95 proxy is a sensitivity variant. Full method, table and decision: `docs/EVENT_SOURCE_LATENCY.md`. The size is `lags.parquet` alone; `summary.json` sits alongside it.
+
+### `irreplaceable_backup`
+
+- **Path:** `var/backup/`
+- **Kind:** derived
+- **Source:** Built by scripts/backup_irreplaceable.py: one .tar.zst of the state this repo cannot re-create, with MANIFEST.json (per-file size, sha256, group, git sha, exclusions), RESTORE.md and a copy of docs/data_register.json. Group: append_only_state (var/app.db via the SQLite backup API, every holdout/dev ledger under var/).
+- **Retrieved:** 2026-12-25T21:04:27Z (archive stamp)
+- **Size:** 84.2 KB (84,241 bytes)
+- **License:** Private app state. Never committed, pushed or shared.
+- **Re-download / rebuild:**
+
+  ```bash
+  uv run --no-sync python scripts/backup_irreplaceable.py   (writes var/backup/hermit-irreplaceable-<UTC stamp>.tar.zst and .sha256; --dry-run lists the files). Restore: see RESTORE.md inside the archive.
+  ```
+- **Notes:** Built 2026-12-25: hermit-irreplaceable-20261225T210427Z.tar.zst, 84,129 bytes, sha256 f70b58272d46dcd9f79f5169fffc95368946e783e5d0b4493811783275639759; 4 files, 190,010 bytes uncompressed. OFF-MACHINE COPY: pending; the owner copies the .tar.zst and .sha256 to their own storage and checks the sha256 there. A copy on this disk alone is not a backup. Not included: the sibling repository's data (back it up there), credentials, raw API caches and outputs with deterministic rebuild commands. Re-run after any new ledger reveal.
 
 ---
 
